@@ -184,7 +184,7 @@ def test_worker_registers_heartbeats_and_receives_drain(
     with Session(migrated_engine) as session:
         worker = session.scalar(select(Worker).where(Worker.id == worker_id))
         assert worker is not None
-        assert worker.status == "OFFLINE"
+        assert worker.status == "DRAINING"
         assert worker.connection_id is None
         assert worker.last_heartbeat_at is not None
         assert worker.resource_usage == {"cpu": 0.1}

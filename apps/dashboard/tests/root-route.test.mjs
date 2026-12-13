@@ -40,7 +40,8 @@ test("the dashboard root route responds with the foundation page", { timeout: 60
       }
       try {
         response = await fetch(`http://127.0.0.1:${port}/`, {
-          signal: AbortSignal.timeout(1_000),
+          // The signal also covers reading the body, and the first compile can be slow.
+          signal: AbortSignal.timeout(Math.max(deadline - Date.now(), 1)),
         });
         break;
       } catch {

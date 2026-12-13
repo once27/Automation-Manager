@@ -150,3 +150,41 @@ def test_connection_failure_reconnects_with_jittered_backoff() -> None:
     assert delays == [1]
     assert first.closed is True
     assert second.closed is True
+
+
+def test_drain_flag_is_taken_from_the_server_after_reconnecting() -> None:
+    config = WorkerConfig.model_validate(config_payload())
+    drained = FakeTransport(
+        [
+            registered(config.worker_id),
+            server_message(
+                config.worker_id, MessageType.WORKER_DRAIN, ServerControlPayload()
+            ),
+            OSError("closed after enable"),
+        ]
+    )
+    enabled = FakeTransport(
+        [
+            registered(config.worker_id),
+            server_message(
+                config.worker_id, MessageType.SERVER_PING, ServerControlPayload()
+            ),
+            server_message(
+                config.worker_id, MessageType.WORKER_SHUTDOWN, ServerControlPayload()
+            ),
+        ]
+    )
+    transports = deque([drained, enabled])
+
+    async def connector(_: WorkerConfig) -> WorkerTransport:
+        return transports.popleft()
+
+    async def sleep(delay: float) -> None:
+        if delay >= 60:  # the heartbeat interval in these messages
+            await asyncio.Event().wait()
+
+    asyncio.run(WorkerClient(config, connector=connector, sleep=sleep).run())
+    heartbeat = decode_message(enabled.sent[1])
+
+    assert heartbeat.message_type is MessageType.WORKER_HEARTBEAT
+    assert heartbeat.payload["status"] == "ONLINE"

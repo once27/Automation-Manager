@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from uuid import UUID, uuid4
 
-from sqlalchemy import or_, select, update
+from sqlalchemy import case, or_, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -178,9 +178,14 @@ def disconnect_worker(
             )
             .with_for_update()
         )
-        if worker is not None and worker.status != "DISABLED":
+        if worker is None or worker.status == "DISABLED":
+            return
+        worker.connection_id = None
+        # A drain is the operator's decision: only enable may end it.
+        if worker.status == "DRAINING":
+            worker.lease_expires_at = None
+        else:
             worker.status = "OFFLINE"
-            worker.connection_id = None
 
 
 def expire_worker_leases(
@@ -198,7 +203,14 @@ def expire_worker_leases(
                 Worker.lease_expires_at <= expiry_time,
                 Worker.status.in_(("REGISTERING", "ONLINE", "BUSY", "DRAINING", "ERROR")),
             )
-            .values(status="OFFLINE", connection_id=None)
+            .values(
+                # A drain outlives the lease; clearing the lease stops a re-sweep.
+                status=case((Worker.status == "DRAINING", "DRAINING"), else_="OFFLINE"),
+                lease_expires_at=case(
+                    (Worker.status == "DRAINING", None), else_=Worker.lease_expires_at
+                ),
+                connection_id=None,
+            )
             ),
         )
         return result.rowcount

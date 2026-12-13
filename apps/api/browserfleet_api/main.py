@@ -1,8 +1,10 @@
 """FastAPI application entry point."""
 
 import asyncio
-from collections.abc import AsyncGenerator
+import logging
+from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager, suppress
+from functools import partial
 
 from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
@@ -27,6 +29,21 @@ from browserfleet_api.workflows import router as workflows_router
 
 _WORKER_LEASE_SWEEP_INTERVAL_SECONDS = 15
 
+logger = logging.getLogger(__name__)
+
+
+async def run_lease_sweep(
+    sweep: Callable[[], object], *, interval_seconds: float
+) -> None:
+    """Expire stale worker leases until cancelled."""
+    while True:
+        await asyncio.sleep(interval_seconds)
+        try:
+            await asyncio.to_thread(sweep)
+        except Exception:
+            # A failed pass must not end expiry for the life of the process.
+            logger.exception("worker lease sweep failed; retrying next interval")
+
 
 @asynccontextmanager
 async def lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
@@ -45,14 +62,12 @@ async def lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
     application.state.session_factory = create_session_factory(engine)
     application.state.worker_connections = WorkerConnectionRegistry()
 
-    async def expire_leases() -> None:
-        while True:
-            await asyncio.sleep(_WORKER_LEASE_SWEEP_INTERVAL_SECONDS)
-            await asyncio.to_thread(
-                expire_worker_leases, application.state.session_factory
-            )
-
-    expiry_task = asyncio.create_task(expire_leases())
+    expiry_task = asyncio.create_task(
+        run_lease_sweep(
+            partial(expire_worker_leases, application.state.session_factory),
+            interval_seconds=_WORKER_LEASE_SWEEP_INTERVAL_SECONDS,
+        )
+    )
     try:
         yield
     finally:
