@@ -72,8 +72,17 @@ def require_api_key(required_scope: str) -> Callable[..., APIKeyPrincipal]:
         api_key = row[0]
         if api_key.last_used_at is None or api_key.last_used_at <= now - _LAST_USED_RESOLUTION:
             with session_factory.begin() as session:
+                # Re-checked in SQL so concurrent requests write once.
                 session.execute(
-                    update(ApiKey).where(ApiKey.id == api_key.id).values(last_used_at=now)
+                    update(ApiKey)
+                    .where(
+                        ApiKey.id == api_key.id,
+                        or_(
+                            ApiKey.last_used_at.is_(None),
+                            ApiKey.last_used_at <= now - _LAST_USED_RESOLUTION,
+                        ),
+                    )
+                    .values(last_used_at=now)
                 )
         scopes = frozenset(api_key.scopes)
         if required_scope not in scopes:
