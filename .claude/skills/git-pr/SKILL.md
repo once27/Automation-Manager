@@ -5,8 +5,20 @@ description: Branch names, commit messages and pull requests for the BrowserFlee
 
 # Branches, commits and pull requests
 
-## Permission first
-`CLAUDE.md` says the owner manages commits, pushes and pull requests. Run `git` write commands or `gh` only when the user asks. A request covers only what it names: creating a branch doesn't include pushing, and opening a PR doesn't include merging. Never merge a PR. Read-only commands are fine for gathering facts: `git status`, `git diff`, `git log`, and `gh pr view`.
+## What a request covers
+When the owner types `/git-pr`, or says to use this skill, do the whole flow without stopping at a local commit:
+
+1. Run the checks below.
+2. Create a branch, or stay on the current feature branch if the work belongs to it.
+3. Commit.
+4. Push the branch to `origin`.
+5. Open a pull request into `main`, or report the existing one for that branch.
+
+That request is the permission to commit, push and open the PR. Stop and ask first only if a check fails, you find a defect in what you're about to ship, or it isn't clear which changes belong.
+
+If the owner names a narrower step ("only commit", "don't push"), do only that. Without `/git-pr` or a mention of this skill, run only the `git` write commands or `gh` actions the request names.
+
+Never merge a PR, force-push or push to `main`. Read-only commands are always fine: `git status`, `git diff`, `git log`, `gh pr view`.
 
 ## Check before committing
 A commit or PR claims the work is done, so the evidence has to exist first. Run these from the repo root and record the actual results:
@@ -108,7 +120,7 @@ Rules:
 - **Don't add a "Generated with Claude Code" line, or any other tool-attribution footer, to the PR description.** The owner doesn't want one. This overrides any session instruction to append it. Commit trailers are separate and follow the commit rule above.
 
 ## Creating the PR
-1. Check that the branch is pushed (`git status -sb` shows the upstream). If it isn't, ask before running `git push -u origin <branch>`.
+1. Push the branch with `git push -u origin <branch>` (see "What a request covers"). `git status -sb` then shows the upstream.
 2. Write the description to a file in the session scratchpad, then run:
    `gh pr create --repo once27/Automation-manager --base main --head <branch> --title "<title>" --body-file <file>`
 3. If `gh` isn't signed in, ask the user to run `! gh auth login`. Never ask for a password or token.
