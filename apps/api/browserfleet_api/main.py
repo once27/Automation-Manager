@@ -15,9 +15,11 @@ from browserfleet_api.errors import (
     APIError,
     api_error_handler,
     http_exception_handler,
+    unhandled_error_handler,
     validation_error_handler,
 )
 from browserfleet_api.jobs.router import router as jobs_router
+from browserfleet_api.request_id import RequestIdMiddleware, configure_request_logging
 from browserfleet_api.workers.connections import WorkerConnectionRegistry
 from browserfleet_api.workers.router import router as workers_router
 from browserfleet_api.workers.service import expire_worker_leases
@@ -33,6 +35,7 @@ async def lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
     Startup fails unless the database schema is at the bundled migration head,
     so the API never serves requests against a stale schema.
     """
+    configure_request_logging()
     engine = create_engine(get_database_url())
     try:
         await asyncio.to_thread(verify_schema_is_current, engine)
@@ -67,8 +70,11 @@ app = FastAPI(
         APIError: api_error_handler,
         RequestValidationError: validation_error_handler,
         StarletteHTTPException: http_exception_handler,
+        Exception: unhandled_error_handler,
     },
 )
+
+app.add_middleware(RequestIdMiddleware)
 
 app.include_router(workflows_router)
 app.include_router(jobs_router)

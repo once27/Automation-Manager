@@ -23,7 +23,7 @@ The toolchain is Python 3.12 + uv (workspace) and Node 22 + pnpm 10.29.3. Run ev
 ```powershell
 uv sync --all-packages --locked; pnpm install --frozen-lockfile
 pnpm run lint          # ruff (lint:python) + eslint (lint:web)
-pnpm run typecheck     # pyright strict (typecheck:python) + tsc (typecheck:web)
+pnpm run typecheck     # pyright strict (typecheck:python) + next typegen && tsc (typecheck:web)
 pnpm run test          # pytest (test:python) + node --test (test:web)
 pnpm run build         # next build
 uv run --all-packages ruff format .
@@ -44,7 +44,7 @@ To run the services:
 - API: `uv run --project apps/api uvicorn browserfleet_api.main:app --app-dir apps/api --reload --host 127.0.0.1 --port 8000`
 - Dashboard: `pnpm --filter @browserfleet/dashboard dev`
 - Admin CLI: `uv run --directory apps/api python -m browserfleet_api.cli {bootstrap-tenant|provision-worker} ...` prints one-time API keys and worker credentials.
-- Worker: `uv run --project workers/agent python -m browserfleet_worker --config .\worker.json`
+- Worker: `uv run --directory workers/agent python -m browserfleet_worker --config <absolute path to worker.json>`. It needs a `wss://` API; `LOCAL_DEVELOPMENT.md` has the local TLS setup.
 - Chromium for Playwright: `pnpm run browsers:install`
 
 `LOCAL_DEVELOPMENT.md` has the full step-by-step flow.
@@ -63,17 +63,17 @@ BrowserFleet is a self-hostable distributed browser-automation platform. It is a
 
 **Control plane: `apps/api/browserfleet_api` (FastAPI, sync SQLAlchemy 2 + psycopg, Alembic).**
 - `main.py` lifespan sets up the engine and runs `db/schema_version.verify_schema_is_current`, which refuses startup unless the DB is at the single Alembic head. It then sets `app.state.session_factory`. It also starts an in-process `WorkerConnectionRegistry` and a background task that expires worker leases every 15 seconds. Routes open sessions from `request.app.state.session_factory`, and callers own transaction boundaries.
-- `auth.py`: clients authenticate with Bearer API keys. The key is looked up by its 16-character prefix and SHA-256 hash, and the tenant must be active. `require_api_key("<scope>")` yields an `APIKeyPrincipal` holding the tenant ID. Scopes are `workflow|job|worker` × `read|write`. Every query must be tenant-scoped; `db/repositories.py` has `TenantScopedRepository`.
+- `auth.py`: clients authenticate with Bearer API keys. The key is looked up by its 16-character prefix and SHA-256 hash, and the tenant must be active. `require_api_key("<scope>")` yields an `APIKeyPrincipal` holding the tenant ID. Scopes are `workflow|job|worker` × `read|write`, plus `worker:provision` for registering workers over HTTP. Every query must be tenant-scoped; `db/repositories.py` has `TenantScopedRepository`.
 - `workflows.py`: registry of workflow families and versions.
 - `jobs/`: the job lifecycle.
   - `state_machine.py` is framework-independent. It defines `JobState`, the allowed transitions and the domain errors.
   - `service.py` applies the transitions and records job events and attempts.
   - `router.py` maps domain errors to HTTP. It implements Idempotency-Key submission and optimistic concurrency through `ETag`/`If-Match` (the job version), and redacts sensitive data from event payloads.
-- `workers/`: a worker opens a WebSocket at `/connect` using its provisioned credential.
+- `workers/`: `POST /api/v1/workers/register` (or the CLI) provisions identities through `provisioning.py`. A worker opens a WebSocket at `/connect` using its provisioned credential.
   - `protocol.py` defines the versioned (`v1`) message envelope, with Pydantic contracts capped at 64 KiB. Message types include `worker.*` and `job.*`.
   - `service.py` handles registration, heartbeats, leases, drain, enable and disable.
   - `connections.py` delivers control commands quickly to sockets held by this process only. Persisted state stays authoritative; a worker that reconnects reconciles from the DB.
-- `errors.py`: one shared error envelope for `APIError`, validation errors and HTTP errors. Validation errors must not echo the values that were submitted.
+- `errors.py`: one shared error envelope for `APIError`, validation, HTTP and unexpected errors. Validation errors must not echo the values that were submitted. `request_id.py` puts one `X-Request-ID` on every response and log line.
 - Schema changes go in `apps/api/migrations/versions/`, with the models in `db/models.py`.
 
 **Execution plane: `workers/agent/browserfleet_worker`.**
@@ -90,12 +90,12 @@ Compose (`compose.yaml`) also brings up RabbitMQ, Redis and MinIO. Job execution
 - **Phase 0 (Foundation & Monorepo Tooling):** Tested and released.
 - **Phase 1 (Database Schema & Persistence):** Tested and released.
 - **Phase 2 (Tenant Authentication, Workflow Registry & Job Lifecycle API):** Tested and released.
-- **Phase 3 (Worker Identity, Registration & WebSocket Protocol):** Implemented and verified locally against Docker PostgreSQL. 37 pytest tests pass, covering tenant isolation, lease expiry, the heartbeat protocol, credential revocation and operator actions. The exit gate is verified, and the work is merged to `main` in PR #3 (`9cec986`, 2026-11-21).
-- **Phase 4 (End-to-End Execution Slice):** In progress, on branch `feat/execution-slice`, not merged. Static checks and existing tests pass; the exit gate is not verified. Scope: the Linux Docker adapter, the execution manager, `job.*` lifecycle messages, the `POST /api/v1/jobs/{job_id}/dispatch` route and Playwright smoke tests.
+- **Phase 3 (Worker Identity, Registration & WebSocket Protocol):** Implemented and verified locally against Docker PostgreSQL. 37 pytest tests pass, covering tenant isolation, lease expiry, the heartbeat protocol, credential revocation and operator actions. The exit gate is verified, and the work is merged to `main` in PR #3 (`9cec986`, 2026-11-21). The shipped agent used the wrong authorization scheme until PR #5 (2026-12-13), so before that fix no real worker could connect.
+- **Phase 4 (End-to-End Execution Slice):** In progress; the first slice is merged to `main` in PR #4 (`cd4cc0b`). Static checks and existing tests pass; the exit gate is not verified. Scope: the Linux Docker adapter, the execution manager, `job.*` lifecycle messages, the `POST /api/v1/jobs/{job_id}/dispatch` route and Playwright smoke tests.
   - Code: `workers/agent/browserfleet_worker/{agent,environments,workflows}/`, `tests/test_execution.py`, and changes under `apps/api/browserfleet_api/{jobs,workers}/`.
-  - As of 2026-12-13, Ruff and Pyright are clean, and 52/52 pytest tests pass against Docker PostgreSQL (0 skipped). This includes 5 worker-side tests in `test_execution.py`, which use fake browsers and do not launch real Chromium.
-  - Still missing: API tests for `job.failed` and dispatch error responses, the fixture site and an end-to-end test.
-  - Known gaps: dispatch ignores worker capacity; the job lease expiry is not stored or enforced, so a job can stay `DISPATCHED`/`RUNNING`; the worker reads no messages while a job runs; an out-of-order `job.started`/`completed`/`failed` is not handled by the socket loop.
+  - As of 2026-12-13, Ruff and Pyright are clean, and 75/75 pytest tests pass against Docker PostgreSQL (0 skipped). `test_execution.py` uses fake browsers; `test_end_to_end.py` runs a job from the API through the shipped worker client into real Chromium against a local demo page, and is skipped if Chromium is not installed.
+  - Still missing: API tests for most dispatch error responses, and a run of the Linux Docker adapter inside a container.
+  - Known gaps: dispatch ignores worker capacity; the job lease expiry is not stored or enforced, so a job can stay `DISPATCHED`/`RUNNING`; the worker reads no messages while a job runs; an out-of-order `job.started`/`completed`/`failed` is not handled by the socket loop; the attempts API returns an error code but no error message.
 
 ## Commits and security
 

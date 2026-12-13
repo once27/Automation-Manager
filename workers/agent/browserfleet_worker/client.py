@@ -86,7 +86,7 @@ async def connect_websocket(config: WorkerConfig) -> WorkerTransport:
     connection = await connect(
         config.endpoint,
         additional_headers={
-            "Authorization": f"Bearer {config.credential.get_secret_value()}"
+            "Authorization": f"Worker {config.credential.get_secret_value()}"
         },
         max_size=65_536,
     )

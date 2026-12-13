@@ -3,18 +3,20 @@
 import hashlib
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Annotated
 from uuid import UUID
 
 from fastapi import Depends, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from sqlalchemy import or_, select
+from sqlalchemy import or_, select, update
 
 from browserfleet_api.db.models import ApiKey, Tenant
 from browserfleet_api.errors import APIError
 
 _bearer_scheme = HTTPBearer(auto_error=False)
+# Bounds the writes a busy key causes; last_used_at is only this precise.
+_LAST_USED_RESOLUTION = timedelta(minutes=1)
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,6 +70,20 @@ def require_api_key(required_scope: str) -> Callable[..., APIKeyPrincipal]:
             raise _invalid_api_key()
 
         api_key = row[0]
+        if api_key.last_used_at is None or api_key.last_used_at <= now - _LAST_USED_RESOLUTION:
+            with session_factory.begin() as session:
+                # Re-checked in SQL so concurrent requests write once.
+                session.execute(
+                    update(ApiKey)
+                    .where(
+                        ApiKey.id == api_key.id,
+                        or_(
+                            ApiKey.last_used_at.is_(None),
+                            ApiKey.last_used_at <= now - _LAST_USED_RESOLUTION,
+                        ),
+                    )
+                    .values(last_used_at=now)
+                )
         scopes = frozenset(api_key.scopes)
         if required_scope not in scopes:
             raise APIError(

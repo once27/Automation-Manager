@@ -1,0 +1,2 @@
+# Linux containers execute these; keep LF endings even with core.autocrlf.
+*.sh text eol=lf

@@ -3,10 +3,12 @@
 import hashlib
 import json
 import os
+import threading
 from collections.abc import AsyncGenerator, Iterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
@@ -20,6 +22,7 @@ from browserfleet_api.errors import (
     http_exception_handler,
     validation_error_handler,
 )
+from browserfleet_api.workers import router as worker_routes
 from browserfleet_api.workers.router import router as workers_router
 from browserfleet_api.workers.service import expire_worker_leases
 from fastapi import FastAPI
@@ -115,7 +118,7 @@ def worker_identity(migrated_engine: Engine) -> tuple[UUID, UUID]:
                     name="operator",
                     key_prefix=OPERATOR_KEY[:16],
                     secret_hash=hashlib.sha256(OPERATOR_KEY.encode("utf-8")).hexdigest(),
-                    scopes=["worker:read", "worker:write"],
+                    scopes=["worker:read", "worker:write", "worker:provision"],
                 ),
             ]
         )
@@ -329,3 +332,205 @@ def test_cross_tenant_worker_isolation(
         == 404
     )
 
+
+
+def _close_code(websocket: Any) -> int:
+    """Wait a bounded time for the server to close the socket."""
+    received: list[Any] = []
+    reader = threading.Thread(
+        target=lambda: received.append(websocket.receive()), daemon=True
+    )
+    reader.start()
+    reader.join(5)
+    assert received, "the server did not close the socket within 5 seconds"
+    assert received[0]["type"] == "websocket.close", received[0]
+    return int(received[0]["code"])
+
+
+def test_disabling_a_silent_worker_closes_its_socket(
+    api_client: TestClient, worker_identity: tuple[UUID, UUID]
+) -> None:
+    _, worker_id = worker_identity
+    with api_client.websocket_connect(
+        "/api/v1/workers/connect", headers={"Authorization": f"Worker {WORKER_CREDENTIAL}"}
+    ) as websocket:
+        websocket.send_text(_registration(worker_id))
+        assert websocket.receive_json()["message_type"] == "worker.registered"
+
+        disabled = api_client.post(
+            f"/api/v1/workers/{worker_id}/disable",
+            headers={"Authorization": f"Bearer {OPERATOR_KEY}"},
+        )
+        assert disabled.status_code == 204
+
+        assert _close_code(websocket) == 1008
+
+
+@pytest.mark.parametrize("registers", [True, False])
+def test_silent_socket_is_closed_after_the_idle_timeout(
+    api_client: TestClient,
+    worker_identity: tuple[UUID, UUID],
+    monkeypatch: pytest.MonkeyPatch,
+    registers: bool,
+) -> None:
+    _, worker_id = worker_identity
+    monkeypatch.setattr(worker_routes, "WORKER_IDLE_TIMEOUT_SECONDS", 0.5, raising=False)
+    with api_client.websocket_connect(
+        "/api/v1/workers/connect", headers={"Authorization": f"Worker {WORKER_CREDENTIAL}"}
+    ) as websocket:
+        if registers:
+            websocket.send_text(_registration(worker_id))
+            assert websocket.receive_json()["message_type"] == "worker.registered"
+
+        assert _close_code(websocket) == 1008
+
+
+def test_worker_list_is_paged_and_tenant_scoped(
+    api_client: TestClient, worker_identity: tuple[UUID, UUID], migrated_engine: Engine
+) -> None:
+    tenant_id, worker_id = worker_identity
+    with Session(migrated_engine) as session:
+        second = Worker(
+            tenant_id=tenant_id,
+            name="linux-02",
+            platform="linux",
+            environment="docker",
+            max_concurrency=1,
+        )
+        other = session.scalar(select(Tenant).where(Tenant.id != tenant_id))
+        assert other is not None
+        foreign = Worker(
+            tenant_id=other.id,
+            name="foreign",
+            platform="linux",
+            environment="docker",
+            max_concurrency=1,
+        )
+        session.add(second)
+        session.flush()
+        session.add(foreign)
+        session.commit()
+        expected = [str(worker_id), str(second.id)]
+    headers = {"Authorization": f"Bearer {OPERATOR_KEY}"}
+
+    everything = api_client.get("/api/v1/workers", headers=headers)
+    page = api_client.get("/api/v1/workers?limit=1&offset=1", headers=headers)
+
+    assert everything.status_code == 200, everything.text
+    assert [item["id"] for item in everything.json()["items"]] == expected
+    assert [item["id"] for item in page.json()["items"]] == expected[1:]
+    assert (page.json()["limit"], page.json()["offset"]) == (1, 1)
+    assert api_client.get("/api/v1/workers?limit=0", headers=headers).status_code == 422
+    assert api_client.get("/api/v1/workers").status_code == 401
+
+
+def _new_worker(**overrides: object) -> dict[str, object]:
+    body: dict[str, object] = {
+        "worker_name": "linux-01",
+        "platform": "linux",
+        "environment": "docker",
+        "max_concurrency": 2,
+    }
+    return {**body, **overrides}
+
+
+def test_registered_worker_can_connect_with_its_one_time_credential(
+    api_client: TestClient, worker_identity: tuple[UUID, UUID], migrated_engine: Engine
+) -> None:
+    tenant_id, _ = worker_identity
+    response = api_client.post(
+        "/api/v1/workers/register",
+        headers={"Authorization": f"Bearer {OPERATOR_KEY}"},
+        json=_new_worker(),
+    )
+
+    assert response.status_code == 201, response.text
+    assert response.headers["Cache-Control"] == "no-store"
+    assert set(response.json()) == {"worker", "credential"}
+    assert response.json()["worker"]["status"] == "OFFLINE"
+    worker_id = UUID(response.json()["worker"]["id"])
+    credential = response.json()["credential"]
+    with Session(migrated_engine) as session:
+        assert session.get_one(Worker, worker_id).tenant_id == tenant_id
+        stored = session.scalars(
+            select(WorkerCredential).where(WorkerCredential.worker_id == worker_id)
+        ).one()
+        assert stored.secret_hash == hashlib.sha256(credential.encode()).hexdigest()
+
+    with api_client.websocket_connect(
+        "/api/v1/workers/connect", headers={"Authorization": f"Worker {credential}"}
+    ) as websocket:
+        websocket.send_text(_registration(worker_id))
+        assert websocket.receive_json()["message_type"] == "worker.registered"
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"environment": "windows_native"},
+        {"platform": "windows"},
+        {"max_concurrency": 0},
+        {"worker_name": "  "},
+        {"tenant_id": str(uuid4())},
+    ],
+)
+def test_worker_registration_rejects_invalid_requests(
+    api_client: TestClient,
+    worker_identity: tuple[UUID, UUID],
+    migrated_engine: Engine,
+    overrides: dict[str, object],
+) -> None:
+    response = api_client.post(
+        "/api/v1/workers/register",
+        headers={"Authorization": f"Bearer {OPERATOR_KEY}"},
+        json=_new_worker(**overrides),
+    )
+
+    assert response.status_code == 422, response.text
+    with Session(migrated_engine) as session:
+        assert len(session.scalars(select(Worker)).all()) == 1
+
+
+def test_worker_registration_requires_the_provision_scope(
+    api_client: TestClient, worker_identity: tuple[UUID, UUID], migrated_engine: Engine
+) -> None:
+    with Session(migrated_engine) as session:
+        key = session.scalars(select(ApiKey)).one()
+        key.scopes = ["worker:read", "worker:write"]
+        session.commit()
+
+    response = api_client.post(
+        "/api/v1/workers/register",
+        headers={"Authorization": f"Bearer {OPERATOR_KEY}"},
+        json=_new_worker(),
+    )
+
+    assert response.status_code == 403
+
+
+def test_api_key_last_used_at_is_recorded_at_most_once_a_minute(
+    api_client: TestClient, worker_identity: tuple[UUID, UUID], migrated_engine: Engine
+) -> None:
+    def last_used() -> datetime | None:
+        with Session(migrated_engine) as session:
+            return session.scalars(select(ApiKey)).one().last_used_at
+
+    def call() -> None:
+        response = api_client.get(
+            "/api/v1/workers", headers={"Authorization": f"Bearer {OPERATOR_KEY}"}
+        )
+        assert response.status_code == 200
+
+    assert last_used() is None
+    call()
+    first = last_used()
+    assert first is not None
+    call()
+    assert last_used() == first
+
+    with Session(migrated_engine) as session:
+        session.scalars(select(ApiKey)).one().last_used_at = first - timedelta(minutes=2)
+        session.commit()
+    call()
+    refreshed = last_used()
+    assert refreshed is not None and refreshed >= first

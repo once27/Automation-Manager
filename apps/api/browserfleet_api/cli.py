@@ -11,8 +11,14 @@ from uuid import UUID
 from sqlalchemy import select
 
 from browserfleet_api.db.config import get_database_url
-from browserfleet_api.db.models import ApiKey, Tenant, Worker, WorkerCredential
+from browserfleet_api.db.models import ApiKey, Tenant
 from browserfleet_api.db.session import create_engine, create_session_factory
+from browserfleet_api.workers.provisioning import (
+    WORKER_ENVIRONMENTS,
+    WORKER_PLATFORMS,
+    check_compatible,
+    create_worker,
+)
 
 _BOOTSTRAP_SCOPES = ("workflow:read", "workflow:write")
 _AVAILABLE_SCOPES = (
@@ -22,9 +28,8 @@ _AVAILABLE_SCOPES = (
     "job:write",
     "worker:read",
     "worker:write",
+    "worker:provision",
 )
-_WORKER_PLATFORMS = ("linux", "windows")
-_WORKER_ENVIRONMENTS = ("docker", "linux_headed", "windows_native")
 _SLUG_PATTERN = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\Z")
 
 
@@ -81,10 +86,10 @@ def _parser() -> argparse.ArgumentParser:
         "--worker-name", required=True, type=_text_argument(120)
     )
     provision_worker.add_argument(
-        "--platform", required=True, choices=_WORKER_PLATFORMS
+        "--platform", required=True, choices=WORKER_PLATFORMS
     )
     provision_worker.add_argument(
-        "--environment", required=True, choices=_WORKER_ENVIRONMENTS
+        "--environment", required=True, choices=WORKER_ENVIRONMENTS
     )
     provision_worker.add_argument("--hostname", type=_text_argument(255))
     provision_worker.add_argument(
@@ -166,11 +171,7 @@ def _provision_worker(
     max_concurrency: int,
 ) -> tuple[UUID, UUID, str]:
     """Create an offline worker and return its one-time machine credential."""
-    if (platform == "linux") != (environment in {"docker", "linux_headed"}):
-        raise ValueError("platform and environment must be compatible")
-
-    raw_credential = f"bfw_{secrets.token_urlsafe(32)}"
-    secret_hash = hashlib.sha256(raw_credential.encode("utf-8")).hexdigest()
+    check_compatible(platform, environment)
     engine = create_engine(get_database_url())
     session_factory = create_session_factory(engine)
     try:
@@ -185,24 +186,14 @@ def _provision_worker(
                     f"Tenant '{tenant_slug}' exists but is not active; refusing to provision a worker"
                 )
 
-            worker = Worker(
+            worker, raw_credential = create_worker(
+                session,
                 tenant_id=tenant.id,
-                name=worker_name,
-                hostname=hostname,
+                worker_name=worker_name,
                 platform=platform,
                 environment=environment,
-                status="OFFLINE",
+                hostname=hostname,
                 max_concurrency=max_concurrency,
-            )
-            session.add(worker)
-            session.flush()
-            session.add(
-                WorkerCredential(
-                    tenant_id=tenant.id,
-                    worker_id=worker.id,
-                    key_prefix=raw_credential[:16],
-                    secret_hash=secret_hash,
-                )
             )
             tenant_id = tenant.id
             worker_id = worker.id

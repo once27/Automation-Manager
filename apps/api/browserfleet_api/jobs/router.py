@@ -745,10 +745,11 @@ async def dispatch_job_route(
 
         # Find worker
         if worker_id is not None:
+            # Locked so a concurrent drain or disable is seen before assigning.
             worker = session.scalar(
-                select(Worker).where(
-                    Worker.tenant_id == principal.tenant_id, Worker.id == worker_id
-                )
+                select(Worker)
+                .where(Worker.tenant_id == principal.tenant_id, Worker.id == worker_id)
+                .with_for_update(key_share=True)
             )
             if worker is None:
                 raise APIError(
@@ -770,6 +771,7 @@ async def dispatch_job_route(
                     Worker.status.in_(("ONLINE", "BUSY")),
                 )
                 .limit(1)
+                .with_for_update(key_share=True)
             )
             if worker is None:
                 raise APIError(

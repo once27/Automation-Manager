@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import threading
 import time
 from collections.abc import AsyncGenerator, Callable, Iterator
 from contextlib import asynccontextmanager
@@ -314,3 +315,58 @@ def test_progress_report_keeps_connection_and_job_state(
 
     with Session(migrated_engine) as session:
         assert session.get_one(Job, seed.job_id).status == "DISPATCHED"
+
+
+def test_draining_worker_receives_no_new_jobs(
+    api_client: TestClient, seed: Seed, migrated_engine: Engine
+) -> None:
+    with Session(migrated_engine) as session:
+        session.get_one(Worker, seed.worker_id).status = "DRAINING"
+        session.commit()
+
+    automatic = api_client.post(f"/api/v1/jobs/{seed.job_id}/dispatch", headers=AUTH)
+    chosen = api_client.post(
+        f"/api/v1/jobs/{seed.job_id}/dispatch",
+        params={"worker_id": str(seed.worker_id)},
+        headers=AUTH,
+    )
+
+    assert automatic.status_code == 409
+    assert automatic.json()["error"]["code"] == "NO_AVAILABLE_WORKER"
+    assert chosen.status_code == 409
+    assert chosen.json()["error"]["code"] == "WORKER_NOT_AVAILABLE"
+    with Session(migrated_engine) as session:
+        assert session.get_one(Job, seed.job_id).status == "QUEUED"
+        assert session.scalars(select(JobAttempt)).all() == []
+
+
+def test_dispatch_waits_for_a_drain_already_in_progress(
+    api_client: TestClient, seed: Seed, migrated_engine: Engine
+) -> None:
+    with Session(migrated_engine) as session:
+        session.get_one(Worker, seed.worker_id).status = "ONLINE"
+        session.commit()
+    responses: list[Any] = []
+    dispatch = threading.Thread(
+        target=lambda: responses.append(
+            api_client.post(f"/api/v1/jobs/{seed.job_id}/dispatch", headers=AUTH)
+        ),
+        daemon=True,
+    )
+
+    # Hold the drain open, locked as request_worker_drain locks it.
+    with Session(migrated_engine) as drain:
+        worker = drain.scalars(
+            select(Worker).where(Worker.id == seed.worker_id).with_for_update()
+        ).one()
+        worker.status = "DRAINING"
+        drain.flush()
+        dispatch.start()
+        dispatch.join(1)
+        drain.commit()
+    dispatch.join(5)
+
+    assert responses, "dispatch did not finish"
+    assert responses[0].status_code == 409, responses[0].text
+    with Session(migrated_engine) as session:
+        assert session.get_one(Job, seed.job_id).status == "QUEUED"
