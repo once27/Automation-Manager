@@ -24,6 +24,8 @@ build/
 dist/
 
 # Node dependencies, framework output, and coverage artifacts.
+next-env.d.ts
+*.tsbuildinfo
 node_modules/
 .next/
 .pnpm-store/
