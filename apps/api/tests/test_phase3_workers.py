@@ -422,3 +422,87 @@ def test_worker_list_is_paged_and_tenant_scoped(
     assert (page.json()["limit"], page.json()["offset"]) == (1, 1)
     assert api_client.get("/api/v1/workers?limit=0", headers=headers).status_code == 422
     assert api_client.get("/api/v1/workers").status_code == 401
+
+
+def _new_worker(**overrides: object) -> dict[str, object]:
+    body: dict[str, object] = {
+        "worker_name": "linux-01",
+        "platform": "linux",
+        "environment": "docker",
+        "max_concurrency": 2,
+    }
+    return {**body, **overrides}
+
+
+def test_registered_worker_can_connect_with_its_one_time_credential(
+    api_client: TestClient, worker_identity: tuple[UUID, UUID], migrated_engine: Engine
+) -> None:
+    tenant_id, _ = worker_identity
+    response = api_client.post(
+        "/api/v1/workers/register",
+        headers={"Authorization": f"Bearer {OPERATOR_KEY}"},
+        json=_new_worker(),
+    )
+
+    assert response.status_code == 201, response.text
+    assert response.headers["Cache-Control"] == "no-store"
+    assert set(response.json()) == {"worker", "credential"}
+    assert response.json()["worker"]["status"] == "OFFLINE"
+    worker_id = UUID(response.json()["worker"]["id"])
+    credential = response.json()["credential"]
+    with Session(migrated_engine) as session:
+        assert session.get_one(Worker, worker_id).tenant_id == tenant_id
+        stored = session.scalars(
+            select(WorkerCredential).where(WorkerCredential.worker_id == worker_id)
+        ).one()
+        assert stored.secret_hash == hashlib.sha256(credential.encode()).hexdigest()
+
+    with api_client.websocket_connect(
+        "/api/v1/workers/connect", headers={"Authorization": f"Worker {credential}"}
+    ) as websocket:
+        websocket.send_text(_registration(worker_id))
+        assert websocket.receive_json()["message_type"] == "worker.registered"
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"environment": "windows_native"},
+        {"platform": "windows"},
+        {"max_concurrency": 0},
+        {"worker_name": "  "},
+        {"tenant_id": str(uuid4())},
+    ],
+)
+def test_worker_registration_rejects_invalid_requests(
+    api_client: TestClient,
+    worker_identity: tuple[UUID, UUID],
+    migrated_engine: Engine,
+    overrides: dict[str, object],
+) -> None:
+    response = api_client.post(
+        "/api/v1/workers/register",
+        headers={"Authorization": f"Bearer {OPERATOR_KEY}"},
+        json=_new_worker(**overrides),
+    )
+
+    assert response.status_code == 422, response.text
+    with Session(migrated_engine) as session:
+        assert len(session.scalars(select(Worker)).all()) == 1
+
+
+def test_worker_registration_requires_write_scope(
+    api_client: TestClient, worker_identity: tuple[UUID, UUID], migrated_engine: Engine
+) -> None:
+    with Session(migrated_engine) as session:
+        key = session.scalars(select(ApiKey)).one()
+        key.scopes = ["worker:read"]
+        session.commit()
+
+    response = api_client.post(
+        "/api/v1/workers/register",
+        headers={"Authorization": f"Bearer {OPERATOR_KEY}"},
+        json=_new_worker(),
+    )
+
+    assert response.status_code == 403

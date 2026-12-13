@@ -4,11 +4,17 @@ import asyncio
 import json
 from collections.abc import Generator
 from datetime import UTC, datetime
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal, Self
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, Request, status
-from pydantic import BaseModel, ConfigDict, field_serializer
+from fastapi import APIRouter, Depends, Query, Request, Response, status
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_serializer,
+    model_validator,
+)
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
@@ -34,6 +40,7 @@ from browserfleet_api.workers.protocol import (
     parse_worker_message,
     server_envelope,
 )
+from browserfleet_api.workers.provisioning import check_compatible, create_worker
 from browserfleet_api.workers.service import (
     HEARTBEAT_INTERVAL_SECONDS,
     WORKER_LEASE_DURATION_SECONDS,
@@ -89,6 +96,30 @@ class WorkerResponse(BaseModel):
             if value is None
             else value.astimezone(UTC).isoformat().replace("+00:00", "Z")
         )
+
+
+class WorkerRegistrationRequest(BaseModel):
+    """A new worker identity. The tenant always comes from the API key."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    worker_name: str = Field(min_length=1, max_length=120)
+    platform: Literal["linux", "windows"]
+    environment: Literal["docker", "linux_headed", "windows_native"]
+    hostname: str | None = Field(default=None, min_length=1, max_length=255)
+    max_concurrency: int = Field(ge=1, le=2_147_483_647)
+
+    @model_validator(mode="after")
+    def environment_matches_platform(self) -> Self:
+        check_compatible(self.platform, self.environment)
+        return self
+
+
+class WorkerRegistrationResponse(BaseModel):
+    """The new worker and its credential, which cannot be read again."""
+
+    worker: WorkerResponse
+    credential: str
 
 
 class WorkerListResponse(BaseModel):
@@ -314,6 +345,34 @@ async def connect_worker(websocket: WebSocket) -> None:
             await run_in_threadpool(
                 disconnect_worker, session_factory, principal, connection_id
             )
+
+
+@router.post(
+    "/register",
+    response_model=WorkerRegistrationResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def register_worker_identity(
+    body: WorkerRegistrationRequest,
+    principal: WorkerWriter,
+    session: Annotated[Session, Depends(_session)],
+    response: Response,
+) -> WorkerRegistrationResponse:
+    """Provision a worker and return its credential once."""
+    with session.begin():
+        worker, credential = create_worker(
+            session,
+            tenant_id=principal.tenant_id,
+            worker_name=body.worker_name,
+            platform=body.platform,
+            environment=body.environment,
+            hostname=body.hostname,
+            max_concurrency=body.max_concurrency,
+        )
+    response.headers["Cache-Control"] = "no-store"
+    return WorkerRegistrationResponse(
+        worker=WorkerResponse.model_validate(worker), credential=credential
+    )
 
 
 @router.get("", response_model=WorkerListResponse)
