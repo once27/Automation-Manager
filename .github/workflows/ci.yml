@@ -61,15 +61,46 @@ jobs:
       - name: Install pinned Chromium
         run: uv run --package browserfleet-worker playwright install --with-deps chromium
 
+      # A service container cannot pass the `server` argument MinIO needs.
+      - name: Start MinIO
+        run: |
+          docker run -d --name minio -p 9000:9000 \
+            -e MINIO_ROOT_USER=browserfleet -e MINIO_ROOT_PASSWORD=browserfleet-ci \
+            cgr.dev/chainguard/minio:latest server /data
+          for _ in $(seq 30); do
+            curl -sf http://127.0.0.1:9000/minio/health/ready && exit 0
+            sleep 1
+          done
+          docker logs minio
+          exit 1
+
       - name: Test Python
         env:
           BROWSERFLEET_TEST_DATABASE_URL: postgresql+psycopg://browserfleet:browserfleet-ci@127.0.0.1:5432/browserfleet
+          BROWSERFLEET_TEST_ARTIFACT_ENDPOINT: http://127.0.0.1:9000
+          BROWSERFLEET_TEST_ARTIFACT_ACCESS_KEY: browserfleet
+          BROWSERFLEET_TEST_ARTIFACT_SECRET_KEY: browserfleet-ci
         run: pnpm run test:python
 
       - name: Smoke-test Chromium launch
         run: >-
           uv run --package browserfleet-worker python -c
           "from playwright.sync_api import sync_playwright; p = sync_playwright().start(); browser = p.chromium.launch(); browser.close(); p.stop()"
+
+  worker-image:
+    name: Linux Docker worker image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Build the worker image
+        run: docker build -f workers/docker/Dockerfile -t browserfleet-worker .
+
+      - name: Run a job in Chromium inside the image
+        run: >-
+          docker run --rm -i --cpus 2 --memory 2g --pids-limit 512
+          --entrypoint /app/.venv/bin/python browserfleet-worker -
+          < workers/docker/smoke.py
 
   dashboard:
     name: Dashboard quality and build

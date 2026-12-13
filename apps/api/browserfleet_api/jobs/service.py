@@ -29,6 +29,7 @@ from browserfleet_api.jobs.state_machine import (
     manual_retry_transition,
     reject_transition,
     start_transition,
+    timeout_transition,
 )
 
 
@@ -211,6 +212,47 @@ def record_job_rejected(
     session.flush()
 
 
+def record_job_progress(
+    session: Session,
+    *,
+    tenant_id: UUID,
+    worker_id: UUID,
+    job_id: UUID,
+    execution_id: UUID,
+    percent: int,
+    message: str | None,
+) -> None:
+    """Add a progress event for the running execution; ignore anything else."""
+    _require_transaction(session)
+    attempt_id = session.scalar(
+        select(JobAttempt.id)
+        .join(
+            Job,
+            (Job.tenant_id == JobAttempt.tenant_id) & (Job.id == JobAttempt.job_id),
+        )
+        .where(
+            Job.tenant_id == tenant_id,
+            Job.id == job_id,
+            Job.status == "RUNNING",
+            Job.assigned_worker_id == worker_id,
+            JobAttempt.worker_id == worker_id,
+            JobAttempt.execution_id == execution_id,
+        )
+    )
+    if attempt_id is None:
+        return
+    session.add(
+        JobEvent(
+            tenant_id=tenant_id,
+            job_id=job_id,
+            attempt_id=attempt_id,
+            event_type="job.progress",
+            source="worker",
+            payload={"percent": percent, "message": message},
+        )
+    )
+
+
 def record_job_started(
     session: Session,
     *,
@@ -245,12 +287,11 @@ def record_job_started(
         )
         .with_for_update()
     )
-    attempt_id = None
-    if attempt is not None:
-        attempt.status = "RUNNING"
-        attempt.started_at = started_at
-        attempt.execution_id = execution_id
-        attempt_id = attempt.id
+    if attempt is None or attempt.lease_id != lease_id:
+        raise InvalidJobTransitionError("No attempt matches this dispatch.")
+    attempt.status = "RUNNING"
+    attempt.started_at = started_at
+    attempt.execution_id = execution_id
 
     _apply_transition(
         session,
@@ -258,7 +299,7 @@ def record_job_started(
         transition=transition,
         expected_version=job.version,
         values={"started_at": started_at},
-        attempt_id=attempt_id,
+        attempt_id=attempt.id,
         source="worker",
     )
     return job
@@ -301,13 +342,12 @@ def record_job_completed(
         )
         .with_for_update()
     )
-    attempt_id = None
-    if attempt is not None:
-        attempt.status = "SUCCEEDED"
-        attempt.finished_at = finished_at
-        attempt.execution_id = execution_id
-        attempt.metrics = {"duration_ms": duration_ms}
-        attempt_id = attempt.id
+    if attempt is None or attempt.lease_id != lease_id:
+        raise InvalidJobTransitionError("No attempt matches this dispatch.")
+    attempt.status = "SUCCEEDED"
+    attempt.finished_at = finished_at
+    attempt.execution_id = execution_id
+    attempt.metrics = {"duration_ms": duration_ms}
 
     _apply_transition(
         session,
@@ -319,7 +359,7 @@ def record_job_completed(
             "result_payload": result,
             "current_lease_id": None,
         },
-        attempt_id=attempt_id,
+        attempt_id=attempt.id,
         source="worker",
     )
     return job
@@ -351,7 +391,10 @@ def record_job_failed(
     if job.assigned_worker_id != worker_id or job.current_lease_id != lease_id:
         raise InvalidJobTransitionError("Worker or lease does not match assigned job.")
 
-    transition = fail_transition(job.status)
+    timed_out = error_code == "JOB_TIMEOUT"
+    transition = (
+        timeout_transition(job.status) if timed_out else fail_transition(job.status)
+    )
 
     attempt = session.scalar(
         select(JobAttempt)
@@ -362,14 +405,13 @@ def record_job_failed(
         )
         .with_for_update()
     )
-    attempt_id = None
-    if attempt is not None:
-        attempt.status = "FAILED"
-        attempt.finished_at = finished_at
-        attempt.execution_id = execution_id
-        attempt.error_code = error_code
-        attempt.error_message = error_message
-        attempt_id = attempt.id
+    if attempt is None or attempt.lease_id != lease_id:
+        raise InvalidJobTransitionError("No attempt matches this dispatch.")
+    attempt.status = "TIMED_OUT" if timed_out else "FAILED"
+    attempt.finished_at = finished_at
+    attempt.execution_id = execution_id
+    attempt.error_code = error_code
+    attempt.error_message = error_message
 
     _apply_transition(
         session,
@@ -380,7 +422,7 @@ def record_job_failed(
             "finished_at": finished_at,
             "current_lease_id": None,
         },
-        attempt_id=attempt_id,
+        attempt_id=attempt.id,
         source="worker",
     )
     return job

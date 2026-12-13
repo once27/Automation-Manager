@@ -6,11 +6,14 @@ from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, NoReturn, Protocol
 from uuid import UUID, uuid4
 
+from anyio import from_thread
 from fastapi import APIRouter, Depends, Header, Query, Request, Response, status
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from browserfleet_api.artifacts.keys import artifact_object_key, screenshot_artifact_id
+from browserfleet_api.artifacts.storage import ArtifactStore
 from browserfleet_api.auth import APIKeyPrincipal, require_api_key
 from browserfleet_api.db.models import (
     Job,
@@ -32,6 +35,8 @@ from browserfleet_api.jobs.schemas import (
     JobListResponse,
     JobSubmission,
     JobSummary,
+    artifact_policy_spec,
+    execution_spec,
 )
 from browserfleet_api.jobs.service import (
     cancel_job,
@@ -51,8 +56,8 @@ from browserfleet_api.jobs.state_machine import (
     parse_storage_state,
 )
 from browserfleet_api.workers.protocol import (
-    ArtifactPolicySpec,
-    ExecutionSpec,
+    MAX_MESSAGE_BYTES,
+    ArtifactUploadSpec,
     JobDispatchPayload,
     WorkflowRef,
     server_envelope,
@@ -63,7 +68,10 @@ router = APIRouter(prefix="/api/v1/jobs", tags=["jobs"])
 JobReader = Annotated[APIKeyPrincipal, Depends(require_api_key("job:read"))]
 JobWriter = Annotated[APIKeyPrincipal, Depends(require_api_key("job:write"))]
 
-_SAFE_EVENT_FIELDS = frozenset({"from_status", "to_status", "version"})
+_SAFE_EVENT_FIELDS = frozenset(
+    {"from_status", "to_status", "version", "percent", "message"}
+)
+_PLAIN_FIELD_TYPES: dict[str, type] = {"version": int, "percent": int, "message": str}
 
 
 class JobMutation(Protocol):
@@ -236,7 +244,7 @@ def _redacted_event_payload(payload: dict[str, Any]) -> dict[str, Any]:
                     redacted[key] = parse_storage_state(value).value
                 except InvalidJobTransitionError:
                     continue
-        elif key == "version" and isinstance(value, int) and not isinstance(value, bool):
+        elif type(value) is _PLAIN_FIELD_TYPES.get(key):
             redacted[key] = value
     return redacted
 
@@ -634,6 +642,7 @@ def list_job_attempts(
                 started_at=attempt.started_at,
                 finished_at=attempt.finished_at,
                 error_code=attempt.error_code,
+                error_message=attempt.error_message,
                 outcome_unknown=attempt.outcome_unknown,
             )
             for attempt in rows
@@ -714,12 +723,20 @@ def retry_job_route(
     return result
 
 
+def _not_dispatchable(reason: str) -> APIError:
+    return APIError(
+        status_code=409,
+        code="JOB_NOT_DISPATCHABLE",
+        message=f"The job cannot be dispatched. {reason}",
+    )
+
+
 @router.post(
     "/{job_id}/dispatch",
     response_model=JobDetailResponse,
     status_code=status.HTTP_200_OK,
 )
-async def dispatch_job_route(
+def dispatch_job_route(
     job_id: UUID,
     principal: JobWriter,
     request: Request,
@@ -728,120 +745,145 @@ async def dispatch_job_route(
     worker_id: Annotated[UUID | None, Query()] = None,
 ) -> JobDetailResponse:
     """Dispatch a queued job to an eligible online worker."""
-    with session.begin():
-        job = session.scalar(
-            select(Job).where(Job.tenant_id == principal.tenant_id, Job.id == job_id)
-        )
-        if job is None:
-            raise APIError(
-                status_code=404, code="JOB_NOT_FOUND", message="The job was not found."
+    # A sync route: row locks are never held across an await on the event loop,
+    # where a second dispatch waiting for them would stop the first committing.
+    store: ArtifactStore | None = getattr(request.app.state, "artifact_store", None)
+    if store is not None and not store.ensure_bucket():
+        store = None
+    try:
+        with session.begin():
+            # Locked at the first read: a second dispatch or a cancel waits here and
+            # then sees the outcome. Lock order is job, then worker.
+            job = session.scalar(
+                select(Job)
+                .where(Job.tenant_id == principal.tenant_id, Job.id == job_id)
+                .with_for_update()
             )
-        if job.status != "QUEUED":
-            raise APIError(
-                status_code=409,
-                code="INVALID_JOB_TRANSITION",
-                message=f"Job in status '{job.status}' cannot be dispatched.",
-            )
+            if job is None:
+                raise APIError(
+                    status_code=404, code="JOB_NOT_FOUND", message="The job was not found."
+                )
+            if job.status != "QUEUED":
+                raise APIError(
+                    status_code=409,
+                    code="INVALID_JOB_TRANSITION",
+                    message=f"Job in status '{job.status}' cannot be dispatched.",
+                )
 
-        # Find worker
-        if worker_id is not None:
-            # Locked so a concurrent drain or disable is seen before assigning.
-            worker = session.scalar(
-                select(Worker)
-                .where(Worker.tenant_id == principal.tenant_id, Worker.id == worker_id)
-                .with_for_update(key_share=True)
+            # Find worker
+            if worker_id is not None:
+                # Locked so a concurrent drain or disable is seen before assigning.
+                worker = session.scalar(
+                    select(Worker)
+                    .where(Worker.tenant_id == principal.tenant_id, Worker.id == worker_id)
+                    .with_for_update(key_share=True)
+                )
+                if worker is None:
+                    raise APIError(
+                        status_code=404,
+                        code="WORKER_NOT_FOUND",
+                        message="The worker was not found.",
+                    )
+                if worker.status not in ("ONLINE", "BUSY"):
+                    raise APIError(
+                        status_code=409,
+                        code="WORKER_NOT_AVAILABLE",
+                        message="The specified worker is not currently available.",
+                    )
+            else:
+                worker = session.scalar(
+                    select(Worker)
+                    .where(
+                        Worker.tenant_id == principal.tenant_id,
+                        Worker.status.in_(("ONLINE", "BUSY")),
+                    )
+                    .limit(1)
+                    .with_for_update(key_share=True)
+                )
+                if worker is None:
+                    raise APIError(
+                        status_code=409,
+                        code="NO_AVAILABLE_WORKER",
+                        message="No online worker is available to accept the job.",
+                    )
+
+            workflow = session.scalar(
+                select(Workflow).where(
+                    Workflow.tenant_id == principal.tenant_id,
+                    Workflow.id == job.workflow_id,
+                )
             )
-            if worker is None:
+            if workflow is None:
                 raise APIError(
                     status_code=404,
-                    code="WORKER_NOT_FOUND",
-                    message="The worker was not found.",
-                )
-            if worker.status not in ("ONLINE", "BUSY"):
-                raise APIError(
-                    status_code=409,
-                    code="WORKER_NOT_AVAILABLE",
-                    message="The specified worker is not currently available.",
-                )
-        else:
-            worker = session.scalar(
-                select(Worker)
-                .where(
-                    Worker.tenant_id == principal.tenant_id,
-                    Worker.status.in_(("ONLINE", "BUSY")),
-                )
-                .limit(1)
-                .with_for_update(key_share=True)
-            )
-            if worker is None:
-                raise APIError(
-                    status_code=409,
-                    code="NO_AVAILABLE_WORKER",
-                    message="No online worker is available to accept the job.",
+                    code="WORKFLOW_NOT_FOUND",
+                    message="Workflow not found.",
                 )
 
-        workflow = session.scalar(
-            select(Workflow).where(
-                Workflow.tenant_id == principal.tenant_id,
-                Workflow.id == job.workflow_id,
-            )
-        )
-        if workflow is None:
-            raise APIError(
-                status_code=404,
-                code="WORKFLOW_NOT_FOUND",
-                message="Workflow not found.",
+            dispatch_id = uuid4()
+            lease_id = uuid4()
+            # Build the message before assigning: a job that cannot be sent stays queued.
+            try:
+                payload = JobDispatchPayload(
+                    job_id=job.id,
+                    attempt_number=job.attempt_count + 1,
+                    dispatch_id=dispatch_id,
+                    lease_id=lease_id,
+                    lease_expires_at=datetime.now(UTC) + timedelta(seconds=60),
+                    workflow=WorkflowRef(name=workflow.name, version=workflow.version),
+                    execution=execution_spec(job.execution_config, job.timeout_seconds),
+                    input=job.input_payload,
+                    artifact_policy=artifact_policy_spec(job.artifact_policy),
+                )
+            except ValueError:
+                raise _not_dispatchable("Its execution settings are not supported.") from None
+
+            job, attempt = dispatch_queued_job(
+                session,
+                tenant_id=principal.tenant_id,
+                job_id=job.id,
+                worker_id=worker.id,
+                dispatch_id=dispatch_id,
+                lease_id=lease_id,
             )
 
-        dispatch_id = uuid4()
-        lease_id = uuid4()
-        lease_expires_at = datetime.now(UTC) + timedelta(seconds=60)
+            if store is not None and payload.artifact_policy.screenshots != "never":
+                artifact_id = screenshot_artifact_id(attempt.id)
+                url = store.upload_url(
+                    artifact_object_key(
+                        tenant_id=principal.tenant_id,
+                        job_id=job.id,
+                        attempt_id=attempt.id,
+                        artifact_id=artifact_id,
+                    ),
+                    expires=timedelta(seconds=payload.execution.timeout_seconds + 300),
+                )
+                payload.screenshot_upload = ArtifactUploadSpec(
+                    artifact_id=artifact_id, url=url
+                )
 
-        job, attempt = dispatch_queued_job(
-            session,
-            tenant_id=principal.tenant_id,
-            job_id=job.id,
-            worker_id=worker.id,
-            dispatch_id=dispatch_id,
-            lease_id=lease_id,
-        )
+            envelope = server_envelope(
+                message_type="job.dispatch",
+                worker_id=worker.id,
+                payload=payload,
+                correlation_id=job.id,
+            )
+            message = json.dumps(envelope.model_dump(mode="json"), separators=(",", ":"))
+            if len(message.encode("utf-8")) > MAX_MESSAGE_BYTES:
+                # Raising rolls the assignment back.
+                raise _not_dispatchable("Its input is larger than one protocol message.")
 
-    # Build and deliver WebSocket dispatch message
-    dispatch_payload = JobDispatchPayload(
-        job_id=job.id,
-        attempt_number=attempt.attempt_number,
-        dispatch_id=dispatch_id,
-        lease_id=lease_id,
-        lease_expires_at=lease_expires_at,
-        workflow=WorkflowRef(name=workflow.name, version=workflow.version),
-        execution=ExecutionSpec(
-            browser=job.execution_config.get("browser", "chromium"),
-            mode=job.execution_config.get("mode", "headless"),
-            session_mode=job.execution_config.get("session_mode", "ephemeral"),
-            timeout_seconds=job.timeout_seconds,
-        ),
-        input=job.input_payload,
-        artifact_policy=ArtifactPolicySpec(
-            screenshots=job.artifact_policy.get("screenshots", "on_failure"),
-            trace=job.artifact_policy.get("trace", "on_failure"),
-            video=job.artifact_policy.get("video", False),
-        ),
-    )
-    envelope = server_envelope(
-        message_type="job.dispatch",
-        worker_id=worker.id,
-        payload=dispatch_payload,
-        correlation_id=job.id,
-    )
+            # Built before the commit: a query afterwards would need a second pool
+            # connection while queued dispatches hold the rest, waiting on row locks.
+            workflow_row, family_row = _workflow_for_job(session, job)
+            result = _detail(job, workflow_row, family_row)
+    except JobDomainError as error:
+        _raise_job_error(error)
+
     registry = getattr(request.app.state, "worker_connections", None)
     if registry is not None:
-        await registry.send(
-            worker.id,
-            json.dumps(envelope.model_dump(mode="json"), separators=(",", ":")),
-        )
+        from_thread.run(registry.send, worker.id, message)
 
-    workflow_row, family_row = _workflow_for_job(session, job)
-    result = _detail(job, workflow_row, family_row)
     _set_etag(response, result.version)
     return result
 

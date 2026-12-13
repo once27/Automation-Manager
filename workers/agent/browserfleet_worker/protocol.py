@@ -159,6 +159,15 @@ class ArtifactPolicySpec(BaseModel):
     video: bool = False
 
 
+class ArtifactUploadSpec(BaseModel):
+    """Short-lived URL to which the worker may PUT one artifact."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    artifact_id: UUID
+    url: str = Field(min_length=1, max_length=4096)
+
+
 class JobDispatchPayload(BaseModel):
     """Server job dispatch message payload sent to an eligible worker."""
 
@@ -173,6 +182,7 @@ class JobDispatchPayload(BaseModel):
     execution: ExecutionSpec = Field(default_factory=ExecutionSpec)
     input: dict[str, Any] = Field(default_factory=dict)
     artifact_policy: ArtifactPolicySpec = Field(default_factory=ArtifactPolicySpec)
+    screenshot_upload: ArtifactUploadSpec | None = None
 
     @field_validator("lease_expires_at")
     @classmethod
@@ -271,7 +281,7 @@ class JobFailedPayload(BaseModel):
     finished_at: datetime
     error_code: str = Field(min_length=1, max_length=80)
     error_message: str = Field(min_length=1, max_length=2000)
-    screenshot_base64: str | None = None
+    artifact_ids: list[UUID] = Field(default_factory=lambda: list[UUID]())
 
     @field_validator("started_at", "finished_at")
     @classmethod

@@ -1,0 +1,8 @@
+# The build context is an allow-list so secrets and local files never reach it.
+**
+!pyproject.toml
+!uv.lock
+!apps/api/pyproject.toml
+!workers/agent/pyproject.toml
+!workers/agent/browserfleet_worker/**
+**/__pycache__

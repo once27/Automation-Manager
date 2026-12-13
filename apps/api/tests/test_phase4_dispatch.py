@@ -10,14 +10,17 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from uuid import UUID, uuid4
 
 import pytest
 from alembic import command
 from alembic.config import Config
+from browserfleet_api.artifacts.router import router as artifacts_router
+from browserfleet_api.artifacts.storage import StoredObject, load_artifact_store
 from browserfleet_api.db.models import (
     ApiKey,
+    Artifact,
     Job,
     JobAttempt,
     Tenant,
@@ -34,7 +37,7 @@ from browserfleet_api.workers.router import router as workers_router
 from browserfleet_api.workers.service import expire_worker_leases
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import Engine, create_engine, select
+from sqlalchemy import Engine, create_engine, event, select, text
 from sqlalchemy.orm import Session
 
 API_ROOT = Path(__file__).parents[1]
@@ -90,6 +93,7 @@ def api_client(migrated_engine: Engine) -> Iterator[TestClient]:
         exception_handlers={APIError: api_error_handler}, lifespan=lifespan
     )
     test_app.include_router(jobs_router)
+    test_app.include_router(artifacts_router)
     test_app.include_router(workers_router)
     with TestClient(test_app) as client:
         yield client
@@ -451,3 +455,490 @@ def test_enabling_a_connected_drained_worker_makes_it_reconnect(
     ) as websocket:
         _register(websocket, seed.worker_id)
         _dispatch(api_client, websocket, seed.job_id)
+
+
+def _job_state(engine: Engine, job_id: UUID) -> tuple[str, int]:
+    with Session(engine) as session:
+        job = session.get_one(Job, job_id)
+        return job.status, job.version
+
+
+@pytest.mark.parametrize(
+    "case", ["duplicate_completed", "completed_before_started", "stale_lease"]
+)
+def test_out_of_order_job_messages_are_ignored_and_keep_the_connection(
+    api_client: TestClient, seed: Seed, migrated_engine: Engine, case: str
+) -> None:
+    with api_client.websocket_connect(
+        "/api/v1/workers/connect", headers=WORKER_AUTH
+    ) as websocket:
+        _register(websocket, seed.worker_id)
+        dispatch = _dispatch(api_client, websocket, seed.job_id)
+        execution = {**_lease(dispatch), "execution_id": str(uuid4())}
+        now = datetime.now(UTC).isoformat()
+        started: tuple[str, dict[str, Any]] = (
+            "job.started",
+            {**execution, "started_at": now},
+        )
+        completed: tuple[str, dict[str, Any]] = (
+            "job.completed",
+            {
+                **execution,
+                "started_at": now,
+                "finished_at": now,
+                "duration_ms": 1,
+                "result": dict[str, Any](),
+            },
+        )
+        stale: tuple[str, dict[str, Any]] = ("job.started", {**execution, "lease_id": str(uuid4()), "started_at": now})
+        messages, expected = {
+            "duplicate_completed": ([started, completed, completed, started], "SUCCEEDED"),
+            "completed_before_started": ([completed], "DISPATCHED"),
+            "stale_lease": ([stale], "DISPATCHED"),
+        }[case]
+        for message_type, payload in messages:
+            websocket.send_text(_envelope(seed.worker_id, message_type, payload))
+        websocket.send_text(
+            _envelope(
+                seed.worker_id,
+                "worker.heartbeat",
+                {"status": "ONLINE", "free_concurrency": 1, "resource_usage": {"cpu": 0.9}},
+            )
+        )
+        _wait_until(migrated_engine, _heartbeat_applied(seed, 0.9))
+        assert _job_state(migrated_engine, seed.job_id)[0] == expected
+
+
+@pytest.mark.parametrize(
+    "execution",
+    [
+        {"timeout_seconds": 3601},
+        {"mode": "sideways"},
+        {"browser": "x" * 40},
+        {"session": {"mode": "forever"}},
+    ],
+)
+def test_submission_rejects_execution_a_worker_cannot_receive(
+    api_client: TestClient, seed: Seed, execution: dict[str, Any]
+) -> None:
+    response = api_client.post(
+        "/api/v1/jobs",
+        headers=AUTH,
+        json={
+            "workflow": {"name": "demo_extraction", "version": "1.0.0"},
+            "execution": execution,
+            "requirements": {},
+            "input": {},
+            "retry_policy": {},
+        },
+    )
+
+    assert response.status_code == 422, response.text
+
+
+def test_undispatchable_stored_job_stays_queued(
+    api_client: TestClient, seed: Seed, migrated_engine: Engine
+) -> None:
+    with Session(migrated_engine) as session:
+        session.get_one(Job, seed.job_id).timeout_seconds = 7200
+        session.commit()
+    with api_client.websocket_connect(
+        "/api/v1/workers/connect", headers=WORKER_AUTH
+    ) as websocket:
+        _register(websocket, seed.worker_id)
+        response = api_client.post(f"/api/v1/jobs/{seed.job_id}/dispatch", headers=AUTH)
+
+    assert response.status_code == 409, response.text
+    assert response.json()["error"]["code"] == "JOB_NOT_DISPATCHABLE"
+    assert _job_state(migrated_engine, seed.job_id)[0] == "QUEUED"
+
+
+def test_dispatch_carries_the_submitted_session_mode(
+    api_client: TestClient, seed: Seed, migrated_engine: Engine
+) -> None:
+    with Session(migrated_engine) as session:
+        session.get_one(Job, seed.job_id).execution_config = {
+            "session": {"mode": "persistent"}
+        }
+        session.commit()
+    with api_client.websocket_connect(
+        "/api/v1/workers/connect", headers=WORKER_AUTH
+    ) as websocket:
+        _register(websocket, seed.worker_id)
+        dispatch = _dispatch(api_client, websocket, seed.job_id)
+
+    assert dispatch["execution"]["session_mode"] == "persistent"
+
+
+@pytest.mark.parametrize(
+    ("error_code", "status"), [("WORKFLOW_ERROR", "FAILED"), ("JOB_TIMEOUT", "TIMED_OUT")]
+)
+def test_failure_is_reported_with_its_message_and_state(
+    api_client: TestClient,
+    seed: Seed,
+    migrated_engine: Engine,
+    error_code: str,
+    status: str,
+) -> None:
+    with api_client.websocket_connect(
+        "/api/v1/workers/connect", headers=WORKER_AUTH
+    ) as websocket:
+        _register(websocket, seed.worker_id)
+        dispatch = _dispatch(api_client, websocket, seed.job_id)
+        execution = {**_lease(dispatch), "execution_id": str(uuid4())}
+        now = datetime.now(UTC).isoformat()
+        for message_type, payload in (
+            ("job.started", {**execution, "started_at": now}),
+            (
+                "job.progress",
+                {
+                    "job_id": dispatch["job_id"],
+                    "execution_id": execution["execution_id"],
+                    "percent": 50,
+                    "message": "running workflow",
+                },
+            ),
+            (
+                "job.failed",
+                {
+                    **execution,
+                    "started_at": now,
+                    "finished_at": now,
+                    "error_code": error_code,
+                    "error_message": "the page had no invoices",
+                },
+            ),
+        ):
+            websocket.send_text(_envelope(seed.worker_id, message_type, payload))
+        _wait_until(
+            migrated_engine,
+            lambda session: session.get_one(Job, seed.job_id).status == status,
+        )
+
+    attempt = api_client.get(
+        f"/api/v1/jobs/{seed.job_id}/attempts", headers=AUTH
+    ).json()["items"][0]
+    assert attempt["error_code"] == error_code
+    assert attempt["error_message"] == "the page had no invoices"
+    events = api_client.get(f"/api/v1/jobs/{seed.job_id}/events", headers=AUTH).json()
+    progress = [e for e in events["items"] if e["event_type"] == "job.progress"]
+    assert [(e["payload"]["percent"], e["payload"]["message"]) for e in progress] == [
+        (50, "running workflow")
+    ]
+
+
+class _FakeStore:
+    """Stands in for MinIO; the real one is covered by test_end_to_end.py."""
+
+    def ensure_bucket(self) -> bool:
+        return True
+
+    def upload_url(self, key: str, *, expires: timedelta) -> str:
+        return f"http://storage.test/{key}"
+
+    def download_url(self, key: str, *, expires: timedelta) -> str:
+        return f"http://storage.test/{key}?download"
+
+    def inspect(self, key: str) -> StoredObject:
+        return StoredObject(size_bytes=4, checksum="sha256:test")
+
+
+@pytest.mark.parametrize("claims_offered_upload", [True, False])
+def test_only_the_offered_upload_is_recorded_and_stays_tenant_private(
+    api_client: TestClient,
+    seed: Seed,
+    migrated_engine: Engine,
+    claims_offered_upload: bool,
+) -> None:
+    other_key = "bf_test_other_tenant_key_00001"
+    with Session(migrated_engine) as session:
+        other = Tenant(name="Other", slug=f"other-{uuid4().hex}")
+        session.add(other)
+        session.flush()
+        session.add(
+            ApiKey(
+                tenant_id=other.id,
+                name="other",
+                key_prefix=other_key[:16],
+                secret_hash=hashlib.sha256(other_key.encode()).hexdigest(),
+                scopes=["job:read"],
+            )
+        )
+        session.commit()
+    cast(Any, api_client.app).state.artifact_store = _FakeStore()
+
+    with api_client.websocket_connect(
+        "/api/v1/workers/connect", headers=WORKER_AUTH
+    ) as websocket:
+        _register(websocket, seed.worker_id)
+        dispatch = _dispatch(api_client, websocket, seed.job_id)
+        offered = dispatch["screenshot_upload"]
+        assert str(seed.job_id) in offered["url"]
+        now = datetime.now(UTC).isoformat()
+        websocket.send_text(
+            _envelope(
+                seed.worker_id,
+                "job.failed",
+                {
+                    **_lease(dispatch),
+                    "execution_id": str(uuid4()),
+                    "finished_at": now,
+                    "error_code": "WORKFLOW_ERROR",
+                    "error_message": "boom",
+                    "artifact_ids": [
+                        offered["artifact_id"] if claims_offered_upload else str(uuid4())
+                    ],
+                },
+            )
+        )
+        _wait_until(
+            migrated_engine,
+            lambda session: session.get_one(Job, seed.job_id).status == "FAILED",
+        )
+
+    with Session(migrated_engine) as session:
+        recorded = session.scalars(select(Artifact)).all()
+    listed = api_client.get(f"/api/v1/jobs/{seed.job_id}/artifacts", headers=AUTH).json()
+    assert len(listed["items"]) == len(recorded) == int(claims_offered_upload)
+    foreign = {"Authorization": f"Bearer {other_key}"}
+    assert (
+        api_client.get(f"/api/v1/jobs/{seed.job_id}/artifacts", headers=foreign).status_code
+        == 404
+    )
+    for artifact in recorded:
+        url = f"/api/v1/artifacts/{artifact.id}/download-url"
+        assert api_client.get(url, headers=foreign).status_code == 404
+        assert api_client.get(url, headers=AUTH).status_code == 200
+
+
+def test_input_too_large_to_send_leaves_the_job_queued(
+    api_client: TestClient, seed: Seed, migrated_engine: Engine
+) -> None:
+    with Session(migrated_engine) as session:
+        session.get_one(Job, seed.job_id).input_payload = {"blob": "x" * 70_000}
+        session.commit()
+    with api_client.websocket_connect(
+        "/api/v1/workers/connect", headers=WORKER_AUTH
+    ) as websocket:
+        _register(websocket, seed.worker_id)
+        response = api_client.post(f"/api/v1/jobs/{seed.job_id}/dispatch", headers=AUTH)
+
+    assert response.status_code == 409, response.text
+    assert response.json()["error"]["code"] == "JOB_NOT_DISPATCHABLE"
+    assert _job_state(migrated_engine, seed.job_id) == ("QUEUED", 1)
+    with Session(migrated_engine) as session:
+        assert session.scalars(select(JobAttempt)).all() == []
+
+
+def test_artifact_storage_needs_keys_once_an_endpoint_is_set(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("BROWSERFLEET_ARTIFACT_ENDPOINT", raising=False)
+    assert load_artifact_store() is None
+    monkeypatch.setenv("BROWSERFLEET_ARTIFACT_ENDPOINT", "http://127.0.0.1:9000")
+    monkeypatch.delenv("BROWSERFLEET_ARTIFACT_ACCESS_KEY", raising=False)
+    with pytest.raises(RuntimeError, match="keys"):
+        load_artifact_store()
+
+
+class _SlowStore(_FakeStore):
+    def upload_url(self, key: str, *, expires: timedelta) -> str:
+        time.sleep(0.5)
+        return super().upload_url(key, expires=expires)
+
+
+def test_concurrent_dispatches_to_one_worker_do_not_block_each_other(
+    api_client: TestClient, seed: Seed, migrated_engine: Engine
+) -> None:
+    with Session(migrated_engine) as session:
+        first = session.get_one(Job, seed.job_id)
+        second = Job(
+            tenant_id=first.tenant_id,
+            workflow_id=first.workflow_id,
+            workflow_version=first.workflow_version,
+            input_payload={},
+        )
+        session.add(second)
+        session.commit()
+        second_id = second.id
+    cast(Any, api_client.app).state.artifact_store = _SlowStore()
+    responses: list[int] = []
+
+    with api_client.websocket_connect(
+        "/api/v1/workers/connect", headers=WORKER_AUTH
+    ) as websocket:
+        _register(websocket, seed.worker_id)
+        def dispatch(job_id: UUID) -> None:
+            url = f"/api/v1/jobs/{job_id}/dispatch"
+            responses.append(api_client.post(url, headers=AUTH).status_code)
+
+        threads = [
+            threading.Thread(target=dispatch, args=(job_id,), daemon=True)
+            for job_id in (seed.job_id, second_id)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(15)
+
+    assert responses == [200, 200]
+
+
+@pytest.mark.parametrize(
+    ("message_type", "error_message", "stored"),
+    [
+        ("job.completed", "", ""),
+        ("job.failed", "a\x00b", "ab"),
+        ("job.failed", "\x00\x00", "WORKFLOW_ERROR"),
+    ],
+)
+def test_null_characters_from_a_page_do_not_strand_the_job(
+    api_client: TestClient,
+    seed: Seed,
+    migrated_engine: Engine,
+    message_type: str,
+    error_message: str,
+    stored: str,
+) -> None:
+    with api_client.websocket_connect(
+        "/api/v1/workers/connect", headers=WORKER_AUTH
+    ) as websocket:
+        _register(websocket, seed.worker_id)
+        dispatch = _dispatch(api_client, websocket, seed.job_id)
+        execution = {**_lease(dispatch), "execution_id": str(uuid4())}
+        now = datetime.now(UTC).isoformat()
+        outcome: dict[str, Any] = (
+            {"duration_ms": 1, "result": {"items": ["a\x00b"], "k\x00": "v"}}
+            if message_type == "job.completed"
+            else {"error_code": "WORKFLOW_ERROR", "error_message": error_message}
+        )
+        websocket.send_text(
+            _envelope(
+                seed.worker_id, "job.started", {**execution, "started_at": now}
+            )
+        )
+        websocket.send_text(
+            _envelope(
+                seed.worker_id,
+                message_type,
+                {**execution, "started_at": now, "finished_at": now, **outcome},
+            )
+        )
+        _wait_until(
+            migrated_engine,
+            lambda session: session.get_one(Job, seed.job_id).status
+            in ("SUCCEEDED", "FAILED"),
+        )
+
+    with Session(migrated_engine) as session:
+        if message_type == "job.completed":
+            result = session.get_one(Job, seed.job_id).result_payload
+            assert result == {"items": ["ab"], "k": "v"}
+        else:
+            assert session.scalars(select(JobAttempt)).one().error_message == stored
+
+
+def _lock_waiters(engine: Engine, blocker_pid: int) -> int:
+    """Count the sessions queued, directly or indirectly, behind one backend."""
+    query = text(
+        """
+        WITH RECURSIVE waiting(pid) AS (
+            SELECT pid FROM pg_stat_activity WHERE :blocker = ANY(pg_blocking_pids(pid))
+            UNION
+            SELECT activity.pid FROM pg_stat_activity AS activity
+            JOIN waiting ON waiting.pid = ANY(pg_blocking_pids(activity.pid))
+        )
+        SELECT count(*) FROM waiting
+        """
+    )
+    with engine.connect() as connection:
+        return connection.execute(query, {"blocker": blocker_pid}).scalar_one()
+
+
+@pytest.mark.parametrize(
+    ("rival", "expected", "final_state"),
+    [
+        ("dispatch", (409, "INVALID_JOB_TRANSITION"), ("DISPATCHED", 2)),
+        ("cancel", (412, "JOB_VERSION_MISMATCH"), ("DISPATCHED", 2)),
+    ],
+)
+def test_a_request_racing_a_dispatch_gets_a_conflict(
+    api_client: TestClient,
+    seed: Seed,
+    migrated_engine: Engine,
+    rival: str,
+    expected: tuple[int, str],
+    final_state: tuple[str, int],
+) -> None:
+    outcomes: dict[str, tuple[int, str | None]] = {}
+
+    def post(name: str, action: str, headers: dict[str, str]) -> None:
+        url = f"/api/v1/jobs/{seed.job_id}/{action}"
+        response = api_client.post(url, headers=headers)
+        code = response.json().get("error", {}).get("code")
+        outcomes[name] = (response.status_code, code)
+
+    first = threading.Thread(target=post, args=("first", "dispatch", AUTH), daemon=True)
+    headers = AUTH if rival == "dispatch" else {**AUTH, "If-Match": '"1"'}
+    second = threading.Thread(target=post, args=("second", rival, headers), daemon=True)
+
+    with api_client.websocket_connect(
+        "/api/v1/workers/connect", headers=WORKER_AUTH
+    ) as websocket:
+        _register(websocket, seed.worker_id)
+        # Holding the worker row stops the first dispatch after it has read the job.
+        with migrated_engine.connect() as blocker:
+            blocker_pid = blocker.execute(text("SELECT pg_backend_pid()")).scalar_one()
+            blocker.execute(
+                select(Worker.id).where(Worker.id == seed.worker_id).with_for_update()
+            )
+            for waiters, thread in enumerate((first, second), start=1):
+                thread.start()
+                deadline = time.monotonic() + 5
+                while thread.is_alive() and _lock_waiters(migrated_engine, blocker_pid) < waiters:
+                    assert time.monotonic() < deadline, "the request never reached its lock"
+                    time.sleep(0.02)
+            blocker.rollback()
+        first.join(10)
+        second.join(10)
+
+    assert outcomes == {"first": (200, None), "second": expected}
+    assert _job_state(migrated_engine, seed.job_id) == final_state
+    with Session(migrated_engine) as session:
+        assert session.scalars(select(JobAttempt)).one().attempt_number == 1
+
+
+def test_dispatch_needs_no_database_once_the_job_is_sent(
+    api_client: TestClient, seed: Seed, migrated_engine: Engine
+) -> None:
+    """A second pool checkout after the commit fails under a burst of dispatches."""
+    registry = cast(Any, api_client.app).state.worker_connections
+    send = registry.send
+    timeline: list[str] = []
+
+    async def record_send(worker_id: UUID, message: str) -> bool:
+        timeline.append("job.dispatch sent")
+        return await send(worker_id, message)
+
+    def record_statement(*args: Any) -> None:
+        timeline.append(args[2])
+
+    def record_commit(*args: Any) -> None:
+        timeline.append("COMMIT")
+
+    registry.send = record_send
+    with api_client.websocket_connect(
+        "/api/v1/workers/connect", headers=WORKER_AUTH
+    ) as websocket:
+        _register(websocket, seed.worker_id)
+        event.listen(migrated_engine, "before_cursor_execute", record_statement)
+        event.listen(migrated_engine, "commit", record_commit)
+        try:
+            _dispatch(api_client, websocket, seed.job_id)
+        finally:
+            event.remove(migrated_engine, "before_cursor_execute", record_statement)
+            event.remove(migrated_engine, "commit", record_commit)
+
+    # Nothing may query after the assignment commits, before or after the send.
+    last_commit = len(timeline) - 1 - timeline[::-1].index("COMMIT")
+    assert timeline[last_commit + 1 :] == ["job.dispatch sent"]

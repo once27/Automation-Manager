@@ -1,7 +1,7 @@
 """Validated request and response contracts for the job API."""
 
 from datetime import UTC, datetime
-from typing import Annotated, Any
+from typing import Annotated, Any, cast
 from uuid import UUID
 
 from pydantic import (
@@ -14,6 +14,7 @@ from pydantic import (
 )
 
 from browserfleet_api.jobs.state_machine import JobState
+from browserfleet_api.workers.protocol import ArtifactPolicySpec, ExecutionSpec
 
 
 def _utc_string(value: datetime) -> str:
@@ -25,6 +26,33 @@ def _required_text(value: str) -> str:
     if not normalized:
         raise ValueError("must not be empty")
     return normalized
+
+
+def execution_spec(config: dict[str, Any], timeout_seconds: Any) -> ExecutionSpec:
+    """Turn stored execution settings into what a worker is sent."""
+    session: Any = config.get("session", {})
+    if not isinstance(session, dict):
+        raise ValueError("execution.session must be an object")  # noqa: TRY004
+    return ExecutionSpec.model_validate(
+        {
+            "browser": config.get("browser", "chromium"),
+            "mode": config.get("mode", "headless"),
+            "session_mode": cast(dict[str, Any], session).get(
+                "mode", config.get("session_mode", "ephemeral")
+            ),
+            "timeout_seconds": timeout_seconds,
+        }
+    )
+
+
+def artifact_policy_spec(artifacts: dict[str, Any]) -> ArtifactPolicySpec:
+    return ArtifactPolicySpec.model_validate(
+        {
+            key: artifacts[key]
+            for key in ("screenshots", "trace", "video")
+            if key in artifacts
+        }
+    )
 
 
 class WorkflowReference(BaseModel):
@@ -83,14 +111,16 @@ class JobSubmission(BaseModel):
     @classmethod
     def validate_execution(cls, value: dict[str, Any]) -> dict[str, Any]:
         timeout = value.get("timeout_seconds", 300)
-        if (
-            isinstance(timeout, bool)
-            or not isinstance(timeout, int)
-            or not 1 <= timeout <= 2_147_483_647
-        ):
-            raise ValueError(
-                "timeout_seconds must be a positive 32-bit integer"
-            )
+        if isinstance(timeout, bool) or not isinstance(timeout, int):
+            raise ValueError("timeout_seconds must be an integer")  # noqa: TRY004
+        # Accept only what can be dispatched, using the dispatch contract itself.
+        execution_spec(value, timeout)
+        return value
+
+    @field_validator("artifacts")
+    @classmethod
+    def validate_artifacts(cls, value: dict[str, Any]) -> dict[str, Any]:
+        artifact_policy_spec(value)
         return value
 
     @field_validator("retry_policy")
@@ -184,6 +214,7 @@ class JobAttemptResponse(BaseModel):
     started_at: datetime | None
     finished_at: datetime | None
     error_code: str | None
+    error_message: str | None
     outcome_unknown: bool
 
     @field_serializer("started_at", "finished_at", when_used="json")
