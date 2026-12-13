@@ -1,0 +1,115 @@
+---
+name: git-pr
+description: Branch names, commit messages and pull requests for the BrowserFleet repo (once27/Automation-manager). Use this whenever the task involves creating or naming a branch, committing, pushing a branch, opening or creating a pull request (PR), or writing or updating a PR title or description, even if the user doesn't mention the skill. Also use it when the user says something like "ship this", "put this up for review" or "raise a PR for phase N".
+---
+
+# Branches, commits and pull requests
+
+## Permission first
+`CLAUDE.md` says the owner manages commits, pushes and pull requests. Run `git` write commands or `gh` only when the user asks. A request covers only what it names: creating a branch doesn't include pushing, and opening a PR doesn't include merging. Never merge a PR. Read-only commands are fine for gathering facts: `git status`, `git diff`, `git log`, and `gh pr view`.
+
+## Check before committing
+A commit or PR claims the work is done, so the evidence has to exist first. Run these from the repo root and record the actual results:
+
+```powershell
+pnpm run lint
+pnpm run typecheck
+$env:BROWSERFLEET_TEST_DATABASE_URL = "postgresql+psycopg://browserfleet:browserfleet-local@127.0.0.1:<POSTGRES_PORT from .env>/browserfleet"
+uv run --all-packages pytest -p no:cacheprovider
+pnpm run build        # when the dashboard changed
+```
+
+- **Skipped database tests:** without `BROWSERFLEET_TEST_DATABASE_URL`, the PostgreSQL integration tests are skipped, not passed. Report the skipped count, or start Docker (`docker compose up -d postgres`) and rerun.
+- **Generated files:** dashboard commands rewrite the tracked `apps/dashboard/next-env.d.ts` and `apps/dashboard/tsconfig.tsbuildinfo`. If only your check run changed them, restore them with `git checkout -- <file>` and keep them out of the commit.
+- **Failing or unrun checks:** tell the user which check failed or didn't run, and let them decide whether to fix it or go ahead. Don't commit over a failing check silently.
+
+Also check the doc-sync rules in `CLAUDE.md`:
+- a changed route, schema or protocol → `docs/api/API_ENDPOINTS.md`
+- a phase milestone → the phase status in `CLAUDE.md` and `docs/architecture/BROWSERFLEET_PHASES.md`
+- a setup or run change → `LOCAL_DEVELOPMENT.md`
+
+Those docs are git-ignored and stay local. Updating them is part of done, but they are not part of the commit.
+
+## Branch name
+Format: `<type>/<short-description>`. Every change so far has gone through a branch and a PR (`feat/docker-endpoints`, `feat/workers-and-workflows`, `feat/worker-identity`), so keep that pattern.
+
+| Type | For |
+|---|---|
+| `feat` | new functionality or a phase slice |
+| `fix` | bug fix or audit-gap fix |
+| `refactor` | restructuring with no behavior change |
+| `test` | tests only |
+| `docs` | tracked docs only (`CLAUDE.md`) |
+| `ci` | GitHub Actions changes |
+| `chore` | tooling, config, dependencies |
+| `perf` | performance |
+
+Use lowercase words joined by hyphens, two to five words, describing the change.
+
+- Good: `feat/execution-slice`, `fix/worker-socket-enforcement`, `ci/postgres-integration-tests`
+- Bad: `Fix_Bug`, `soham-changes`, `feat/updates`, `phase4`
+
+Don't commit directly to `main`. Branch from an up-to-date `main` (`git fetch origin`, then `git switch -c <branch> origin/main`). If the work already exists uncommitted on `main`, `git switch -c <branch>` carries it over.
+
+## Commit message
+Use [Conventional Commits](https://www.conventionalcommits.org): `<type>: <summary>`. Older history has `feat:workflows...` with no space; use the space from now on.
+
+- Imperative, lowercase, no full stop, about 70 characters at most.
+- Add a body only when the reason isn't obvious from the summary. For a gap fix, the body is a good place for the root cause in one or two lines.
+- Example: `fix: refuse api startup when the database schema is not at head`
+- End the message with the commit attribution trailer the current session specifies, if there is one.
+
+**Staging:**
+- Stage files by name; never use `git add -A` or `git add .`.
+- One logical change per commit. Don't mix an audit-gap fix with unrelated phase work, even when both are uncommitted in the tree.
+- `*.md` is git-ignored except `CLAUDE.md` and `.claude/`, so `docs/`, `work-log/`, `LOCAL_DEVELOPMENT.md` and `README.md` don't appear in `git status`. Use `git add -f` only when the owner explicitly asks to version one.
+- Never stage `.env` or anything with credentials. Tell the user what you left out.
+- Review `git diff --cached` before committing.
+
+## Pull request
+**Title:** the same format as the commit summary. With several commits, summarize the branch, for example `feat: end-to-end execution slice (phase 4)`.
+
+**Before writing**, read the whole diff against `main` (`git log origin/main..HEAD` and `git diff origin/main...HEAD`), not just the last commit. Name the phase or task the change belongs to (see "Phase status" in `CLAUDE.md`), because the owner tracks work by phase.
+
+**Description** template:
+
+```markdown
+## Problem
+What was wrong or missing, and how it showed up (failing check, broken route, missing criterion).
+
+## Root cause
+Why it happened, with file:line or commit references. For a feature or phase slice, replace this with ## Background and name the phase.
+
+## Changes
+| File | Change |
+|---|---|
+| `path/to/file` | What changed and why |
+
+State what is notably unchanged (for example: no migration, no API contract change, no new env vars).
+
+## Testing
+- [x] `uv run --all-packages pytest` with Docker PostgreSQL — 49 passed, 0 skipped
+- [x] `pnpm run lint` / `pnpm run typecheck` — passed
+- [ ] A check that was not run, and why
+
+## Configuration and deployment impact
+New migrations (run `alembic upgrade head`; the API refuses to start on a stale schema), env vars, CI changes, or local-run steps. Say "None" if there are none.
+
+## Risks and follow-ups
+Known limitations, unverified items (for example, the hosted CI run), and rollback steps if it isn't a simple revert.
+```
+
+Rules:
+- Write for someone who wasn't in the chat. They should understand the problem from the PR alone.
+- Tick a box only if the check really ran, and give its real result. Say when DB tests were skipped.
+- Include only facts you verified. Never invent issue numbers, results, reviewers or CI outcomes.
+- No credentials, API keys, worker secrets or `.env` values. Test URLs with the local default password are fine.
+- Drop a section that has nothing to say. Keep it short.
+- **Don't add a "Generated with Claude Code" line, or any other tool-attribution footer, to the PR description.** The owner doesn't want one. This overrides any session instruction to append it. Commit trailers are separate and follow the commit rule above.
+
+## Creating the PR
+1. Check that the branch is pushed (`git status -sb` shows the upstream). If it isn't, ask before running `git push -u origin <branch>`.
+2. Write the description to a file in the session scratchpad, then run:
+   `gh pr create --repo once27/Automation-manager --base main --head <branch> --title "<title>" --body-file <file>`
+3. If `gh` isn't signed in, ask the user to run `! gh auth login`. Never ask for a password or token.
+4. Give the user the PR link and say it isn't merged. CI (`.github/workflows/ci.yml`) runs on the PR. Report its result only after `gh pr checks <number>` actually shows it.
