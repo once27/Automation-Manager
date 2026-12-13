@@ -9,6 +9,7 @@ from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from browserfleet_api.db.config import get_database_url
+from browserfleet_api.db.schema_version import verify_schema_is_current
 from browserfleet_api.db.session import create_engine, create_session_factory
 from browserfleet_api.errors import (
     APIError,
@@ -27,8 +28,17 @@ _WORKER_LEASE_SWEEP_INTERVAL_SECONDS = 15
 
 @asynccontextmanager
 async def lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
-    """Own the database engine for the API process lifetime."""
+    """Own the database engine for the API process lifetime.
+
+    Startup fails unless the database schema is at the bundled migration head,
+    so the API never serves requests against a stale schema.
+    """
     engine = create_engine(get_database_url())
+    try:
+        await asyncio.to_thread(verify_schema_is_current, engine)
+    except BaseException:
+        engine.dispose()
+        raise
     application.state.session_factory = create_session_factory(engine)
     application.state.worker_connections = WorkerConnectionRegistry()
 
