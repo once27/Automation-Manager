@@ -35,4 +35,6 @@ pythonpath = ["apps/api", "workers/agent"]
 pythonVersion = "3.12"
 typeCheckingMode = "strict"
 include = ["apps/api", "workers/agent"]
+# The same import roots as pytest, so tests may use both packages.
+extraPaths = ["apps/api", "workers/agent"]
 exclude = ["**/__pycache__", ".venv"]

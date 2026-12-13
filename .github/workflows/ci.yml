@@ -58,13 +58,13 @@ jobs:
       - name: Type-check Python
         run: pnpm run typecheck:python
 
+      - name: Install pinned Chromium
+        run: uv run --package browserfleet-worker playwright install --with-deps chromium
+
       - name: Test Python
         env:
           BROWSERFLEET_TEST_DATABASE_URL: postgresql+psycopg://browserfleet:browserfleet-ci@127.0.0.1:5432/browserfleet
         run: pnpm run test:python
-
-      - name: Install pinned Chromium
-        run: uv run --package browserfleet-worker playwright install --with-deps chromium
 
       - name: Smoke-test Chromium launch
         run: >-

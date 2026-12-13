@@ -1,0 +1,258 @@
+"""API to worker to real Chromium and back, against a local demo page."""
+
+import asyncio
+import hashlib
+import os
+import threading
+import time
+from collections.abc import Iterator
+from contextlib import suppress
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from uuid import UUID, uuid4
+
+import httpx2
+import pytest
+import uvicorn
+from alembic import command
+from alembic.config import Config
+from browserfleet_api.db.models import ApiKey, Tenant
+from browserfleet_api.main import app
+from browserfleet_worker.agent.execution_manager import ExecutionManager
+from browserfleet_worker.client import WorkerClient
+from browserfleet_worker.config import WorkerCapabilities, WorkerConfig, WorkerResources
+from browserfleet_worker.environments.docker_linux import DockerLinuxEnvironment
+from playwright.sync_api import sync_playwright
+from pydantic import SecretStr
+from sqlalchemy import create_engine
+from sqlalchemy.engine import make_url
+from sqlalchemy.orm import Session
+
+REPOSITORY_ROOT = Path(__file__).parents[3]
+DEMO_SITE = REPOSITORY_ROOT / "workers/agent/tests/fixtures/demo_site"
+ALEMBIC_INI = REPOSITORY_ROOT / "apps/api/alembic.ini"
+API_KEY = "bf_test_end_to_end_key_000001"
+
+
+class _QuietHandler(SimpleHTTPRequestHandler):
+    def log_message(self, format: str, *args: Any) -> None:
+        del format, args
+
+
+def _wait_for(condition: Any, what: str) -> None:
+    deadline = time.monotonic() + 60
+    while not condition():
+        if time.monotonic() > deadline:
+            pytest.fail(f"timed out waiting for {what}")
+        time.sleep(0.1)
+
+
+@pytest.fixture(scope="module")
+def chromium() -> None:
+    with sync_playwright() as playwright:
+        installed = Path(playwright.chromium.executable_path).exists()
+    if installed:
+        return
+    if os.environ.get("CI"):
+        pytest.fail("Chromium must be installed in CI before the tests run")
+    pytest.skip("run `pnpm run browsers:install` to run the end-to-end test")
+
+
+@pytest.fixture
+def database_url() -> Iterator[str]:
+    """A migrated temporary schema, addressed by URL so the real app can use it."""
+    base = os.environ.get("BROWSERFLEET_TEST_DATABASE_URL")
+    if base is None:
+        pytest.skip("set BROWSERFLEET_TEST_DATABASE_URL to run PostgreSQL integration tests")
+    admin = create_engine(base)
+    schema = f"test_{uuid4().hex}"
+    with admin.begin() as connection:
+        connection.exec_driver_sql(f'CREATE SCHEMA "{schema}"')
+    url = (
+        make_url(base)
+        .update_query_dict({"options": f"-csearch_path={schema}"})
+        .render_as_string(hide_password=False)
+    )
+    engine = create_engine(url)
+    try:
+        config = Config(str(ALEMBIC_INI))
+        config.attributes["version_table_schema"] = schema
+        with engine.connect() as connection:
+            config.attributes["connection"] = connection
+            command.upgrade(config, "head")
+            connection.commit()
+        with Session(engine) as session:
+            tenant = Tenant(name="E2E", slug=f"e2e-{uuid4().hex}")
+            session.add(tenant)
+            session.flush()
+            session.add(
+                ApiKey(
+                    tenant_id=tenant.id,
+                    name="e2e",
+                    key_prefix=API_KEY[:16],
+                    secret_hash=hashlib.sha256(API_KEY.encode()).hexdigest(),
+                    scopes=[
+                        "workflow:write",
+                        "job:read",
+                        "job:write",
+                        "worker:read",
+                        "worker:provision",
+                    ],
+                )
+            )
+            session.commit()
+        yield url
+    finally:
+        engine.dispose()
+        with admin.begin() as connection:
+            connection.exec_driver_sql(f'DROP SCHEMA "{schema}" CASCADE')
+        admin.dispose()
+
+
+@pytest.fixture
+def api(database_url: str, monkeypatch: pytest.MonkeyPatch) -> Iterator[httpx2.Client]:
+    monkeypatch.setenv("BROWSERFLEET_DATABASE_URL", database_url)
+    server = uvicorn.Server(uvicorn.Config(app, port=0, log_level="warning"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    _wait_for(lambda: server.started, "the API to start")
+    port = server.servers[0].sockets[0].getsockname()[1]
+    with httpx2.Client(
+        base_url=f"http://127.0.0.1:{port}",
+        headers={"Authorization": f"Bearer {API_KEY}"},
+    ) as client:
+        yield client
+    server.should_exit = True
+    thread.join(10)
+
+
+@pytest.fixture
+def demo_url() -> Iterator[str]:
+    site = ThreadingHTTPServer(
+        ("127.0.0.1", 0), partial(_QuietHandler, directory=str(DEMO_SITE))
+    )
+    threading.Thread(target=site.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{site.server_address[1]}/index.html"
+    site.shutdown()
+    site.server_close()
+
+
+@pytest.fixture
+def worker(api: httpx2.Client, chromium: None) -> Iterator[UUID]:
+    """Run the shipped client, connector and Chromium adapter in a thread."""
+    registered = api.post(
+        "/api/v1/workers/register",
+        json={
+            "worker_name": "e2e-worker",
+            "platform": "linux",
+            "environment": "docker",
+            "max_concurrency": 1,
+        },
+    ).json()
+    worker_id = UUID(registered["worker"]["id"])
+    config = WorkerConfig(
+        endpoint="wss://fleet.local/api/v1/workers/connect",
+        credential=SecretStr(registered["credential"]),
+        worker_id=worker_id,
+        worker_name="e2e-worker",
+        platform="linux",
+        environment="docker",
+        worker_version="0.1.0",
+        capabilities=WorkerCapabilities(
+            browsers=["chromium"],
+            execution_modes=["headless"],
+            session_modes=["ephemeral"],
+            max_concurrency=1,
+        ),
+        resources=WorkerResources(cpu_cores=2, memory_mb=2048),
+        # TLS is terminated outside the process, so the test dials plain ws.
+    ).model_copy(
+        update={"endpoint": f"ws://127.0.0.1:{api.base_url.port}/api/v1/workers/connect"}
+    )
+    loop = asyncio.new_event_loop()
+    environment = DockerLinuxEnvironment()
+
+    async def run() -> None:
+        try:
+            await WorkerClient(config, execution_manager=ExecutionManager(environment)).run()
+        finally:
+            await environment.stop()
+
+    task = loop.create_task(run())
+
+    def serve() -> None:
+        with suppress(asyncio.CancelledError):
+            loop.run_until_complete(task)
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    _wait_for(
+        lambda: api.get(f"/api/v1/workers/{worker_id}").json()["status"] == "ONLINE",
+        "the worker to come online",
+    )
+    yield worker_id
+    loop.call_soon_threadsafe(task.cancel)
+    thread.join(20)
+    loop.close()
+
+
+def _run_job(api: httpx2.Client, workflow: str, url: str) -> tuple[dict[str, Any], Any]:
+    api.post(
+        "/api/v1/workflows",
+        json={
+            "name": workflow,
+            "version": "1.0.0",
+            "package_ref": f"local/{workflow}",
+            "entrypoint": "run",
+            "checksum": f"sha256:{workflow}",
+        },
+    )
+    job = api.post(
+        "/api/v1/jobs",
+        json={
+            "workflow": {"name": workflow, "version": "1.0.0"},
+            "execution": {"browser": "chromium", "mode": "headless", "timeout_seconds": 60},
+            "requirements": {},
+            "input": {"url": url},
+            "retry_policy": {"max_attempts": 1},
+        },
+    ).json()
+    dispatched = api.post(f"/api/v1/jobs/{job['id']}/dispatch")
+    assert dispatched.status_code == 200, dispatched.text
+    _wait_for(
+        lambda: api.get(f"/api/v1/jobs/{job['id']}").json()["status"]
+        in ("SUCCEEDED", "FAILED"),
+        "the job to finish",
+    )
+    attempt = api.get(f"/api/v1/jobs/{job['id']}/attempts").json()["items"][-1]
+    return api.get(f"/api/v1/jobs/{job['id']}").json(), attempt
+
+
+def test_job_runs_in_chromium_and_reports_its_result(
+    api: httpx2.Client, worker: UUID, demo_url: str
+) -> None:
+    job, attempt = _run_job(api, "demo_extraction", demo_url)
+
+    assert job["status"] == "SUCCEEDED", attempt
+    assert job["result"]["title"] == "BrowserFleet demo invoices"
+    assert job["result"]["items_count"] == 3
+    assert attempt["worker_id"] == str(worker)
+
+
+@pytest.mark.parametrize(
+    ("workflow", "url", "error_code"),
+    [
+        ("demo_extraction", "http://127.0.0.1:1/unreachable", "WORKFLOW_ERROR"),
+        ("not_approved", "http://127.0.0.1:1/unused", "WORKFLOW_NOT_APPROVED"),
+    ],
+)
+def test_failing_job_reports_why(
+    api: httpx2.Client, worker: UUID, workflow: str, url: str, error_code: str
+) -> None:
+    del worker
+    job, attempt = _run_job(api, workflow, url)
+
+    assert job["status"] == "FAILED"
+    assert attempt["error_code"] == error_code
