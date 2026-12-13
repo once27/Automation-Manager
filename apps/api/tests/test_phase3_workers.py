@@ -383,3 +383,42 @@ def test_silent_socket_is_closed_after_the_idle_timeout(
             assert websocket.receive_json()["message_type"] == "worker.registered"
 
         assert _close_code(websocket) == 1008
+
+
+def test_worker_list_is_paged_and_tenant_scoped(
+    api_client: TestClient, worker_identity: tuple[UUID, UUID], migrated_engine: Engine
+) -> None:
+    tenant_id, worker_id = worker_identity
+    with Session(migrated_engine) as session:
+        second = Worker(
+            tenant_id=tenant_id,
+            name="linux-02",
+            platform="linux",
+            environment="docker",
+            max_concurrency=1,
+        )
+        other = session.scalar(select(Tenant).where(Tenant.id != tenant_id))
+        assert other is not None
+        foreign = Worker(
+            tenant_id=other.id,
+            name="foreign",
+            platform="linux",
+            environment="docker",
+            max_concurrency=1,
+        )
+        session.add(second)
+        session.flush()
+        session.add(foreign)
+        session.commit()
+        expected = [str(worker_id), str(second.id)]
+    headers = {"Authorization": f"Bearer {OPERATOR_KEY}"}
+
+    everything = api_client.get("/api/v1/workers", headers=headers)
+    page = api_client.get("/api/v1/workers?limit=1&offset=1", headers=headers)
+
+    assert everything.status_code == 200, everything.text
+    assert [item["id"] for item in everything.json()["items"]] == expected
+    assert [item["id"] for item in page.json()["items"]] == expected[1:]
+    assert (page.json()["limit"], page.json()["offset"]) == (1, 1)
+    assert api_client.get("/api/v1/workers?limit=0", headers=headers).status_code == 422
+    assert api_client.get("/api/v1/workers").status_code == 401

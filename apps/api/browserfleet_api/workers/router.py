@@ -7,8 +7,9 @@ from datetime import UTC, datetime
 from typing import Annotated, Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Request, status
+from fastapi import APIRouter, Depends, Query, Request, status
 from pydantic import BaseModel, ConfigDict, field_serializer
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 from starlette.websockets import WebSocket, WebSocketDisconnect
@@ -88,6 +89,14 @@ class WorkerResponse(BaseModel):
             if value is None
             else value.astimezone(UTC).isoformat().replace("+00:00", "Z")
         )
+
+
+class WorkerListResponse(BaseModel):
+    """One page of the tenant's workers."""
+
+    items: list[WorkerResponse]
+    limit: int
+    offset: int
 
 
 def _session(request: Request) -> Generator[Session, None, None]:
@@ -305,6 +314,28 @@ async def connect_worker(websocket: WebSocket) -> None:
             await run_in_threadpool(
                 disconnect_worker, session_factory, principal, connection_id
             )
+
+
+@router.get("", response_model=WorkerListResponse)
+def list_workers(
+    principal: WorkerReader,
+    session: Annotated[Session, Depends(_session)],
+    limit: Annotated[int, Query(ge=1, le=1000)] = 100,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> WorkerListResponse:
+    """List the tenant's workers, oldest first."""
+    workers = session.scalars(
+        select(Worker)
+        .where(Worker.tenant_id == principal.tenant_id)
+        .order_by(Worker.created_at, Worker.id)
+        .limit(limit)
+        .offset(offset)
+    )
+    return WorkerListResponse(
+        items=[WorkerResponse.model_validate(worker) for worker in workers],
+        limit=limit,
+        offset=offset,
+    )
 
 
 @router.get("/{worker_id}", response_model=WorkerResponse)
