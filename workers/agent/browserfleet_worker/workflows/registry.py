@@ -1,0 +1,39 @@
+"""Approved workflow registry ensuring only trusted workflows execute."""
+
+from __future__ import annotations
+
+from browserfleet_worker.workflows.base import Workflow, WorkflowNotFoundError
+from browserfleet_worker.workflows.demo import DemoExtractionWorkflow
+
+
+class WorkflowRegistry:
+    """In-memory registry of approved workflow implementations."""
+
+    def __init__(self) -> None:
+        self._registry: dict[tuple[str, str], Workflow] = {}
+
+    def register(self, name: str, version: str, workflow: Workflow) -> None:
+        """Register an approved workflow version."""
+        self._registry[(name.strip(), version.strip())] = workflow
+
+    def get(self, name: str, version: str) -> Workflow:
+        """Retrieve an approved workflow or raise if unapproved/unrecognized."""
+        key = (name.strip(), version.strip())
+        workflow = self._registry.get(key)
+        if workflow is None:
+            raise WorkflowNotFoundError(
+                f"workflow '{name}' version '{version}' is not approved for execution"
+            )
+        return workflow
+
+    def is_approved(self, name: str, version: str) -> bool:
+        """Check if a given workflow and version is approved."""
+        return (name.strip(), version.strip()) in self._registry
+
+
+def default_registry() -> WorkflowRegistry:
+    """Construct the standard approved registry with built-in workflows."""
+    registry = WorkflowRegistry()
+    registry.register("demo_extraction", "1.0.0", DemoExtractionWorkflow())
+    registry.register("invoice_extraction", "1.0.0", DemoExtractionWorkflow())
+    return registry

@@ -11,7 +11,22 @@ from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Session, sessionmaker
 
 from browserfleet_api.db.models import Worker, WorkerCredential
-from browserfleet_api.workers.protocol import HeartbeatPayload, RegistrationPayload
+from browserfleet_api.jobs.service import (
+    record_job_accepted,
+    record_job_completed,
+    record_job_failed,
+    record_job_rejected,
+    record_job_started,
+)
+from browserfleet_api.workers.protocol import (
+    HeartbeatPayload,
+    JobAcceptedPayload,
+    JobCompletedPayload,
+    JobFailedPayload,
+    JobRejectedPayload,
+    JobStartedPayload,
+    RegistrationPayload,
+)
 
 HEARTBEAT_INTERVAL_SECONDS = 15
 WORKER_LEASE_DURATION_SECONDS = 60
@@ -271,3 +286,103 @@ def _verify_provisioned_identity(worker: Worker, payload: RegistrationPayload) -
         or worker.hostname != payload.hostname
     ):
         raise WorkerConnectionError
+
+
+def record_worker_job_accepted(
+    session_factory: sessionmaker[Session],
+    principal: WorkerPrincipal,
+    payload: JobAcceptedPayload,
+) -> None:
+    """Record job acceptance from the authenticated worker connection."""
+    with session_factory.begin() as session:
+        record_job_accepted(
+            session,
+            tenant_id=principal.tenant_id,
+            worker_id=principal.worker_id,
+            job_id=payload.job_id,
+            dispatch_id=payload.dispatch_id,
+            lease_id=payload.lease_id,
+            execution_id=payload.execution_id,
+        )
+
+
+def record_worker_job_rejected(
+    session_factory: sessionmaker[Session],
+    principal: WorkerPrincipal,
+    payload: JobRejectedPayload,
+) -> None:
+    """Requeue a job that the authenticated worker declined."""
+    with session_factory.begin() as session:
+        record_job_rejected(
+            session,
+            tenant_id=principal.tenant_id,
+            worker_id=principal.worker_id,
+            job_id=payload.job_id,
+            dispatch_id=payload.dispatch_id,
+            lease_id=payload.lease_id,
+            reason=payload.reason,
+        )
+
+
+def record_worker_job_started(
+    session_factory: sessionmaker[Session],
+    principal: WorkerPrincipal,
+    payload: JobStartedPayload,
+) -> None:
+    """Transition a job to running upon worker started notification."""
+    with session_factory.begin() as session:
+        record_job_started(
+            session,
+            tenant_id=principal.tenant_id,
+            worker_id=principal.worker_id,
+            job_id=payload.job_id,
+            dispatch_id=payload.dispatch_id,
+            lease_id=payload.lease_id,
+            execution_id=payload.execution_id,
+            started_at=payload.started_at,
+        )
+
+
+def record_worker_job_completed(
+    session_factory: sessionmaker[Session],
+    principal: WorkerPrincipal,
+    payload: JobCompletedPayload,
+) -> None:
+    """Transition a job to succeeded upon worker completion."""
+    with session_factory.begin() as session:
+        record_job_completed(
+            session,
+            tenant_id=principal.tenant_id,
+            worker_id=principal.worker_id,
+            job_id=payload.job_id,
+            dispatch_id=payload.dispatch_id,
+            lease_id=payload.lease_id,
+            execution_id=payload.execution_id,
+            started_at=payload.started_at,
+            finished_at=payload.finished_at,
+            result=payload.result,
+            duration_ms=payload.duration_ms,
+        )
+
+
+def record_worker_job_failed(
+    session_factory: sessionmaker[Session],
+    principal: WorkerPrincipal,
+    payload: JobFailedPayload,
+) -> None:
+    """Transition a job to failed upon execution error reported by worker."""
+    with session_factory.begin() as session:
+        record_job_failed(
+            session,
+            tenant_id=principal.tenant_id,
+            worker_id=principal.worker_id,
+            job_id=payload.job_id,
+            dispatch_id=payload.dispatch_id,
+            lease_id=payload.lease_id,
+            execution_id=payload.execution_id,
+            started_at=payload.started_at,
+            finished_at=payload.finished_at,
+            error_code=payload.error_code,
+            error_message=payload.error_message,
+        )
+

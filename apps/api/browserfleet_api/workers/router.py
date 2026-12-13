@@ -19,6 +19,12 @@ from browserfleet_api.workers.connections import WorkerConnectionRegistry
 from browserfleet_api.workers.protocol import (
     DrainingPayload,
     HeartbeatPayload,
+    JobAcceptedPayload,
+    JobCompletedPayload,
+    JobFailedPayload,
+    JobProgressPayload,
+    JobRejectedPayload,
+    JobStartedPayload,
     MessageEnvelope,
     ProtocolValidationError,
     RegistrationPayload,
@@ -35,6 +41,11 @@ from browserfleet_api.workers.service import (
     disconnect_worker,
     mark_worker_draining,
     record_heartbeat,
+    record_worker_job_accepted,
+    record_worker_job_completed,
+    record_worker_job_failed,
+    record_worker_job_rejected,
+    record_worker_job_started,
     register_worker,
     request_worker_drain,
     set_worker_enabled,
@@ -199,8 +210,58 @@ async def connect_worker(websocket: WebSocket) -> None:
                     principal,
                     connection_id,
                 )
+            elif envelope.message_type == "job.accepted" and isinstance(
+                payload, JobAcceptedPayload
+            ):
+                await run_in_threadpool(
+                    record_worker_job_accepted,
+                    session_factory,
+                    principal,
+                    payload,
+                )
+            elif envelope.message_type == "job.rejected" and isinstance(
+                payload, JobRejectedPayload
+            ):
+                await run_in_threadpool(
+                    record_worker_job_rejected,
+                    session_factory,
+                    principal,
+                    payload,
+                )
+            elif envelope.message_type == "job.progress" and isinstance(
+                payload, JobProgressPayload
+            ):
+                # Advisory only: accepted so the socket stays open, not stored.
+                continue
+            elif envelope.message_type == "job.started" and isinstance(
+                payload, JobStartedPayload
+            ):
+                await run_in_threadpool(
+                    record_worker_job_started,
+                    session_factory,
+                    principal,
+                    payload,
+                )
+            elif envelope.message_type == "job.completed" and isinstance(
+                payload, JobCompletedPayload
+            ):
+                await run_in_threadpool(
+                    record_worker_job_completed,
+                    session_factory,
+                    principal,
+                    payload,
+                )
+            elif envelope.message_type == "job.failed" and isinstance(
+                payload, JobFailedPayload
+            ):
+                await run_in_threadpool(
+                    record_worker_job_failed,
+                    session_factory,
+                    principal,
+                    payload,
+                )
             else:
-                raise ProtocolValidationError("registration may only occur once")
+                raise ProtocolValidationError("unhandled or invalid message type")
     except (ProtocolValidationError, WorkerAuthenticationError, WorkerConnectionError):
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
     except WebSocketDisconnect:

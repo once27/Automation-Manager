@@ -1,5 +1,8 @@
 # Documentation and task records are maintained locally.
 *.md
+!/CLAUDE.md
+!/.claude/**/*.md
+/.claude/settings.local.json
 /LOCAL_DEVELOPMENT.md
 /docs/
 /work-log/

@@ -13,6 +13,22 @@ jobs:
   python:
     name: Python quality and browser runtime
     runs-on: ubuntu-latest
+    services:
+      # Same image as compose.yaml. The API integration tests create and drop
+      # their own temporary schemas inside this database.
+      postgres:
+        image: postgres:17.6-alpine
+        env:
+          POSTGRES_USER: browserfleet
+          POSTGRES_PASSWORD: browserfleet-ci
+          POSTGRES_DB: browserfleet
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U browserfleet -d browserfleet"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
     steps:
       - uses: actions/checkout@v7.0.1
 
@@ -32,7 +48,6 @@ jobs:
       - uses: actions/setup-node@v7.1.0
         with:
           node-version: "22"
-          cache: pnpm
 
       - name: Install locked Python dependencies
         run: uv sync --locked --all-packages
@@ -44,6 +59,8 @@ jobs:
         run: pnpm run typecheck:python
 
       - name: Test Python
+        env:
+          BROWSERFLEET_TEST_DATABASE_URL: postgresql+psycopg://browserfleet:browserfleet-ci@127.0.0.1:5432/browserfleet
         run: pnpm run test:python
 
       - name: Install pinned Chromium
