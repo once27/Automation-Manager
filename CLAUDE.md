@@ -44,7 +44,7 @@ To run the services:
 - API: `uv run --project apps/api uvicorn browserfleet_api.main:app --app-dir apps/api --reload --host 127.0.0.1 --port 8000`
 - Dashboard: `pnpm --filter @browserfleet/dashboard dev`
 - Admin CLI: `uv run --directory apps/api python -m browserfleet_api.cli {bootstrap-tenant|provision-worker} ...` prints one-time API keys and worker credentials.
-- Worker: `uv run --project workers/agent python -m browserfleet_worker --config .\worker.json`
+- Worker: `uv run --directory workers/agent python -m browserfleet_worker --config <absolute path to worker.json>`. It needs a `wss://` API; `LOCAL_DEVELOPMENT.md` has the local TLS setup.
 - Chromium for Playwright: `pnpm run browsers:install`
 
 `LOCAL_DEVELOPMENT.md` has the full step-by-step flow.
@@ -93,9 +93,9 @@ Compose (`compose.yaml`) also brings up RabbitMQ, Redis and MinIO. Job execution
 - **Phase 3 (Worker Identity, Registration & WebSocket Protocol):** Implemented and verified locally against Docker PostgreSQL. 37 pytest tests pass, covering tenant isolation, lease expiry, the heartbeat protocol, credential revocation and operator actions. The exit gate is verified, and the work is merged to `main` in PR #3 (`9cec986`, 2026-11-21).
 - **Phase 4 (End-to-End Execution Slice):** In progress; the first slice is merged to `main` in PR #4 (`cd4cc0b`). Static checks and existing tests pass; the exit gate is not verified. Scope: the Linux Docker adapter, the execution manager, `job.*` lifecycle messages, the `POST /api/v1/jobs/{job_id}/dispatch` route and Playwright smoke tests.
   - Code: `workers/agent/browserfleet_worker/{agent,environments,workflows}/`, `tests/test_execution.py`, and changes under `apps/api/browserfleet_api/{jobs,workers}/`.
-  - As of 2026-12-13, Ruff and Pyright are clean, and 71/71 pytest tests pass against Docker PostgreSQL (0 skipped). This includes 5 worker-side tests in `test_execution.py`, which use fake browsers and do not launch real Chromium.
-  - Still missing: API tests for `job.failed` and most dispatch error responses, the fixture site and an end-to-end test.
-  - Known gaps: dispatch ignores worker capacity; the job lease expiry is not stored or enforced, so a job can stay `DISPATCHED`/`RUNNING`; the worker reads no messages while a job runs; an out-of-order `job.started`/`completed`/`failed` is not handled by the socket loop.
+  - As of 2026-12-13, Ruff and Pyright are clean, and 75/75 pytest tests pass against Docker PostgreSQL (0 skipped). `test_execution.py` uses fake browsers; `test_end_to_end.py` runs a job from the API through the shipped worker client into real Chromium against a local demo page, and is skipped if Chromium is not installed.
+  - Still missing: API tests for most dispatch error responses, and a run of the Linux Docker adapter inside a container.
+  - Known gaps: dispatch ignores worker capacity; the job lease expiry is not stored or enforced, so a job can stay `DISPATCHED`/`RUNNING`; the worker reads no messages while a job runs; an out-of-order `job.started`/`completed`/`failed` is not handled by the socket loop; the attempts API returns an error code but no error message.
 
 ## Commits and security
 
