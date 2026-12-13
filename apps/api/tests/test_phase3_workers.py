@@ -506,3 +506,31 @@ def test_worker_registration_requires_write_scope(
     )
 
     assert response.status_code == 403
+
+
+def test_api_key_last_used_at_is_recorded_at_most_once_a_minute(
+    api_client: TestClient, worker_identity: tuple[UUID, UUID], migrated_engine: Engine
+) -> None:
+    def last_used() -> datetime | None:
+        with Session(migrated_engine) as session:
+            return session.scalars(select(ApiKey)).one().last_used_at
+
+    def call() -> None:
+        response = api_client.get(
+            "/api/v1/workers", headers={"Authorization": f"Bearer {OPERATOR_KEY}"}
+        )
+        assert response.status_code == 200
+
+    assert last_used() is None
+    call()
+    first = last_used()
+    assert first is not None
+    call()
+    assert last_used() == first
+
+    with Session(migrated_engine) as session:
+        session.scalars(select(ApiKey)).one().last_used_at = first - timedelta(minutes=2)
+        session.commit()
+    call()
+    refreshed = last_used()
+    assert refreshed is not None and refreshed >= first
