@@ -29,9 +29,14 @@ class APIError(Exception):
         self.headers = headers
 
 
-async def api_error_handler(_request: Request, error: APIError) -> JSONResponse:
+def _request_id(request: Request) -> str:
+    """Reuse the ID from the middleware; apps without it still get one."""
+    return getattr(request.state, "request_id", None) or str(uuid4())
+
+
+async def api_error_handler(request: Request, error: APIError) -> JSONResponse:
     """Return the documented safe error envelope and correlation ID."""
-    request_id = str(uuid4())
+    request_id = _request_id(request)
     response = JSONResponse(
         status_code=error.status_code,
         content={
@@ -49,10 +54,10 @@ async def api_error_handler(_request: Request, error: APIError) -> JSONResponse:
 
 
 async def validation_error_handler(
-    _request: Request, error: RequestValidationError
+    request: Request, error: RequestValidationError
 ) -> JSONResponse:
     """Return validation locations without echoing any submitted values."""
-    request_id = str(uuid4())
+    request_id = _request_id(request)
     safe_errors = [
         {
             "location": [str(part) for part in item.get("loc", ())],
@@ -76,7 +81,7 @@ async def validation_error_handler(
 
 
 async def http_exception_handler(
-    _request: Request, error: StarletteHTTPException
+    request: Request, error: StarletteHTTPException
 ) -> JSONResponse:
     """Envelope framework HTTP failures without reflecting arbitrary details."""
     error_codes = {
@@ -95,7 +100,7 @@ async def http_exception_handler(
         error.status_code,
         (f"HTTP_{error.status_code}", "The request could not be completed."),
     )
-    request_id = str(uuid4())
+    request_id = _request_id(request)
     response = JSONResponse(
         status_code=error.status_code,
         content={
@@ -110,3 +115,20 @@ async def http_exception_handler(
     )
     response.headers["X-Request-ID"] = request_id
     return response
+
+
+async def unhandled_error_handler(request: Request, _error: Exception) -> JSONResponse:
+    """Envelope unexpected failures without exposing what went wrong."""
+    request_id = _request_id(request)
+    return JSONResponse(
+        status_code=500,
+        content={
+            "error": {
+                "code": "INTERNAL_ERROR",
+                "message": "An unexpected error occurred.",
+                "request_id": request_id,
+                "details": None,
+            }
+        },
+        headers={"X-Request-ID": request_id},
+    )
