@@ -28,6 +28,7 @@ _AVAILABLE_SCOPES = (
     "job:write",
     "worker:read",
     "worker:write",
+    "worker:provision",
 )
 _SLUG_PATTERN = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\Z")
 

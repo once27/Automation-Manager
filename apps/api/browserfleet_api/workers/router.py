@@ -67,6 +67,10 @@ WORKER_IDLE_TIMEOUT_SECONDS: float = WORKER_LEASE_DURATION_SECONDS
 router = APIRouter(prefix="/api/v1/workers", tags=["workers"])
 WorkerReader = Annotated[APIKeyPrincipal, Depends(require_api_key("worker:read"))]
 WorkerWriter = Annotated[APIKeyPrincipal, Depends(require_api_key("worker:write"))]
+# Separate from worker:write: a new worker can be sent the tenant's job inputs.
+WorkerProvisioner = Annotated[
+    APIKeyPrincipal, Depends(require_api_key("worker:provision"))
+]
 
 
 class WorkerResponse(BaseModel):
@@ -354,7 +358,7 @@ async def connect_worker(websocket: WebSocket) -> None:
 )
 def register_worker_identity(
     body: WorkerRegistrationRequest,
-    principal: WorkerWriter,
+    principal: WorkerProvisioner,
     session: Annotated[Session, Depends(_session)],
     response: Response,
 ) -> WorkerRegistrationResponse:

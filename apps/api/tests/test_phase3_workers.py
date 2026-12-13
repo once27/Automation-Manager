@@ -118,7 +118,7 @@ def worker_identity(migrated_engine: Engine) -> tuple[UUID, UUID]:
                     name="operator",
                     key_prefix=OPERATOR_KEY[:16],
                     secret_hash=hashlib.sha256(OPERATOR_KEY.encode("utf-8")).hexdigest(),
-                    scopes=["worker:read", "worker:write"],
+                    scopes=["worker:read", "worker:write", "worker:provision"],
                 ),
             ]
         )
@@ -491,12 +491,12 @@ def test_worker_registration_rejects_invalid_requests(
         assert len(session.scalars(select(Worker)).all()) == 1
 
 
-def test_worker_registration_requires_write_scope(
+def test_worker_registration_requires_the_provision_scope(
     api_client: TestClient, worker_identity: tuple[UUID, UUID], migrated_engine: Engine
 ) -> None:
     with Session(migrated_engine) as session:
         key = session.scalars(select(ApiKey)).one()
-        key.scopes = ["worker:read"]
+        key.scopes = ["worker:read", "worker:write"]
         session.commit()
 
     response = api_client.post(

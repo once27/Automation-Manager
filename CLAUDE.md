@@ -63,7 +63,7 @@ BrowserFleet is a self-hostable distributed browser-automation platform. It is a
 
 **Control plane: `apps/api/browserfleet_api` (FastAPI, sync SQLAlchemy 2 + psycopg, Alembic).**
 - `main.py` lifespan sets up the engine and runs `db/schema_version.verify_schema_is_current`, which refuses startup unless the DB is at the single Alembic head. It then sets `app.state.session_factory`. It also starts an in-process `WorkerConnectionRegistry` and a background task that expires worker leases every 15 seconds. Routes open sessions from `request.app.state.session_factory`, and callers own transaction boundaries.
-- `auth.py`: clients authenticate with Bearer API keys. The key is looked up by its 16-character prefix and SHA-256 hash, and the tenant must be active. `require_api_key("<scope>")` yields an `APIKeyPrincipal` holding the tenant ID. Scopes are `workflow|job|worker` × `read|write`. Every query must be tenant-scoped; `db/repositories.py` has `TenantScopedRepository`.
+- `auth.py`: clients authenticate with Bearer API keys. The key is looked up by its 16-character prefix and SHA-256 hash, and the tenant must be active. `require_api_key("<scope>")` yields an `APIKeyPrincipal` holding the tenant ID. Scopes are `workflow|job|worker` × `read|write`, plus `worker:provision` for registering workers over HTTP. Every query must be tenant-scoped; `db/repositories.py` has `TenantScopedRepository`.
 - `workflows.py`: registry of workflow families and versions.
 - `jobs/`: the job lifecycle.
   - `state_machine.py` is framework-independent. It defines `JobState`, the allowed transitions and the domain errors.
