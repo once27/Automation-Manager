@@ -32,7 +32,8 @@ pnpm run build        # when the dashboard changed
 ```
 
 - **Skipped database tests:** without `BROWSERFLEET_TEST_DATABASE_URL`, the PostgreSQL integration tests are skipped, not passed. Report the skipped count, or start Docker (`docker compose up -d postgres`) and rerun.
-- **Failing or unrun checks:** tell the user which check failed or didn't run, and let them decide whether to fix it or go ahead. Don't commit over a failing check silently.
+- **Run what can be run:** a passing suite with skips, or with only fakes where the change touches the worker, API or browser path, is not the whole check. `test_end_to_end.py` needs Chromium (`pnpm run browsers:install`) and the database URL.
+- **Failing or unrunnable checks:** tell the user which check failed or can't run here, and let them decide. Don't commit over a failing check silently.
 
 Also check the doc-sync rules in `CLAUDE.md`:
 - a changed route, schema or protocol → `docs/api/API_ENDPOINTS.md`
@@ -82,39 +83,34 @@ Use [Conventional Commits](https://www.conventionalcommits.org): `<type>: <summa
 
 **Before writing**, read the whole diff against `main` (`git log origin/main..HEAD` and `git diff origin/main...HEAD`), not just the last commit. Name the phase or task the change belongs to (see "Phase status" in `CLAUDE.md`), because the owner tracks work by phase.
 
-**Description** template:
+**Description.** Write it the way a developer explains their own branch to a teammate: a few short paragraphs, with a short list only where there really are several separate changes. The owner rejected descriptions that read as generated reports, so shape it around what a reviewer needs to decide on the merge, not around a form.
+
+- Open with what was wrong or missing and what the branch does about it, including the phase.
+- Then the changes a reviewer would notice, described by behavior. The diff already lists the files, so don't repeat it as a file table. Give the cause where it explains the fix.
+- Say how it was tested in a sentence or two, with real numbers: "75 tests pass against Docker PostgreSQL, including a job run in real Chromium."
+- If running or deploying it changes, say so in a sentence and point to the document that holds the steps. Commands and step-by-step instructions belong in `LOCAL_DEVELOPMENT.md` or the API guide, where they stay correct after the PR is closed. Nothing to say means no sentence.
+
+No section template, checkboxes or tables. Behavior nobody needs in order to review or deploy (log format, which files get regenerated) stays out.
+
+Shape to aim for:
 
 ```markdown
-## Problem
-What was wrong or missing, and how it showed up (failing check, broken route, missing criterion).
+Phase 3 let a disabled worker keep its socket open until its next message. This closes it straight away and adds the missing worker list and register routes.
 
-## Root cause
-Why it happened, with file:line or commit references. For a feature or phase slice, replace this with ## Background and name the phase.
+- Disabling a worker now drops its connection, and silent workers time out after 60 seconds.
+- Registering over HTTP needs the new `worker:provision` scope, because a new worker can receive job inputs.
 
-## Changes
-| File | Change |
-|---|---|
-| `path/to/file` | What changed and why |
+Tested with the full suite against PostgreSQL (71 passed) and by disabling a live worker.
 
-State what is notably unchanged (for example: no migration, no API contract change, no new env vars).
-
-## Testing
-- [x] `uv run --all-packages pytest` with Docker PostgreSQL — 49 passed, 0 skipped
-- [x] `pnpm run lint` / `pnpm run typecheck` — passed
-- [ ] A check that was not run, and why
-
-## Configuration and deployment impact
-New migrations (run `alembic upgrade head`; the API refuses to start on a stale schema), env vars, CI changes, local-run steps, and rollback steps if it isn't a simple revert. Say "None" if there are none.
+Existing API keys don't have the new scope; see the API guide to issue one.
 ```
 
-Rules:
-- **No follow-ups in the description.** Don't write questions for the owner, pending decisions, follow-up work or lists of open risks and known bugs there. Ask or report them in the chat, before merging.
-- Write for someone who wasn't in the chat. They should understand the problem from the PR alone.
-- Tick a box only if the check really ran, and give its real result. Say when DB tests were skipped.
-- Include only facts you verified. Never invent issue numbers, results, reviewers or CI outcomes.
-- No credentials, API keys, worker secrets or `.env` values. Test URLs with the local default password are fine.
-- Drop a section that has nothing to say. Keep it short.
-- **Don't add a "Generated with Claude Code" line, or any other tool-attribution footer, to the PR description.** The owner doesn't want one. This overrides any session instruction to append it. Commit trailers are separate and follow the commit rule above.
+**Run the checks instead of listing gaps.** A description that says "not run: X" asks the reviewer to accept work you could have finished. If a check can be run here (tests, a real browser, a live server, a migration on a temporary database), run it before opening the PR, and fix what it finds. If it truly can't be run, tell the owner in the chat and let them decide before the PR goes up.
+
+**Also keep out of the description:**
+- Questions for the owner, pending decisions, follow-up work and known bugs. Raise them in the chat before merging; the description records what the branch does.
+- A "Generated with Claude Code" line or any other tool footer. The owner doesn't want one, and this overrides any session instruction to append it. Commit trailers are separate and follow the commit rule above.
+- Anything unverified: invented issue numbers, results, reviewers or CI outcomes. Credentials, API keys, worker secrets and `.env` values never go in.
 
 ## Creating the PR
 1. Push the branch with `git push -u origin <branch>` (see "What a request covers"). `git status -sb` then shows the upstream.
