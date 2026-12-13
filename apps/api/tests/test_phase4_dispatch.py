@@ -67,6 +67,7 @@ def migrated_engine() -> Iterator[Engine]:
         with engine.connect() as connection:
             config.attributes["connection"] = connection
             command.upgrade(config, "head")
+            command.check(config)
         yield engine
     finally:
         engine.dispose()
