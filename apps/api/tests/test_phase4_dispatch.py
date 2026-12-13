@@ -8,7 +8,7 @@ import time
 from collections.abc import AsyncGenerator, Callable, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -31,6 +31,7 @@ from browserfleet_api.errors import APIError, api_error_handler
 from browserfleet_api.jobs.router import router as jobs_router
 from browserfleet_api.workers.connections import WorkerConnectionRegistry
 from browserfleet_api.workers.router import router as workers_router
+from browserfleet_api.workers.service import expire_worker_leases
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine, create_engine, select
@@ -370,3 +371,83 @@ def test_dispatch_waits_for_a_drain_already_in_progress(
     assert responses[0].status_code == 409, responses[0].text
     with Session(migrated_engine) as session:
         assert session.get_one(Job, seed.job_id).status == "QUEUED"
+
+
+@pytest.mark.parametrize("lost_by", ["disconnect", "lease_expiry"])
+def test_drain_survives_until_the_worker_is_enabled(
+    api_client: TestClient, seed: Seed, migrated_engine: Engine, lost_by: str
+) -> None:
+    operator = {"Authorization": f"Bearer {CLIENT_KEY}"}
+    with Session(migrated_engine) as session:
+        key = session.scalars(select(ApiKey)).one()
+        key.scopes = ["job:read", "job:write", "worker:write"]
+        session.commit()
+    drain_url = f"/api/v1/workers/{seed.worker_id}/drain"
+
+    with api_client.websocket_connect(
+        "/api/v1/workers/connect", headers=WORKER_AUTH
+    ) as websocket:
+        _register(websocket, seed.worker_id)
+        assert api_client.post(drain_url, headers=operator).status_code == 200
+        assert websocket.receive_json()["message_type"] == "worker.drain"
+        if lost_by == "lease_expiry":
+            later = datetime.now(UTC) + timedelta(hours=1)
+            factory = create_session_factory(migrated_engine)
+            assert expire_worker_leases(factory, now=later) == 1
+            assert expire_worker_leases(factory, now=later) == 0
+
+    with Session(migrated_engine) as session:
+        worker = session.get_one(Worker, seed.worker_id)
+        assert (worker.status, worker.connection_id) == ("DRAINING", None)
+
+    with api_client.websocket_connect(
+        "/api/v1/workers/connect", headers=WORKER_AUTH
+    ) as websocket:
+        _register(websocket, seed.worker_id)
+        assert websocket.receive_json()["message_type"] == "worker.drain"
+        refused = api_client.post(f"/api/v1/jobs/{seed.job_id}/dispatch", headers=AUTH)
+        assert refused.status_code == 409, refused.text
+
+    enabled = api_client.post(
+        f"/api/v1/workers/{seed.worker_id}/enable", headers=operator
+    )
+    assert enabled.status_code == 204
+    with api_client.websocket_connect(
+        "/api/v1/workers/connect", headers=WORKER_AUTH
+    ) as websocket:
+        _register(websocket, seed.worker_id)
+        _dispatch(api_client, websocket, seed.job_id)
+
+
+def test_enabling_a_connected_drained_worker_makes_it_reconnect(
+    api_client: TestClient, seed: Seed, migrated_engine: Engine
+) -> None:
+    operator = {"Authorization": f"Bearer {CLIENT_KEY}"}
+    with Session(migrated_engine) as session:
+        key = session.scalars(select(ApiKey)).one()
+        key.scopes = ["job:read", "job:write", "worker:write"]
+        session.commit()
+    worker_url = f"/api/v1/workers/{seed.worker_id}"
+
+    with api_client.websocket_connect(
+        "/api/v1/workers/connect", headers=WORKER_AUTH
+    ) as websocket:
+        _register(websocket, seed.worker_id)
+        assert api_client.post(f"{worker_url}/drain", headers=operator).status_code == 200
+        assert websocket.receive_json()["message_type"] == "worker.drain"
+        assert api_client.post(f"{worker_url}/enable", headers=operator).status_code == 204
+        websocket.send_text(
+            _envelope(
+                seed.worker_id,
+                "worker.heartbeat",
+                {"status": "DRAINING", "free_concurrency": 0, "resource_usage": {}},
+            )
+        )
+        closed = websocket.receive()
+        assert (closed["type"], closed["code"]) == ("websocket.close", 1008)
+
+    with api_client.websocket_connect(
+        "/api/v1/workers/connect", headers=WORKER_AUTH
+    ) as websocket:
+        _register(websocket, seed.worker_id)
+        _dispatch(api_client, websocket, seed.job_id)

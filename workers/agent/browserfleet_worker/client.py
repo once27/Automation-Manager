@@ -10,7 +10,7 @@ from datetime import UTC, datetime
 from typing import Protocol
 from uuid import UUID, uuid4
 
-from websockets.exceptions import ConnectionClosed
+from websockets.exceptions import ConnectionClosed, InvalidMessage, InvalidStatus
 
 from browserfleet_worker.agent.execution_manager import ExecutionManager
 from browserfleet_worker.config import WorkerConfig
@@ -114,6 +114,7 @@ class WorkerClient:
         self._sleep = sleep
         self._stop_requested = False
         self._draining = False
+        self._failures = 0
         self._heartbeat_interval_seconds = 15
         self._active_leases: dict[UUID, UUID] = {}  # lease_id -> job_id
 
@@ -138,30 +139,46 @@ class WorkerClient:
 
     async def run(self) -> None:
         """Reconnect until shutdown and process jobs/heartbeats."""
-        failures = 0
         while not self._stop_requested:
             try:
                 await self._run_connection()
-                failures = 0
+                self._failures = 0
             except ConnectionRejectedError:
                 raise
-            except (TimeoutError, OSError, ConnectionError, ConnectionClosed):
-                failures += 1
-                delay = self._backoff.delay(failures)
-                logger.warning(
-                    "worker connection lost; reconnecting in %.2f seconds", delay
-                )
-                await self._sleep(delay)
+            except (
+                TimeoutError,
+                OSError,
+                ConnectionError,
+                ConnectionClosed,
+                InvalidMessage,  # connection dropped during the handshake
+            ):
+                await self._back_off()
+            except InvalidStatus as error:
+                # 5xx and 429 come from a restarting server or proxy; the rest
+                # (such as a rejected credential) will not fix themselves.
+                status_code = error.response.status_code
+                if status_code < 500 and status_code != 429:
+                    raise ConnectionRejectedError(
+                        f"server rejected the connection with HTTP {status_code}"
+                    ) from error
+                await self._back_off()
             except ProtocolError as error:
                 raise ConnectionRejectedError(
                     "server protocol message was invalid"
                 ) from error
+
+    async def _back_off(self) -> None:
+        self._failures += 1
+        delay = self._backoff.delay(self._failures)
+        logger.warning("worker connection lost; reconnecting in %.2f seconds", delay)
+        await self._sleep(delay)
 
     async def _run_connection(self) -> None:
         transport = await self._connector(self._config)
         try:
             await self._send_registration(transport)
             await self._receive_registration(transport)
+            self._failures = 0
             await self._serve_connection(transport)
         finally:
             with suppress(OSError, ConnectionError):
@@ -188,6 +205,8 @@ class WorkerClient:
         if payload.worker_id != self._config.worker_id:
             raise ConnectionRejectedError("server registered a different worker identity")
         self._apply_server_config(payload)
+        # The server re-sends worker.drain if a drain is still in force.
+        self._draining = False
 
     async def _serve_connection(self, transport: WorkerTransport) -> None:
         heartbeat = asyncio.create_task(self._heartbeat_loop(transport))
