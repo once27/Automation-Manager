@@ -69,11 +69,11 @@ BrowserFleet is a self-hostable distributed browser-automation platform. It is a
   - `state_machine.py` is framework-independent. It defines `JobState`, the allowed transitions and the domain errors.
   - `service.py` applies the transitions and records job events and attempts.
   - `router.py` maps domain errors to HTTP. It implements Idempotency-Key submission and optimistic concurrency through `ETag`/`If-Match` (the job version), and redacts sensitive data from event payloads.
-- `workers/`: a worker opens a WebSocket at `/connect` using its provisioned credential.
+- `workers/`: `POST /api/v1/workers/register` (or the CLI) provisions identities through `provisioning.py`. A worker opens a WebSocket at `/connect` using its provisioned credential.
   - `protocol.py` defines the versioned (`v1`) message envelope, with Pydantic contracts capped at 64 KiB. Message types include `worker.*` and `job.*`.
   - `service.py` handles registration, heartbeats, leases, drain, enable and disable.
   - `connections.py` delivers control commands quickly to sockets held by this process only. Persisted state stays authoritative; a worker that reconnects reconciles from the DB.
-- `errors.py`: one shared error envelope for `APIError`, validation errors and HTTP errors. Validation errors must not echo the values that were submitted.
+- `errors.py`: one shared error envelope for `APIError`, validation, HTTP and unexpected errors. Validation errors must not echo the values that were submitted. `request_id.py` puts one `X-Request-ID` on every response and log line.
 - Schema changes go in `apps/api/migrations/versions/`, with the models in `db/models.py`.
 
 **Execution plane: `workers/agent/browserfleet_worker`.**
@@ -91,7 +91,7 @@ Compose (`compose.yaml`) also brings up RabbitMQ, Redis and MinIO. Job execution
 - **Phase 1 (Database Schema & Persistence):** Tested and released.
 - **Phase 2 (Tenant Authentication, Workflow Registry & Job Lifecycle API):** Tested and released.
 - **Phase 3 (Worker Identity, Registration & WebSocket Protocol):** Implemented and verified locally against Docker PostgreSQL. 37 pytest tests pass, covering tenant isolation, lease expiry, the heartbeat protocol, credential revocation and operator actions. The exit gate is verified, and the work is merged to `main` in PR #3 (`9cec986`, 2026-11-21).
-- **Phase 4 (End-to-End Execution Slice):** In progress, on branch `feat/execution-slice`, not merged. Static checks and existing tests pass; the exit gate is not verified. Scope: the Linux Docker adapter, the execution manager, `job.*` lifecycle messages, the `POST /api/v1/jobs/{job_id}/dispatch` route and Playwright smoke tests.
+- **Phase 4 (End-to-End Execution Slice):** In progress; the first slice is merged to `main` in PR #4 (`cd4cc0b`). Static checks and existing tests pass; the exit gate is not verified. Scope: the Linux Docker adapter, the execution manager, `job.*` lifecycle messages, the `POST /api/v1/jobs/{job_id}/dispatch` route and Playwright smoke tests.
   - Code: `workers/agent/browserfleet_worker/{agent,environments,workflows}/`, `tests/test_execution.py`, and changes under `apps/api/browserfleet_api/{jobs,workers}/`.
   - As of 2026-12-13, Ruff and Pyright are clean, and 52/52 pytest tests pass against Docker PostgreSQL (0 skipped). This includes 5 worker-side tests in `test_execution.py`, which use fake browsers and do not launch real Chromium.
   - Still missing: API tests for `job.failed` and dispatch error responses, the fixture site and an end-to-end test.

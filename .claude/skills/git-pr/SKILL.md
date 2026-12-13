@@ -32,7 +32,6 @@ pnpm run build        # when the dashboard changed
 ```
 
 - **Skipped database tests:** without `BROWSERFLEET_TEST_DATABASE_URL`, the PostgreSQL integration tests are skipped, not passed. Report the skipped count, or start Docker (`docker compose up -d postgres`) and rerun.
-- **Generated files:** dashboard commands rewrite the tracked `apps/dashboard/next-env.d.ts` and `apps/dashboard/tsconfig.tsbuildinfo`. If only your check run changed them, restore them with `git checkout -- <file>` and keep them out of the commit.
 - **Failing or unrun checks:** tell the user which check failed or didn't run, and let them decide whether to fix it or go ahead. Don't commit over a failing check silently.
 
 Also check the doc-sync rules in `CLAUDE.md`:

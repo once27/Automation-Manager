@@ -12,7 +12,7 @@ The next session starts from what's written down: `CLAUDE.md`, the docs and `wor
 Go back through the whole conversation and note:
 
 - **Changes to the system:** new or changed routes, protocol messages, migrations, models, CLI commands, env vars, CI steps, startup behavior, tests, agents or skills.
-- **Facts discovered:** how something actually behaves, especially where it differed from expectations. Examples: Alembic, SQLAlchemy sessions, Docker Compose ports, pytest skipping, GitHub Actions, and Next.js rewriting tracked files.
+- **Facts discovered:** how something actually behaves, especially where it differed from expectations. Examples: Alembic, SQLAlchemy sessions, Docker Compose ports, pytest skipping, GitHub Actions, and Next.js generated files.
 - **Audit and phase state:** gaps found, fixed, withdrawn or still open, and acceptance criteria that changed status.
 - **Corrections and preferences from the owner:** how they want work done. Example: "no Generated with Claude Code line in PRs".
 - **Open items:** unfinished steps, uncommitted work, unverified claims (for example, a hosted CI run not yet seen), and decisions waiting on the owner.

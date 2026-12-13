@@ -30,7 +30,7 @@ The current phase status is in `CLAUDE.md` → "Phase status". Read it; never as
 - **Running Python scripts:** packages are `package = false`, so scripts that import project code need `PYTHONPATH=apps/api` (or `workers/agent`). Pytest gets these from the root `pyproject.toml`.
 - **Test database:** Docker Compose PostgreSQL. Read the port from `.env` (`POSTGRES_PORT`, default 5432). The URL is `postgresql+psycopg://browserfleet:browserfleet-local@127.0.0.1:<port>/browserfleet`.
 - **Skipping and CI:** without `BROWSERFLEET_TEST_DATABASE_URL`, the DB tests **skip**. With `CI=true` they **fail** instead, because of the `conftest.py` guard.
-- **Side effects of dashboard commands:** they rewrite the tracked files `apps/dashboard/next-env.d.ts` and `apps/dashboard/tsconfig.tsbuildinfo`.
+- **Dashboard generated files:** `apps/dashboard/next-env.d.ts` and `*.tsbuildinfo` are ignored; `typecheck` runs `next typegen` first.
 
 # 2. Hard rules
 
