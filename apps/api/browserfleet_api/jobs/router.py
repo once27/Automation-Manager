@@ -1,8 +1,10 @@
 """Tenant-scoped job submission and lifecycle API."""
 
+import json
 from collections.abc import Generator
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, NoReturn, Protocol
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, Header, Query, Request, Response, status
 from sqlalchemy import select
@@ -14,6 +16,7 @@ from browserfleet_api.db.models import (
     Job,
     JobAttempt,
     JobEvent,
+    Worker,
     Workflow,
     WorkflowFamily,
 )
@@ -33,6 +36,7 @@ from browserfleet_api.jobs.schemas import (
 from browserfleet_api.jobs.service import (
     cancel_job,
     create_queued_job,
+    dispatch_queued_job,
     retry_failed_job,
 )
 from browserfleet_api.jobs.state_machine import (
@@ -45,6 +49,13 @@ from browserfleet_api.jobs.state_machine import (
     TerminalJobError,
     WorkflowDisabledError,
     parse_storage_state,
+)
+from browserfleet_api.workers.protocol import (
+    ArtifactPolicySpec,
+    ExecutionSpec,
+    JobDispatchPayload,
+    WorkflowRef,
+    server_envelope,
 )
 
 router = APIRouter(prefix="/api/v1/jobs", tags=["jobs"])
@@ -701,3 +712,134 @@ def retry_job_route(
     )
     _set_etag(response, result.version)
     return result
+
+
+@router.post(
+    "/{job_id}/dispatch",
+    response_model=JobDetailResponse,
+    status_code=status.HTTP_200_OK,
+)
+async def dispatch_job_route(
+    job_id: UUID,
+    principal: JobWriter,
+    request: Request,
+    session: Annotated[Session, Depends(_session)],
+    response: Response,
+    worker_id: Annotated[UUID | None, Query()] = None,
+) -> JobDetailResponse:
+    """Dispatch a queued job to an eligible online worker."""
+    with session.begin():
+        job = session.scalar(
+            select(Job).where(Job.tenant_id == principal.tenant_id, Job.id == job_id)
+        )
+        if job is None:
+            raise APIError(
+                status_code=404, code="JOB_NOT_FOUND", message="The job was not found."
+            )
+        if job.status != "QUEUED":
+            raise APIError(
+                status_code=409,
+                code="INVALID_JOB_TRANSITION",
+                message=f"Job in status '{job.status}' cannot be dispatched.",
+            )
+
+        # Find worker
+        if worker_id is not None:
+            worker = session.scalar(
+                select(Worker).where(
+                    Worker.tenant_id == principal.tenant_id, Worker.id == worker_id
+                )
+            )
+            if worker is None:
+                raise APIError(
+                    status_code=404,
+                    code="WORKER_NOT_FOUND",
+                    message="The worker was not found.",
+                )
+            if worker.status not in ("ONLINE", "BUSY"):
+                raise APIError(
+                    status_code=409,
+                    code="WORKER_NOT_AVAILABLE",
+                    message="The specified worker is not currently available.",
+                )
+        else:
+            worker = session.scalar(
+                select(Worker)
+                .where(
+                    Worker.tenant_id == principal.tenant_id,
+                    Worker.status.in_(("ONLINE", "BUSY")),
+                )
+                .limit(1)
+            )
+            if worker is None:
+                raise APIError(
+                    status_code=409,
+                    code="NO_AVAILABLE_WORKER",
+                    message="No online worker is available to accept the job.",
+                )
+
+        workflow = session.scalar(
+            select(Workflow).where(
+                Workflow.tenant_id == principal.tenant_id,
+                Workflow.id == job.workflow_id,
+            )
+        )
+        if workflow is None:
+            raise APIError(
+                status_code=404,
+                code="WORKFLOW_NOT_FOUND",
+                message="Workflow not found.",
+            )
+
+        dispatch_id = uuid4()
+        lease_id = uuid4()
+        lease_expires_at = datetime.now(UTC) + timedelta(seconds=60)
+
+        job, attempt = dispatch_queued_job(
+            session,
+            tenant_id=principal.tenant_id,
+            job_id=job.id,
+            worker_id=worker.id,
+            dispatch_id=dispatch_id,
+            lease_id=lease_id,
+        )
+
+    # Build and deliver WebSocket dispatch message
+    dispatch_payload = JobDispatchPayload(
+        job_id=job.id,
+        attempt_number=attempt.attempt_number,
+        dispatch_id=dispatch_id,
+        lease_id=lease_id,
+        lease_expires_at=lease_expires_at,
+        workflow=WorkflowRef(name=workflow.name, version=workflow.version),
+        execution=ExecutionSpec(
+            browser=job.execution_config.get("browser", "chromium"),
+            mode=job.execution_config.get("mode", "headless"),
+            session_mode=job.execution_config.get("session_mode", "ephemeral"),
+            timeout_seconds=job.timeout_seconds,
+        ),
+        input=job.input_payload,
+        artifact_policy=ArtifactPolicySpec(
+            screenshots=job.artifact_policy.get("screenshots", "on_failure"),
+            trace=job.artifact_policy.get("trace", "on_failure"),
+            video=job.artifact_policy.get("video", False),
+        ),
+    )
+    envelope = server_envelope(
+        message_type="job.dispatch",
+        worker_id=worker.id,
+        payload=dispatch_payload,
+        correlation_id=job.id,
+    )
+    registry = getattr(request.app.state, "worker_connections", None)
+    if registry is not None:
+        await registry.send(
+            worker.id,
+            json.dumps(envelope.model_dump(mode="json"), separators=(",", ":")),
+        )
+
+    workflow_row, family_row = _workflow_for_job(session, job)
+    result = _detail(job, workflow_row, family_row)
+    _set_etag(response, result.version)
+    return result
+

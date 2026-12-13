@@ -9,7 +9,17 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 PROTOCOL_VERSION = "v1"
 MAX_MESSAGE_BYTES = 64 * 1024
 SUPPORTED_WORKER_MESSAGE_TYPES = frozenset(
-    {"worker.register", "worker.heartbeat", "worker.draining"}
+    {
+        "worker.register",
+        "worker.heartbeat",
+        "worker.draining",
+        "job.accepted",
+        "job.rejected",
+        "job.started",
+        "job.progress",
+        "job.completed",
+        "job.failed",
+    }
 )
 
 
@@ -98,6 +108,161 @@ class WorkerRegisteredPayload(BaseModel):
     protocol_version: Literal["v1"]
 
 
+# Phase 4 Job Execution Models
+class WorkflowRef(BaseModel):
+    """Approved workflow identifier and version reference."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=160)
+    version: str = Field(min_length=1, max_length=40)
+
+
+class ExecutionSpec(BaseModel):
+    """Runtime execution environment requirements for a job."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    browser: str = Field(default="chromium", min_length=1, max_length=30)
+    mode: Literal["headless", "headed"] = "headless"
+    session_mode: Literal["ephemeral", "persistent"] = "ephemeral"
+    timeout_seconds: int = Field(default=300, ge=1, le=3600)
+
+
+class ArtifactPolicySpec(BaseModel):
+    """Artifact collection policy for execution."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    screenshots: Literal["always", "on_failure", "never"] = "on_failure"
+    trace: Literal["always", "on_failure", "never"] = "on_failure"
+    video: bool = False
+
+
+class JobDispatchPayload(BaseModel):
+    """Server job dispatch message payload sent to an eligible worker."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    job_id: UUID
+    attempt_number: int = Field(ge=1)
+    dispatch_id: UUID
+    lease_id: UUID
+    lease_expires_at: datetime
+    workflow: WorkflowRef
+    execution: ExecutionSpec = Field(default_factory=ExecutionSpec)
+    input: dict[str, Any] = Field(default_factory=dict)
+    artifact_policy: ArtifactPolicySpec = Field(default_factory=ArtifactPolicySpec)
+
+    @field_validator("lease_expires_at")
+    @classmethod
+    def require_utc_expiry(cls, value: datetime) -> datetime:
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("lease_expires_at must include a UTC offset")
+        return value.astimezone(UTC)
+
+
+class JobAcceptedPayload(BaseModel):
+    """Worker acknowledgement accepting a dispatched execution lease."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    job_id: UUID
+    dispatch_id: UUID
+    lease_id: UUID
+    execution_id: UUID
+    accepted: bool = True
+
+
+class JobRejectedPayload(BaseModel):
+    """Worker explicit rejection of a dispatched job."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    job_id: UUID
+    dispatch_id: UUID
+    lease_id: UUID
+    reason: str = Field(min_length=1, max_length=500)
+
+
+class JobStartedPayload(BaseModel):
+    """Worker notification that browser context is prepared and execution begun."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    job_id: UUID
+    dispatch_id: UUID
+    lease_id: UUID
+    execution_id: UUID
+    started_at: datetime
+
+    @field_validator("started_at")
+    @classmethod
+    def require_utc_started(cls, value: datetime) -> datetime:
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("started_at must include a UTC offset")
+        return value.astimezone(UTC)
+
+
+class JobProgressPayload(BaseModel):
+    """Periodic execution progress report."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    job_id: UUID
+    execution_id: UUID
+    percent: int = Field(ge=0, le=100)
+    message: str | None = Field(default=None, max_length=500)
+
+
+class JobCompletedPayload(BaseModel):
+    """Worker report of successful workflow execution and structured results."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    job_id: UUID
+    dispatch_id: UUID
+    lease_id: UUID
+    execution_id: UUID
+    started_at: datetime
+    finished_at: datetime
+    duration_ms: int = Field(ge=0)
+    result: dict[str, Any] = Field(default_factory=dict)
+    artifact_ids: list[UUID] = Field(default_factory=lambda: list[UUID]())
+
+    @field_validator("started_at", "finished_at")
+    @classmethod
+    def require_utc_timestamp(cls, value: datetime) -> datetime:
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("timestamps must include a UTC offset")
+        return value.astimezone(UTC)
+
+
+class JobFailedPayload(BaseModel):
+    """Worker report of failed workflow execution or unrecoverable error."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    job_id: UUID
+    dispatch_id: UUID
+    lease_id: UUID
+    execution_id: UUID
+    started_at: datetime | None = None
+    finished_at: datetime
+    error_code: str = Field(min_length=1, max_length=80)
+    error_message: str = Field(min_length=1, max_length=2000)
+    screenshot_base64: str | None = None
+
+    @field_validator("started_at", "finished_at")
+    @classmethod
+    def require_utc_timestamp(cls, value: datetime | None) -> datetime | None:
+        if value is None:
+            return None
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("timestamps must include a UTC offset")
+        return value.astimezone(UTC)
+
+
 def parse_worker_message(raw_text: str) -> tuple[MessageEnvelope, BaseModel]:
     """Decode one bounded worker message and its type-specific payload."""
     if len(raw_text.encode("utf-8")) > MAX_MESSAGE_BYTES:
@@ -114,7 +279,21 @@ def parse_worker_message(raw_text: str) -> tuple[MessageEnvelope, BaseModel]:
             return envelope, RegistrationPayload.model_validate(envelope.payload)
         if envelope.message_type == "worker.heartbeat":
             return envelope, HeartbeatPayload.model_validate(envelope.payload)
-        return envelope, DrainingPayload.model_validate(envelope.payload)
+        if envelope.message_type == "worker.draining":
+            return envelope, DrainingPayload.model_validate(envelope.payload)
+        if envelope.message_type == "job.accepted":
+            return envelope, JobAcceptedPayload.model_validate(envelope.payload)
+        if envelope.message_type == "job.rejected":
+            return envelope, JobRejectedPayload.model_validate(envelope.payload)
+        if envelope.message_type == "job.started":
+            return envelope, JobStartedPayload.model_validate(envelope.payload)
+        if envelope.message_type == "job.progress":
+            return envelope, JobProgressPayload.model_validate(envelope.payload)
+        if envelope.message_type == "job.completed":
+            return envelope, JobCompletedPayload.model_validate(envelope.payload)
+        if envelope.message_type == "job.failed":
+            return envelope, JobFailedPayload.model_validate(envelope.payload)
+        raise ProtocolValidationError(f"unhandled message type: {envelope.message_type}")
     except ValueError as error:
         raise ProtocolValidationError("message payload does not match the protocol") from error
 

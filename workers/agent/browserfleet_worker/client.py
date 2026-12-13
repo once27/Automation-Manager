@@ -1,4 +1,4 @@
-"""Secure outbound Phase 3 worker registration and heartbeat client."""
+"""Secure outbound worker registration, heartbeat, and Phase 4 execution client."""
 
 from __future__ import annotations
 
@@ -6,13 +6,23 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
+from datetime import UTC, datetime
 from typing import Protocol
+from uuid import UUID, uuid4
 
 from websockets.exceptions import ConnectionClosed
 
+from browserfleet_worker.agent.execution_manager import ExecutionManager
 from browserfleet_worker.config import WorkerConfig
+from browserfleet_worker.environments.docker_linux import DockerLinuxEnvironment
 from browserfleet_worker.protocol import (
     HeartbeatPayload,
+    JobAcceptedPayload,
+    JobCompletedPayload,
+    JobDispatchPayload,
+    JobFailedPayload,
+    JobRejectedPayload,
+    JobStartedPayload,
     MessageEnvelope,
     MessageType,
     ProtocolError,
@@ -84,44 +94,50 @@ async def connect_websocket(config: WorkerConfig) -> WorkerTransport:
 
 
 class WorkerClient:
-    """Reconnectable, non-executing Phase 3 worker control-plane client."""
+    """Reconnectable Phase 3/4 worker control-plane and execution client."""
 
     def __init__(
         self,
         config: WorkerConfig,
         *,
         connector: Connector = connect_websocket,
+        execution_manager: ExecutionManager | None = None,
         backoff: ExponentialBackoff | None = None,
         sleep: Sleep = asyncio.sleep,
     ) -> None:
         self._config = config
         self._connector = connector
+        self._execution_manager = execution_manager or ExecutionManager(
+            DockerLinuxEnvironment()
+        )
         self._backoff = backoff or ExponentialBackoff()
         self._sleep = sleep
         self._stop_requested = False
         self._draining = False
         self._heartbeat_interval_seconds = 15
+        self._active_leases: dict[UUID, UUID] = {}  # lease_id -> job_id
 
     @property
     def draining(self) -> bool:
         """Whether the server or local shutdown has placed this worker in drain mode."""
-
         return self._draining
+
+    @property
+    def active_jobs_count(self) -> int:
+        """Number of jobs currently actively executing on this worker."""
+        return len(self._active_leases)
 
     @property
     def heartbeat_interval_seconds(self) -> int:
         """Most recently server-authorized heartbeat interval."""
-
         return self._heartbeat_interval_seconds
 
     def request_shutdown(self) -> None:
         """End reconnecting after the current connection has closed."""
-
         self._stop_requested = True
 
     async def run(self) -> None:
-        """Reconnect until shutdown; never restart or execute jobs in Phase 3."""
-
+        """Reconnect until shutdown and process jobs/heartbeats."""
         failures = 0
         while not self._stop_requested:
             try:
@@ -215,25 +231,140 @@ class WorkerClient:
                     WorkerDrainingPayload(),
                 )
                 self._stop_requested = True
+            case MessageType.JOB_DISPATCH:
+                assert isinstance(payload, JobDispatchPayload)
+                await self._handle_job_dispatch(transport, payload)
             case _:
                 raise ProtocolError(
                     f"unexpected server message: {envelope.message_type}"
                 )
 
+    async def _handle_job_dispatch(
+        self, transport: WorkerTransport, dispatch: JobDispatchPayload
+    ) -> None:
+        """Handle a dispatched job: accept, start, execute workflow, and report completion."""
+        # Check if worker can accept
+        if self._draining:
+            await self._send(
+                transport,
+                MessageType.JOB_REJECTED,
+                JobRejectedPayload(
+                    job_id=dispatch.job_id,
+                    dispatch_id=dispatch.dispatch_id,
+                    lease_id=dispatch.lease_id,
+                    reason="worker is currently draining",
+                ),
+                correlation_id=dispatch.job_id,
+            )
+            return
+
+        if len(self._active_leases) >= self._config.capabilities.max_concurrency:
+            await self._send(
+                transport,
+                MessageType.JOB_REJECTED,
+                JobRejectedPayload(
+                    job_id=dispatch.job_id,
+                    dispatch_id=dispatch.dispatch_id,
+                    lease_id=dispatch.lease_id,
+                    reason="worker max concurrency reached",
+                ),
+                correlation_id=dispatch.job_id,
+            )
+            return
+
+        execution_id = uuid4()
+        self._active_leases[dispatch.lease_id] = dispatch.job_id
+
+        # 1. Send job.accepted
+        await self._send(
+            transport,
+            MessageType.JOB_ACCEPTED,
+            JobAcceptedPayload(
+                job_id=dispatch.job_id,
+                dispatch_id=dispatch.dispatch_id,
+                lease_id=dispatch.lease_id,
+                execution_id=execution_id,
+                accepted=True,
+            ),
+            correlation_id=dispatch.job_id,
+        )
+
+        # 2. Send job.started
+        await self._send(
+            transport,
+            MessageType.JOB_STARTED,
+            JobStartedPayload(
+                job_id=dispatch.job_id,
+                dispatch_id=dispatch.dispatch_id,
+                lease_id=dispatch.lease_id,
+                execution_id=execution_id,
+                started_at=datetime.now(UTC),
+            ),
+            correlation_id=dispatch.job_id,
+        )
+
+        # 3. Execute
+        try:
+            result = await self._execution_manager.execute_job(dispatch)
+            if result.success:
+                await self._send(
+                    transport,
+                    MessageType.JOB_COMPLETED,
+                    JobCompletedPayload(
+                        job_id=dispatch.job_id,
+                        dispatch_id=dispatch.dispatch_id,
+                        lease_id=dispatch.lease_id,
+                        execution_id=execution_id,
+                        started_at=result.started_at,
+                        finished_at=result.finished_at,
+                        duration_ms=result.duration_ms,
+                        result=result.result,
+                        artifact_ids=[],
+                    ),
+                    correlation_id=dispatch.job_id,
+                )
+            else:
+                await self._send(
+                    transport,
+                    MessageType.JOB_FAILED,
+                    JobFailedPayload(
+                        job_id=dispatch.job_id,
+                        dispatch_id=dispatch.dispatch_id,
+                        lease_id=dispatch.lease_id,
+                        execution_id=execution_id,
+                        started_at=result.started_at,
+                        finished_at=result.finished_at,
+                        error_code=result.error_code or "EXECUTION_ERROR",
+                        error_message=result.error_message or "execution failed",
+                        screenshot_base64=result.screenshot_base64,
+                    ),
+                    correlation_id=dispatch.job_id,
+                )
+        finally:
+            self._active_leases.pop(dispatch.lease_id, None)
+
     def _apply_server_config(self, payload: RegisteredPayload) -> None:
         self._heartbeat_interval_seconds = payload.heartbeat_interval_seconds
 
     async def _send_heartbeat(self, transport: WorkerTransport) -> None:
+        free = (
+            0
+            if self._draining
+            else max(0, self._config.capabilities.max_concurrency - len(self._active_leases))
+        )
+        status = (
+            WorkerStatus.DRAINING
+            if self._draining
+            else (WorkerStatus.BUSY if self._active_leases else WorkerStatus.ONLINE)
+        )
         await self._send(
             transport,
             MessageType.WORKER_HEARTBEAT,
             HeartbeatPayload(
-                status=WorkerStatus.DRAINING if self._draining else WorkerStatus.ONLINE,
-                active_lease_ids=[],
+                status=status,
+                active_lease_ids=list(self._active_leases.keys()),
                 resource_usage={},
-                free_concurrency=(
-                    0 if self._draining else self._config.capabilities.max_concurrency
-                ),
+                free_concurrency=free,
             ),
         )
 
@@ -241,11 +372,22 @@ class WorkerClient:
         self,
         transport: WorkerTransport,
         message_type: MessageType,
-        payload: RegistrationPayload | HeartbeatPayload | WorkerDrainingPayload,
+        payload: (
+            RegistrationPayload
+            | HeartbeatPayload
+            | WorkerDrainingPayload
+            | JobAcceptedPayload
+            | JobRejectedPayload
+            | JobStartedPayload
+            | JobCompletedPayload
+            | JobFailedPayload
+        ),
+        correlation_id: UUID | None = None,
     ) -> None:
         envelope = make_envelope(
             message_type=message_type,
             worker_id=self._config.worker_id,
             payload=payload,
+            correlation_id=correlation_id,
         )
         await transport.send(encode_message(envelope))

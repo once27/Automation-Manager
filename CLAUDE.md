@@ -91,10 +91,11 @@ Compose (`compose.yaml`) also brings up RabbitMQ, Redis and MinIO. Job execution
 - **Phase 1 (Database Schema & Persistence):** Tested and released.
 - **Phase 2 (Tenant Authentication, Workflow Registry & Job Lifecycle API):** Tested and released.
 - **Phase 3 (Worker Identity, Registration & WebSocket Protocol):** Implemented and verified locally against Docker PostgreSQL. 37 pytest tests pass, covering tenant isolation, lease expiry, the heartbeat protocol, credential revocation and operator actions. The exit gate is verified, and the work is merged to `main` in PR #3 (`9cec986`, 2026-11-21).
-- **Phase 4 (End-to-End Execution Slice):** In progress and uncommitted. Static checks and existing tests pass; the exit gate is not verified. Scope: the Linux Docker adapter, the execution manager, `job.*` lifecycle messages, the `POST /api/v1/jobs/{job_id}/dispatch` route and Playwright smoke tests.
-  - Code is in the working tree: `workers/agent/browserfleet_worker/{agent,environments,workflows}/`, `tests/test_execution.py`, and changes under `apps/api/browserfleet_api/{jobs,workers}/`.
-  - As of 2026-12-13, Ruff and Pyright are clean, and 49/49 pytest tests pass against Docker PostgreSQL (0 skipped), including 7 new schema-version tests. This includes 5 worker-side tests in `test_execution.py`, which use fake browsers and do not launch real Chromium.
-  - Still missing: API tests for dispatch and the worker-reported job transitions, the fixture site, an end-to-end test, `API_ENDPOINTS.md` coverage, and a work log for the implementation.
+- **Phase 4 (End-to-End Execution Slice):** In progress, on branch `feat/execution-slice`, not merged. Static checks and existing tests pass; the exit gate is not verified. Scope: the Linux Docker adapter, the execution manager, `job.*` lifecycle messages, the `POST /api/v1/jobs/{job_id}/dispatch` route and Playwright smoke tests.
+  - Code: `workers/agent/browserfleet_worker/{agent,environments,workflows}/`, `tests/test_execution.py`, and changes under `apps/api/browserfleet_api/{jobs,workers}/`.
+  - As of 2026-12-13, Ruff and Pyright are clean, and 52/52 pytest tests pass against Docker PostgreSQL (0 skipped). This includes 5 worker-side tests in `test_execution.py`, which use fake browsers and do not launch real Chromium.
+  - Still missing: API tests for `job.failed` and dispatch error responses, the fixture site and an end-to-end test.
+  - Known gaps: dispatch ignores worker capacity; the job lease expiry is not stored or enforced, so a job can stay `DISPATCHED`/`RUNNING`; the worker reads no messages while a job runs; an out-of-order `job.started`/`completed`/`failed` is not handled by the socket loop.
 
 ## Commits and security
 

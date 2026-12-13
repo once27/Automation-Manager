@@ -1,7 +1,7 @@
 """Transactional persistence operations for job state and event records."""
 
 from datetime import UTC, datetime
-from typing import NoReturn
+from typing import Any, NoReturn
 from uuid import UUID
 
 from sqlalchemy import select, update
@@ -9,19 +9,26 @@ from sqlalchemy.orm import Session
 
 from browserfleet_api.db.models import (
     Job,
+    JobAttempt,
     JobEvent,
     OutboxEvent,
     Workflow,
     WorkflowFamily,
 )
 from browserfleet_api.jobs.state_machine import (
+    InvalidJobTransitionError,
     JobNotFoundError,
     JobVersionConflictError,
     RetryLimitExceededError,
     StateTransition,
     WorkflowDisabledError,
     cancellation_transition,
+    complete_transition,
+    dispatch_transition,
+    fail_transition,
     manual_retry_transition,
+    reject_transition,
+    start_transition,
 )
 
 
@@ -49,6 +56,332 @@ def create_queued_job(session: Session, job: Job) -> Job:
         event_type="job.queued",
         from_status=None,
         to_status="QUEUED",
+    )
+    return job
+
+
+def dispatch_queued_job(
+    session: Session,
+    *,
+    tenant_id: UUID,
+    job_id: UUID,
+    worker_id: UUID,
+    dispatch_id: UUID,
+    lease_id: UUID,
+) -> tuple[Job, JobAttempt]:
+    """Assign a queued job to an eligible worker and create an initial attempt record."""
+    _require_transaction(session)
+    job = session.scalar(
+        select(Job)
+        .where(Job.tenant_id == tenant_id, Job.id == job_id)
+        .with_for_update()
+    )
+    if job is None:
+        raise JobNotFoundError("The job was not found.")
+
+    transition = dispatch_transition(job.status)
+    new_attempt_number = job.attempt_count + 1
+
+    attempt = JobAttempt(
+        tenant_id=tenant_id,
+        job_id=job.id,
+        attempt_number=new_attempt_number,
+        worker_id=worker_id,
+        dispatch_id=dispatch_id,
+        lease_id=lease_id,
+        status="DISPATCHED",
+    )
+    session.add(attempt)
+    session.flush()
+
+    _apply_transition(
+        session,
+        job,
+        transition=transition,
+        expected_version=job.version,
+        values={
+            "assigned_worker_id": worker_id,
+            "current_lease_id": lease_id,
+            "attempt_count": new_attempt_number,
+        },
+        attempt_id=attempt.id,
+    )
+    return job, attempt
+
+
+def record_job_accepted(
+    session: Session,
+    *,
+    tenant_id: UUID,
+    worker_id: UUID,
+    job_id: UUID,
+    dispatch_id: UUID,
+    lease_id: UUID,
+    execution_id: UUID,
+) -> None:
+    """Record worker acceptance and bind the execution ID to the attempt."""
+    _require_transaction(session)
+    job = session.scalar(
+        select(Job)
+        .where(Job.tenant_id == tenant_id, Job.id == job_id)
+        .with_for_update()
+    )
+    if (
+        job is None
+        or job.assigned_worker_id != worker_id
+        or job.current_lease_id != lease_id
+    ):
+        return
+
+    attempt = session.scalar(
+        select(JobAttempt)
+        .where(
+            JobAttempt.tenant_id == tenant_id,
+            JobAttempt.job_id == job_id,
+            JobAttempt.dispatch_id == dispatch_id,
+        )
+        .with_for_update()
+    )
+    if attempt is not None:
+        attempt.execution_id = execution_id
+        session.add(
+            JobEvent(
+                tenant_id=tenant_id,
+                job_id=job.id,
+                attempt_id=attempt.id,
+                event_type="job.accepted",
+                source="worker",
+                payload={"execution_id": str(execution_id)},
+            )
+        )
+        session.flush()
+
+
+def record_job_rejected(
+    session: Session,
+    *,
+    tenant_id: UUID,
+    worker_id: UUID,
+    job_id: UUID,
+    dispatch_id: UUID,
+    lease_id: UUID,
+    reason: str,
+) -> None:
+    """Return a declined job to the queue; ignore stale or repeated rejections."""
+    _require_transaction(session)
+    job = session.scalar(
+        select(Job)
+        .where(Job.tenant_id == tenant_id, Job.id == job_id)
+        .with_for_update()
+    )
+    if (
+        job is None
+        or job.status != "DISPATCHED"
+        or job.assigned_worker_id != worker_id
+        or job.current_lease_id != lease_id
+    ):
+        return
+
+    attempt = session.scalar(
+        select(JobAttempt)
+        .where(
+            JobAttempt.tenant_id == tenant_id,
+            JobAttempt.job_id == job_id,
+            JobAttempt.dispatch_id == dispatch_id,
+        )
+        .with_for_update()
+    )
+    if attempt is None:
+        return
+    attempt.status = "REJECTED"
+    attempt.finished_at = datetime.now(UTC)
+    attempt.error_code = "DISPATCH_REJECTED"
+    attempt.error_message = reason
+
+    # The attempt stays in history, so its number is not reused.
+    _apply_transition(
+        session,
+        job,
+        transition=reject_transition(job.status),
+        expected_version=job.version,
+        values={"assigned_worker_id": None, "current_lease_id": None},
+        attempt_id=attempt.id,
+        source="worker",
+    )
+    session.flush()
+
+
+def record_job_started(
+    session: Session,
+    *,
+    tenant_id: UUID,
+    worker_id: UUID,
+    job_id: UUID,
+    dispatch_id: UUID,
+    lease_id: UUID,
+    execution_id: UUID,
+    started_at: datetime,
+) -> Job:
+    """Transition a dispatched job to running state upon worker notification."""
+    _require_transaction(session)
+    job = session.scalar(
+        select(Job)
+        .where(Job.tenant_id == tenant_id, Job.id == job_id)
+        .with_for_update()
+    )
+    if job is None:
+        raise JobNotFoundError("The job was not found.")
+    if job.assigned_worker_id != worker_id or job.current_lease_id != lease_id:
+        raise InvalidJobTransitionError("Worker or lease does not match assigned job.")
+
+    transition = start_transition(job.status)
+
+    attempt = session.scalar(
+        select(JobAttempt)
+        .where(
+            JobAttempt.tenant_id == tenant_id,
+            JobAttempt.job_id == job_id,
+            JobAttempt.dispatch_id == dispatch_id,
+        )
+        .with_for_update()
+    )
+    attempt_id = None
+    if attempt is not None:
+        attempt.status = "RUNNING"
+        attempt.started_at = started_at
+        attempt.execution_id = execution_id
+        attempt_id = attempt.id
+
+    _apply_transition(
+        session,
+        job,
+        transition=transition,
+        expected_version=job.version,
+        values={"started_at": started_at},
+        attempt_id=attempt_id,
+        source="worker",
+    )
+    return job
+
+
+def record_job_completed(
+    session: Session,
+    *,
+    tenant_id: UUID,
+    worker_id: UUID,
+    job_id: UUID,
+    dispatch_id: UUID,
+    lease_id: UUID,
+    execution_id: UUID,
+    started_at: datetime,
+    finished_at: datetime,
+    result: dict[str, Any],
+    duration_ms: int,
+) -> Job:
+    """Transition a running job to succeeded and record structured results."""
+    _require_transaction(session)
+    job = session.scalar(
+        select(Job)
+        .where(Job.tenant_id == tenant_id, Job.id == job_id)
+        .with_for_update()
+    )
+    if job is None:
+        raise JobNotFoundError("The job was not found.")
+    if job.assigned_worker_id != worker_id or job.current_lease_id != lease_id:
+        raise InvalidJobTransitionError("Worker or lease does not match assigned job.")
+
+    transition = complete_transition(job.status)
+
+    attempt = session.scalar(
+        select(JobAttempt)
+        .where(
+            JobAttempt.tenant_id == tenant_id,
+            JobAttempt.job_id == job_id,
+            JobAttempt.dispatch_id == dispatch_id,
+        )
+        .with_for_update()
+    )
+    attempt_id = None
+    if attempt is not None:
+        attempt.status = "SUCCEEDED"
+        attempt.finished_at = finished_at
+        attempt.execution_id = execution_id
+        attempt.metrics = {"duration_ms": duration_ms}
+        attempt_id = attempt.id
+
+    _apply_transition(
+        session,
+        job,
+        transition=transition,
+        expected_version=job.version,
+        values={
+            "finished_at": finished_at,
+            "result_payload": result,
+            "current_lease_id": None,
+        },
+        attempt_id=attempt_id,
+        source="worker",
+    )
+    return job
+
+
+def record_job_failed(
+    session: Session,
+    *,
+    tenant_id: UUID,
+    worker_id: UUID,
+    job_id: UUID,
+    dispatch_id: UUID,
+    lease_id: UUID,
+    execution_id: UUID,
+    started_at: datetime | None,
+    finished_at: datetime,
+    error_code: str,
+    error_message: str,
+) -> Job:
+    """Transition an active job to failed upon execution error."""
+    _require_transaction(session)
+    job = session.scalar(
+        select(Job)
+        .where(Job.tenant_id == tenant_id, Job.id == job_id)
+        .with_for_update()
+    )
+    if job is None:
+        raise JobNotFoundError("The job was not found.")
+    if job.assigned_worker_id != worker_id or job.current_lease_id != lease_id:
+        raise InvalidJobTransitionError("Worker or lease does not match assigned job.")
+
+    transition = fail_transition(job.status)
+
+    attempt = session.scalar(
+        select(JobAttempt)
+        .where(
+            JobAttempt.tenant_id == tenant_id,
+            JobAttempt.job_id == job_id,
+            JobAttempt.dispatch_id == dispatch_id,
+        )
+        .with_for_update()
+    )
+    attempt_id = None
+    if attempt is not None:
+        attempt.status = "FAILED"
+        attempt.finished_at = finished_at
+        attempt.execution_id = execution_id
+        attempt.error_code = error_code
+        attempt.error_message = error_message
+        attempt_id = attempt.id
+
+    _apply_transition(
+        session,
+        job,
+        transition=transition,
+        expected_version=job.version,
+        values={
+            "finished_at": finished_at,
+            "current_lease_id": None,
+        },
+        attempt_id=attempt_id,
+        source="worker",
     )
     return job
 
@@ -112,6 +445,8 @@ def _apply_transition(
     transition: StateTransition,
     expected_version: int,
     values: dict[str, object] | None = None,
+    attempt_id: UUID | None = None,
+    source: str = "api",
 ) -> None:
     new_version = expected_version + 1
     update_values: dict[str, object] = {
@@ -154,6 +489,8 @@ def _apply_transition(
         event_type=transition.event_type,
         from_status=transition.from_state.value,
         to_status=transition.to_state.value,
+        attempt_id=attempt_id,
+        source=source,
     )
 
 
@@ -164,6 +501,8 @@ def _append_event_and_outbox(
     event_type: str,
     from_status: str | None,
     to_status: str,
+    attempt_id: UUID | None = None,
+    source: str = "api",
 ) -> None:
     payload: dict[str, str | int | None] = {
         "from_status": from_status,
@@ -174,8 +513,9 @@ def _append_event_and_outbox(
         JobEvent(
             tenant_id=job.tenant_id,
             job_id=job.id,
+            attempt_id=attempt_id,
             event_type=event_type,
-            source="api",
+            source=source,
             payload=payload,
         )
     )

@@ -66,6 +66,78 @@ class StateTransition:
     finish_job: bool = False
 
 
+def dispatch_transition(state: str) -> StateTransition:
+    """Transition a queued job to dispatched when assigned to a worker."""
+    current = parse_storage_state(state)
+    if current is JobState.QUEUED:
+        return StateTransition(
+            from_state=current,
+            to_state=JobState.DISPATCHED,
+            event_type="job.dispatched",
+        )
+    raise InvalidJobTransitionError(
+        f"Cannot dispatch a job currently in state '{current.value}'."
+    )
+
+
+def start_transition(state: str) -> StateTransition:
+    """Transition a dispatched job to running when the worker begins execution."""
+    current = parse_storage_state(state)
+    if current is JobState.DISPATCHED:
+        return StateTransition(
+            from_state=current,
+            to_state=JobState.RUNNING,
+            event_type="job.started",
+        )
+    raise InvalidJobTransitionError(
+        f"Cannot mark job running from state '{current.value}'."
+    )
+
+
+def reject_transition(state: str) -> StateTransition:
+    """Requeue a dispatched job that the worker declined to run."""
+    current = parse_storage_state(state)
+    if current is JobState.DISPATCHED:
+        return StateTransition(
+            from_state=current,
+            to_state=JobState.QUEUED,
+            event_type="job.rejected",
+        )
+    raise InvalidJobTransitionError(
+        f"Cannot requeue a job from state '{current.value}'."
+    )
+
+
+def complete_transition(state: str) -> StateTransition:
+    """Transition a running job to succeeded upon successful completion."""
+    current = parse_storage_state(state)
+    if current is JobState.RUNNING:
+        return StateTransition(
+            from_state=current,
+            to_state=JobState.SUCCEEDED,
+            event_type="job.completed",
+            finish_job=True,
+        )
+    raise InvalidJobTransitionError(
+        f"Cannot mark job succeeded from state '{current.value}'."
+    )
+
+
+def fail_transition(state: str) -> StateTransition:
+    """Transition a dispatched or running job to failed upon execution error."""
+    current = parse_storage_state(state)
+    if current in (JobState.DISPATCHED, JobState.RUNNING):
+        return StateTransition(
+            from_state=current,
+            to_state=JobState.FAILED,
+            event_type="job.failed",
+            finish_job=True,
+        )
+    raise InvalidJobTransitionError(
+        f"Cannot fail job in state '{current.value}'."
+    )
+
+
 def cancellation_transition(state: str) -> StateTransition | None:
     """Return the API cancellation transition, or None for an idempotent repeat."""
     current = parse_storage_state(state)
