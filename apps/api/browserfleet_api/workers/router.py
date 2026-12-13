@@ -1,5 +1,6 @@
 """Worker WebSocket connection and tenant-scoped control endpoints."""
 
+import asyncio
 import json
 from collections.abc import Generator
 from datetime import UTC, datetime
@@ -50,6 +51,10 @@ from browserfleet_api.workers.service import (
     request_worker_drain,
     set_worker_enabled,
 )
+
+# A healthy worker heartbeats well inside its lease, so a socket that stays
+# silent for a whole lease is dead.
+WORKER_IDLE_TIMEOUT_SECONDS: float = WORKER_LEASE_DURATION_SECONDS
 
 router = APIRouter(prefix="/api/v1/workers", tags=["workers"])
 WorkerReader = Annotated[APIKeyPrincipal, Depends(require_api_key("worker:read"))]
@@ -140,6 +145,24 @@ async def _send_drain(websocket: WebSocket, worker_id: UUID) -> None:
     )
 
 
+async def _next_message(websocket: WebSocket, closing: asyncio.Event) -> str | None:
+    """Return the next message, or None when the server should close the socket."""
+    receive = asyncio.ensure_future(websocket.receive_text())
+    signal = asyncio.ensure_future(closing.wait())
+    try:
+        done, _ = await asyncio.wait(
+            {receive, signal},
+            timeout=WORKER_IDLE_TIMEOUT_SECONDS,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if signal in done or receive not in done:
+            return None
+        return receive.result()
+    finally:
+        receive.cancel()
+        signal.cancel()
+
+
 @router.websocket("/connect")
 async def connect_worker(websocket: WebSocket) -> None:
     """Authenticate a provisioned worker and process registration and heartbeats."""
@@ -159,10 +182,13 @@ async def connect_worker(websocket: WebSocket) -> None:
     await websocket.accept()
     connection_id: UUID | None = None
     registry = _registry(websocket.app)
+    closing = asyncio.Event()
     try:
-        first_envelope, first_payload = parse_worker_message(
-            await websocket.receive_text()
-        )
+        first_message = await _next_message(websocket, closing)
+        if first_message is None:
+            await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+            return
+        first_envelope, first_payload = parse_worker_message(first_message)
         if (
             first_envelope.message_type != "worker.register"
             or not isinstance(first_payload, RegistrationPayload)
@@ -183,12 +209,17 @@ async def connect_worker(websocket: WebSocket) -> None:
             worker_id=principal.worker_id,
             connection_id=connection_id,
             send=lambda message: websocket.send_text(message),
+            disconnect=closing.set,
         )
         if registered.status == "DRAINING":
             await _send_drain(websocket, principal.worker_id)
 
         while True:
-            envelope, payload = parse_worker_message(await websocket.receive_text())
+            message = await _next_message(websocket, closing)
+            if message is None:
+                await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+                return
+            envelope, payload = parse_worker_message(message)
             if envelope.worker_id != principal.worker_id:
                 raise ProtocolValidationError("worker identity does not match connection")
             if envelope.message_type == "worker.heartbeat" and isinstance(
@@ -314,10 +345,11 @@ async def _set_enabled(
 
 @router.post("/{worker_id}/disable", status_code=status.HTTP_204_NO_CONTENT)
 async def disable_worker(worker_id: UUID, principal: WorkerWriter, request: Request) -> None:
-    """Disable a tenant worker and revoke its current connection lease."""
+    """Disable a tenant worker, revoke its lease and close its local socket."""
     await _set_enabled(
         request=request, principal=principal, worker_id=worker_id, enabled=False
     )
+    await _registry(request.app).disconnect(worker_id)
 
 
 @router.post("/{worker_id}/enable", status_code=status.HTTP_204_NO_CONTENT)

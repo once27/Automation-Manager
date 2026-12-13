@@ -3,10 +3,12 @@
 import hashlib
 import json
 import os
+import threading
 from collections.abc import AsyncGenerator, Iterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
@@ -20,6 +22,7 @@ from browserfleet_api.errors import (
     http_exception_handler,
     validation_error_handler,
 )
+from browserfleet_api.workers import router as worker_routes
 from browserfleet_api.workers.router import router as workers_router
 from browserfleet_api.workers.service import expire_worker_leases
 from fastapi import FastAPI
@@ -329,3 +332,54 @@ def test_cross_tenant_worker_isolation(
         == 404
     )
 
+
+
+def _close_code(websocket: Any) -> int:
+    """Wait a bounded time for the server to close the socket."""
+    received: list[Any] = []
+    reader = threading.Thread(
+        target=lambda: received.append(websocket.receive()), daemon=True
+    )
+    reader.start()
+    reader.join(5)
+    assert received, "the server did not close the socket within 5 seconds"
+    assert received[0]["type"] == "websocket.close", received[0]
+    return int(received[0]["code"])
+
+
+def test_disabling_a_silent_worker_closes_its_socket(
+    api_client: TestClient, worker_identity: tuple[UUID, UUID]
+) -> None:
+    _, worker_id = worker_identity
+    with api_client.websocket_connect(
+        "/api/v1/workers/connect", headers={"Authorization": f"Worker {WORKER_CREDENTIAL}"}
+    ) as websocket:
+        websocket.send_text(_registration(worker_id))
+        assert websocket.receive_json()["message_type"] == "worker.registered"
+
+        disabled = api_client.post(
+            f"/api/v1/workers/{worker_id}/disable",
+            headers={"Authorization": f"Bearer {OPERATOR_KEY}"},
+        )
+        assert disabled.status_code == 204
+
+        assert _close_code(websocket) == 1008
+
+
+@pytest.mark.parametrize("registers", [True, False])
+def test_silent_socket_is_closed_after_the_idle_timeout(
+    api_client: TestClient,
+    worker_identity: tuple[UUID, UUID],
+    monkeypatch: pytest.MonkeyPatch,
+    registers: bool,
+) -> None:
+    _, worker_id = worker_identity
+    monkeypatch.setattr(worker_routes, "WORKER_IDLE_TIMEOUT_SECONDS", 0.5, raising=False)
+    with api_client.websocket_connect(
+        "/api/v1/workers/connect", headers={"Authorization": f"Worker {WORKER_CREDENTIAL}"}
+    ) as websocket:
+        if registers:
+            websocket.send_text(_registration(worker_id))
+            assert websocket.receive_json()["message_type"] == "worker.registered"
+
+        assert _close_code(websocket) == 1008
