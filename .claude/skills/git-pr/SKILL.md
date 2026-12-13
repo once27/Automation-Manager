@@ -104,13 +104,11 @@ State what is notably unchanged (for example: no migration, no API contract chan
 - [ ] A check that was not run, and why
 
 ## Configuration and deployment impact
-New migrations (run `alembic upgrade head`; the API refuses to start on a stale schema), env vars, CI changes, or local-run steps. Say "None" if there are none.
-
-## Risks and follow-ups
-Known limitations, unverified items (for example, the hosted CI run), and rollback steps if it isn't a simple revert.
+New migrations (run `alembic upgrade head`; the API refuses to start on a stale schema), env vars, CI changes, local-run steps, and rollback steps if it isn't a simple revert. Say "None" if there are none.
 ```
 
 Rules:
+- **No follow-ups in the description.** Don't write questions for the owner, pending decisions, follow-up work or lists of open risks and known bugs there. Ask or report them in the chat, before merging.
 - Write for someone who wasn't in the chat. They should understand the problem from the PR alone.
 - Tick a box only if the check really ran, and give its real result. Say when DB tests were skipped.
 - Include only facts you verified. Never invent issue numbers, results, reviewers or CI outcomes.
