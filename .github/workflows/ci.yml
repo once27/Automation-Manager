@@ -88,8 +88,13 @@ jobs:
           "from playwright.sync_api import sync_playwright; p = sync_playwright().start(); browser = p.chromium.launch(); browser.close(); p.stop()"
 
   worker-image:
-    name: Linux Docker worker image
-    runs-on: ubuntu-latest
+    name: Linux Docker worker image (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    # Hosts differ in how they restrict the sandbox, so each is checked.
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-22.04, ubuntu-24.04, ubuntu-latest]
     steps:
       - uses: actions/checkout@v7.0.1
 

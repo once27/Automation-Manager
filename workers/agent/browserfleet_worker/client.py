@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 import urllib.request
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from contextlib import suppress
 from datetime import UTC, datetime
-from typing import Protocol
+from typing import Any, Protocol
 from uuid import UUID, uuid4
 
 from websockets.exceptions import ConnectionClosed, InvalidMessage, InvalidStatus
@@ -16,6 +17,7 @@ from websockets.exceptions import ConnectionClosed, InvalidMessage, InvalidStatu
 from browserfleet_worker.agent.execution_manager import (
     ExecutionManager,
     ExecutionResult,
+    finishes_in_time,
 )
 from browserfleet_worker.config import WorkerConfig
 from browserfleet_worker.environments.docker_linux import DockerLinuxEnvironment
@@ -45,6 +47,19 @@ from browserfleet_worker.reconnect import ExponentialBackoff
 
 logger = logging.getLogger(__name__)
 
+# Shutdown bounds. The command line exits hard after 8 seconds (Docker sends
+# SIGKILL after 10). With a job running, the worst case is about 7.5 seconds:
+# screenshot 1.5, context 1 and browser 1 (execution_manager), then the four
+# below: upload 1.5, pending dispatches 0.5, socket 1, browser driver 1. Sending
+# the report itself has no bound of its own; the hard exit covers it.
+_UPLOAD_GRACE_SECONDS = 1.5
+_PENDING_TOTAL_SECONDS = 0.5
+_CLOSE_TIMEOUT_SECONDS = 1
+_BROWSER_STOP_TIMEOUT_SECONDS = 1
+# Without a job: abandoning a connect, a receive or a backoff.
+_CANCEL_TIMEOUT_SECONDS = 1
+_PENDING_MESSAGE_SECONDS = 0.2
+
 
 class WorkerTransport(Protocol):
     """Small WebSocket abstraction that permits deterministic client tests."""
@@ -62,6 +77,10 @@ Sleep = Callable[[float], Awaitable[None]]
 
 class ConnectionRejectedError(RuntimeError):
     """Server rejected this worker or sent an incompatible protocol command."""
+
+
+class _ShutdownRequested(Exception):
+    """A local shutdown interrupted a wait."""
 
 
 class _WebSocketAdapter:
@@ -94,6 +113,7 @@ async def connect_websocket(config: WorkerConfig) -> WorkerTransport:
             "Authorization": f"Worker {config.credential.get_secret_value()}"
         },
         max_size=65_536,
+        close_timeout=_CLOSE_TIMEOUT_SECONDS,
     )
     return _WebSocketAdapter(connection)
 
@@ -109,6 +129,36 @@ def _put(url: str, data: bytes) -> None:
     )
     with urllib.request.urlopen(request, timeout=30):
         pass
+
+
+def _put_in_background(url: str, data: bytes) -> asyncio.Future[None]:
+    """Upload on a daemon thread, which an exiting process does not wait for.
+
+    ``asyncio.to_thread`` would hold up the exit for as long as the upload hangs.
+    """
+    loop = asyncio.get_running_loop()
+    done: asyncio.Future[None] = loop.create_future()
+
+    def finish(error: Exception | None) -> None:
+        if done.cancelled():
+            return
+        if error is None:
+            done.set_result(None)
+        else:
+            done.set_exception(error)
+
+    def upload() -> None:
+        failure: Exception | None = None
+        try:
+            _put(url, data)
+        except Exception as error:  # noqa: BLE001
+            failure = error
+        # The loop is already closed if the worker gave up on this upload.
+        with suppress(RuntimeError):
+            loop.call_soon_threadsafe(finish, failure)
+
+    threading.Thread(target=upload, name="artifact-upload", daemon=True).start()
+    return done
 
 
 class WorkerClient:
@@ -131,6 +181,7 @@ class WorkerClient:
         self._backoff = backoff or ExponentialBackoff()
         self._sleep = sleep
         self._stop_requested = False
+        self._shutdown = asyncio.Event()  # a local shutdown, which interrupts waits
         self._draining = False
         self._failures = 0
         self._heartbeat_interval_seconds = 15
@@ -138,7 +189,7 @@ class WorkerClient:
 
     @property
     def draining(self) -> bool:
-        """Whether the server or local shutdown has placed this worker in drain mode."""
+        """Whether the server has placed this worker in drain mode."""
         return self._draining
 
     @property
@@ -152,11 +203,25 @@ class WorkerClient:
         return self._heartbeat_interval_seconds
 
     def request_shutdown(self) -> None:
-        """End reconnecting after the current connection has closed."""
+        """Stop taking work, fail a running job and make ``run`` return.
+
+        Call it from the event loop's thread. It does not drain the worker: the
+        API keeps a drain until an operator enables the worker, and a restarted
+        worker must be able to take jobs again.
+        """
+        logger.info("shutdown requested; stopping")
         self._stop_requested = True
+        self._shutdown.set()
 
     async def run(self) -> None:
         """Reconnect until shutdown and process jobs/heartbeats."""
+        try:
+            with suppress(_ShutdownRequested):
+                await self._reconnect_until_stopped()
+        finally:
+            await self._stop_browser_runtime()
+
+    async def _reconnect_until_stopped(self) -> None:
         while not self._stop_requested:
             try:
                 await self._run_connection()
@@ -186,21 +251,59 @@ class WorkerClient:
                 ) from error
 
     async def _back_off(self) -> None:
+        if self._stop_requested:
+            return
         self._failures += 1
         delay = self._backoff.delay(self._failures)
         logger.warning("worker connection lost; reconnecting in %.2f seconds", delay)
+        await self._unless_shutting_down(self._wait(delay))
+
+    async def _wait(self, delay: float) -> None:
         await self._sleep(delay)
 
+    async def _unless_shutting_down[T](self, work: Coroutine[Any, Any, T]) -> T:
+        """Await ``work``, cancelling it if a local shutdown is requested first."""
+        task = asyncio.create_task(work)
+        shutdown = asyncio.create_task(self._shutdown.wait())
+        try:
+            await asyncio.wait({task, shutdown}, return_when=asyncio.FIRST_COMPLETED)
+            interrupted = not task.done()
+        finally:
+            shutdown.cancel()
+            if not task.done():
+                task.cancel()
+                # Lets its cleanup run, such as closing the job's browser.
+                await asyncio.wait({task}, timeout=_CANCEL_TIMEOUT_SECONDS)
+        if not interrupted:
+            return task.result()
+        if task.done() and not task.cancelled():
+            error = task.exception()
+            if error is None:
+                return task.result()
+            logger.warning("error while stopping for shutdown: %s", error)
+        raise _ShutdownRequested
+
+    async def _stop_browser_runtime(self) -> None:
+        try:
+            async with asyncio.timeout(_BROWSER_STOP_TIMEOUT_SECONDS):
+                await self._execution_manager.close()
+        except Exception:
+            # The worker is leaving: log it rather than hide why it is leaving.
+            logger.warning("could not stop the browser runtime", exc_info=True)
+
     async def _run_connection(self) -> None:
-        transport = await self._connector(self._config)
+        transport = await self._unless_shutting_down(self._connect())
         try:
             await self._send_registration(transport)
-            await self._receive_registration(transport)
+            await self._unless_shutting_down(self._receive_registration(transport))
             self._failures = 0
             await self._serve_connection(transport)
         finally:
             with suppress(OSError, ConnectionError):
                 await transport.close()
+
+    async def _connect(self) -> WorkerTransport:
+        return await self._connector(self._config)
 
     async def _send_registration(self, transport: WorkerTransport) -> None:
         payload = RegistrationPayload(
@@ -229,13 +332,29 @@ class WorkerClient:
     async def _serve_connection(self, transport: WorkerTransport) -> None:
         heartbeat = asyncio.create_task(self._heartbeat_loop(transport))
         try:
-            while not self._stop_requested:
-                envelope = decode_message(await transport.recv())
-                await self._handle_server_message(transport, envelope)
+            with suppress(_ShutdownRequested):
+                while not self._stop_requested:
+                    raw = await self._unless_shutting_down(transport.recv())
+                    await self._handle_server_message(transport, decode_message(raw))
         finally:
             heartbeat.cancel()
             with suppress(asyncio.CancelledError):
                 await heartbeat
+        if self._shutdown.is_set():
+            await self._reject_pending_dispatches(transport)
+
+    async def _reject_pending_dispatches(self, transport: WorkerTransport) -> None:
+        """Hand back jobs already on the socket, so they are not left dispatched."""
+        with suppress(
+            TimeoutError, OSError, ConnectionError, ConnectionClosed, ProtocolError
+        ):
+            async with asyncio.timeout(_PENDING_TOTAL_SECONDS):
+                while True:
+                    async with asyncio.timeout(_PENDING_MESSAGE_SECONDS):
+                        raw = await transport.recv()
+                    envelope = decode_message(raw)
+                    if envelope.message_type is MessageType.JOB_DISPATCH:
+                        await self._handle_server_message(transport, envelope)
 
     async def _heartbeat_loop(self, transport: WorkerTransport) -> None:
         while not self._stop_requested:
@@ -281,7 +400,7 @@ class WorkerClient:
     ) -> None:
         """Handle a dispatched job: accept, start, execute workflow, and report completion."""
         # Check if worker can accept
-        if self._draining:
+        if self._draining or self._stop_requested:
             await self._send(
                 transport,
                 MessageType.JOB_REJECTED,
@@ -289,7 +408,11 @@ class WorkerClient:
                     job_id=dispatch.job_id,
                     dispatch_id=dispatch.dispatch_id,
                     lease_id=dispatch.lease_id,
-                    reason="worker is currently draining",
+                    reason=(
+                        "worker is shutting down"
+                        if self._stop_requested
+                        else "worker is currently draining"
+                    ),
                 ),
                 correlation_id=dispatch.job_id,
             )
@@ -358,7 +481,9 @@ class WorkerClient:
                         correlation_id=dispatch.job_id,
                     )
 
-            result = await self._execution_manager.execute_job(dispatch, report)
+            result = await self._execution_manager.execute_job(
+                dispatch, report, self._shutdown
+            )
             await self._report_result(transport, dispatch, execution_id, result)
         finally:
             self._active_leases.pop(dispatch.lease_id, None)
@@ -436,7 +561,15 @@ class WorkerClient:
             logger.warning("ignoring a screenshot upload URL that is not http(s)")
             return []
         try:
-            await asyncio.to_thread(_put, upload.url, screenshot)
+            sending = _put_in_background(upload.url, screenshot)
+            if not await finishes_in_time(
+                sending, self._shutdown, _UPLOAD_GRACE_SECONDS
+            ):
+                logger.warning(
+                    "gave up on the screenshot upload for job %s", dispatch.job_id
+                )
+                return []
+            sending.result()
         except Exception:  # noqa: BLE001
             # Best effort, whatever the storage or a proxy sends back.
             # The URL carries a signature, so it is not logged.
