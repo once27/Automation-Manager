@@ -1,10 +1,18 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections import deque
+from pathlib import Path
 from uuid import UUID
 
-from browserfleet_worker.client import WorkerClient, WorkerTransport
+import pytest
+from browserfleet_worker import main as main_module
+from browserfleet_worker.client import (
+    ConnectionRejectedError,
+    WorkerClient,
+    WorkerTransport,
+)
 from browserfleet_worker.config import WorkerConfig
 from browserfleet_worker.protocol import (
     MessageType,
@@ -16,6 +24,7 @@ from browserfleet_worker.protocol import (
 )
 from browserfleet_worker.reconnect import ExponentialBackoff
 from test_config import config_payload
+from test_execution import dispatch_payload_for
 
 
 class FakeTransport:
@@ -188,3 +197,58 @@ def test_drain_flag_is_taken_from_the_server_after_reconnecting() -> None:
 
     assert heartbeat.message_type is MessageType.WORKER_HEARTBEAT
     assert heartbeat.payload["status"] == "ONLINE"
+
+
+def _unconvertible_frames(worker_id: UUID) -> dict[str, list[str | Exception]]:
+    """Server frames holding a timestamp that has no UTC equivalent."""
+    timestamp = "0001-01-01T00:00:00+05:00"
+    registration = json.loads(registered(worker_id))
+    registration["timestamp"] = timestamp
+    payload = dispatch_payload_for().model_dump(mode="json")
+    payload["lease_expires_at"] = timestamp
+    dispatch = encode_message(
+        make_envelope(
+            message_type=MessageType.JOB_DISPATCH,
+            worker_id=worker_id,
+            payload=payload,
+        )
+    )
+    return {
+        "registration": [json.dumps(registration)],
+        "dispatch": [registered(worker_id), dispatch],
+    }
+
+
+@pytest.mark.parametrize("stage", ["registration", "dispatch"])
+def test_unconvertible_server_timestamp_stops_the_worker_cleanly(
+    stage: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = WorkerConfig.model_validate(config_payload())
+    transport = FakeTransport(_unconvertible_frames(config.worker_id)[stage])
+
+    async def connector(_: WorkerConfig) -> WorkerTransport:
+        return transport
+
+    client = WorkerClient(config, connector=connector)
+    with pytest.raises(ConnectionRejectedError, match="protocol message was invalid"):
+        asyncio.run(client.run())
+
+    assert transport.closed is True
+    assert client.active_jobs_count == 0
+    # The bad dispatch is never accepted.
+    assert [decode_message(item).message_type for item in transport.sent] == [
+        MessageType.WORKER_REGISTER
+    ]
+
+    # The command line entry point reports it instead of ending in a traceback.
+    transport = FakeTransport(_unconvertible_frames(config.worker_id)[stage])
+
+    def load_config(_: Path) -> WorkerConfig:
+        return config
+
+    def build_client(_: WorkerConfig) -> WorkerClient:
+        return WorkerClient(config, connector=connector)
+
+    monkeypatch.setattr(main_module, "load_config", load_config)
+    monkeypatch.setattr(main_module, "WorkerClient", build_client)
+    assert main_module.main(["--config", "worker.json"]) == 1

@@ -45,6 +45,14 @@ class MessageType(StrEnum):
     JOB_FAILED = "job.failed"
 
 
+def _to_utc(value: datetime) -> datetime:
+    try:
+        return value.astimezone(UTC)
+    except OverflowError as error:
+        # Pydantic reports only ValueError from a validator as invalid input.
+        raise ValueError("timestamp is outside the supported range") from error
+
+
 class MessageEnvelope(BaseModel):
     """Common envelope for all worker protocol messages."""
 
@@ -70,7 +78,7 @@ class MessageEnvelope(BaseModel):
     def require_timezone(cls, value: datetime) -> datetime:
         if value.tzinfo is None or value.utcoffset() is None:
             raise ValueError("timestamp must include a UTC offset")
-        return value.astimezone(UTC)
+        return _to_utc(value)
 
 
 class RegistrationPayload(BaseModel):
@@ -189,7 +197,7 @@ class JobDispatchPayload(BaseModel):
     def require_utc_expiry(cls, value: datetime) -> datetime:
         if value.tzinfo is None or value.utcoffset() is None:
             raise ValueError("lease_expires_at must include a UTC offset")
-        return value.astimezone(UTC)
+        return _to_utc(value)
 
 
 class JobAcceptedPayload(BaseModel):
@@ -231,7 +239,7 @@ class JobStartedPayload(BaseModel):
     def require_utc_started(cls, value: datetime) -> datetime:
         if value.tzinfo is None or value.utcoffset() is None:
             raise ValueError("started_at must include a UTC offset")
-        return value.astimezone(UTC)
+        return _to_utc(value)
 
 
 class JobProgressPayload(BaseModel):
@@ -265,7 +273,7 @@ class JobCompletedPayload(BaseModel):
     def require_utc_timestamp(cls, value: datetime) -> datetime:
         if value.tzinfo is None or value.utcoffset() is None:
             raise ValueError("timestamps must include a UTC offset")
-        return value.astimezone(UTC)
+        return _to_utc(value)
 
 
 class JobFailedPayload(BaseModel):
@@ -290,7 +298,7 @@ class JobFailedPayload(BaseModel):
             return None
         if value.tzinfo is None or value.utcoffset() is None:
             raise ValueError("timestamps must include a UTC offset")
-        return value.astimezone(UTC)
+        return _to_utc(value)
 
 
 def make_envelope(
