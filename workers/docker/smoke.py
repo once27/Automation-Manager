@@ -1,6 +1,7 @@
 """Run one job with the real adapter inside the worker image.
 
-docker run --rm -i --entrypoint /app/.venv/bin/python browserfleet-worker - < workers/docker/smoke.py
+docker run --rm -i --security-opt seccomp=workers/docker/seccomp_profile.json \\
+  --entrypoint /app/.venv/bin/python browserfleet-worker - < workers/docker/smoke.py
 """
 
 import asyncio

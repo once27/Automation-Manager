@@ -32,6 +32,8 @@ ROOT = Path(__file__).parents[1]
 HOST = "host.docker.internal"
 API_PORT = 8443
 CONTAINER = f"browserfleet-demo-{uuid4().hex[:8]}"
+# Docker's default seccomp profile stops Chromium creating its sandbox.
+SECCOMP_PROFILE = ROOT / "workers" / "docker" / "seccomp_profile.json"
 SERVER_URL = os.environ.get(
     "BROWSERFLEET_DEMO_SERVER_URL",
     "postgresql+psycopg://browserfleet:browserfleet-local@127.0.0.1:5432/browserfleet",
@@ -214,6 +216,7 @@ def main() -> None:
         _run(
             "docker", "run", "-d", "--name", CONTAINER,
             "--cpus", "2", "--memory", "2g", "--pids-limit", "512",
+            "--security-opt", f"seccomp={SECCOMP_PROFILE}",
             "-v", f"{folder / 'worker.json'}:/run/browserfleet/worker.json:ro",
             "-v", f"{folder / 'cert.pem'}:/run/browserfleet/cert.pem:ro",
             "-e", "SSL_CERT_FILE=/run/browserfleet/cert.pem",

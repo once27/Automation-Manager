@@ -1,5 +1,7 @@
 # Linux Docker worker. Build from the repository root:
 #   docker build -f workers/docker/Dockerfile -t browserfleet-worker .
+# Run it with --security-opt seccomp=workers/docker/seccomp_profile.json:
+# Docker's default profile stops Chromium creating its sandbox.
 # The tag must match the Playwright version pinned in workers/agent/pyproject.toml.
 FROM mcr.microsoft.com/playwright/python:v1.65.1-noble
 

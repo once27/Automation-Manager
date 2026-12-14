@@ -96,9 +96,19 @@ jobs:
       - name: Build the worker image
         run: docker build -f workers/docker/Dockerfile -t browserfleet-worker .
 
+      # Read-only. Ubuntu can also block Chromium's sandbox through AppArmor,
+      # which the seccomp profile does not affect.
+      - name: Show the host's sandbox settings
+        run: |
+          sysctl kernel.apparmor_restrict_unprivileged_userns || true
+          docker version --format 'Docker Engine {{.Server.Version}}'
+          docker info --format '{{.SecurityOptions}}'
+
+      # The profile is Docker's default plus the calls Chromium's sandbox needs.
       - name: Run a job in Chromium inside the image
         run: >-
           docker run --rm -i --cpus 2 --memory 2g --pids-limit 512
+          --security-opt seccomp=workers/docker/seccomp_profile.json
           --entrypoint /app/.venv/bin/python browserfleet-worker -
           < workers/docker/smoke.py
 
