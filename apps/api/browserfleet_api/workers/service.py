@@ -9,13 +9,21 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from uuid import UUID, uuid4
 
-from sqlalchemy import case, or_, select, update
+from sqlalchemy import case, exists, or_, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.sql import ColumnElement
 
 from browserfleet_api.artifacts.keys import artifact_object_key, screenshot_artifact_id
 from browserfleet_api.artifacts.storage import ArtifactStore
-from browserfleet_api.db.models import Artifact, JobAttempt, Worker, WorkerCredential
+from browserfleet_api.db.models import (
+    Artifact,
+    Job,
+    JobAttempt,
+    Tenant,
+    Worker,
+    WorkerCredential,
+)
 from browserfleet_api.jobs.service import (
     record_job_accepted,
     record_job_completed,
@@ -72,6 +80,15 @@ class RegisteredWorker:
     status: str
 
 
+def _tenant_is_active() -> ColumnElement[bool]:
+    """The rule API keys follow: only an active tenant's credentials work.
+
+    A subquery rather than a join, so ``FOR UPDATE`` does not lock the tenant row
+    that all of the tenant's workers share.
+    """
+    return exists().where(Tenant.id == Worker.tenant_id, Tenant.status == "active")
+
+
 def authenticate_worker(
     session_factory: sessionmaker[Session], raw_credential: str
 ) -> WorkerPrincipal:
@@ -96,6 +113,7 @@ def authenticate_worker(
                     WorkerCredential.expires_at.is_(None),
                     WorkerCredential.expires_at > now,
                 ),
+                _tenant_is_active(),
             )
             .with_for_update()
         ).one_or_none()
@@ -294,6 +312,7 @@ def _active_credential_worker(
             WorkerCredential.id == principal.credential_id,
             WorkerCredential.revoked_at.is_(None),
             or_(WorkerCredential.expires_at.is_(None), WorkerCredential.expires_at > now),
+            _tenant_is_active(),
         )
     )
     if lock:
@@ -318,10 +337,10 @@ def record_worker_job_accepted(
     session_factory: sessionmaker[Session],
     principal: WorkerPrincipal,
     payload: JobAcceptedPayload,
-) -> None:
-    """Record job acceptance from the authenticated worker connection."""
+) -> bool:
+    """Record job acceptance; True if this was the attempt's first one."""
     with session_factory.begin() as session:
-        record_job_accepted(
+        return record_job_accepted(
             session,
             tenant_id=principal.tenant_id,
             worker_id=principal.worker_id,
@@ -336,10 +355,10 @@ def record_worker_job_rejected(
     session_factory: sessionmaker[Session],
     principal: WorkerPrincipal,
     payload: JobRejectedPayload,
-) -> None:
-    """Requeue a job that the authenticated worker declined."""
+) -> bool:
+    """Requeue a job that the authenticated worker declined; False if ignored."""
     with session_factory.begin() as session:
-        record_job_rejected(
+        return record_job_rejected(
             session,
             tenant_id=principal.tenant_id,
             worker_id=principal.worker_id,
@@ -371,8 +390,8 @@ def record_worker_job_started(
     session_factory: sessionmaker[Session],
     principal: WorkerPrincipal,
     payload: JobStartedPayload,
-) -> None:
-    """Transition a job to running upon worker started notification."""
+) -> bool:
+    """Transition a job to running upon worker notification; False if ignored."""
     with _ignoring_stale("job.started", payload.job_id), session_factory.begin() as session:
         record_job_started(
             session,
@@ -384,6 +403,8 @@ def record_worker_job_started(
             execution_id=payload.execution_id,
             started_at=payload.started_at,
         )
+        return True
+    return False
 
 
 def record_worker_job_completed(
@@ -391,8 +412,8 @@ def record_worker_job_completed(
     principal: WorkerPrincipal,
     payload: JobCompletedPayload,
     store: ArtifactStore | None = None,
-) -> None:
-    """Transition a job to succeeded upon worker completion."""
+) -> bool:
+    """Transition a job to succeeded upon worker completion; False if ignored."""
     screenshot = _uploaded_screenshot(session_factory, principal, payload, store)
     with _ignoring_stale("job.completed", payload.job_id), session_factory.begin() as session:
         record_job_completed(
@@ -410,6 +431,8 @@ def record_worker_job_completed(
         )
         if screenshot is not None:
             session.add(screenshot)
+        return True
+    return False
 
 
 def record_worker_job_failed(
@@ -417,8 +440,8 @@ def record_worker_job_failed(
     principal: WorkerPrincipal,
     payload: JobFailedPayload,
     store: ArtifactStore | None = None,
-) -> None:
-    """Transition a job to failed or timed out upon the worker's report."""
+) -> bool:
+    """Transition a job to failed or timed out upon the report; False if ignored."""
     screenshot = _uploaded_screenshot(session_factory, principal, payload, store)
     with _ignoring_stale("job.failed", payload.job_id), session_factory.begin() as session:
         record_job_failed(
@@ -436,6 +459,8 @@ def record_worker_job_failed(
         )
         if screenshot is not None:
             session.add(screenshot)
+        return True
+    return False
 
 
 @contextmanager
@@ -455,13 +480,24 @@ def _uploaded_screenshot(
 ) -> Artifact | None:
     """Describe the upload this dispatch was offered, if it really arrived.
 
-    Storage is read before the job transaction so no row lock waits on it.
+    Storage is read before the job transaction so no row lock waits on it. A report
+    the job can no longer accept does not read storage: heartbeats queue behind the
+    read. The job transaction still decides; DISPATCHED is let through because
+    ``job.started`` can commit between this check and that transaction.
     """
     if store is None or not payload.artifact_ids:
         return None
     with session_factory() as session:
         attempt_id = session.scalar(
-            select(JobAttempt.id).where(
+            select(JobAttempt.id)
+            .join(
+                Job,
+                (Job.tenant_id == JobAttempt.tenant_id) & (Job.id == JobAttempt.job_id),
+            )
+            .where(
+                Job.assigned_worker_id == principal.worker_id,
+                Job.current_lease_id == payload.lease_id,
+                Job.status.in_(("DISPATCHED", "RUNNING")),
                 JobAttempt.tenant_id == principal.tenant_id,
                 JobAttempt.worker_id == principal.worker_id,
                 JobAttempt.job_id == payload.job_id,

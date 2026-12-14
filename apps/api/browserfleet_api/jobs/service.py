@@ -121,8 +121,11 @@ def record_job_accepted(
     dispatch_id: UUID,
     lease_id: UUID,
     execution_id: UUID,
-) -> None:
-    """Record worker acceptance and bind the execution ID to the attempt."""
+) -> bool:
+    """Record worker acceptance and bind the execution ID to the attempt.
+
+    True only the first time: a repeat is recorded too, but binds nothing new.
+    """
     _require_transaction(session)
     job = session.scalar(
         select(Job)
@@ -134,7 +137,7 @@ def record_job_accepted(
         or job.assigned_worker_id != worker_id
         or job.current_lease_id != lease_id
     ):
-        return
+        return False
 
     attempt = session.scalar(
         select(JobAttempt)
@@ -145,19 +148,22 @@ def record_job_accepted(
         )
         .with_for_update()
     )
-    if attempt is not None:
-        attempt.execution_id = execution_id
-        session.add(
-            JobEvent(
-                tenant_id=tenant_id,
-                job_id=job.id,
-                attempt_id=attempt.id,
-                event_type="job.accepted",
-                source="worker",
-                payload={"execution_id": str(execution_id)},
-            )
+    if attempt is None:
+        return False
+    first = attempt.execution_id is None
+    attempt.execution_id = execution_id
+    session.add(
+        JobEvent(
+            tenant_id=tenant_id,
+            job_id=job.id,
+            attempt_id=attempt.id,
+            event_type="job.accepted",
+            source="worker",
+            payload={"execution_id": str(execution_id)},
         )
-        session.flush()
+    )
+    session.flush()
+    return first
 
 
 def record_job_rejected(
@@ -169,8 +175,8 @@ def record_job_rejected(
     dispatch_id: UUID,
     lease_id: UUID,
     reason: str,
-) -> None:
-    """Return a declined job to the queue; ignore stale or repeated rejections."""
+) -> bool:
+    """Return a declined job to the queue; False for a stale or repeated rejection."""
     _require_transaction(session)
     job = session.scalar(
         select(Job)
@@ -183,7 +189,7 @@ def record_job_rejected(
         or job.assigned_worker_id != worker_id
         or job.current_lease_id != lease_id
     ):
-        return
+        return False
 
     attempt = session.scalar(
         select(JobAttempt)
@@ -195,7 +201,7 @@ def record_job_rejected(
         .with_for_update()
     )
     if attempt is None:
-        return
+        return False
     attempt.status = "REJECTED"
     attempt.finished_at = datetime.now(UTC)
     attempt.error_code = "DISPATCH_REJECTED"
@@ -212,6 +218,7 @@ def record_job_rejected(
         source="worker",
     )
     session.flush()
+    return True
 
 
 def record_job_progress(

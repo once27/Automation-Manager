@@ -217,6 +217,154 @@ def test_revoked_worker_credential_is_rejected(
         pass
 
 
+def _suspend_tenant(engine: Engine, tenant_id: UUID) -> None:
+    with Session(engine) as session:
+        session.get_one(Tenant, tenant_id).status = "suspended"
+        session.commit()
+
+
+def test_suspended_tenant_worker_credential_is_rejected(
+    api_client: TestClient, worker_identity: tuple[UUID, UUID], migrated_engine: Engine
+) -> None:
+    tenant_id, _worker_id = worker_identity
+    _suspend_tenant(migrated_engine, tenant_id)
+
+    with pytest.raises(WebSocketDisconnect), api_client.websocket_connect(
+        "/api/v1/workers/connect",
+        headers={"Authorization": f"Worker {WORKER_CREDENTIAL}"},
+    ):
+        pass
+
+
+def test_tenant_suspended_after_the_handshake_cannot_register(
+    api_client: TestClient, worker_identity: tuple[UUID, UUID], migrated_engine: Engine
+) -> None:
+    tenant_id, worker_id = worker_identity
+    with api_client.websocket_connect(
+        "/api/v1/workers/connect", headers={"Authorization": f"Worker {WORKER_CREDENTIAL}"}
+    ) as websocket:
+        _suspend_tenant(migrated_engine, tenant_id)
+        websocket.send_text(_registration(worker_id))
+
+        assert _close_code(websocket) == 1008
+
+    with Session(migrated_engine) as session:
+        assert session.get_one(Worker, worker_id).connection_id is None
+
+
+@pytest.mark.parametrize(
+    ("message_type", "payload"),
+    [
+        ("worker.heartbeat", {"status": "ONLINE", "free_concurrency": 2}),
+        ("worker.draining", {}),
+    ],
+)
+def test_suspending_a_tenant_drops_its_connected_worker_at_the_next_message(
+    api_client: TestClient,
+    worker_identity: tuple[UUID, UUID],
+    migrated_engine: Engine,
+    message_type: str,
+    payload: dict[str, object],
+) -> None:
+    tenant_id, worker_id = worker_identity
+    with api_client.websocket_connect(
+        "/api/v1/workers/connect", headers={"Authorization": f"Worker {WORKER_CREDENTIAL}"}
+    ) as websocket:
+        websocket.send_text(_registration(worker_id))
+        assert websocket.receive_json()["message_type"] == "worker.registered"
+        _suspend_tenant(migrated_engine, tenant_id)
+        websocket.send_text(_envelope(worker_id, message_type, payload))
+
+        assert _close_code(websocket) == 1008
+        # The close is sent before the disconnect is recorded.
+        deadline = time.monotonic() + 5
+        while True:
+            with Session(migrated_engine) as session:
+                worker = session.get_one(Worker, worker_id)
+                if worker.connection_id is None:
+                    break
+            assert time.monotonic() < deadline, "the disconnect was not recorded"
+            time.sleep(0.02)
+        assert worker.status == "OFFLINE"
+
+
+def _is_disconnected(engine: Engine, worker_id: UUID) -> bool:
+    with Session(engine) as session:
+        return session.get_one(Worker, worker_id).connection_id is None
+
+
+def test_messages_other_than_heartbeats_do_not_keep_a_socket_open(
+    api_client: TestClient,
+    worker_identity: tuple[UUID, UUID],
+    migrated_engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The idle timeout stays long, so only the heartbeat limit can close this.
+    monkeypatch.setattr(worker_routes, "WORKER_HEARTBEAT_LIMIT_SECONDS", 0.5)
+    _, worker_id = worker_identity
+    with api_client.websocket_connect(
+        "/api/v1/workers/connect", headers={"Authorization": f"Worker {WORKER_CREDENTIAL}"}
+    ) as websocket:
+        websocket.send_text(_registration(worker_id))
+        assert websocket.receive_json()["message_type"] == "worker.registered"
+
+        deadline = time.monotonic() + 5
+        while not _is_disconnected(migrated_engine, worker_id):
+            assert time.monotonic() < deadline, "the socket was not closed"
+            websocket.send_text(_envelope(worker_id, "worker.draining", {}))
+            time.sleep(0.05)
+        assert _close_code(websocket) == 1008
+
+
+def test_heartbeats_keep_a_socket_open_past_the_limit(
+    api_client: TestClient,
+    worker_identity: tuple[UUID, UUID],
+    migrated_engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(worker_routes, "WORKER_HEARTBEAT_LIMIT_SECONDS", 1.0)
+    _, worker_id = worker_identity
+    with api_client.websocket_connect(
+        "/api/v1/workers/connect", headers={"Authorization": f"Worker {WORKER_CREDENTIAL}"}
+    ) as websocket:
+        websocket.send_text(_registration(worker_id))
+        assert websocket.receive_json()["message_type"] == "worker.registered"
+
+        until = time.monotonic() + 2.5
+        while time.monotonic() < until:
+            websocket.send_text(
+                _envelope(
+                    worker_id,
+                    "worker.heartbeat",
+                    {"status": "ONLINE", "free_concurrency": 2},
+                )
+            )
+            time.sleep(0.1)
+        assert not _is_disconnected(migrated_engine, worker_id)
+        websocket.close()
+        deadline = time.monotonic() + 5
+        while not _is_disconnected(migrated_engine, worker_id):
+            assert time.monotonic() < deadline, "the disconnect was not recorded"
+            time.sleep(0.02)
+
+
+def test_suspended_tenant_cannot_register_a_worker_over_http(
+    api_client: TestClient, worker_identity: tuple[UUID, UUID], migrated_engine: Engine
+) -> None:
+    tenant_id, _worker_id = worker_identity
+    _suspend_tenant(migrated_engine, tenant_id)
+
+    response = api_client.post(
+        "/api/v1/workers/register",
+        headers={"Authorization": f"Bearer {OPERATOR_KEY}"},
+        json=_new_worker(),
+    )
+
+    assert response.status_code == 401, response.text
+    with Session(migrated_engine) as session:
+        assert len(session.scalars(select(Worker)).all()) == 1
+
+
 def test_worker_operator_routes_are_tenant_scoped_and_expiry_is_server_owned(
     api_client: TestClient, worker_identity: tuple[UUID, UUID], migrated_engine: Engine
 ) -> None:
