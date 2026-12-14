@@ -23,6 +23,8 @@ from browserfleet_api.db.models import (
     Artifact,
     Job,
     JobAttempt,
+    JobEvent,
+    OutboxEvent,
     Tenant,
     Worker,
     WorkerCredential,
@@ -948,3 +950,76 @@ def test_dispatch_needs_no_database_once_the_job_is_sent(
     # Nothing may query after the assignment commits, before or after the send.
     last_commit = len(timeline) - 1 - timeline[::-1].index("COMMIT")
     assert timeline[last_commit + 1 :] == ["job.dispatch sent"]
+
+
+@pytest.mark.parametrize("disabled", [Workflow, WorkflowFamily])
+def test_dispatch_refuses_a_disabled_workflow(
+    api_client: TestClient,
+    seed: Seed,
+    migrated_engine: Engine,
+    disabled: type[Workflow] | type[WorkflowFamily],
+) -> None:
+    with Session(migrated_engine) as session:
+        session.scalars(select(disabled)).one().enabled = False
+        session.commit()
+    registry = cast(Any, api_client.app).state.worker_connections
+    send = registry.send
+    sent: list[str] = []
+
+    async def record_send(worker_id: UUID, message: str) -> bool:
+        sent.append(message)
+        return await send(worker_id, message)
+
+    registry.send = record_send
+    with api_client.websocket_connect(
+        "/api/v1/workers/connect", headers=WORKER_AUTH
+    ) as websocket:
+        _register(websocket, seed.worker_id)
+        response = api_client.post(f"/api/v1/jobs/{seed.job_id}/dispatch", headers=AUTH)
+
+    assert response.status_code == 409, response.text
+    error = response.json()["error"]
+    assert (error["code"], error["message"]) == (
+        "WORKFLOW_DISABLED",
+        "The job workflow is disabled.",
+    )
+    assert sent == []
+    assert _job_state(migrated_engine, seed.job_id) == ("QUEUED", 1)
+    with Session(migrated_engine) as session:
+        assert session.scalars(select(JobAttempt)).all() == []
+        assert session.scalars(select(JobEvent)).all() == []
+        assert session.scalars(select(OutboxEvent)).all() == []
+
+
+def test_dispatch_waits_for_a_disable_already_in_progress(
+    api_client: TestClient, seed: Seed, migrated_engine: Engine
+) -> None:
+    with Session(migrated_engine) as session:
+        session.get_one(Worker, seed.worker_id).status = "ONLINE"
+        session.commit()
+    responses: list[Any] = []
+    dispatch = threading.Thread(
+        target=lambda: responses.append(
+            api_client.post(f"/api/v1/jobs/{seed.job_id}/dispatch", headers=AUTH)
+        ),
+        daemon=True,
+    )
+
+    # Hold the disable open, locked as disable_workflow locks it.
+    with Session(migrated_engine) as disable:
+        blocker_pid = disable.execute(text("SELECT pg_backend_pid()")).scalar_one()
+        family = disable.scalars(select(WorkflowFamily).with_for_update()).one()
+        family.enabled = False
+        disable.flush()
+        dispatch.start()
+        deadline = time.monotonic() + 5
+        while dispatch.is_alive() and _lock_waiters(migrated_engine, blocker_pid) < 1:
+            assert time.monotonic() < deadline, "dispatch never reached its lock"
+            time.sleep(0.02)
+        disable.commit()
+    dispatch.join(5)
+
+    assert responses, "dispatch did not finish"
+    assert responses[0].status_code == 409, responses[0].text
+    assert responses[0].json()["error"]["code"] == "WORKFLOW_DISABLED"
+    assert _job_state(migrated_engine, seed.job_id) == ("QUEUED", 1)

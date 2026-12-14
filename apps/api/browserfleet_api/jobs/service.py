@@ -81,6 +81,8 @@ def dispatch_queued_job(
         raise JobNotFoundError("The job was not found.")
 
     transition = dispatch_transition(job.status)
+    # A shared lock waits out a disable without serializing dispatches of a workflow.
+    _require_workflow_enabled(session, tenant_id=tenant_id, job=job, shared=True)
     new_attempt_number = job.attempt_count + 1
 
     attempt = JobAttempt(
@@ -604,7 +606,7 @@ def _raise_update_conflict(
 
 
 def _require_workflow_enabled(
-    session: Session, *, tenant_id: UUID, job: Job
+    session: Session, *, tenant_id: UUID, job: Job, shared: bool = False
 ) -> None:
     enabled = session.execute(
         select(Workflow.enabled, WorkflowFamily.enabled)
@@ -617,7 +619,7 @@ def _require_workflow_enabled(
             Workflow.tenant_id == tenant_id,
             Workflow.id == job.workflow_id,
         )
-        .with_for_update()
+        .with_for_update(read=shared)
     ).one_or_none()
     if enabled is None or not all(enabled):
         raise WorkflowDisabledError("The job workflow is disabled.")
