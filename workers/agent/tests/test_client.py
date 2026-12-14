@@ -37,6 +37,10 @@ class FakeTransport:
         self.sent.append(data)
 
     async def recv(self) -> str:
+        if not self.incoming:  # a quiet socket, not a broken one
+            # Bounded, so that a worker which never moves on fails the test.
+            await asyncio.sleep(10)
+            raise AssertionError("the worker is still reading an exhausted script")
         item = self.incoming.popleft()
         if isinstance(item, Exception):
             raise item

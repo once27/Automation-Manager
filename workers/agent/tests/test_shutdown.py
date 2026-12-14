@@ -188,7 +188,9 @@ def test_running_job_is_reported_failed_and_its_browser_closed() -> None:
         return transport
 
     transport = asyncio.run(run())
-    messages = {message.message_type: message.payload for message in transport.messages()}
+    messages = {
+        message.message_type: message.payload for message in transport.messages()
+    }
     started = messages[MessageType.JOB_STARTED]
     failed = messages[MessageType.JOB_FAILED]
 
@@ -205,25 +207,33 @@ def test_running_job_is_reported_failed_and_its_browser_closed() -> None:
     assert transport.closed is True
 
 
-def test_dispatch_already_on_the_socket_is_handed_back() -> None:
+def test_dispatch_arriving_during_wind_down_is_handed_back() -> None:
     config = _config()
+    environment = _Pauses("close_context", 0.3)
 
     async def run() -> _OpenTransport:
         workflow = _Blocks()
         transport = _OpenTransport(registered(config.worker_id), _dispatch(config))
-        client = _client(config, transport, workflow)
-
-        async def ready() -> None:
-            await workflow.running.wait()
-            transport.incoming.put_nowait(_dispatch(config))
-
-        await _shut_down_when(client, ready)
+        client = _client(config, transport, workflow, environment)
+        running = asyncio.create_task(client.run())
+        try:
+            async with asyncio.timeout(PROMPT_SECONDS):
+                await workflow.running.wait()
+                client.request_shutdown()
+                await environment.reached.wait()  # the loop has stopped reading
+                transport.incoming.put_nowait(_dispatch(config))
+                await running
+        finally:
+            running.cancel()
         return transport
 
-    types = asyncio.run(run()).types()
+    transport = asyncio.run(run())
 
-    assert types.count(MessageType.JOB_ACCEPTED) == 1
-    assert types[-1] is MessageType.JOB_REJECTED
+    assert transport.types().count(MessageType.JOB_ACCEPTED) == 1
+    # Read once the running job has been reported, just before the socket closes.
+    last = transport.messages()[-1]
+    assert last.message_type is MessageType.JOB_REJECTED
+    assert last.payload["reason"] == "worker is shutting down"
 
 
 def test_finished_job_is_still_reported_when_the_upload_hangs(
@@ -243,7 +253,9 @@ def test_finished_job_is_still_reported_when_the_upload_hangs(
     )
 
     async def run() -> _OpenTransport:
-        transport = _OpenTransport(registered(config.worker_id), _dispatch(config, upload))
+        transport = _OpenTransport(
+            registered(config.worker_id), _dispatch(config, upload)
+        )
         client = _client(config, transport)
         await _shut_down_when(
             client, lambda: _until(uploading.is_set), limit=WIND_DOWN_SECONDS
@@ -301,7 +313,9 @@ def _shut_down_during(
 ) -> _OpenTransport:
     config = _config()
     payload = dispatch_payload_for(timeout_seconds=timeout_seconds)
-    payload.artifact_policy.screenshots = "always" if timeout_seconds == 60 else "on_failure"
+    payload.artifact_policy.screenshots = (
+        "always" if timeout_seconds == 60 else "on_failure"
+    )
     dispatch = make_envelope(
         message_type=MessageType.JOB_DISPATCH,
         worker_id=config.worker_id,
@@ -444,7 +458,9 @@ def test_shutdown_while_connecting() -> None:
 def test_shutdown_while_waiting_for_registration() -> None:
     async def run() -> _OpenTransport:
         transport = _OpenTransport()
-        await _shut_down_when(_client(_config(), transport), lambda: asyncio.sleep(0.05))
+        await _shut_down_when(
+            _client(_config(), transport), lambda: asyncio.sleep(0.05)
+        )
         return transport
 
     assert asyncio.run(run()).closed is True
@@ -604,7 +620,9 @@ sys.exit(main_module.main(["--config", "worker.json"]))
 """
 
 
-@pytest.mark.parametrize(("stuck", "exit_code"), [("client", 1), ("leftover thread", 0)])
+@pytest.mark.parametrize(
+    ("stuck", "exit_code"), [("client", 1), ("leftover thread", 0)]
+)
 def test_shutdown_has_a_hard_deadline(stuck: str, exit_code: int) -> None:
     environment = {**os.environ, "PYTHONPATH": str(Path(__file__).parents[1])}
     done = subprocess.run(

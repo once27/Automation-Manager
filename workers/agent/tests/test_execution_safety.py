@@ -94,11 +94,18 @@ def test_job_that_breaks_protocol_limits_is_still_reported(
     failed = [m for m in sent if m.message_type is MessageType.JOB_FAILED]
 
     assert [m.payload["error_code"] for m in failed] == [error_code]
-    assert sent[-1].message_type is MessageType.WORKER_DRAINING
+    # The message after the dispatch is handled, though not after the job's report.
+    assert MessageType.WORKER_DRAINING in [m.message_type for m in sent]
 
 
 @pytest.mark.parametrize(
-    "url", ["file:///etc/passwd", "FILE:///C:/worker.json", "data:text/html,x", "chrome://version"]
+    "url",
+    [
+        "file:///etc/passwd",
+        "FILE:///C:/worker.json",
+        "data:text/html,x",
+        "chrome://version",
+    ],
 )
 def test_demo_workflow_opens_only_web_urls(url: str) -> None:
     page = FakePage()
