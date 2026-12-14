@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import threading
+import time
 from collections.abc import AsyncGenerator, Iterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -180,6 +181,15 @@ def test_worker_registers_heartbeats_and_receives_drain(
         assert drained.status_code == 200, drained.text
         assert drained.json()["status"] == "DRAINING"
         assert websocket.receive_json()["message_type"] == "worker.drain"
+        # TestClient cancels the handler on exit, which can skip its disconnect cleanup.
+        websocket.close()
+        deadline = time.monotonic() + 5
+        while True:
+            with Session(migrated_engine) as session:
+                if session.get_one(Worker, worker_id).connection_id is None:
+                    break
+            assert time.monotonic() < deadline, "the disconnect was not recorded"
+            time.sleep(0.02)
 
     with Session(migrated_engine) as session:
         worker = session.scalar(select(Worker).where(Worker.id == worker_id))

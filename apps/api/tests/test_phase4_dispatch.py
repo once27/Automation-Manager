@@ -399,6 +399,12 @@ def test_drain_survives_until_the_worker_is_enabled(
             factory = create_session_factory(migrated_engine)
             assert expire_worker_leases(factory, now=later) == 1
             assert expire_worker_leases(factory, now=later) == 0
+        # TestClient cancels the handler on exit, which can skip its disconnect cleanup.
+        websocket.close()
+        _wait_until(
+            migrated_engine,
+            lambda session: session.get_one(Worker, seed.worker_id).connection_id is None,
+        )
 
     with Session(migrated_engine) as session:
         worker = session.get_one(Worker, seed.worker_id)
