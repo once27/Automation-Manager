@@ -24,6 +24,7 @@ from browserfleet_worker.agent.execution_manager import ExecutionManager
 from browserfleet_worker.client import WorkerClient
 from browserfleet_worker.config import WorkerCapabilities, WorkerConfig, WorkerResources
 from browserfleet_worker.environments.docker_linux import DockerLinuxEnvironment
+from playwright.async_api import Browser, BrowserContext
 from playwright.sync_api import sync_playwright
 from pydantic import SecretStr
 from sqlalchemy import create_engine
@@ -36,9 +37,53 @@ ALEMBIC_INI = REPOSITORY_ROOT / "apps/api/alembic.ini"
 API_KEY = "bf_test_end_to_end_key_000001"
 
 
+class _RecordingEnvironment(DockerLinuxEnvironment):
+    """The real adapter, remembering what it opened and what was closed."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.browsers: list[Browser] = []
+        self.contexts = 0
+        self.contexts_closed = 0
+
+    async def launch_browser(
+        self,
+        browser_name: str = "chromium",
+        headless: bool = True,
+        extra_args: list[str] | None = None,
+    ) -> Browser:
+        browser = await super().launch_browser(browser_name, headless, extra_args)
+        self.browsers.append(browser)
+        return browser
+
+    async def create_context(
+        self, browser: Any, options: dict[str, Any] | None = None
+    ) -> BrowserContext:
+        context = await super().create_context(browser, options)
+        self.contexts += 1
+        context.on("close", self._closed)
+        return context
+
+    def _closed(self, _: BrowserContext) -> None:
+        self.contexts_closed += 1
+
+    def assert_everything_closed(self) -> None:
+        assert self.contexts >= 1
+        assert self.contexts_closed == self.contexts
+        assert [browser.is_connected() for browser in self.browsers] == [False] * len(
+            self.browsers
+        )
+
+
 class _QuietHandler(SimpleHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:
         del format, args
+
+    def do_GET(self) -> None:
+        if self.path == "/never-loads":
+            time.sleep(10)  # longer than the job timeout that visits it
+            return
+        super().do_GET()
 
 
 def _wait_for(condition: Any, what: str) -> None:
@@ -114,6 +159,15 @@ def database_url() -> Iterator[str]:
 @pytest.fixture
 def api(database_url: str, monkeypatch: pytest.MonkeyPatch) -> Iterator[httpx2.Client]:
     monkeypatch.setenv("BROWSERFLEET_DATABASE_URL", database_url)
+    storage = os.environ.get("BROWSERFLEET_TEST_ARTIFACT_ENDPOINT")
+    if storage:
+        monkeypatch.setenv("BROWSERFLEET_ARTIFACT_ENDPOINT", storage)
+        monkeypatch.setenv("BROWSERFLEET_ARTIFACT_BUCKET", "browserfleet-test")
+        for name in ("ACCESS_KEY", "SECRET_KEY"):
+            monkeypatch.setenv(
+                f"BROWSERFLEET_ARTIFACT_{name}",
+                os.environ[f"BROWSERFLEET_TEST_ARTIFACT_{name}"],
+            )
     server = uvicorn.Server(uvicorn.Config(app, port=0, log_level="warning"))
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()
@@ -140,7 +194,14 @@ def demo_url() -> Iterator[str]:
 
 
 @pytest.fixture
-def worker(api: httpx2.Client, chromium: None) -> Iterator[UUID]:
+def environment() -> _RecordingEnvironment:
+    return _RecordingEnvironment()
+
+
+@pytest.fixture
+def worker(
+    api: httpx2.Client, chromium: None, environment: _RecordingEnvironment
+) -> Iterator[UUID]:
     """Run the shipped client, connector and Chromium adapter in a thread."""
     registered = api.post(
         "/api/v1/workers/register",
@@ -172,7 +233,6 @@ def worker(api: httpx2.Client, chromium: None) -> Iterator[UUID]:
         update={"endpoint": f"ws://127.0.0.1:{api.base_url.port}/api/v1/workers/connect"}
     )
     loop = asyncio.new_event_loop()
-    environment = DockerLinuxEnvironment()
 
     async def run() -> None:
         try:
@@ -198,7 +258,14 @@ def worker(api: httpx2.Client, chromium: None) -> Iterator[UUID]:
     loop.close()
 
 
-def _run_job(api: httpx2.Client, workflow: str, url: str) -> tuple[dict[str, Any], Any]:
+def _run_job(
+    api: httpx2.Client,
+    workflow: str,
+    url: str,
+    *,
+    timeout_seconds: int = 60,
+    extra_input: dict[str, str] | None = None,
+) -> tuple[dict[str, Any], Any]:
     api.post(
         "/api/v1/workflows",
         json={
@@ -213,9 +280,13 @@ def _run_job(api: httpx2.Client, workflow: str, url: str) -> tuple[dict[str, Any
         "/api/v1/jobs",
         json={
             "workflow": {"name": workflow, "version": "1.0.0"},
-            "execution": {"browser": "chromium", "mode": "headless", "timeout_seconds": 60},
+            "execution": {
+                "browser": "chromium",
+                "mode": "headless",
+                "timeout_seconds": timeout_seconds,
+            },
             "requirements": {},
-            "input": {"url": url},
+            "input": {"url": url, **(extra_input or {})},
             "retry_policy": {"max_attempts": 1},
         },
     ).json()
@@ -223,7 +294,7 @@ def _run_job(api: httpx2.Client, workflow: str, url: str) -> tuple[dict[str, Any
     assert dispatched.status_code == 200, dispatched.text
     _wait_for(
         lambda: api.get(f"/api/v1/jobs/{job['id']}").json()["status"]
-        in ("SUCCEEDED", "FAILED"),
+        in ("SUCCEEDED", "FAILED", "TIMED_OUT"),
         "the job to finish",
     )
     attempt = api.get(f"/api/v1/jobs/{job['id']}/attempts").json()["items"][-1]
@@ -231,7 +302,10 @@ def _run_job(api: httpx2.Client, workflow: str, url: str) -> tuple[dict[str, Any
 
 
 def test_job_runs_in_chromium_and_reports_its_result(
-    api: httpx2.Client, worker: UUID, demo_url: str
+    api: httpx2.Client,
+    worker: UUID,
+    environment: _RecordingEnvironment,
+    demo_url: str,
 ) -> None:
     job, attempt = _run_job(api, "demo_extraction", demo_url)
 
@@ -239,6 +313,17 @@ def test_job_runs_in_chromium_and_reports_its_result(
     assert job["result"]["title"] == "BrowserFleet demo invoices"
     assert job["result"]["items_count"] == 3
     assert attempt["worker_id"] == str(worker)
+    environment.assert_everything_closed()
+    events = api.get(f"/api/v1/jobs/{job['id']}/events").json()["items"]
+    assert [event["event_type"] for event in events] == [
+        "job.queued",
+        "job.dispatched",
+        "job.accepted",
+        "job.started",
+        "job.progress",
+        "job.progress",
+        "job.completed",
+    ]
 
 
 @pytest.mark.parametrize(
@@ -256,3 +341,65 @@ def test_failing_job_reports_why(
 
     assert job["status"] == "FAILED"
     assert attempt["error_code"] == error_code
+    assert attempt["error_message"]
+
+
+def test_job_past_its_deadline_times_out_and_closes_the_browser(
+    api: httpx2.Client,
+    worker: UUID,
+    environment: _RecordingEnvironment,
+    demo_url: str,
+) -> None:
+    del worker
+    url = demo_url.replace("index.html", "never-loads")
+
+    job, attempt = _run_job(api, "demo_extraction", url, timeout_seconds=3)
+
+    assert job["status"] == "TIMED_OUT", attempt
+    assert attempt["error_code"] == "JOB_TIMEOUT"
+    assert "3 seconds" in attempt["error_message"]
+    environment.assert_everything_closed()
+
+
+def test_failed_job_keeps_a_screenshot_the_tenant_can_download(
+    api: httpx2.Client,
+    worker: UUID,
+    environment: _RecordingEnvironment,
+    demo_url: str,
+) -> None:
+    del worker
+    if not os.environ.get("BROWSERFLEET_TEST_ARTIFACT_ENDPOINT"):
+        pytest.skip("set BROWSERFLEET_TEST_ARTIFACT_ENDPOINT to run the MinIO test")
+
+    job, attempt = _run_job(
+        api, "demo_extraction", demo_url, extra_input={"extract_selector": "div["}
+    )
+
+    assert job["status"] == "FAILED", attempt
+    environment.assert_everything_closed()
+    [artifact] = api.get(f"/api/v1/jobs/{job['id']}/artifacts").json()["items"]
+    assert artifact["artifact_type"] == "screenshot"
+    assert artifact["attempt_id"] == attempt["id"]
+    link = api.get(f"/api/v1/artifacts/{artifact['id']}/download-url").json()
+    image = httpx2.get(link["url"]).content
+    assert image.startswith(b"\x89PNG")
+    assert len(image) == artifact["size_bytes"]
+    assert artifact["checksum"] == f"sha256:{hashlib.sha256(image).hexdigest()}"
+
+
+def test_source_code_in_the_input_is_only_data(
+    api: httpx2.Client, worker: UUID, demo_url: str, tmp_path: Path
+) -> None:
+    del worker
+    marker = tmp_path / "executed"
+    source = f"__import__('pathlib').Path({str(marker)!r}).write_text('x')"
+
+    job, attempt = _run_job(
+        api,
+        "demo_extraction",
+        demo_url,
+        extra_input={"script": source, "code": source},
+    )
+
+    assert job["status"] == "SUCCEEDED", attempt
+    assert not marker.exists()

@@ -1,3 +1,4 @@
+import json
 from datetime import UTC, datetime
 from uuid import uuid4
 
@@ -10,7 +11,9 @@ from browserfleet_worker.protocol import (
     decode_message,
     encode_message,
     make_envelope,
+    parse_payload,
 )
+from test_execution import dispatch_payload_for
 
 
 def test_round_trip_versioned_envelope() -> None:
@@ -46,3 +49,30 @@ def test_unsupported_protocol_is_rejected() -> None:
 def test_oversized_message_is_rejected() -> None:
     with pytest.raises(ProtocolError, match="maximum protocol size"):
         decode_message("x" * (MAX_MESSAGE_BYTES + 1))
+
+
+# Valid ISO 8601 that has no UTC equivalent.
+OUT_OF_RANGE = ["0001-01-01T00:00:00+05:00", "9999-12-31T23:59:59-05:00"]
+
+
+@pytest.mark.parametrize("timestamp", OUT_OF_RANGE)
+def test_envelope_timestamp_outside_the_utc_range_is_rejected(timestamp: str) -> None:
+    body = make_envelope(
+        message_type=MessageType.SERVER_PING, worker_id=uuid4(), payload={}
+    ).model_dump(mode="json")
+    body["timestamp"] = timestamp
+
+    with pytest.raises(ProtocolError, match="invalid protocol envelope"):
+        decode_message(json.dumps(body))
+
+
+@pytest.mark.parametrize("timestamp", OUT_OF_RANGE)
+def test_lease_expiry_outside_the_utc_range_is_rejected(timestamp: str) -> None:
+    payload = dispatch_payload_for().model_dump(mode="json")
+    payload["lease_expires_at"] = timestamp
+    envelope = make_envelope(
+        message_type=MessageType.JOB_DISPATCH, worker_id=uuid4(), payload=payload
+    )
+
+    with pytest.raises(ProtocolError, match="invalid server message payload"):
+        parse_payload(envelope)

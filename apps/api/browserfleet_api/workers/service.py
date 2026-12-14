@@ -1,6 +1,9 @@
 """Transactional worker identity, registration, and heartbeat operations."""
 
 import hashlib
+import logging
+from collections.abc import Generator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
@@ -10,23 +13,34 @@ from sqlalchemy import case, or_, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Session, sessionmaker
 
-from browserfleet_api.db.models import Worker, WorkerCredential
+from browserfleet_api.artifacts.keys import artifact_object_key, screenshot_artifact_id
+from browserfleet_api.artifacts.storage import ArtifactStore
+from browserfleet_api.db.models import Artifact, JobAttempt, Worker, WorkerCredential
 from browserfleet_api.jobs.service import (
     record_job_accepted,
     record_job_completed,
     record_job_failed,
+    record_job_progress,
     record_job_rejected,
     record_job_started,
+)
+from browserfleet_api.jobs.state_machine import (
+    InvalidJobTransitionError,
+    JobNotFoundError,
+    JobVersionConflictError,
 )
 from browserfleet_api.workers.protocol import (
     HeartbeatPayload,
     JobAcceptedPayload,
     JobCompletedPayload,
     JobFailedPayload,
+    JobProgressPayload,
     JobRejectedPayload,
     JobStartedPayload,
     RegistrationPayload,
 )
+
+logger = logging.getLogger(__name__)
 
 HEARTBEAT_INTERVAL_SECONDS = 15
 WORKER_LEASE_DURATION_SECONDS = 60
@@ -336,13 +350,30 @@ def record_worker_job_rejected(
         )
 
 
+def record_worker_job_progress(
+    session_factory: sessionmaker[Session],
+    principal: WorkerPrincipal,
+    payload: JobProgressPayload,
+) -> None:
+    with session_factory.begin() as session:
+        record_job_progress(
+            session,
+            tenant_id=principal.tenant_id,
+            worker_id=principal.worker_id,
+            job_id=payload.job_id,
+            execution_id=payload.execution_id,
+            percent=payload.percent,
+            message=payload.message,
+        )
+
+
 def record_worker_job_started(
     session_factory: sessionmaker[Session],
     principal: WorkerPrincipal,
     payload: JobStartedPayload,
 ) -> None:
     """Transition a job to running upon worker started notification."""
-    with session_factory.begin() as session:
+    with _ignoring_stale("job.started", payload.job_id), session_factory.begin() as session:
         record_job_started(
             session,
             tenant_id=principal.tenant_id,
@@ -359,9 +390,11 @@ def record_worker_job_completed(
     session_factory: sessionmaker[Session],
     principal: WorkerPrincipal,
     payload: JobCompletedPayload,
+    store: ArtifactStore | None = None,
 ) -> None:
     """Transition a job to succeeded upon worker completion."""
-    with session_factory.begin() as session:
+    screenshot = _uploaded_screenshot(session_factory, principal, payload, store)
+    with _ignoring_stale("job.completed", payload.job_id), session_factory.begin() as session:
         record_job_completed(
             session,
             tenant_id=principal.tenant_id,
@@ -375,15 +408,19 @@ def record_worker_job_completed(
             result=payload.result,
             duration_ms=payload.duration_ms,
         )
+        if screenshot is not None:
+            session.add(screenshot)
 
 
 def record_worker_job_failed(
     session_factory: sessionmaker[Session],
     principal: WorkerPrincipal,
     payload: JobFailedPayload,
+    store: ArtifactStore | None = None,
 ) -> None:
-    """Transition a job to failed upon execution error reported by worker."""
-    with session_factory.begin() as session:
+    """Transition a job to failed or timed out upon the worker's report."""
+    screenshot = _uploaded_screenshot(session_factory, principal, payload, store)
+    with _ignoring_stale("job.failed", payload.job_id), session_factory.begin() as session:
         record_job_failed(
             session,
             tenant_id=principal.tenant_id,
@@ -397,4 +434,63 @@ def record_worker_job_failed(
             error_code=payload.error_code,
             error_message=payload.error_message,
         )
+        if screenshot is not None:
+            session.add(screenshot)
 
+
+@contextmanager
+def _ignoring_stale(message_type: str, job_id: UUID) -> Generator[None]:
+    """A late or repeated report changes nothing and keeps the connection."""
+    try:
+        yield
+    except (InvalidJobTransitionError, JobNotFoundError, JobVersionConflictError) as error:
+        logger.warning("ignored %s for job %s: %s", message_type, job_id, error)
+
+
+def _uploaded_screenshot(
+    session_factory: sessionmaker[Session],
+    principal: WorkerPrincipal,
+    payload: JobCompletedPayload | JobFailedPayload,
+    store: ArtifactStore | None,
+) -> Artifact | None:
+    """Describe the upload this dispatch was offered, if it really arrived.
+
+    Storage is read before the job transaction so no row lock waits on it.
+    """
+    if store is None or not payload.artifact_ids:
+        return None
+    with session_factory() as session:
+        attempt_id = session.scalar(
+            select(JobAttempt.id).where(
+                JobAttempt.tenant_id == principal.tenant_id,
+                JobAttempt.worker_id == principal.worker_id,
+                JobAttempt.job_id == payload.job_id,
+                JobAttempt.dispatch_id == payload.dispatch_id,
+                JobAttempt.lease_id == payload.lease_id,
+            )
+        )
+    if attempt_id is None:
+        return None
+    artifact_id = screenshot_artifact_id(attempt_id)
+    if artifact_id not in payload.artifact_ids:
+        return None
+    key = artifact_object_key(
+        tenant_id=principal.tenant_id,
+        job_id=payload.job_id,
+        attempt_id=attempt_id,
+        artifact_id=artifact_id,
+    )
+    stored = store.inspect(key)
+    if stored is None:
+        return None
+    return Artifact(
+        id=artifact_id,
+        tenant_id=principal.tenant_id,
+        job_id=payload.job_id,
+        attempt_id=attempt_id,
+        artifact_type="screenshot",
+        object_key=key,
+        content_type="image/png",
+        size_bytes=stored.size_bytes,
+        checksum=stored.checksum,
+    )

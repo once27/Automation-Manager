@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import urllib.request
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from datetime import UTC, datetime
@@ -12,7 +13,10 @@ from uuid import UUID, uuid4
 
 from websockets.exceptions import ConnectionClosed, InvalidMessage, InvalidStatus
 
-from browserfleet_worker.agent.execution_manager import ExecutionManager
+from browserfleet_worker.agent.execution_manager import (
+    ExecutionManager,
+    ExecutionResult,
+)
 from browserfleet_worker.config import WorkerConfig
 from browserfleet_worker.environments.docker_linux import DockerLinuxEnvironment
 from browserfleet_worker.protocol import (
@@ -21,6 +25,7 @@ from browserfleet_worker.protocol import (
     JobCompletedPayload,
     JobDispatchPayload,
     JobFailedPayload,
+    JobProgressPayload,
     JobRejectedPayload,
     JobStartedPayload,
     MessageEnvelope,
@@ -91,6 +96,19 @@ async def connect_websocket(config: WorkerConfig) -> WorkerTransport:
         max_size=65_536,
     )
     return _WebSocketAdapter(connection)
+
+
+def _encodable(text: str) -> str:
+    """Page and exception text can hold lone surrogates, which JSON cannot carry."""
+    return text.encode("utf-8", "replace").decode("utf-8")
+
+
+def _put(url: str, data: bytes) -> None:
+    request = urllib.request.Request(
+        url, data=data, method="PUT", headers={"Content-Type": "image/png"}
+    )
+    with urllib.request.urlopen(request, timeout=30):
+        pass
 
 
 class WorkerClient:
@@ -294,38 +312,75 @@ class WorkerClient:
         execution_id = uuid4()
         self._active_leases[dispatch.lease_id] = dispatch.job_id
 
-        # 1. Send job.accepted
-        await self._send(
-            transport,
-            MessageType.JOB_ACCEPTED,
-            JobAcceptedPayload(
-                job_id=dispatch.job_id,
-                dispatch_id=dispatch.dispatch_id,
-                lease_id=dispatch.lease_id,
-                execution_id=execution_id,
-                accepted=True,
-            ),
-            correlation_id=dispatch.job_id,
-        )
-
-        # 2. Send job.started
-        await self._send(
-            transport,
-            MessageType.JOB_STARTED,
-            JobStartedPayload(
-                job_id=dispatch.job_id,
-                dispatch_id=dispatch.dispatch_id,
-                lease_id=dispatch.lease_id,
-                execution_id=execution_id,
-                started_at=datetime.now(UTC),
-            ),
-            correlation_id=dispatch.job_id,
-        )
-
-        # 3. Execute
+        # The slot is freed however this ends, including a lost connection.
         try:
-            result = await self._execution_manager.execute_job(dispatch)
-            if result.success:
+            # 1. Send job.accepted
+            await self._send(
+                transport,
+                MessageType.JOB_ACCEPTED,
+                JobAcceptedPayload(
+                    job_id=dispatch.job_id,
+                    dispatch_id=dispatch.dispatch_id,
+                    lease_id=dispatch.lease_id,
+                    execution_id=execution_id,
+                    accepted=True,
+                ),
+                correlation_id=dispatch.job_id,
+            )
+
+            # 2. Send job.started
+            await self._send(
+                transport,
+                MessageType.JOB_STARTED,
+                JobStartedPayload(
+                    job_id=dispatch.job_id,
+                    dispatch_id=dispatch.dispatch_id,
+                    lease_id=dispatch.lease_id,
+                    execution_id=execution_id,
+                    started_at=datetime.now(UTC),
+                ),
+                correlation_id=dispatch.job_id,
+            )
+
+            # 3. Execute
+            async def report(percent: int, message: str) -> None:
+                # Advisory: a lost progress message must not fail the job.
+                with suppress(OSError, ConnectionError, ConnectionClosed):
+                    await self._send(
+                        transport,
+                        MessageType.JOB_PROGRESS,
+                        JobProgressPayload(
+                            job_id=dispatch.job_id,
+                            execution_id=execution_id,
+                            percent=percent,
+                            message=message,
+                        ),
+                        correlation_id=dispatch.job_id,
+                    )
+
+            result = await self._execution_manager.execute_job(dispatch, report)
+            await self._report_result(transport, dispatch, execution_id, result)
+        finally:
+            self._active_leases.pop(dispatch.lease_id, None)
+
+    async def _report_result(
+        self,
+        transport: WorkerTransport,
+        dispatch: JobDispatchPayload,
+        execution_id: UUID,
+        result: ExecutionResult,
+    ) -> None:
+        artifact_ids = await self._upload_screenshot(dispatch, result.screenshot)
+        failure = (
+            None
+            if result.success
+            else (
+                result.error_code or "EXECUTION_ERROR",
+                result.error_message or "execution failed",
+            )
+        )
+        if failure is None:
+            try:
                 await self._send(
                     transport,
                     MessageType.JOB_COMPLETED,
@@ -338,29 +393,56 @@ class WorkerClient:
                         finished_at=result.finished_at,
                         duration_ms=result.duration_ms,
                         result=result.result,
-                        artifact_ids=[],
+                        artifact_ids=artifact_ids,
                     ),
                     correlation_id=dispatch.job_id,
                 )
-            else:
-                await self._send(
-                    transport,
-                    MessageType.JOB_FAILED,
-                    JobFailedPayload(
-                        job_id=dispatch.job_id,
-                        dispatch_id=dispatch.dispatch_id,
-                        lease_id=dispatch.lease_id,
-                        execution_id=execution_id,
-                        started_at=result.started_at,
-                        finished_at=result.finished_at,
-                        error_code=result.error_code or "EXECUTION_ERROR",
-                        error_message=result.error_message or "execution failed",
-                        screenshot_base64=result.screenshot_base64,
-                    ),
-                    correlation_id=dispatch.job_id,
+                return
+            except ProtocolError:
+                failure = (
+                    "RESULT_TOO_LARGE",
+                    "the workflow result is larger than one protocol message",
                 )
-        finally:
-            self._active_leases.pop(dispatch.lease_id, None)
+            except ValueError:
+                failure = (
+                    "RESULT_NOT_SERIALIZABLE",
+                    "the workflow result cannot be encoded as JSON",
+                )
+        await self._send(
+            transport,
+            MessageType.JOB_FAILED,
+            JobFailedPayload(
+                job_id=dispatch.job_id,
+                dispatch_id=dispatch.dispatch_id,
+                lease_id=dispatch.lease_id,
+                execution_id=execution_id,
+                started_at=result.started_at,
+                finished_at=result.finished_at,
+                error_code=_encodable(failure[0]),
+                error_message=_encodable(failure[1]),
+                artifact_ids=artifact_ids,
+            ),
+            correlation_id=dispatch.job_id,
+        )
+
+    async def _upload_screenshot(
+        self, dispatch: JobDispatchPayload, screenshot: bytes | None
+    ) -> list[UUID]:
+        """Upload if the server offered a URL; the job is reported either way."""
+        upload = dispatch.screenshot_upload
+        if screenshot is None or upload is None:
+            return []
+        if not upload.url.startswith(("http://", "https://")):
+            logger.warning("ignoring a screenshot upload URL that is not http(s)")
+            return []
+        try:
+            await asyncio.to_thread(_put, upload.url, screenshot)
+        except Exception:  # noqa: BLE001
+            # Best effort, whatever the storage or a proxy sends back.
+            # The URL carries a signature, so it is not logged.
+            logger.warning("screenshot upload failed for job %s", dispatch.job_id)
+            return []
+        return [upload.artifact_id]
 
     def _apply_server_config(self, payload: RegisteredPayload) -> None:
         self._heartbeat_interval_seconds = payload.heartbeat_interval_seconds
@@ -398,6 +480,7 @@ class WorkerClient:
             | JobAcceptedPayload
             | JobRejectedPayload
             | JobStartedPayload
+            | JobProgressPayload
             | JobCompletedPayload
             | JobFailedPayload
         ),

@@ -45,6 +45,14 @@ class MessageType(StrEnum):
     JOB_FAILED = "job.failed"
 
 
+def _to_utc(value: datetime) -> datetime:
+    try:
+        return value.astimezone(UTC)
+    except OverflowError as error:
+        # Pydantic reports only ValueError from a validator as invalid input.
+        raise ValueError("timestamp is outside the supported range") from error
+
+
 class MessageEnvelope(BaseModel):
     """Common envelope for all worker protocol messages."""
 
@@ -70,7 +78,7 @@ class MessageEnvelope(BaseModel):
     def require_timezone(cls, value: datetime) -> datetime:
         if value.tzinfo is None or value.utcoffset() is None:
             raise ValueError("timestamp must include a UTC offset")
-        return value.astimezone(UTC)
+        return _to_utc(value)
 
 
 class RegistrationPayload(BaseModel):
@@ -159,6 +167,15 @@ class ArtifactPolicySpec(BaseModel):
     video: bool = False
 
 
+class ArtifactUploadSpec(BaseModel):
+    """Short-lived URL to which the worker may PUT one artifact."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    artifact_id: UUID
+    url: str = Field(min_length=1, max_length=4096)
+
+
 class JobDispatchPayload(BaseModel):
     """Server job dispatch message payload sent to an eligible worker."""
 
@@ -173,13 +190,14 @@ class JobDispatchPayload(BaseModel):
     execution: ExecutionSpec = Field(default_factory=ExecutionSpec)
     input: dict[str, Any] = Field(default_factory=dict)
     artifact_policy: ArtifactPolicySpec = Field(default_factory=ArtifactPolicySpec)
+    screenshot_upload: ArtifactUploadSpec | None = None
 
     @field_validator("lease_expires_at")
     @classmethod
     def require_utc_expiry(cls, value: datetime) -> datetime:
         if value.tzinfo is None or value.utcoffset() is None:
             raise ValueError("lease_expires_at must include a UTC offset")
-        return value.astimezone(UTC)
+        return _to_utc(value)
 
 
 class JobAcceptedPayload(BaseModel):
@@ -221,7 +239,7 @@ class JobStartedPayload(BaseModel):
     def require_utc_started(cls, value: datetime) -> datetime:
         if value.tzinfo is None or value.utcoffset() is None:
             raise ValueError("started_at must include a UTC offset")
-        return value.astimezone(UTC)
+        return _to_utc(value)
 
 
 class JobProgressPayload(BaseModel):
@@ -255,7 +273,7 @@ class JobCompletedPayload(BaseModel):
     def require_utc_timestamp(cls, value: datetime) -> datetime:
         if value.tzinfo is None or value.utcoffset() is None:
             raise ValueError("timestamps must include a UTC offset")
-        return value.astimezone(UTC)
+        return _to_utc(value)
 
 
 class JobFailedPayload(BaseModel):
@@ -271,7 +289,7 @@ class JobFailedPayload(BaseModel):
     finished_at: datetime
     error_code: str = Field(min_length=1, max_length=80)
     error_message: str = Field(min_length=1, max_length=2000)
-    screenshot_base64: str | None = None
+    artifact_ids: list[UUID] = Field(default_factory=lambda: list[UUID]())
 
     @field_validator("started_at", "finished_at")
     @classmethod
@@ -280,7 +298,7 @@ class JobFailedPayload(BaseModel):
             return None
         if value.tzinfo is None or value.utcoffset() is None:
             raise ValueError("timestamps must include a UTC offset")
-        return value.astimezone(UTC)
+        return _to_utc(value)
 
 
 def make_envelope(

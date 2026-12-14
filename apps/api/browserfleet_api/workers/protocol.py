@@ -1,7 +1,8 @@
 """Versioned, bounded WebSocket message contracts for worker connections."""
 
+import math
 from datetime import UTC, datetime
-from typing import Any, Literal
+from typing import Any, Literal, cast
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -27,6 +28,14 @@ class ProtocolValidationError(ValueError):
     """Raised when a worker message does not satisfy the stable protocol."""
 
 
+def _to_utc(value: datetime) -> datetime:
+    try:
+        return value.astimezone(UTC)
+    except OverflowError as error:
+        # Pydantic reports only ValueError from a validator as invalid input.
+        raise ValueError("timestamp is outside the supported range") from error
+
+
 class MessageEnvelope(BaseModel):
     """Common protocol metadata carried by every worker WebSocket message."""
 
@@ -45,7 +54,7 @@ class MessageEnvelope(BaseModel):
     def require_timezone(cls, value: datetime) -> datetime:
         if value.tzinfo is None or value.utcoffset() is None:
             raise ValueError("must include a timezone offset")
-        return value.astimezone(UTC)
+        return _to_utc(value)
 
 
 class RegistrationPayload(BaseModel):
@@ -139,6 +148,15 @@ class ArtifactPolicySpec(BaseModel):
     video: bool = False
 
 
+class ArtifactUploadSpec(BaseModel):
+    """Short-lived URL to which the worker may PUT one artifact."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    artifact_id: UUID
+    url: str = Field(min_length=1, max_length=4096)
+
+
 class JobDispatchPayload(BaseModel):
     """Server job dispatch message payload sent to an eligible worker."""
 
@@ -153,13 +171,14 @@ class JobDispatchPayload(BaseModel):
     execution: ExecutionSpec = Field(default_factory=ExecutionSpec)
     input: dict[str, Any] = Field(default_factory=dict)
     artifact_policy: ArtifactPolicySpec = Field(default_factory=ArtifactPolicySpec)
+    screenshot_upload: ArtifactUploadSpec | None = None
 
     @field_validator("lease_expires_at")
     @classmethod
     def require_utc_expiry(cls, value: datetime) -> datetime:
         if value.tzinfo is None or value.utcoffset() is None:
             raise ValueError("lease_expires_at must include a UTC offset")
-        return value.astimezone(UTC)
+        return _to_utc(value)
 
 
 class JobAcceptedPayload(BaseModel):
@@ -201,7 +220,7 @@ class JobStartedPayload(BaseModel):
     def require_utc_started(cls, value: datetime) -> datetime:
         if value.tzinfo is None or value.utcoffset() is None:
             raise ValueError("started_at must include a UTC offset")
-        return value.astimezone(UTC)
+        return _to_utc(value)
 
 
 class JobProgressPayload(BaseModel):
@@ -235,7 +254,7 @@ class JobCompletedPayload(BaseModel):
     def require_utc_timestamp(cls, value: datetime) -> datetime:
         if value.tzinfo is None or value.utcoffset() is None:
             raise ValueError("timestamps must include a UTC offset")
-        return value.astimezone(UTC)
+        return _to_utc(value)
 
 
 class JobFailedPayload(BaseModel):
@@ -251,7 +270,7 @@ class JobFailedPayload(BaseModel):
     finished_at: datetime
     error_code: str = Field(min_length=1, max_length=80)
     error_message: str = Field(min_length=1, max_length=2000)
-    screenshot_base64: str | None = None
+    artifact_ids: list[UUID] = Field(default_factory=lambda: list[UUID](), max_length=10)
 
     @field_validator("started_at", "finished_at")
     @classmethod
@@ -260,7 +279,24 @@ class JobFailedPayload(BaseModel):
             return None
         if value.tzinfo is None or value.utcoffset() is None:
             raise ValueError("timestamps must include a UTC offset")
-        return value.astimezone(UTC)
+        return _to_utc(value)
+
+
+def _storable(value: Any) -> Any:
+    """Drop what PostgreSQL cannot store: U+0000 in text, NaN and infinity in JSON."""
+    if isinstance(value, str):
+        return value.replace("\x00", "")
+    if isinstance(value, float):
+        # null is what the shipped worker's encoder sends for these.
+        return value if math.isfinite(value) else None
+    if isinstance(value, list):
+        return [_storable(item) for item in cast(list[Any], value)]
+    if isinstance(value, dict):
+        return {
+            _storable(key): _storable(item)
+            for key, item in cast(dict[Any, Any], value).items()
+        }
+    return value
 
 
 def parse_worker_message(raw_text: str) -> tuple[MessageEnvelope, BaseModel]:
@@ -274,25 +310,34 @@ def parse_worker_message(raw_text: str) -> tuple[MessageEnvelope, BaseModel]:
 
     if envelope.message_type not in SUPPORTED_WORKER_MESSAGE_TYPES:
         raise ProtocolValidationError("message type is not supported")
+    payload = _storable(envelope.payload)
+    # Text that was only NULs must not turn a job's outcome into an invalid report.
+    if envelope.message_type == "job.failed":
+        if payload.get("error_code") == "":
+            payload["error_code"] = "EXECUTION_ERROR"
+        if not payload.get("error_message"):
+            payload["error_message"] = payload.get("error_code")
+    if envelope.message_type == "job.rejected" and payload.get("reason") == "":
+        payload["reason"] = "no reason given"
     try:
         if envelope.message_type == "worker.register":
-            return envelope, RegistrationPayload.model_validate(envelope.payload)
+            return envelope, RegistrationPayload.model_validate(payload)
         if envelope.message_type == "worker.heartbeat":
-            return envelope, HeartbeatPayload.model_validate(envelope.payload)
+            return envelope, HeartbeatPayload.model_validate(payload)
         if envelope.message_type == "worker.draining":
-            return envelope, DrainingPayload.model_validate(envelope.payload)
+            return envelope, DrainingPayload.model_validate(payload)
         if envelope.message_type == "job.accepted":
-            return envelope, JobAcceptedPayload.model_validate(envelope.payload)
+            return envelope, JobAcceptedPayload.model_validate(payload)
         if envelope.message_type == "job.rejected":
-            return envelope, JobRejectedPayload.model_validate(envelope.payload)
+            return envelope, JobRejectedPayload.model_validate(payload)
         if envelope.message_type == "job.started":
-            return envelope, JobStartedPayload.model_validate(envelope.payload)
+            return envelope, JobStartedPayload.model_validate(payload)
         if envelope.message_type == "job.progress":
-            return envelope, JobProgressPayload.model_validate(envelope.payload)
+            return envelope, JobProgressPayload.model_validate(payload)
         if envelope.message_type == "job.completed":
-            return envelope, JobCompletedPayload.model_validate(envelope.payload)
+            return envelope, JobCompletedPayload.model_validate(payload)
         if envelope.message_type == "job.failed":
-            return envelope, JobFailedPayload.model_validate(envelope.payload)
+            return envelope, JobFailedPayload.model_validate(payload)
         raise ProtocolValidationError(f"unhandled message type: {envelope.message_type}")
     except ValueError as error:
         raise ProtocolValidationError("message payload does not match the protocol") from error

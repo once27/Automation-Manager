@@ -127,7 +127,7 @@ class FakeEnvironment(BrowserEnvironment):
         return self.screenshot_bytes
 
 
-def _dispatch_payload(
+def dispatch_payload_for(
     workflow_name: str = "demo_extraction",
     workflow_version: str = "1.0.0",
     url: str = "https://example.com/test",
@@ -172,7 +172,7 @@ def test_execution_manager_runs_approved_workflow() -> None:
         registry.register("demo_extraction", "1.0.0", DemoExtractionWorkflow())
 
         manager = ExecutionManager(environment=env, registry=registry)
-        payload = _dispatch_payload()
+        payload = dispatch_payload_for()
 
         result = await manager.execute_job(payload)
 
@@ -190,7 +190,7 @@ def test_execution_manager_rejects_unapproved_workflow() -> None:
         env = FakeEnvironment()
         registry = WorkflowRegistry()
         manager = ExecutionManager(environment=env, registry=registry)
-        payload = _dispatch_payload(workflow_name="arbitrary_python_job")
+        payload = dispatch_payload_for(workflow_name="arbitrary_python_job")
 
         result = await manager.execute_job(payload)
 
@@ -209,13 +209,13 @@ def test_execution_manager_captures_screenshot_on_failure() -> None:
         registry.register("demo_extraction", "1.0.0", DemoExtractionWorkflow())
 
         manager = ExecutionManager(environment=env, registry=registry)
-        payload = _dispatch_payload()
+        payload = dispatch_payload_for()
 
         result = await manager.execute_job(payload)
 
         assert result.success is False
         assert result.error_code in ("WORKFLOW_ERROR", "EXECUTION_ERROR")
-        assert result.screenshot_base64 is not None
+        assert result.screenshot == b"\x89PNG\r\n\x1a\nfake"
         assert env.context.closed is True
         assert env.browser.closed is True
 
@@ -241,7 +241,7 @@ class FakeTransport:
 
 def test_worker_client_handles_job_dispatch() -> None:
     worker_id = uuid4()
-    dispatch_payload = _dispatch_payload()
+    dispatch_payload = dispatch_payload_for()
 
     reg_envelope = make_envelope(
         message_type=MessageType.WORKER_REGISTERED,

@@ -1,0 +1,25 @@
+# Linux Docker worker. Build from the repository root:
+#   docker build -f workers/docker/Dockerfile -t browserfleet-worker .
+# Run it with --security-opt seccomp=workers/docker/seccomp_profile.json:
+# Docker's default profile stops Chromium creating its sandbox.
+# The tag must match the Playwright version pinned in workers/agent/pyproject.toml.
+FROM mcr.microsoft.com/playwright/python:v1.65.1-noble
+
+COPY --from=ghcr.io/astral-sh/uv:0.13.7 /uv /usr/local/bin/uv
+
+WORKDIR /app
+ENV UV_PROJECT_ENVIRONMENT=/app/.venv UV_PYTHON_DOWNLOADS=never
+COPY pyproject.toml uv.lock ./
+COPY apps/api/pyproject.toml apps/api/pyproject.toml
+COPY workers/agent/pyproject.toml workers/agent/pyproject.toml
+RUN uv sync --locked --no-dev --package browserfleet-worker --no-install-project \
+    --python /usr/bin/python3 && rm -rf /root/.cache/uv
+
+COPY workers/agent/browserfleet_worker workers/agent/browserfleet_worker
+
+# The provisioned worker.json holds a credential: mount it, never copy it in.
+USER pwuser
+ENV BROWSERFLEET_CHROMIUM_SANDBOX=1
+WORKDIR /app/workers/agent
+ENTRYPOINT ["/app/.venv/bin/python", "-m", "browserfleet_worker"]
+CMD ["--config", "/run/browserfleet/worker.json"]

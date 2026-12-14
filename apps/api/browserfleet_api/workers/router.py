@@ -53,6 +53,7 @@ from browserfleet_api.workers.service import (
     record_worker_job_accepted,
     record_worker_job_completed,
     record_worker_job_failed,
+    record_worker_job_progress,
     record_worker_job_rejected,
     record_worker_job_started,
     register_worker,
@@ -215,6 +216,7 @@ async def connect_worker(websocket: WebSocket) -> None:
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
         return
     session_factory = websocket.app.state.session_factory
+    artifact_store = getattr(websocket.app.state, "artifact_store", None)
     try:
         principal = await run_in_threadpool(
             authenticate_worker, session_factory, credential
@@ -306,8 +308,12 @@ async def connect_worker(websocket: WebSocket) -> None:
             elif envelope.message_type == "job.progress" and isinstance(
                 payload, JobProgressPayload
             ):
-                # Advisory only: accepted so the socket stays open, not stored.
-                continue
+                await run_in_threadpool(
+                    record_worker_job_progress,
+                    session_factory,
+                    principal,
+                    payload,
+                )
             elif envelope.message_type == "job.started" and isinstance(
                 payload, JobStartedPayload
             ):
@@ -325,6 +331,7 @@ async def connect_worker(websocket: WebSocket) -> None:
                     session_factory,
                     principal,
                     payload,
+                    artifact_store,
                 )
             elif envelope.message_type == "job.failed" and isinstance(
                 payload, JobFailedPayload
@@ -334,6 +341,7 @@ async def connect_worker(websocket: WebSocket) -> None:
                     session_factory,
                     principal,
                     payload,
+                    artifact_store,
                 )
             else:
                 raise ProtocolValidationError("unhandled or invalid message type")

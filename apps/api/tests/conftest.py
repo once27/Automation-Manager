@@ -16,8 +16,12 @@ def pytest_configure(config: pytest.Config) -> None:
     """
     del config
     in_ci = os.environ.get("CI", "").strip().casefold() not in _FALSE_VALUES
-    if in_ci and not os.environ.get("BROWSERFLEET_TEST_DATABASE_URL"):
-        raise pytest.UsageError(
-            "CI is set but BROWSERFLEET_TEST_DATABASE_URL is not; the PostgreSQL "
-            "integration tests would be skipped. Provide a test database in CI."
-        )
+    for name in (
+        "BROWSERFLEET_TEST_DATABASE_URL",
+        "BROWSERFLEET_TEST_ARTIFACT_ENDPOINT",
+    ):
+        if in_ci and not os.environ.get(name):
+            raise pytest.UsageError(
+                f"CI is set but {name} is not; integration tests would be skipped. "
+                "Provide the service in CI."
+            )

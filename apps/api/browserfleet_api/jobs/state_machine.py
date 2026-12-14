@@ -138,6 +138,21 @@ def fail_transition(state: str) -> StateTransition:
     )
 
 
+def timeout_transition(state: str) -> StateTransition:
+    """End an active job whose worker reports that its deadline passed."""
+    current = parse_storage_state(state)
+    if current in (JobState.DISPATCHED, JobState.RUNNING):
+        return StateTransition(
+            from_state=current,
+            to_state=JobState.TIMED_OUT,
+            event_type="job.timed_out",
+            finish_job=True,
+        )
+    raise InvalidJobTransitionError(
+        f"Cannot time out a job from state '{current.value}'."
+    )
+
+
 def cancellation_transition(state: str) -> StateTransition | None:
     """Return the API cancellation transition, or None for an idempotent repeat."""
     current = parse_storage_state(state)

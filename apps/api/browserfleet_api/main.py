@@ -10,6 +10,8 @@ from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from browserfleet_api.artifacts.router import router as artifacts_router
+from browserfleet_api.artifacts.storage import load_artifact_store
 from browserfleet_api.db.config import get_database_url
 from browserfleet_api.db.schema_version import verify_schema_is_current
 from browserfleet_api.db.session import create_engine, create_session_factory
@@ -61,6 +63,7 @@ async def lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
         raise
     application.state.session_factory = create_session_factory(engine)
     application.state.worker_connections = WorkerConnectionRegistry()
+    application.state.artifact_store = load_artifact_store()
 
     expiry_task = asyncio.create_task(
         run_lease_sweep(
@@ -93,6 +96,7 @@ app.add_middleware(RequestIdMiddleware)
 
 app.include_router(workflows_router)
 app.include_router(jobs_router)
+app.include_router(artifacts_router)
 app.include_router(workers_router)
 
 

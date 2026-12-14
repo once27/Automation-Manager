@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from typing import Any
 
 from playwright.async_api import (
@@ -52,11 +53,12 @@ class DockerLinuxEnvironment(BrowserEnvironment):
             await self.start()
         assert self._playwright is not None
 
-        args = [
-            "--disable-dev-shm-usage",
-            "--no-sandbox",
-            "--disable-setuid-sandbox",
-        ]
+        # The worker image turns the sandbox on. Elsewhere it stays off, because
+        # many hosts and CI runners cannot create it.
+        sandbox = os.environ.get("BROWSERFLEET_CHROMIUM_SANDBOX") == "1"
+        args = ["--disable-dev-shm-usage"]
+        if not sandbox:
+            args += ["--no-sandbox", "--disable-setuid-sandbox"]
         if extra_args:
             args.extend(extra_args)
 
@@ -65,6 +67,7 @@ class DockerLinuxEnvironment(BrowserEnvironment):
                 return await self._playwright.chromium.launch(
                     headless=headless,
                     args=args,
+                    chromium_sandbox=sandbox,
                 )
             case "firefox":
                 return await self._playwright.firefox.launch(
