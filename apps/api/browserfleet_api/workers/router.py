@@ -2,7 +2,8 @@
 
 import asyncio
 import json
-from collections.abc import Generator
+import time
+from collections.abc import Callable, Generator
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal, Self
 from uuid import UUID
@@ -64,6 +65,11 @@ from browserfleet_api.workers.service import (
 # A healthy worker heartbeats well inside its lease, so a socket that stays
 # silent for a whole lease is dead.
 WORKER_IDLE_TIMEOUT_SECONDS: float = WORKER_LEASE_DURATION_SECONDS
+# Job messages do not check the worker, its credential or its tenant, so a socket
+# that sends only those must still end: each one has this long after its last
+# accepted registration or heartbeat. Time spent applying a report that changes
+# a job is not counted: heartbeats queue behind it.
+WORKER_HEARTBEAT_LIMIT_SECONDS: float = WORKER_LEASE_DURATION_SECONDS
 
 router = APIRouter(prefix="/api/v1/workers", tags=["workers"])
 WorkerReader = Annotated[APIKeyPrincipal, Depends(require_api_key("worker:read"))]
@@ -190,14 +196,20 @@ async def _send_drain(websocket: WebSocket, worker_id: UUID) -> None:
     )
 
 
-async def _next_message(websocket: WebSocket, closing: asyncio.Event) -> str | None:
+async def _next_message(
+    websocket: WebSocket, closing: asyncio.Event, limit: float | None = None
+) -> str | None:
     """Return the next message, or None when the server should close the socket."""
     receive = asyncio.ensure_future(websocket.receive_text())
     signal = asyncio.ensure_future(closing.wait())
     try:
         done, _ = await asyncio.wait(
             {receive, signal},
-            timeout=WORKER_IDLE_TIMEOUT_SECONDS,
+            timeout=(
+                WORKER_IDLE_TIMEOUT_SECONDS
+                if limit is None
+                else max(0.0, min(WORKER_IDLE_TIMEOUT_SECONDS, limit))
+            ),
             return_when=asyncio.FIRST_COMPLETED,
         )
         if signal in done or receive not in done:
@@ -206,6 +218,17 @@ async def _next_message(websocket: WebSocket, closing: asyncio.Event) -> str | N
     finally:
         receive.cancel()
         signal.cancel()
+
+
+async def _apply_report(record: Callable[..., bool], *args: object) -> float:
+    """Run one job report; return how much to extend the heartbeat limit by.
+
+    The time taken if it changed a job, which each dispatch allows only a few
+    times, so a worker cannot use reports to put the limit off for ever.
+    """
+    started = time.monotonic()
+    applied = await run_in_threadpool(record, *args)
+    return time.monotonic() - started if applied else 0.0
 
 
 @router.websocket("/connect")
@@ -248,6 +271,7 @@ async def connect_worker(websocket: WebSocket) -> None:
             register_worker, session_factory, principal, first_payload
         )
         connection_id = registered.connection_id
+        heartbeat_due = time.monotonic() + WORKER_HEARTBEAT_LIMIT_SECONDS
         await _send_registered(
             websocket, worker_id=registered.worker_id, connection_id=connection_id
         )
@@ -261,7 +285,9 @@ async def connect_worker(websocket: WebSocket) -> None:
             await _send_drain(websocket, principal.worker_id)
 
         while True:
-            message = await _next_message(websocket, closing)
+            message = await _next_message(
+                websocket, closing, heartbeat_due - time.monotonic()
+            )
             if message is None:
                 await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
                 return
@@ -278,6 +304,7 @@ async def connect_worker(websocket: WebSocket) -> None:
                     connection_id,
                     payload,
                 )
+                heartbeat_due = time.monotonic() + WORKER_HEARTBEAT_LIMIT_SECONDS
             elif envelope.message_type == "worker.draining" and isinstance(
                 payload, DrainingPayload
             ):
@@ -290,7 +317,7 @@ async def connect_worker(websocket: WebSocket) -> None:
             elif envelope.message_type == "job.accepted" and isinstance(
                 payload, JobAcceptedPayload
             ):
-                await run_in_threadpool(
+                heartbeat_due += await _apply_report(
                     record_worker_job_accepted,
                     session_factory,
                     principal,
@@ -299,7 +326,7 @@ async def connect_worker(websocket: WebSocket) -> None:
             elif envelope.message_type == "job.rejected" and isinstance(
                 payload, JobRejectedPayload
             ):
-                await run_in_threadpool(
+                heartbeat_due += await _apply_report(
                     record_worker_job_rejected,
                     session_factory,
                     principal,
@@ -317,7 +344,7 @@ async def connect_worker(websocket: WebSocket) -> None:
             elif envelope.message_type == "job.started" and isinstance(
                 payload, JobStartedPayload
             ):
-                await run_in_threadpool(
+                heartbeat_due += await _apply_report(
                     record_worker_job_started,
                     session_factory,
                     principal,
@@ -326,7 +353,7 @@ async def connect_worker(websocket: WebSocket) -> None:
             elif envelope.message_type == "job.completed" and isinstance(
                 payload, JobCompletedPayload
             ):
-                await run_in_threadpool(
+                heartbeat_due += await _apply_report(
                     record_worker_job_completed,
                     session_factory,
                     principal,
@@ -336,7 +363,7 @@ async def connect_worker(websocket: WebSocket) -> None:
             elif envelope.message_type == "job.failed" and isinstance(
                 payload, JobFailedPayload
             ):
-                await run_in_threadpool(
+                heartbeat_due += await _apply_report(
                     record_worker_job_failed,
                     session_factory,
                     principal,
@@ -345,6 +372,10 @@ async def connect_worker(websocket: WebSocket) -> None:
                 )
             else:
                 raise ProtocolValidationError("unhandled or invalid message type")
+            # Checked after every message: a flood never lets the receive time out.
+            if time.monotonic() >= heartbeat_due:
+                await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+                return
     except (ProtocolValidationError, WorkerAuthenticationError, WorkerConnectionError):
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
     except WebSocketDisconnect:

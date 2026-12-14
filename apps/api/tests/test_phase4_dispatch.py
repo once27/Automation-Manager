@@ -34,11 +34,28 @@ from browserfleet_api.db.models import (
 from browserfleet_api.db.session import create_session_factory
 from browserfleet_api.errors import APIError, api_error_handler
 from browserfleet_api.jobs.router import router as jobs_router
+from browserfleet_api.workers import router as worker_routes
 from browserfleet_api.workers.connections import WorkerConnectionRegistry
+from browserfleet_api.workers.protocol import (
+    JobAcceptedPayload,
+    JobCompletedPayload,
+    JobFailedPayload,
+    JobRejectedPayload,
+    JobStartedPayload,
+)
 from browserfleet_api.workers.router import router as workers_router
-from browserfleet_api.workers.service import expire_worker_leases
+from browserfleet_api.workers.service import (
+    WorkerPrincipal,
+    expire_worker_leases,
+    record_worker_job_accepted,
+    record_worker_job_completed,
+    record_worker_job_failed,
+    record_worker_job_rejected,
+    record_worker_job_started,
+)
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from pydantic import BaseModel
 from sqlalchemy import Engine, create_engine, event, select, text
 from sqlalchemy.orm import Session
 
@@ -1128,3 +1145,334 @@ def test_dispatch_waits_for_a_disable_already_in_progress(
     assert responses[0].status_code == 409, responses[0].text
     assert responses[0].json()["error"]["code"] == "WORKFLOW_DISABLED"
     assert _job_state(migrated_engine, seed.job_id) == ("QUEUED", 1)
+
+
+def _running_execution(
+    api_client: TestClient, websocket: Any, engine: Engine, seed: Seed, job_id: UUID
+) -> dict[str, Any]:
+    dispatch = _dispatch(api_client, websocket, job_id)
+    execution = {**_lease(dispatch), "execution_id": str(uuid4())}
+    started = {**execution, "started_at": datetime.now(UTC).isoformat()}
+    websocket.send_text(_envelope(seed.worker_id, "job.accepted", execution))
+    websocket.send_text(_envelope(seed.worker_id, "job.started", started))
+    _wait_until(engine, lambda session: session.get_one(Job, job_id).status == "RUNNING")
+    return execution
+
+
+def _report(message_type: str, execution: dict[str, Any]) -> dict[str, Any]:
+    now = datetime.now(UTC).isoformat()
+    reports: dict[str, dict[str, Any]] = {
+        "job.accepted": execution,
+        "job.started": {**execution, "started_at": now},
+        "job.progress": {
+            "job_id": execution["job_id"],
+            "execution_id": execution["execution_id"],
+            "percent": 50,
+        },
+        "job.rejected": {
+            **{key: execution[key] for key in ("job_id", "dispatch_id", "lease_id")},
+            "reason": "busy",
+        },
+        "job.completed": {
+            **execution,
+            "started_at": now,
+            "finished_at": now,
+            "duration_ms": 1,
+            "result": {},
+        },
+        "job.failed": {
+            **execution,
+            "started_at": now,
+            "finished_at": now,
+            "error_code": "WORKFLOW_ERROR",
+            "error_message": "boom",
+        },
+    }
+    return reports[message_type]
+
+
+def _arm_heartbeat_limit(
+    websocket: Any, engine: Engine, seed: Seed, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Shorten the limit from the next heartbeat on, so that setup is not timed."""
+    monkeypatch.setattr(worker_routes, "WORKER_HEARTBEAT_LIMIT_SECONDS", 1.0)
+    _send_heartbeat(websocket, seed, 0.1)
+    _wait_until(engine, _heartbeat_applied(seed, 0.1))
+
+
+def _send_heartbeat(websocket: Any, seed: Seed, cpu: float) -> None:
+    websocket.send_text(
+        _envelope(
+            seed.worker_id,
+            "worker.heartbeat",
+            {"status": "BUSY", "free_concurrency": 0, "resource_usage": {"cpu": cpu}},
+        )
+    )
+
+
+def _slowed(
+    monkeypatch: pytest.MonkeyPatch, message_type: str, seconds: float
+) -> None:
+    name = "record_worker_" + message_type.replace(".", "_")
+    record = getattr(worker_routes, name)
+
+    def slow(*args: Any) -> Any:
+        time.sleep(seconds)
+        return record(*args)
+
+    monkeypatch.setattr(worker_routes, name, slow)
+
+
+def test_slow_reports_do_not_count_against_the_heartbeat_limit(
+    api_client: TestClient,
+    seed: Seed,
+    migrated_engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with Session(migrated_engine) as session:
+        first = session.get_one(Job, seed.job_id)
+        second = Job(
+            tenant_id=first.tenant_id,
+            workflow_id=first.workflow_id,
+            workflow_version="1.0.0",
+            input_payload={},
+        )
+        session.add(second)
+        session.commit()
+        job_ids = [seed.job_id, second.id]
+
+    with api_client.websocket_connect(
+        "/api/v1/workers/connect", headers=WORKER_AUTH
+    ) as websocket:
+        _register(websocket, seed.worker_id)
+        executions = [
+            _running_execution(api_client, websocket, migrated_engine, seed, job_id)
+            for job_id in job_ids
+        ]
+        # Each report alone takes longer than the limit, as a slow artifact check can.
+        _slowed(monkeypatch, "job.completed", 1.2)
+        _arm_heartbeat_limit(websocket, migrated_engine, seed, monkeypatch)
+        for execution in executions:
+            websocket.send_text(
+                _envelope(
+                    seed.worker_id, "job.completed", _report("job.completed", execution)
+                )
+            )
+        _send_heartbeat(websocket, seed, 0.9)
+
+        # Applied only if both reports were handled and the socket stayed open.
+        _wait_until(migrated_engine, _heartbeat_applied(seed, 0.9))
+        with Session(migrated_engine) as session:
+            statuses = [session.get_one(Job, job_id).status for job_id in job_ids]
+            assert statuses == ["SUCCEEDED", "SUCCEEDED"]
+
+
+@pytest.mark.parametrize(
+    "message_type",
+    [
+        "job.accepted",
+        "job.started",
+        "job.progress",
+        "job.rejected",
+        "job.completed",
+        "job.failed",
+    ],
+)
+def test_reports_that_change_no_job_do_not_extend_the_heartbeat_limit(
+    api_client: TestClient,
+    seed: Seed,
+    migrated_engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    message_type: str,
+) -> None:
+    with api_client.websocket_connect(
+        "/api/v1/workers/connect", headers=WORKER_AUTH
+    ) as websocket:
+        _register(websocket, seed.worker_id)
+        execution = _running_execution(
+            api_client, websocket, migrated_engine, seed, seed.job_id
+        )
+        if message_type in ("job.completed", "job.failed"):
+            execution = {**execution, "lease_id": str(uuid4())}  # a stale report
+        # Slow enough that counting these as work would hold the socket open.
+        _slowed(monkeypatch, message_type, 0.3)
+        _arm_heartbeat_limit(websocket, migrated_engine, seed, monkeypatch)
+        for _ in range(40):
+            websocket.send_text(
+                _envelope(
+                    seed.worker_id, message_type, _report(message_type, execution)
+                )
+            )
+
+        _wait_until(
+            migrated_engine,
+            lambda session: session.get_one(Worker, seed.worker_id).connection_id is None,
+        )
+
+    with Session(migrated_engine) as session:
+        assert session.get_one(Job, seed.job_id).status == "RUNNING"
+
+
+def test_each_job_report_says_whether_it_changed_the_job(
+    api_client: TestClient, seed: Seed, migrated_engine: Engine
+) -> None:
+    factory = create_session_factory(migrated_engine)
+    with api_client.websocket_connect(
+        "/api/v1/workers/connect", headers=WORKER_AUTH
+    ) as websocket:
+        _register(websocket, seed.worker_id)
+        dispatch = _dispatch(api_client, websocket, seed.job_id)
+        with Session(migrated_engine) as session:
+            principal = WorkerPrincipal(
+                tenant_id=session.get_one(Job, seed.job_id).tenant_id,
+                worker_id=seed.worker_id,
+                credential_id=session.scalars(select(WorkerCredential.id)).one(),
+            )
+        execution = {**_lease(dispatch), "execution_id": str(uuid4())}
+
+        def payload[T: BaseModel](model: type[T], message_type: str) -> T:
+            return model.model_validate_json(
+                json.dumps(_report(message_type, execution))
+            )
+
+        accepted = payload(JobAcceptedPayload, "job.accepted")
+        started = payload(JobStartedPayload, "job.started")
+        completed = payload(JobCompletedPayload, "job.completed")
+        failed = payload(JobFailedPayload, "job.failed")
+        rejected = payload(JobRejectedPayload, "job.rejected")
+
+        assert record_worker_job_accepted(factory, principal, accepted) is True
+        assert record_worker_job_accepted(factory, principal, accepted) is False
+        assert record_worker_job_started(factory, principal, started) is True
+        assert record_worker_job_started(factory, principal, started) is False
+        assert record_worker_job_rejected(factory, principal, rejected) is False
+        assert record_worker_job_completed(factory, principal, completed) is True
+        assert record_worker_job_completed(factory, principal, completed) is False
+        assert record_worker_job_failed(factory, principal, failed) is False
+
+
+def test_rejecting_or_failing_a_dispatched_job_says_it_changed_the_job(
+    api_client: TestClient, seed: Seed, migrated_engine: Engine
+) -> None:
+    factory = create_session_factory(migrated_engine)
+    with api_client.websocket_connect(
+        "/api/v1/workers/connect", headers=WORKER_AUTH
+    ) as websocket:
+        _register(websocket, seed.worker_id)
+        with Session(migrated_engine) as session:
+            principal = WorkerPrincipal(
+                tenant_id=session.get_one(Job, seed.job_id).tenant_id,
+                worker_id=seed.worker_id,
+                credential_id=session.scalars(select(WorkerCredential.id)).one(),
+            )
+
+        first = _lease(_dispatch(api_client, websocket, seed.job_id))
+        rejected = JobRejectedPayload.model_validate({**first, "reason": "busy"})
+        assert record_worker_job_rejected(factory, principal, rejected) is True
+        assert record_worker_job_rejected(factory, principal, rejected) is False
+
+        second = _lease(_dispatch(api_client, websocket, seed.job_id))
+        execution = {**second, "execution_id": str(uuid4())}
+        failed = JobFailedPayload.model_validate_json(
+            json.dumps(_report("job.failed", execution))
+        )
+        assert record_worker_job_failed(factory, principal, failed) is True
+        assert record_worker_job_failed(factory, principal, failed) is False
+
+
+class _WatchedStore(_FakeStore):
+    """Counts storage reads and can act while one is in progress."""
+
+    def __init__(self, during_read: Callable[[], object] = lambda: None) -> None:
+        self.reads = 0
+        self._during_read = during_read
+
+    def inspect(self, key: str) -> StoredObject:
+        self.reads += 1
+        self._during_read()
+        return super().inspect(key)
+
+
+@pytest.mark.parametrize("message_type", ["job.completed", "job.failed"])
+def test_report_for_a_cancelled_job_does_not_read_storage(
+    api_client: TestClient,
+    seed: Seed,
+    migrated_engine: Engine,
+    message_type: str,
+) -> None:
+    store = _WatchedStore()
+    cast(Any, api_client.app).state.artifact_store = store
+
+    with api_client.websocket_connect(
+        "/api/v1/workers/connect", headers=WORKER_AUTH
+    ) as websocket:
+        _register(websocket, seed.worker_id)
+        dispatch = _dispatch(api_client, websocket, seed.job_id)
+        execution = {**_lease(dispatch), "execution_id": str(uuid4())}
+        websocket.send_text(
+            _envelope(seed.worker_id, "job.started", _report("job.started", execution))
+        )
+        _wait_until(
+            migrated_engine,
+            lambda session: session.get_one(Job, seed.job_id).status == "RUNNING",
+        )
+        _, version = _job_state(migrated_engine, seed.job_id)
+        cancelled = api_client.post(
+            f"/api/v1/jobs/{seed.job_id}/cancel",
+            headers={**AUTH, "If-Match": f'"{version}"'},
+        )
+        assert cancelled.json()["status"] == "CANCEL_REQUESTED", cancelled.text
+        report = {
+            **_report(message_type, execution),
+            "artifact_ids": [dispatch["screenshot_upload"]["artifact_id"]],
+        }
+        websocket.send_text(_envelope(seed.worker_id, message_type, report))
+        # Handled after the report, so the report has been dealt with by then.
+        _send_heartbeat(websocket, seed, 0.4)
+        _wait_until(migrated_engine, _heartbeat_applied(seed, 0.4))
+
+    assert store.reads == 0
+    assert _job_state(migrated_engine, seed.job_id)[0] == "CANCEL_REQUESTED"
+
+
+def test_completion_that_overtakes_job_started_keeps_its_screenshot(
+    api_client: TestClient, seed: Seed, migrated_engine: Engine
+) -> None:
+    """A reconnected worker's reports can overlap the old socket's job.started."""
+    factory = create_session_factory(migrated_engine)
+    cast(Any, api_client.app).state.artifact_store = _FakeStore()  # offers an upload
+    with api_client.websocket_connect(
+        "/api/v1/workers/connect", headers=WORKER_AUTH
+    ) as websocket:
+        _register(websocket, seed.worker_id)
+        dispatch = _dispatch(api_client, websocket, seed.job_id)
+        execution = {**_lease(dispatch), "execution_id": str(uuid4())}
+        with Session(migrated_engine) as session:
+            principal = WorkerPrincipal(
+                tenant_id=session.get_one(Job, seed.job_id).tenant_id,
+                worker_id=seed.worker_id,
+                credential_id=session.scalars(select(WorkerCredential.id)).one(),
+            )
+        started = JobStartedPayload.model_validate_json(
+            json.dumps(_report("job.started", execution))
+        )
+        # job.started commits after the completion has begun on a DISPATCHED job.
+        store = _WatchedStore(
+            lambda: record_worker_job_started(factory, principal, started)
+        )
+        completed = JobCompletedPayload.model_validate_json(
+            json.dumps(
+                {
+                    **_report("job.completed", execution),
+                    "artifact_ids": [dispatch["screenshot_upload"]["artifact_id"]],
+                }
+            )
+        )
+
+        assert record_worker_job_completed(
+            factory, principal, completed, cast(Any, store)
+        )
+
+    with Session(migrated_engine) as session:
+        assert session.get_one(Job, seed.job_id).status == "SUCCEEDED"
+        assert len(session.scalars(select(Artifact)).all()) == 1
