@@ -26,11 +26,12 @@ from browserfleet_worker.workflows.base import WorkflowNotFoundError
 from browserfleet_worker.workflows.demo import DemoExtractionWorkflow
 from browserfleet_worker.workflows.registry import WorkflowRegistry
 from pydantic import SecretStr
-from websockets.exceptions import ConnectionClosed
 
 
 class FakePage:
-    def __init__(self, title_text: str = "Test Title", should_fail: bool = False) -> None:
+    def __init__(
+        self, title_text: str = "Test Title", should_fail: bool = False
+    ) -> None:
         self.title_text = title_text
         self.should_fail = should_fail
         self.closed = False
@@ -231,9 +232,11 @@ class FakeTransport:
         self.sent.append(data)
 
     async def recv(self) -> str:
-        if self.incoming:
-            return self.incoming.popleft()
-        raise ConnectionClosed(None, None)
+        if not self.incoming:  # a quiet socket, not a broken one
+            # Bounded, so that a worker which never moves on fails the test.
+            await asyncio.sleep(10)
+            raise AssertionError("the worker is still reading an exhausted script")
+        return self.incoming.popleft()
 
     async def close(self) -> None:
         pass
@@ -268,11 +271,13 @@ def test_worker_client_handles_job_dispatch() -> None:
         payload={},
     )
 
-    transport = FakeTransport([
-        reg_envelope.model_dump_json(),
-        dispatch_envelope.model_dump_json(),
-        shutdown_envelope.model_dump_json(),
-    ])
+    transport = FakeTransport(
+        [
+            reg_envelope.model_dump_json(),
+            dispatch_envelope.model_dump_json(),
+            shutdown_envelope.model_dump_json(),
+        ]
+    )
 
     env = FakeEnvironment()
     registry = WorkflowRegistry()

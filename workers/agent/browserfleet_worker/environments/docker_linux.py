@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 from typing import Any
@@ -26,11 +27,13 @@ class DockerLinuxEnvironment(BrowserEnvironment):
 
     def __init__(self) -> None:
         self._playwright: Playwright | None = None
+        self._starting = asyncio.Lock()
 
     async def start(self) -> None:
         """Start Playwright driver instance if not already running."""
-        if self._playwright is None:
-            self._playwright = await async_playwright().start()
+        async with self._starting:  # jobs running together share one driver
+            if self._playwright is None:
+                self._playwright = await async_playwright().start()
 
     async def stop(self) -> None:
         """Stop Playwright driver instance."""

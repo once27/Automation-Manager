@@ -22,7 +22,7 @@ from alembic.config import Config
 from browserfleet_api.db.models import ApiKey, Tenant
 from browserfleet_api.main import app
 from browserfleet_worker.agent.execution_manager import ExecutionManager
-from browserfleet_worker.client import WorkerClient
+from browserfleet_worker.client import WorkerClient, WorkerTransport, connect_websocket
 from browserfleet_worker.config import WorkerCapabilities, WorkerConfig, WorkerResources
 from browserfleet_worker.environments.docker_linux import DockerLinuxEnvironment
 from playwright.async_api import Browser, BrowserContext
@@ -85,6 +85,9 @@ class _QuietHandler(SimpleHTTPRequestHandler):
         if self.path == "/never-loads":
             time.sleep(10)  # longer than the job timeout that visits it
             return
+        if self.path == "/slow":
+            time.sleep(3)  # long enough to act while the job is running
+            self.path = "/index.html"
         super().do_GET()
 
 
@@ -112,7 +115,9 @@ def database_url() -> Iterator[str]:
     """A migrated temporary schema, addressed by URL so the real app can use it."""
     base = os.environ.get("BROWSERFLEET_TEST_DATABASE_URL")
     if base is None:
-        pytest.skip("set BROWSERFLEET_TEST_DATABASE_URL to run PostgreSQL integration tests")
+        pytest.skip(
+            "set BROWSERFLEET_TEST_DATABASE_URL to run PostgreSQL integration tests"
+        )
     admin = create_engine(base)
     schema = f"test_{uuid4().hex}"
     with admin.begin() as connection:
@@ -200,15 +205,41 @@ def environment() -> _RecordingEnvironment:
     return _RecordingEnvironment()
 
 
+class _Link:
+    """The shipped connector, with a way for the test to cut the connection."""
+
+    def __init__(self) -> None:
+        self.connections: list[WorkerTransport] = []
+        self.may_reconnect = threading.Event()
+        self.may_reconnect.set()
+
+    async def connect(self, config: WorkerConfig) -> WorkerTransport:
+        while not self.may_reconnect.is_set():
+            await asyncio.sleep(0.05)
+        connection = await connect_websocket(config)
+        self.connections.append(connection)
+        return connection
+
+
 @dataclass
 class _Worker:
     id: UUID
     shut_down: Callable[[], None]
+    cut_connection: Callable[[], None]
+    allow_reconnect: Callable[[], None]
+
+
+@pytest.fixture
+def max_concurrency() -> int:
+    return 1
 
 
 @pytest.fixture
 def worker_process(
-    api: httpx2.Client, chromium: None, environment: _RecordingEnvironment
+    api: httpx2.Client,
+    chromium: None,
+    environment: _RecordingEnvironment,
+    max_concurrency: int,
 ) -> Iterator[_Worker]:
     """Run the shipped client, connector and Chromium adapter in a thread."""
     registered = api.post(
@@ -217,7 +248,7 @@ def worker_process(
             "worker_name": "e2e-worker",
             "platform": "linux",
             "environment": "docker",
-            "max_concurrency": 1,
+            "max_concurrency": max_concurrency,
         },
     ).json()
     worker_id = UUID(registered["worker"]["id"])
@@ -233,15 +264,22 @@ def worker_process(
             browsers=["chromium"],
             execution_modes=["headless"],
             session_modes=["ephemeral"],
-            max_concurrency=1,
+            max_concurrency=max_concurrency,
         ),
         resources=WorkerResources(cpu_cores=2, memory_mb=2048),
         # TLS is terminated outside the process, so the test dials plain ws.
     ).model_copy(
-        update={"endpoint": f"ws://127.0.0.1:{api.base_url.port}/api/v1/workers/connect"}
+        update={
+            "endpoint": f"ws://127.0.0.1:{api.base_url.port}/api/v1/workers/connect"
+        }
     )
     loop = asyncio.new_event_loop()
-    client = WorkerClient(config, execution_manager=ExecutionManager(environment))
+    link = _Link()
+    client = WorkerClient(
+        config,
+        connector=link.connect,
+        execution_manager=ExecutionManager(environment),
+    )
 
     async def run() -> None:
         try:
@@ -258,6 +296,11 @@ def worker_process(
         assert not thread.is_alive(), "the worker did not stop in time"
         assert task.exception() is None
 
+    def cut_connection() -> None:
+        link.may_reconnect.clear()
+        closing = link.connections[-1].close()
+        asyncio.run_coroutine_threadsafe(closing, loop).result(10)
+
     def serve() -> None:
         with suppress(asyncio.CancelledError):
             loop.run_until_complete(task)
@@ -268,7 +311,7 @@ def worker_process(
         lambda: api.get(f"/api/v1/workers/{worker_id}").json()["status"] == "ONLINE",
         "the worker to come online",
     )
-    yield _Worker(worker_id, shut_down)
+    yield _Worker(worker_id, shut_down, cut_connection, link.may_reconnect.set)
     if thread.is_alive():
         loop.call_soon_threadsafe(task.cancel)
     thread.join(20)
@@ -329,8 +372,10 @@ def _run_job(
         api, workflow, url, timeout_seconds=timeout_seconds, extra_input=extra_input
     )
     _wait_for(
-        lambda: api.get(f"/api/v1/jobs/{job['id']}").json()["status"]
-        in ("SUCCEEDED", "FAILED", "TIMED_OUT"),
+        lambda: (
+            api.get(f"/api/v1/jobs/{job['id']}").json()["status"]
+            in ("SUCCEEDED", "FAILED", "TIMED_OUT")
+        ),
         "the job to finish",
     )
     attempt = api.get(f"/api/v1/jobs/{job['id']}/attempts").json()["items"][-1]
@@ -407,16 +452,16 @@ def test_shutting_the_worker_down_fails_its_running_job(
     job = _submit_job(api, "demo_extraction", url)
     job_path = f"/api/v1/jobs/{job['id']}"
     _wait_for(
-        lambda: api.get(job_path).json()["status"] == "RUNNING"
-        and environment.contexts == 1,
+        lambda: (
+            api.get(job_path).json()["status"] == "RUNNING"
+            and environment.contexts == 1
+        ),
         "the job to be running",
     )
 
     worker_process.shut_down()
 
-    _wait_for(
-        lambda: api.get(job_path).json()["status"] != "RUNNING", "the job to end"
-    )
+    _wait_for(lambda: api.get(job_path).json()["status"] != "RUNNING", "the job to end")
     assert api.get(job_path).json()["status"] == "FAILED"
     attempt = api.get(f"{job_path}/attempts").json()["items"][-1]
     assert attempt["error_code"] == "WORKER_SHUTDOWN"
@@ -427,6 +472,72 @@ def test_shutting_the_worker_down_fails_its_running_job(
         lambda: api.get(worker_path).json()["status"] == "OFFLINE",
         "the worker to go offline",
     )
+
+
+def test_result_survives_a_lost_connection(
+    api: httpx2.Client,
+    worker_process: _Worker,
+    environment: _RecordingEnvironment,
+    demo_url: str,
+) -> None:
+    job = _submit_job(api, "demo_extraction", demo_url.replace("index.html", "slow"))
+    job_path = f"/api/v1/jobs/{job['id']}"
+    worker_path = f"/api/v1/workers/{worker_process.id}"
+    _wait_for(
+        lambda: (
+            api.get(job_path).json()["status"] == "RUNNING"
+            and environment.contexts == 1
+        ),
+        "the job to be running",
+    )
+
+    worker_process.cut_connection()
+    _wait_for(
+        lambda: api.get(worker_path).json()["status"] == "OFFLINE",
+        "the API to notice",
+    )
+    # The job finishes with no connection to report it on.
+    _wait_for(lambda: environment.contexts_closed == 1, "the job to finish")
+    assert api.get(job_path).json()["status"] == "RUNNING"
+    worker_process.allow_reconnect()
+
+    _wait_for(
+        lambda: api.get(job_path).json()["status"] == "SUCCEEDED",
+        "the held result to arrive",
+    )
+    assert api.get(job_path).json()["result"]["items_count"] == 3
+    [attempt] = api.get(f"{job_path}/attempts").json()["items"]
+    assert attempt["status"] == "SUCCEEDED"
+
+
+@pytest.mark.parametrize("max_concurrency", [2])
+def test_one_worker_runs_two_browsers_at_once(
+    api: httpx2.Client,
+    worker: UUID,
+    environment: _RecordingEnvironment,
+    demo_url: str,
+) -> None:
+    del worker
+    url = demo_url.replace("index.html", "slow")
+    jobs = [_submit_job(api, "demo_extraction", url) for _ in range(2)]
+
+    _wait_for(
+        lambda: (
+            [api.get(f"/api/v1/jobs/{job['id']}").json()["status"] for job in jobs]
+            == ["RUNNING", "RUNNING"]
+            and environment.contexts == 2
+        ),
+        "both jobs to be running",
+    )
+    assert environment.contexts_closed == 0
+    _wait_for(
+        lambda: (
+            [api.get(f"/api/v1/jobs/{job['id']}").json()["status"] for job in jobs]
+            == ["SUCCEEDED", "SUCCEEDED"]
+        ),
+        "both jobs to succeed",
+    )
+    environment.assert_everything_closed()
 
 
 def test_failed_job_keeps_a_screenshot_the_tenant_can_download(
