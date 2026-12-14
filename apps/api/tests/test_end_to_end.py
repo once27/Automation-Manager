@@ -9,7 +9,11 @@ from collections.abc import Callable, Iterator
 from contextlib import suppress
 from dataclasses import dataclass
 from functools import partial
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from http.server import (
+    BaseHTTPRequestHandler,
+    SimpleHTTPRequestHandler,
+    ThreadingHTTPServer,
+)
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -19,8 +23,11 @@ import pytest
 import uvicorn
 from alembic import command
 from alembic.config import Config
+from browserfleet_api import main as api_main
 from browserfleet_api.db.models import ApiKey, Tenant
 from browserfleet_api.main import app
+from browserfleet_api.workers import router as worker_routes
+from browserfleet_api.workers import service as worker_service
 from browserfleet_worker.agent.execution_manager import ExecutionManager
 from browserfleet_worker.client import WorkerClient, WorkerTransport, connect_websocket
 from browserfleet_worker.config import WorkerCapabilities, WorkerConfig, WorkerResources
@@ -227,6 +234,7 @@ class _Worker:
     shut_down: Callable[[], None]
     cut_connection: Callable[[], None]
     allow_reconnect: Callable[[], None]
+    connections: Callable[[], int]
 
 
 @pytest.fixture
@@ -311,7 +319,13 @@ def worker_process(
         lambda: api.get(f"/api/v1/workers/{worker_id}").json()["status"] == "ONLINE",
         "the worker to come online",
     )
-    yield _Worker(worker_id, shut_down, cut_connection, link.may_reconnect.set)
+    yield _Worker(
+        worker_id,
+        shut_down,
+        cut_connection,
+        link.may_reconnect.set,
+        lambda: len(link.connections),
+    )
     if thread.is_alive():
         loop.call_soon_threadsafe(task.cancel)
     thread.join(20)
@@ -330,6 +344,7 @@ def _submit_job(
     *,
     timeout_seconds: int = 60,
     extra_input: dict[str, str] | None = None,
+    artifacts: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     api.post(
         "/api/v1/workflows",
@@ -353,6 +368,7 @@ def _submit_job(
             "requirements": {},
             "input": {"url": url, **(extra_input or {})},
             "retry_policy": {"max_attempts": 1},
+            "artifacts": artifacts or {},
         },
     ).json()
     dispatched = api.post(f"/api/v1/jobs/{job['id']}/dispatch")
@@ -556,7 +572,10 @@ def test_failed_job_keeps_a_screenshot_the_tenant_can_download(
 
     assert job["status"] == "FAILED", attempt
     environment.assert_everything_closed()
-    [artifact] = api.get(f"/api/v1/jobs/{job['id']}/artifacts").json()["items"]
+    artifacts = f"/api/v1/jobs/{job['id']}/artifacts"
+    # Recorded after the job finishes, once the upload has been read back.
+    _wait_for(lambda: api.get(artifacts).json()["items"], "the screenshot")
+    [artifact] = api.get(artifacts).json()["items"]
     assert artifact["artifact_type"] == "screenshot"
     assert artifact["attempt_id"] == attempt["id"]
     link = api.get(f"/api/v1/artifacts/{artifact['id']}/download-url").json()
@@ -582,3 +601,112 @@ def test_source_code_in_the_input_is_only_data(
 
     assert job["status"] == "SUCCEEDED", attempt
     assert not marker.exists()
+
+
+class _HeldStorage(BaseHTTPRequestHandler):
+    """Just enough of S3: takes uploads, answers no object read until released."""
+
+    protocol_version = "HTTP/1.1"
+    released: threading.Event
+    objects: dict[str, bytes]
+
+    def log_message(self, format: str, *args: Any) -> None:
+        pass
+
+    def do_PUT(self) -> None:
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        self.objects[self.path.split("?")[0]] = body
+        self._answer(b"")
+
+    def do_HEAD(self) -> None:
+        self._read_object(send_body=False)
+
+    def do_GET(self) -> None:
+        self._read_object(send_body=True)
+
+    def _read_object(self, *, send_body: bool) -> None:
+        path = self.path.split("?")[0]
+        if "/tenants/" not in path:  # the bucket check
+            self._answer(b"")
+            return
+        self.released.wait(30)
+        self._answer(self.objects[path], send_body=send_body)
+
+    def _answer(self, body: bytes, *, send_body: bool = True) -> None:
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Type", "image/png")
+        self.send_header("ETag", '"test"')
+        self.send_header("Last-Modified", "Mon, 14 Dec 2026 00:00:00 GMT")
+        self.end_headers()
+        if send_body:
+            self.wfile.write(body)
+
+
+@pytest.fixture
+def held_storage(monkeypatch: pytest.MonkeyPatch) -> Iterator[threading.Event]:
+    """Point the API and its workers at storage that answers reads once set."""
+    released = threading.Event()
+    handler = type("_Storage", (_HeldStorage,), {"released": released, "objects": {}})
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setenv(
+        "BROWSERFLEET_TEST_ARTIFACT_ENDPOINT",
+        f"http://127.0.0.1:{server.server_address[1]}",
+    )
+    monkeypatch.setenv("BROWSERFLEET_TEST_ARTIFACT_ACCESS_KEY", "browserfleet")
+    monkeypatch.setenv("BROWSERFLEET_TEST_ARTIFACT_SECRET_KEY", "browserfleet-local")
+    yield released
+    released.set()
+    server.shutdown()
+    server.server_close()
+
+
+@pytest.fixture
+def short_lease(monkeypatch: pytest.MonkeyPatch) -> float:
+    """A three second lease, swept twice a second, with a heartbeat every second."""
+    lease = 3
+    monkeypatch.setattr(worker_service, "WORKER_LEASE_DURATION_SECONDS", lease)
+    monkeypatch.setattr(worker_routes, "WORKER_LEASE_DURATION_SECONDS", lease)
+    monkeypatch.setattr(worker_routes, "WORKER_IDLE_TIMEOUT_SECONDS", lease)
+    monkeypatch.setattr(worker_routes, "WORKER_HEARTBEAT_LIMIT_SECONDS", lease)
+    monkeypatch.setattr(worker_routes, "HEARTBEAT_INTERVAL_SECONDS", 1)
+    monkeypatch.setattr(api_main, "_WORKER_LEASE_SWEEP_INTERVAL_SECONDS", 0.5)
+    return lease
+
+
+def test_slow_storage_delays_only_the_screenshot(
+    short_lease: float,
+    held_storage: threading.Event,
+    api: httpx2.Client,
+    worker_process: _Worker,
+    demo_url: str,
+) -> None:
+    """Reading a screenshot once held up the heartbeats and reports behind it."""
+
+    def status(job: dict[str, Any]) -> str:
+        return api.get(f"/api/v1/jobs/{job['id']}").json()["status"]
+
+    def artifacts(job: dict[str, Any]) -> int:
+        return len(api.get(f"/api/v1/jobs/{job['id']}/artifacts").json()["items"])
+
+    jobs: list[dict[str, Any]] = []
+    for _ in range(2):
+        job = _submit_job(
+            api, "demo_extraction", demo_url, artifacts={"screenshots": "always"}
+        )
+        deadline = time.monotonic() + 6
+        while status(job) != "SUCCEEDED":
+            assert time.monotonic() < deadline, "the report waited for storage"
+            time.sleep(0.1)
+        jobs.append(job)
+
+    time.sleep(short_lease + 1)  # past the lease and a sweep, storage still silent
+    worker_url = f"/api/v1/workers/{worker_process.id}"
+    assert api.get(worker_url).json()["status"] == "ONLINE"
+    assert worker_process.connections() == 1
+    assert [artifacts(job) for job in jobs] == [0, 0]
+
+    held_storage.set()
+
+    _wait_for(lambda: [artifacts(job) for job in jobs] == [1, 1], "the screenshots")

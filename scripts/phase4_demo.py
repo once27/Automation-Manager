@@ -82,6 +82,16 @@ def _wait(condition: Any, what: str) -> None:
         time.sleep(0.5)
 
 
+def _artifacts(api: httpx2.Client, job_path: str, status: str) -> list[Any]:
+    """A failed job's screenshot is recorded shortly after the job finishes."""
+    deadline = time.monotonic() + (0 if status == "SUCCEEDED" else 5)
+    while True:
+        items = api.get(f"{job_path}/artifacts").json()["items"]
+        if items or time.monotonic() >= deadline:
+            return items
+        time.sleep(0.2)
+
+
 def _job(
     api: httpx2.Client,
     title: str,
@@ -119,7 +129,7 @@ def _job(
     if attempt["error_code"]:
         message = attempt["error_message"].splitlines()[0][:150]
         print(f"error:    {attempt['error_code']}: {message}")
-    for artifact in api.get(f"{job_path}/artifacts").json()["items"]:
+    for artifact in _artifacts(api, job_path, job["status"]):
         link = api.get(f"/api/v1/artifacts/{artifact['id']}/download-url").json()
         image = httpx2.get(link["url"]).content
         print(

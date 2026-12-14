@@ -26,6 +26,7 @@ from browserfleet_api.jobs.router import router as jobs_router
 from browserfleet_api.request_id import RequestIdMiddleware, configure_request_logging
 from browserfleet_api.workers.connections import WorkerConnectionRegistry
 from browserfleet_api.workers.router import router as workers_router
+from browserfleet_api.workers.screenshots import ScreenshotChecks
 from browserfleet_api.workers.service import expire_worker_leases
 from browserfleet_api.workflows import router as workflows_router
 
@@ -64,6 +65,7 @@ async def lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
     application.state.session_factory = create_session_factory(engine)
     application.state.worker_connections = WorkerConnectionRegistry()
     application.state.artifact_store = load_artifact_store()
+    application.state.screenshot_checks = ScreenshotChecks()
 
     expiry_task = asyncio.create_task(
         run_lease_sweep(
@@ -77,6 +79,7 @@ async def lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
         expiry_task.cancel()
         with suppress(asyncio.CancelledError):
             await expiry_task
+        await application.state.screenshot_checks.close()
         engine.dispose()
 
 

@@ -5,6 +5,7 @@ import json
 import time
 from collections.abc import Callable, Generator
 from datetime import UTC, datetime
+from functools import partial
 from typing import Annotated, Any, Literal, Self
 from uuid import UUID
 
@@ -17,10 +18,11 @@ from pydantic import (
     model_validator,
 )
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 from starlette.concurrency import run_in_threadpool
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
+from browserfleet_api.artifacts.storage import ArtifactStore
 from browserfleet_api.auth import APIKeyPrincipal, require_api_key
 from browserfleet_api.db.models import Worker
 from browserfleet_api.errors import APIError
@@ -42,15 +44,18 @@ from browserfleet_api.workers.protocol import (
     server_envelope,
 )
 from browserfleet_api.workers.provisioning import check_compatible, create_worker
+from browserfleet_api.workers.screenshots import ScreenshotChecks
 from browserfleet_api.workers.service import (
     HEARTBEAT_INTERVAL_SECONDS,
     WORKER_LEASE_DURATION_SECONDS,
     WorkerAuthenticationError,
     WorkerConnectionError,
+    WorkerPrincipal,
     authenticate_worker,
     disconnect_worker,
     mark_worker_draining,
     record_heartbeat,
+    record_uploaded_screenshot,
     record_worker_job_accepted,
     record_worker_job_completed,
     record_worker_job_failed,
@@ -155,6 +160,46 @@ def _registry(application: Any) -> WorkerConnectionRegistry:
     return registry
 
 
+def _screenshot_checks(application: Any) -> ScreenshotChecks:
+    checks = getattr(application.state, "screenshot_checks", None)
+    if checks is None:
+        checks = ScreenshotChecks()
+        application.state.screenshot_checks = checks
+    return checks
+
+
+def _check_screenshot(
+    checks: ScreenshotChecks,
+    session_factory: sessionmaker[Session],
+    principal: WorkerPrincipal,
+    store: ArtifactStore | None,
+    payload: JobCompletedPayload | JobFailedPayload,
+) -> None:
+    """Have an applied report's screenshot recorded, without waiting for it."""
+    if store is None or not payload.artifact_ids:
+        return
+    # Only the identifiers: a result can be large, and a check can wait long.
+    job_id, dispatch_id, lease_id = (
+        payload.job_id,
+        payload.dispatch_id,
+        payload.lease_id,
+    )
+    artifact_ids = tuple(payload.artifact_ids)
+    checks.start(
+        lambda stopping: record_uploaded_screenshot(
+            session_factory,
+            principal,
+            store,
+            job_id=job_id,
+            dispatch_id=dispatch_id,
+            lease_id=lease_id,
+            artifact_ids=artifact_ids,
+            stopping=stopping,
+        ),
+        job_id=job_id,
+    )
+
+
 def _worker_credential(websocket: WebSocket) -> str | None:
     authorization = websocket.headers.get("authorization")
     if authorization is None:
@@ -220,15 +265,22 @@ async def _next_message(
         signal.cancel()
 
 
-async def _apply_report(record: Callable[..., bool], *args: object) -> float:
+async def _apply_report(
+    record: Callable[..., bool],
+    *args: object,
+    then: Callable[[], None] = lambda: None,
+) -> float:
     """Run one job report; return how much to extend the heartbeat limit by.
 
     The time taken if it changed a job, which each dispatch allows only a few
     times, so a worker cannot use reports to put the limit off for ever.
+    ``then`` follows a report that changed a job, and is not waited for.
     """
     started = time.monotonic()
-    applied = await run_in_threadpool(record, *args)
-    return time.monotonic() - started if applied else 0.0
+    if not await run_in_threadpool(record, *args):
+        return 0.0
+    then()
+    return time.monotonic() - started
 
 
 @router.websocket("/connect")
@@ -240,6 +292,7 @@ async def connect_worker(websocket: WebSocket) -> None:
         return
     session_factory = websocket.app.state.session_factory
     artifact_store = getattr(websocket.app.state, "artifact_store", None)
+    screenshots = _screenshot_checks(websocket.app)
     try:
         principal = await run_in_threadpool(
             authenticate_worker, session_factory, credential
@@ -358,7 +411,14 @@ async def connect_worker(websocket: WebSocket) -> None:
                     session_factory,
                     principal,
                     payload,
-                    artifact_store,
+                    then=partial(
+                        _check_screenshot,
+                        screenshots,
+                        session_factory,
+                        principal,
+                        artifact_store,
+                        payload,
+                    ),
                 )
             elif envelope.message_type == "job.failed" and isinstance(
                 payload, JobFailedPayload
@@ -368,7 +428,14 @@ async def connect_worker(websocket: WebSocket) -> None:
                     session_factory,
                     principal,
                     payload,
-                    artifact_store,
+                    then=partial(
+                        _check_screenshot,
+                        screenshots,
+                        session_factory,
+                        principal,
+                        artifact_store,
+                        payload,
+                    ),
                 )
             else:
                 raise ProtocolValidationError("unhandled or invalid message type")

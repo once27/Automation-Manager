@@ -9,6 +9,7 @@ from collections.abc import AsyncGenerator, Callable, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any, cast
 from uuid import UUID, uuid4
@@ -35,6 +36,7 @@ from browserfleet_api.db.session import create_session_factory
 from browserfleet_api.errors import APIError, api_error_handler
 from browserfleet_api.jobs.router import router as jobs_router
 from browserfleet_api.workers import router as worker_routes
+from browserfleet_api.workers import screenshots as worker_screenshots
 from browserfleet_api.workers.connections import WorkerConnectionRegistry
 from browserfleet_api.workers.protocol import (
     JobAcceptedPayload,
@@ -47,6 +49,7 @@ from browserfleet_api.workers.router import router as workers_router
 from browserfleet_api.workers.service import (
     WorkerPrincipal,
     expire_worker_leases,
+    record_uploaded_screenshot,
     record_worker_job_accepted,
     record_worker_job_completed,
     record_worker_job_failed,
@@ -58,6 +61,7 @@ from fastapi.testclient import TestClient
 from pydantic import BaseModel
 from sqlalchemy import Engine, create_engine, event, select, text
 from sqlalchemy.orm import Session
+from sqlalchemy.pool import QueuePool
 
 API_ROOT = Path(__file__).parents[1]
 ALEMBIC_INI = API_ROOT / "alembic.ini"
@@ -816,6 +820,7 @@ def test_only_the_offered_upload_is_recorded_and_stays_tenant_private(
             migrated_engine,
             lambda session: session.get_one(Job, seed.job_id).status == "FAILED",
         )
+        _settle_screenshot_checks(api_client, websocket, migrated_engine, seed)
 
     with Session(migrated_engine) as session:
         recorded = session.scalars(select(Artifact)).all()
@@ -1249,7 +1254,7 @@ def test_slow_reports_do_not_count_against_the_heartbeat_limit(
             _running_execution(api_client, websocket, migrated_engine, seed, job_id)
             for job_id in job_ids
         ]
-        # Each report alone takes longer than the limit, as a slow artifact check can.
+        # Each report alone takes longer than the limit, as a slow database can.
         _slowed(monkeypatch, "job.completed", 1.2)
         _arm_heartbeat_limit(websocket, migrated_engine, seed, monkeypatch)
         for execution in executions:
@@ -1427,52 +1432,230 @@ def test_report_for_a_cancelled_job_does_not_read_storage(
             "artifact_ids": [dispatch["screenshot_upload"]["artifact_id"]],
         }
         websocket.send_text(_envelope(seed.worker_id, message_type, report))
-        # Handled after the report, so the report has been dealt with by then.
-        _send_heartbeat(websocket, seed, 0.4)
-        _wait_until(migrated_engine, _heartbeat_applied(seed, 0.4))
+        _settle_screenshot_checks(api_client, websocket, migrated_engine, seed)
 
     assert store.reads == 0
     assert _job_state(migrated_engine, seed.job_id)[0] == "CANCEL_REQUESTED"
 
 
-def test_completion_that_overtakes_job_started_keeps_its_screenshot(
+def _settle_screenshot_checks(
+    api_client: TestClient, websocket: Any, engine: Engine, seed: Seed
+) -> None:
+    """Wait for every check that the messages sent so far have asked for."""
+    # Handled after those messages, so their checks have been asked for by then.
+    _send_heartbeat(websocket, seed, 0.6)
+    _wait_until(engine, _heartbeat_applied(seed, 0.6))
+    checks = cast(Any, api_client.app).state.screenshot_checks
+    _wait_until(engine, lambda _: checks.pending == 0)
+
+
+def _complete_with_screenshot(
+    websocket: Any, seed: Seed, dispatch: dict[str, Any], execution: dict[str, Any]
+) -> None:
+    report = {
+        **_report("job.completed", execution),
+        "artifact_ids": [dispatch["screenshot_upload"]["artifact_id"]],
+    }
+    websocket.send_text(_envelope(seed.worker_id, "job.completed", report))
+
+
+def _start_job(
+    websocket: Any, seed: Seed, dispatch: dict[str, Any], engine: Engine
+) -> dict[str, Any]:
+    execution = {**_lease(dispatch), "execution_id": str(uuid4())}
+    websocket.send_text(
+        _envelope(seed.worker_id, "job.started", _report("job.started", execution))
+    )
+    job_id = UUID(dispatch["job_id"])
+    _wait_until(
+        engine, lambda session: session.get_one(Job, job_id).status == "RUNNING"
+    )
+    return execution
+
+
+def _artifacts(engine: Engine) -> int:
+    with Session(engine) as session:
+        return len(session.scalars(select(Artifact)).all())
+
+
+class _HeldStore(_FakeStore):
+    """Answers no read until released, and counts the reads that began."""
+
+    def __init__(self) -> None:
+        self.reads = 0
+        self.released = threading.Event()
+
+    def inspect(self, key: str) -> StoredObject:
+        self.reads += 1
+        assert self.released.wait(10), "the test never released storage"
+        return super().inspect(key)
+
+
+def test_report_is_applied_before_its_screenshot_is_read(
     api_client: TestClient, seed: Seed, migrated_engine: Engine
 ) -> None:
-    """A reconnected worker's reports can overlap the old socket's job.started."""
-    factory = create_session_factory(migrated_engine)
-    cast(Any, api_client.app).state.artifact_store = _FakeStore()  # offers an upload
+    store = _HeldStore()
+    cast(Any, api_client.app).state.artifact_store = store
+
     with api_client.websocket_connect(
         "/api/v1/workers/connect", headers=WORKER_AUTH
     ) as websocket:
         _register(websocket, seed.worker_id)
         dispatch = _dispatch(api_client, websocket, seed.job_id)
+        execution = _start_job(websocket, seed, dispatch, migrated_engine)
+        _complete_with_screenshot(websocket, seed, dispatch, execution)
+        # The socket goes on while storage says nothing.
+        _send_heartbeat(websocket, seed, 0.7)
+        _wait_until(migrated_engine, _heartbeat_applied(seed, 0.7))
+        assert _job_state(migrated_engine, seed.job_id)[0] == "SUCCEEDED"
+        _wait_until(migrated_engine, lambda _: store.reads == 1)
+        assert _artifacts(migrated_engine) == 0
+        websocket.close()
+        _wait_until(
+            migrated_engine,
+            lambda session: (
+                session.get_one(Worker, seed.worker_id).connection_id is None
+            ),
+        )
+
+        store.released.set()
+
+        # A check outlives the socket that asked for it.
+        _wait_until(migrated_engine, lambda _: _artifacts(migrated_engine) == 1)
+
+
+def test_ignored_completion_reads_no_storage(
+    api_client: TestClient, seed: Seed, migrated_engine: Engine
+) -> None:
+    store = _WatchedStore()
+    cast(Any, api_client.app).state.artifact_store = store
+
+    with api_client.websocket_connect(
+        "/api/v1/workers/connect", headers=WORKER_AUTH
+    ) as websocket:
+        _register(websocket, seed.worker_id)
+        dispatch = _dispatch(api_client, websocket, seed.job_id)
+        # Never started, so the completion changes nothing.
         execution = {**_lease(dispatch), "execution_id": str(uuid4())}
-        with Session(migrated_engine) as session:
-            principal = WorkerPrincipal(
-                tenant_id=session.get_one(Job, seed.job_id).tenant_id,
-                worker_id=seed.worker_id,
-                credential_id=session.scalars(select(WorkerCredential.id)).one(),
-            )
-        started = JobStartedPayload.model_validate_json(
-            json.dumps(_report("job.started", execution))
-        )
-        # job.started commits after the completion has begun on a DISPATCHED job.
-        store = _WatchedStore(
-            lambda: record_worker_job_started(factory, principal, started)
-        )
-        completed = JobCompletedPayload.model_validate_json(
-            json.dumps(
-                {
-                    **_report("job.completed", execution),
-                    "artifact_ids": [dispatch["screenshot_upload"]["artifact_id"]],
-                }
-            )
-        )
+        _complete_with_screenshot(websocket, seed, dispatch, execution)
+        _settle_screenshot_checks(api_client, websocket, migrated_engine, seed)
 
-        assert record_worker_job_completed(
-            factory, principal, completed, cast(Any, store)
-        )
+    assert store.reads == 0
+    assert _job_state(migrated_engine, seed.job_id)[0] == "DISPATCHED"
 
+
+def test_failing_screenshot_check_keeps_the_job_and_the_socket(
+    api_client: TestClient,
+    seed: Seed,
+    migrated_engine: Engine,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def broken() -> None:
+        raise RuntimeError("storage client failed")
+
+    cast(Any, api_client.app).state.artifact_store = _WatchedStore(broken)
+
+    with api_client.websocket_connect(
+        "/api/v1/workers/connect", headers=WORKER_AUTH
+    ) as websocket:
+        _register(websocket, seed.worker_id)
+        dispatch = _dispatch(api_client, websocket, seed.job_id)
+        execution = _start_job(websocket, seed, dispatch, migrated_engine)
+        _complete_with_screenshot(websocket, seed, dispatch, execution)
+        _settle_screenshot_checks(api_client, websocket, migrated_engine, seed)
+        _send_heartbeat(websocket, seed, 0.8)
+        _wait_until(migrated_engine, _heartbeat_applied(seed, 0.8))
+
+    assert _job_state(migrated_engine, seed.job_id)[0] == "SUCCEEDED"
+    assert _artifacts(migrated_engine) == 0
+    assert "could not record the screenshot" in caplog.text
+
+
+def test_only_a_few_screenshots_are_read_at_once(
+    api_client: TestClient,
+    seed: Seed,
+    migrated_engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(worker_screenshots, "CONCURRENT_SCREENSHOT_CHECKS", 1)
+    store = _HeldStore()
+    cast(Any, api_client.app).state.artifact_store = store
     with Session(migrated_engine) as session:
-        assert session.get_one(Job, seed.job_id).status == "SUCCEEDED"
-        assert len(session.scalars(select(Artifact)).all()) == 1
+        first = session.get_one(Job, seed.job_id)
+        second = Job(
+            tenant_id=first.tenant_id,
+            workflow_id=first.workflow_id,
+            workflow_version="1.0.0",
+            input_payload={},
+        )
+        session.add(second)
+        session.commit()
+        job_ids = [seed.job_id, second.id]
+
+    with api_client.websocket_connect(
+        "/api/v1/workers/connect", headers=WORKER_AUTH
+    ) as websocket:
+        _register(websocket, seed.worker_id)
+        for job_id in job_ids:
+            dispatch = _dispatch(api_client, websocket, job_id)
+            execution = _start_job(websocket, seed, dispatch, migrated_engine)
+            _complete_with_screenshot(websocket, seed, dispatch, execution)
+        _send_heartbeat(websocket, seed, 0.9)
+        _wait_until(migrated_engine, _heartbeat_applied(seed, 0.9))
+        checks = cast(Any, api_client.app).state.screenshot_checks
+        _wait_until(migrated_engine, lambda _: store.reads == 1)
+        time.sleep(0.3)  # long enough for a second read to begin if it could
+        assert (store.reads, checks.pending) == (1, 2)
+
+        store.released.set()
+
+        _wait_until(migrated_engine, lambda _: _artifacts(migrated_engine) == 2)
+
+
+def test_no_database_connection_is_held_while_storage_is_read(
+    api_client: TestClient, seed: Seed, migrated_engine: Engine
+) -> None:
+    cast(Any, api_client.app).state.artifact_store = _FakeStore()  # offers an upload
+    factory = create_session_factory(migrated_engine)
+    with api_client.websocket_connect(
+        "/api/v1/workers/connect", headers=WORKER_AUTH
+    ) as websocket:
+        _register(websocket, seed.worker_id)
+        dispatch = _dispatch(api_client, websocket, seed.job_id)
+        execution = _start_job(websocket, seed, dispatch, migrated_engine)
+        websocket.send_text(
+            _envelope(
+                seed.worker_id, "job.completed", _report("job.completed", execution)
+            )
+        )
+        _wait_until(
+            migrated_engine,
+            lambda session: session.get_one(Job, seed.job_id).status == "SUCCEEDED",
+        )
+    with Session(migrated_engine) as session:
+        principal = WorkerPrincipal(
+            tenant_id=session.get_one(Job, seed.job_id).tenant_id,
+            worker_id=seed.worker_id,
+            credential_id=session.scalars(select(WorkerCredential.id)).one(),
+        )
+    pool = cast(QueuePool, migrated_engine.pool)
+    held: list[int] = []
+    store = _WatchedStore(lambda: held.append(pool.checkedout()))
+
+    record = partial(
+        record_uploaded_screenshot,
+        factory,
+        principal,
+        cast(Any, store),
+        job_id=seed.job_id,
+        dispatch_id=UUID(dispatch["dispatch_id"]),
+        lease_id=UUID(dispatch["lease_id"]),
+        artifact_ids=[UUID(dispatch["screenshot_upload"]["artifact_id"])],
+    )
+    record(stopping=lambda: True)  # an API that is stopping does not write
+    assert _artifacts(migrated_engine) == 0
+
+    record()
+
+    assert held == [0, 0]
+    assert _artifacts(migrated_engine) == 1

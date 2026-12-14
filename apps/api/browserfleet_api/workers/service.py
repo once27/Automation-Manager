@@ -2,7 +2,7 @@
 
 import hashlib
 import logging
-from collections.abc import Generator
+from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -18,7 +18,6 @@ from browserfleet_api.artifacts.keys import artifact_object_key, screenshot_arti
 from browserfleet_api.artifacts.storage import ArtifactStore
 from browserfleet_api.db.models import (
     Artifact,
-    Job,
     JobAttempt,
     Tenant,
     Worker,
@@ -411,10 +410,8 @@ def record_worker_job_completed(
     session_factory: sessionmaker[Session],
     principal: WorkerPrincipal,
     payload: JobCompletedPayload,
-    store: ArtifactStore | None = None,
 ) -> bool:
     """Transition a job to succeeded upon worker completion; False if ignored."""
-    screenshot = _uploaded_screenshot(session_factory, principal, payload, store)
     with _ignoring_stale("job.completed", payload.job_id), session_factory.begin() as session:
         record_job_completed(
             session,
@@ -429,8 +426,6 @@ def record_worker_job_completed(
             result=payload.result,
             duration_ms=payload.duration_ms,
         )
-        if screenshot is not None:
-            session.add(screenshot)
         return True
     return False
 
@@ -439,10 +434,8 @@ def record_worker_job_failed(
     session_factory: sessionmaker[Session],
     principal: WorkerPrincipal,
     payload: JobFailedPayload,
-    store: ArtifactStore | None = None,
 ) -> bool:
     """Transition a job to failed or timed out upon the report; False if ignored."""
-    screenshot = _uploaded_screenshot(session_factory, principal, payload, store)
     with _ignoring_stale("job.failed", payload.job_id), session_factory.begin() as session:
         record_job_failed(
             session,
@@ -457,8 +450,6 @@ def record_worker_job_failed(
             error_code=payload.error_code,
             error_message=payload.error_message,
         )
-        if screenshot is not None:
-            session.add(screenshot)
         return True
     return False
 
@@ -472,61 +463,59 @@ def _ignoring_stale(message_type: str, job_id: UUID) -> Generator[None]:
         logger.warning("ignored %s for job %s: %s", message_type, job_id, error)
 
 
-def _uploaded_screenshot(
+def record_uploaded_screenshot(
     session_factory: sessionmaker[Session],
     principal: WorkerPrincipal,
-    payload: JobCompletedPayload | JobFailedPayload,
-    store: ArtifactStore | None,
-) -> Artifact | None:
-    """Describe the upload this dispatch was offered, if it really arrived.
+    store: ArtifactStore,
+    *,
+    job_id: UUID,
+    dispatch_id: UUID,
+    lease_id: UUID,
+    artifact_ids: Sequence[UUID],
+    stopping: Callable[[], bool] = lambda: False,
+) -> None:
+    """Record the upload this dispatch was offered, if it really arrived.
 
-    Storage is read before the job transaction so no row lock waits on it. A report
-    the job can no longer accept does not read storage: heartbeats queue behind the
-    read. The job transaction still decides; DISPATCHED is let through because
-    ``job.started`` can commit between this check and that transaction.
+    Call it only for an outcome report that was applied: that is what shows the
+    report may add to the job. It reads storage, which can be slow, so it runs
+    after the job's transaction and off the worker's socket, and holds no database
+    connection while reading.
     """
-    if store is None or not payload.artifact_ids:
-        return None
     with session_factory() as session:
         attempt_id = session.scalar(
-            select(JobAttempt.id)
-            .join(
-                Job,
-                (Job.tenant_id == JobAttempt.tenant_id) & (Job.id == JobAttempt.job_id),
-            )
-            .where(
-                Job.assigned_worker_id == principal.worker_id,
-                Job.current_lease_id == payload.lease_id,
-                Job.status.in_(("DISPATCHED", "RUNNING")),
+            select(JobAttempt.id).where(
                 JobAttempt.tenant_id == principal.tenant_id,
                 JobAttempt.worker_id == principal.worker_id,
-                JobAttempt.job_id == payload.job_id,
-                JobAttempt.dispatch_id == payload.dispatch_id,
-                JobAttempt.lease_id == payload.lease_id,
+                JobAttempt.job_id == job_id,
+                JobAttempt.dispatch_id == dispatch_id,
+                JobAttempt.lease_id == lease_id,
             )
         )
     if attempt_id is None:
-        return None
+        return
     artifact_id = screenshot_artifact_id(attempt_id)
-    if artifact_id not in payload.artifact_ids:
-        return None
+    if artifact_id not in artifact_ids:
+        return
     key = artifact_object_key(
         tenant_id=principal.tenant_id,
-        job_id=payload.job_id,
+        job_id=job_id,
         attempt_id=attempt_id,
         artifact_id=artifact_id,
     )
     stored = store.inspect(key)
-    if stored is None:
-        return None
-    return Artifact(
-        id=artifact_id,
-        tenant_id=principal.tenant_id,
-        job_id=payload.job_id,
-        attempt_id=attempt_id,
-        artifact_type="screenshot",
-        object_key=key,
-        content_type="image/png",
-        size_bytes=stored.size_bytes,
-        checksum=stored.checksum,
-    )
+    if stored is None or stopping():
+        return
+    with session_factory.begin() as session:
+        session.add(
+            Artifact(
+                id=artifact_id,
+                tenant_id=principal.tenant_id,
+                job_id=job_id,
+                attempt_id=attempt_id,
+                artifact_type="screenshot",
+                object_key=key,
+                content_type="image/png",
+                size_bytes=stored.size_bytes,
+                checksum=stored.checksum,
+            )
+        )
