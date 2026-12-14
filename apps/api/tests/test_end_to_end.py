@@ -5,8 +5,9 @@ import hashlib
 import os
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import suppress
+from dataclasses import dataclass
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -35,6 +36,7 @@ REPOSITORY_ROOT = Path(__file__).parents[3]
 DEMO_SITE = REPOSITORY_ROOT / "workers/agent/tests/fixtures/demo_site"
 ALEMBIC_INI = REPOSITORY_ROOT / "apps/api/alembic.ini"
 API_KEY = "bf_test_end_to_end_key_000001"
+PROMPT_SECONDS = 8  # inside Docker's 10 second stop timeout
 
 
 class _RecordingEnvironment(DockerLinuxEnvironment):
@@ -198,10 +200,16 @@ def environment() -> _RecordingEnvironment:
     return _RecordingEnvironment()
 
 
+@dataclass
+class _Worker:
+    id: UUID
+    shut_down: Callable[[], None]
+
+
 @pytest.fixture
-def worker(
+def worker_process(
     api: httpx2.Client, chromium: None, environment: _RecordingEnvironment
-) -> Iterator[UUID]:
+) -> Iterator[_Worker]:
     """Run the shipped client, connector and Chromium adapter in a thread."""
     registered = api.post(
         "/api/v1/workers/register",
@@ -233,14 +241,22 @@ def worker(
         update={"endpoint": f"ws://127.0.0.1:{api.base_url.port}/api/v1/workers/connect"}
     )
     loop = asyncio.new_event_loop()
+    client = WorkerClient(config, execution_manager=ExecutionManager(environment))
 
     async def run() -> None:
         try:
-            await WorkerClient(config, execution_manager=ExecutionManager(environment)).run()
+            await client.run()
         finally:
             await environment.stop()
 
     task = loop.create_task(run())
+
+    def shut_down() -> None:
+        """What the command line does on SIGTERM, then wait for the client to end."""
+        loop.call_soon_threadsafe(client.request_shutdown)
+        thread.join(PROMPT_SECONDS)
+        assert not thread.is_alive(), "the worker did not stop in time"
+        assert task.exception() is None
 
     def serve() -> None:
         with suppress(asyncio.CancelledError):
@@ -252,20 +268,26 @@ def worker(
         lambda: api.get(f"/api/v1/workers/{worker_id}").json()["status"] == "ONLINE",
         "the worker to come online",
     )
-    yield worker_id
-    loop.call_soon_threadsafe(task.cancel)
+    yield _Worker(worker_id, shut_down)
+    if thread.is_alive():
+        loop.call_soon_threadsafe(task.cancel)
     thread.join(20)
     loop.close()
 
 
-def _run_job(
+@pytest.fixture
+def worker(worker_process: _Worker) -> UUID:
+    return worker_process.id
+
+
+def _submit_job(
     api: httpx2.Client,
     workflow: str,
     url: str,
     *,
     timeout_seconds: int = 60,
     extra_input: dict[str, str] | None = None,
-) -> tuple[dict[str, Any], Any]:
+) -> dict[str, Any]:
     api.post(
         "/api/v1/workflows",
         json={
@@ -292,6 +314,20 @@ def _run_job(
     ).json()
     dispatched = api.post(f"/api/v1/jobs/{job['id']}/dispatch")
     assert dispatched.status_code == 200, dispatched.text
+    return job
+
+
+def _run_job(
+    api: httpx2.Client,
+    workflow: str,
+    url: str,
+    *,
+    timeout_seconds: int = 60,
+    extra_input: dict[str, str] | None = None,
+) -> tuple[dict[str, Any], Any]:
+    job = _submit_job(
+        api, workflow, url, timeout_seconds=timeout_seconds, extra_input=extra_input
+    )
     _wait_for(
         lambda: api.get(f"/api/v1/jobs/{job['id']}").json()["status"]
         in ("SUCCEEDED", "FAILED", "TIMED_OUT"),
@@ -359,6 +395,38 @@ def test_job_past_its_deadline_times_out_and_closes_the_browser(
     assert attempt["error_code"] == "JOB_TIMEOUT"
     assert "3 seconds" in attempt["error_message"]
     environment.assert_everything_closed()
+
+
+def test_shutting_the_worker_down_fails_its_running_job(
+    api: httpx2.Client,
+    worker_process: _Worker,
+    environment: _RecordingEnvironment,
+    demo_url: str,
+) -> None:
+    url = demo_url.replace("index.html", "never-loads")
+    job = _submit_job(api, "demo_extraction", url)
+    job_path = f"/api/v1/jobs/{job['id']}"
+    _wait_for(
+        lambda: api.get(job_path).json()["status"] == "RUNNING"
+        and environment.contexts == 1,
+        "the job to be running",
+    )
+
+    worker_process.shut_down()
+
+    _wait_for(
+        lambda: api.get(job_path).json()["status"] != "RUNNING", "the job to end"
+    )
+    assert api.get(job_path).json()["status"] == "FAILED"
+    attempt = api.get(f"{job_path}/attempts").json()["items"][-1]
+    assert attempt["error_code"] == "WORKER_SHUTDOWN"
+    environment.assert_everything_closed()
+    # Not DRAINING, which would outlive a restart of the worker.
+    worker_path = f"/api/v1/workers/{worker_process.id}"
+    _wait_for(
+        lambda: api.get(worker_path).json()["status"] == "OFFLINE",
+        "the worker to go offline",
+    )
 
 
 def test_failed_job_keeps_a_screenshot_the_tenant_can_download(

@@ -144,6 +144,8 @@ def test_connection_failure_reconnects_with_jittered_backoff() -> None:
         return transports.popleft()
 
     async def sleep(delay: float) -> None:
+        if delay >= 60:  # the heartbeat interval in these messages
+            await asyncio.Event().wait()
         delays.append(delay)
 
     client = WorkerClient(
