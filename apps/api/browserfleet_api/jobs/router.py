@@ -14,19 +14,11 @@ from browserfleet_api.db.models import (
     Job,
     JobAttempt,
     JobEvent,
-    Worker,
     Workflow,
     WorkflowFamily,
 )
 from browserfleet_api.errors import APIError
-from browserfleet_api.jobs.dispatch_message import (
-    DispatchTooLarge,
-    build_payload,
-    encode,
-    reserve_upload_room,
-    runs_with_leases,
-)
-from browserfleet_api.jobs.leases import lease_length
+from browserfleet_api.jobs.dispatch_message import NotDispatchable, check_sendable
 from browserfleet_api.jobs.schemas import (
     JobAccepted,
     JobAttemptListResponse,
@@ -42,8 +34,6 @@ from browserfleet_api.jobs.schemas import (
 from browserfleet_api.jobs.service import (
     cancel_job,
     create_queued_job,
-    database_now,
-    dispatch_queued_job,
     retry_failed_job,
 )
 from browserfleet_api.jobs.state_machine import (
@@ -57,9 +47,7 @@ from browserfleet_api.jobs.state_machine import (
     WorkflowDisabledError,
     parse_storage_state,
 )
-from browserfleet_api.workers.protocol import (
-    FEATURE_JOB_LEASE,
-)
+from browserfleet_api.workflow_locks import lock_family_shared
 
 router = APIRouter(prefix="/api/v1/jobs", tags=["jobs"])
 
@@ -92,7 +80,7 @@ def _session(request: Request) -> Generator[Session, None, None]:
 def _workflow_for_request(
     session: Session, *, tenant_id: UUID, request: JobSubmission
 ) -> tuple[Workflow, WorkflowFamily]:
-    row = session.execute(
+    statement = (
         select(Workflow, WorkflowFamily)
         .join(
             WorkflowFamily,
@@ -104,7 +92,20 @@ def _workflow_for_request(
             Workflow.name == request.workflow.name,
             Workflow.version == request.workflow.version,
         )
-        .with_for_update()
+    )
+    # Find the family without a lock, hold its lock shared (it waits out a pending
+    # disable), then read the rows again. Shared row locks: two submissions to one
+    # workflow no longer wait for each other.
+    found = session.execute(statement).one_or_none()
+    if found is None:
+        raise APIError(
+            status_code=404,
+            code="WORKFLOW_VERSION_NOT_FOUND",
+            message="The requested workflow version was not found.",
+        )
+    lock_family_shared(session, found[1].id)
+    row = session.execute(
+        statement.with_for_update(read=True).execution_options(populate_existing=True)
     ).one_or_none()
     if row is None:
         raise APIError(
@@ -203,7 +204,7 @@ def _summary(job: Job, workflow: Workflow, family: WorkflowFamily) -> JobSummary
     return JobSummary(
         id=job.id,
         workflow_family_id=family.id,
-        workflow_name=family.name,
+        workflow_name=workflow.name,
         workflow_version_id=workflow.id,
         workflow_version=workflow.version,
         status=parse_storage_state(job.status),
@@ -212,6 +213,9 @@ def _summary(job: Job, workflow: Workflow, family: WorkflowFamily) -> JobSummary
         created_at=job.created_at,
         updated_at=job.updated_at,
         version=job.version,
+        scheduling_reason=(
+            job.scheduling_reason if job.status == JobState.QUEUED.value else None
+        ),
         links=_links(job.id),
     )
 
@@ -486,6 +490,29 @@ def _create_job(
             code="WORKFLOW_DISABLED",
             message="A disabled workflow cannot receive new jobs.",
         )
+    # Refuse a job no worker could ever be sent, before it is stored. The message
+    # says nothing about the submitted values. The attempt number is in the message,
+    # so the longest one is used: a job accepted here still fits after any retry.
+    try:
+        check_sendable(
+            job_id=uuid4(),
+            attempt_number=2_147_483_647,
+            workflow_name=workflow.name,
+            workflow_version=workflow.version,
+            execution_config=execution,
+            timeout_seconds=timeout_seconds,
+            input_payload=request.input,
+            artifact_policy=request.artifacts,
+        )
+    except NotDispatchable:
+        raise APIError(
+            status_code=422,
+            code="JOB_NOT_SENDABLE",
+            message=(
+                "The job cannot be sent to a worker: its input is too large "
+                "or its execution settings are not supported."
+            ),
+        ) from None
 
     job = Job(
         tenant_id=tenant_id,
@@ -719,151 +746,3 @@ def retry_job_route(
     )
     _set_etag(response, result.version)
     return result
-
-
-def _not_dispatchable(reason: str) -> APIError:
-    return APIError(
-        status_code=409,
-        code="JOB_NOT_DISPATCHABLE",
-        message=f"The job cannot be dispatched. {reason}",
-    )
-
-
-@router.post(
-    "/{job_id}/dispatch",
-    response_model=JobDetailResponse,
-    status_code=status.HTTP_200_OK,
-)
-def dispatch_job_route(
-    job_id: UUID,
-    principal: JobWriter,
-    session: Annotated[Session, Depends(_session)],
-    response: Response,
-    worker_id: Annotated[UUID | None, Query()] = None,
-) -> JobDetailResponse:
-    """Dispatch a queued job to an eligible online worker."""
-    # A sync route: row locks are never held across an await on the event loop,
-    # where a second dispatch waiting for them would stop the first committing.
-    # The route only assigns the job and writes an outbox row. The publisher and
-    # the API process holding the worker's socket deliver it (ADR-0006).
-    try:
-        with session.begin():
-            # Locked at the first read: a second dispatch or a cancel waits here and
-            # then sees the outcome. Lock order is job, then worker.
-            job = session.scalar(
-                select(Job)
-                .where(Job.tenant_id == principal.tenant_id, Job.id == job_id)
-                .with_for_update()
-            )
-            if job is None:
-                raise APIError(
-                    status_code=404, code="JOB_NOT_FOUND", message="The job was not found."
-                )
-            if job.status != "QUEUED":
-                raise APIError(
-                    status_code=409,
-                    code="INVALID_JOB_TRANSITION",
-                    message=f"Job in status '{job.status}' cannot be dispatched.",
-                )
-
-            # Find worker
-            if worker_id is not None:
-                # Locked so a concurrent drain or disable is seen before assigning.
-                worker = session.scalar(
-                    select(Worker)
-                    .where(Worker.tenant_id == principal.tenant_id, Worker.id == worker_id)
-                    .with_for_update(key_share=True)
-                )
-                if worker is None:
-                    raise APIError(
-                        status_code=404,
-                        code="WORKER_NOT_FOUND",
-                        message="The worker was not found.",
-                    )
-                if worker.status not in ("ONLINE", "BUSY") or not runs_with_leases(
-                    worker
-                ):
-                    raise APIError(
-                        status_code=409,
-                        code="WORKER_NOT_AVAILABLE",
-                        message="The specified worker is not currently available.",
-                    )
-            else:
-                worker = session.scalar(
-                    select(Worker)
-                    .where(
-                        Worker.tenant_id == principal.tenant_id,
-                        Worker.status.in_(("ONLINE", "BUSY")),
-                        Worker.capabilities.contains({"features": [FEATURE_JOB_LEASE]}),
-                    )
-                    .limit(1)
-                    .with_for_update(key_share=True)
-                )
-                if worker is None:
-                    raise APIError(
-                        status_code=409,
-                        code="NO_AVAILABLE_WORKER",
-                        message="No online worker is available to accept the job.",
-                    )
-
-            workflow = session.scalar(
-                select(Workflow).where(
-                    Workflow.tenant_id == principal.tenant_id,
-                    Workflow.id == job.workflow_id,
-                )
-            )
-            if workflow is None:
-                raise APIError(
-                    status_code=404,
-                    code="WORKFLOW_NOT_FOUND",
-                    message="Workflow not found.",
-                )
-
-            dispatch_id = uuid4()
-            lease_id = uuid4()
-            lease_expires_at = database_now(session) + lease_length()
-            # Build the message before assigning: a job that cannot be sent stays
-            # queued. It is built again, from the database, when it is sent.
-            try:
-                payload = build_payload(
-                    job_id=job.id,
-                    attempt_number=job.attempt_count + 1,
-                    dispatch_id=dispatch_id,
-                    lease_id=lease_id,
-                    lease_expires_at=lease_expires_at,
-                    workflow_name=workflow.name,
-                    workflow_version=workflow.version,
-                    execution_config=job.execution_config,
-                    timeout_seconds=job.timeout_seconds,
-                    input_payload=job.input_payload,
-                    artifact_policy=job.artifact_policy,
-                )
-                reserve_upload_room(payload)
-                encode(worker.id, payload)
-            except DispatchTooLarge:
-                raise _not_dispatchable(
-                    "Its input is larger than one protocol message."
-                ) from None
-            except ValueError:
-                raise _not_dispatchable("Its execution settings are not supported.") from None
-
-            job, _ = dispatch_queued_job(
-                session,
-                tenant_id=principal.tenant_id,
-                job_id=job.id,
-                worker_id=worker.id,
-                dispatch_id=dispatch_id,
-                lease_id=lease_id,
-                lease_expires_at=lease_expires_at,
-            )
-
-            # Built before the commit: a query afterwards would need a second pool
-            # connection while queued dispatches hold the rest, waiting on row locks.
-            workflow_row, family_row = _workflow_for_job(session, job)
-            result = _detail(job, workflow_row, family_row)
-    except JobDomainError as error:
-        _raise_job_error(error)
-
-    _set_etag(response, result.version)
-    return result
-

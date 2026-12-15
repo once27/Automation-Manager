@@ -366,19 +366,18 @@ class BindingManager:
         self._connection: ConsumerConnection | None = None
         self._bound: set[str] = set()
         self._maybe_bound: set[str] = set()
+        self._generation = 0
         self._wake = asyncio.Event()
         self._lock = asyncio.Lock()
 
     def attach(self, connection: ConsumerConnection) -> None:
         self._connection = connection
-        self._bound = set()
-        self._maybe_bound = set()
+        self._reset()
         self._wake.set()
 
     def detach(self) -> None:
         self._connection = None
-        self._bound = set()
-        self._maybe_bound = set()
+        self._reset()
 
     def changed(self) -> None:
         """A worker connected or left. Cheap: the work is done by ``run``."""
@@ -386,29 +385,42 @@ class BindingManager:
 
     def invalidate(self) -> None:
         """The broker connection was restored: bind everything again."""
+        self._reset()
+        self._wake.set()
+
+    def _reset(self) -> None:
+        """Forget what is bound. A ``sync`` already running must not record anything
+        more: its calls were made on the connection that has just been replaced."""
+        self._generation += 1
         self._bound = set()
         self._maybe_bound = set()
-        self._wake.set()
 
     async def sync(self) -> None:
         async with self._lock:
             connection = self._connection
             if connection is None:
                 return
+            generation = self._generation
             wanted = {str(worker_id) for worker_id in self._registry.worker_ids()}
             # A bind or unbind whose reply was lost may still have been applied, so
             # a key whose call failed stays in ``_maybe_bound``: it is unbound if it
             # is no longer wanted, and bound again if it still is (binding twice is
             # harmless). A key leaves ``_maybe_bound`` only after its call succeeded.
             # Stale keys go first, so a bind that keeps failing cannot keep them.
+            # After every call, if the connection was replaced meanwhile, stop: the
+            # sets now describe the new connection and ``attach`` woke ``run``.
             for key in sorted((self._bound | self._maybe_bound) - wanted):
                 self._bound.discard(key)
                 self._maybe_bound.add(key)
                 await connection.unbind(key)
+                if generation != self._generation:
+                    return
                 self._maybe_bound.discard(key)
             for key in sorted(wanted - self._bound):
                 self._maybe_bound.add(key)
                 await connection.bind(key)
+                if generation != self._generation:
+                    return
                 self._bound.add(key)
                 self._maybe_bound.discard(key)
 

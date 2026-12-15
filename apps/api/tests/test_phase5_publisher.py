@@ -297,6 +297,40 @@ def test_a_full_batch_of_young_unroutable_rows_does_not_spin_the_loop(
     assert passes <= 6  # one per poll interval, not back to back
 
 
+def test_a_row_with_an_unreadable_payload_is_failed_and_does_not_block_the_rest(
+    migrated_engine: Engine, seed: Seed, caplog: pytest.LogCaptureFixture
+) -> None:
+    from browserfleet_api.scheduler.dispatch import DispatchState, run_dispatch_pass
+
+    with Session(migrated_engine) as session, session.begin():
+        bad_id = session.execute(
+            text(
+                "INSERT INTO outbox_events (id, aggregate_type, aggregate_id, "
+                "event_type, payload, status, created_at) VALUES "
+                "(gen_random_uuid(), 'job', gen_random_uuid(), 'job.dispatched', "
+                "'[1]'::jsonb, 'pending', now() - interval '60 seconds') RETURNING id"
+            )
+        ).scalar_one()
+    _add_event(migrated_engine)
+    factory = create_session_factory(migrated_engine)
+    broker = FakeBroker()
+
+    state = DispatchState()
+    assert run_dispatch_pass(factory, state) == 0
+    assert state.paused  # the unsent row is old enough to pause placement
+
+    with caplog.at_level("WARNING", logger="browserfleet_api.broker.publisher"):
+        assert asyncio.run(publish_pass(factory, broker)) == 2
+    assert str(bad_id) in caplog.text
+    rows = {row.id: row.status for row in _outbox(migrated_engine)}
+    assert rows.pop(bad_id) == "failed"
+    assert set(rows.values()) == {"published"}
+    assert [target for target, *_ in broker.published] == ["events"]
+
+    run_dispatch_pass(factory, state)
+    assert not state.paused
+
+
 def test_a_pass_reports_how_many_rows_it_decided(
     migrated_engine: Engine, seed: Seed
 ) -> None:

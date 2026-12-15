@@ -10,7 +10,7 @@ import asyncio
 import logging
 from contextlib import suppress
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, cast
 from uuid import UUID
 
 from sqlalchemy import extract, func, select, update
@@ -44,12 +44,20 @@ class ClaimedRow:
 class ClaimedBatch:
     """Pending rows locked by one open transaction."""
 
-    def __init__(self, session: Session, rows: list[ClaimedRow]) -> None:
+    def __init__(
+        self,
+        session: Session,
+        rows: list[ClaimedRow],
+        unreadable: list[UUID] | None = None,
+    ) -> None:
         self._session = session
         self.rows = rows
+        # Rows whose payload is not a JSON object: failed, never published.
+        self.unreadable = unreadable or []
 
     def finish(self, decisions: dict[UUID, Decision]) -> None:
         """Record the decisions and commit, which releases the rows."""
+        decisions = {**decisions, **{row_id: "failed" for row_id in self.unreadable}}
         try:
             for status in ("published", "failed"):
                 ids = [row_id for row_id, d in decisions.items() if d == status]
@@ -87,21 +95,35 @@ def claim_batch(
             .limit(limit)
             .with_for_update(skip_locked=True)
         ).all()
-        rows = [
-            ClaimedRow(
-                id=row.id,
-                aggregate_type=row.aggregate_type,
-                aggregate_id=row.aggregate_id,
-                event_type=row.event_type,
-                payload=dict(row.payload),
-                age_seconds=float(age),
+        rows: list[ClaimedRow] = []
+        unreadable: list[UUID] = []
+        for row, age in found:
+            payload: Any = row.payload
+            if not isinstance(payload, dict):
+                # Only direct SQL can store this. One such row must not stop the
+                # publisher, and with it every placement (ADR-0008, back pressure).
+                logger.warning(
+                    "outbox row %s (%s) has a payload that is not an object; "
+                    "marking it failed",
+                    row.id,
+                    row.event_type,
+                )
+                unreadable.append(row.id)
+                continue
+            rows.append(
+                ClaimedRow(
+                    id=row.id,
+                    aggregate_type=row.aggregate_type,
+                    aggregate_id=row.aggregate_id,
+                    event_type=row.event_type,
+                    payload=dict(cast(dict[str, Any], payload)),
+                    age_seconds=float(age),
+                )
             )
-            for row, age in found
-        ]
     except BaseException:
         session.close()
         raise
-    return ClaimedBatch(session, rows)
+    return ClaimedBatch(session, rows, unreadable)
 
 
 async def publish_pass(
@@ -154,7 +176,7 @@ async def publish_pass(
         await asyncio.to_thread(batch.abandon)
         raise
     await asyncio.to_thread(batch.finish, decisions)
-    return len(decisions)
+    return len(decisions) + len(batch.unreadable)
 
 
 async def run_publisher(
