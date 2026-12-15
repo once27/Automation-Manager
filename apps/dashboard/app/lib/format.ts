@@ -1,0 +1,128 @@
+// Pure display helpers. No runtime imports, so tests can load this file directly.
+
+export const HEARTBEAT_STALE_SECONDS = 60;
+export const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** Shown for a field that is null, missing or not displayable. Never the word "null". */
+export const PLACEHOLDER = "—";
+
+export function isUuid(value: string): boolean {
+  return UUID_PATTERN.test(value);
+}
+
+/** An integer >= 0 written only with digits; anything else falls back to 0. */
+export function parseOffset(value: string | string[] | undefined): number {
+  if (typeof value !== "string" || !/^[0-9]{1,9}$/.test(value)) return 0;
+  return Number(value);
+}
+
+/** True for null, undefined and text that is empty or only whitespace: nothing a reader could use. */
+export function isMissing(value: string | number | null | undefined): boolean {
+  return value === null || value === undefined || (typeof value === "string" && value.trim() === "");
+}
+
+export function show(value: string | number | null | undefined): string {
+  if (isMissing(value)) return PLACEHOLDER;
+  return String(value);
+}
+
+/** A name to show for something with an id: the name when it has any text, otherwise the id. */
+export function label(name: string | null | undefined, id: string): string {
+  return typeof name === "string" && name.trim() !== "" ? name.trim() : id;
+}
+
+/** The text of an attempt's error cell: "CODE: message", just "CODE" when there is no message, else empty. */
+export function attemptError(code: string | null, message: string | null): string {
+  if (isMissing(code)) return "";
+  return isMissing(message) ? String(code) : `${code}: ${message}`;
+}
+
+export function ratio(left: number | null, right: number | null): string {
+  return `${show(left)} / ${show(right)}`;
+}
+
+/** Seconds between an ISO timestamp and `now`, or null when the value is not a parsable ISO timestamp. */
+export function secondsSince(iso: unknown, now: number): number | null {
+  if (typeof iso !== "string" || !/^\d{4}-\d{2}-\d{2}/.test(iso)) return null;
+  const time = Date.parse(iso);
+  return Number.isNaN(time) ? null : Math.max(0, Math.round((now - time) / 1000));
+}
+
+export function relative(seconds: number): string {
+  if (seconds < 60) return `${seconds} s ago`;
+  if (seconds < 3600) return `${Math.floor(seconds / 60)} min ago`;
+  if (seconds < 86400) return `${Math.floor(seconds / 3600)} h ago`;
+  return `${Math.floor(seconds / 86400)} d ago`;
+}
+
+export type Heartbeat = { text: string; stale: boolean; valid: boolean };
+
+/**
+ * How a heartbeat timestamp is described. Never heartbeated: "never", not stale (there is nothing that aged).
+ * Present but unparsable: "invalid date", stale (its freshness cannot be established).
+ */
+export function heartbeat(iso: unknown, now: number): Heartbeat {
+  if (iso === null || iso === undefined || iso === "") return { text: "never", stale: false, valid: false };
+  const seconds = secondsSince(iso, now);
+  if (seconds === null) return { text: "invalid date", stale: true, valid: false };
+  return { text: relative(seconds), stale: seconds > HEARTBEAT_STALE_SECONDS, valid: true };
+}
+
+/**
+ * Count text for a list fetched with `limit` (the API maximum is 1000, so one more row cannot be asked
+ * for): a full page means "at least this many", shown as "1000+". Exactly 1000 rows also shows "1000+".
+ */
+export function countLabel(returned: number, limit: number): string {
+  return returned >= limit ? `${limit}+` : String(returned);
+}
+
+/** Splits `size + 1` fetched rows into the rows to show and whether another page really exists. */
+export function pageSlice<T>(items: T[], size: number): { shown: T[]; hasMore: boolean } {
+  return { shown: items.slice(0, size), hasMore: items.length > size };
+}
+
+/** Counts per known status, plus everything else (unknown, null or non-text statuses) as `other`. */
+export function countByStatus(
+  items: ReadonlyArray<{ status: string | null }>,
+  known: ReadonlyArray<string>,
+): { counts: Record<string, number>; other: number } {
+  const counts: Record<string, number> = Object.fromEntries(known.map((status) => [status, 0]));
+  let other = 0;
+  for (const item of items) {
+    if (item.status !== null && Object.hasOwn(counts, item.status)) counts[item.status] += 1;
+    else other += 1;
+  }
+  return { counts, other };
+}
+
+/**
+ * "Other / unknown" and "Total" texts for the overview's jobs. `sample` is the unfiltered jobs list fetched
+ * with `limit`, `knownCounts` the returned row counts of the per-state calls (each capped at `limit`).
+ * A sample shorter than `limit` holds every job, so both numbers are exact. A full sample is only the first
+ * `limit` jobs the API lists (oldest first), so unknown states beyond it are unseen and both numbers are
+ * lower bounds, written with a trailing "+".
+ */
+export function overviewJobTotals(
+  sample: ReadonlyArray<{ status: string | null }>,
+  known: ReadonlyArray<string>,
+  knownCounts: ReadonlyArray<number>,
+  limit: number,
+): { other: string; total: string } {
+  const { other } = countByStatus(sample, known);
+  if (sample.length < limit) return { other: String(other), total: String(sample.length) };
+  const knownSum = knownCounts.reduce((sum, count) => sum + count, 0);
+  return { other: `${other}+`, total: `${Math.max(limit, knownSum + other)}+` };
+}
+
+/** Pretty JSON that never throws (a value too deep or circular to serialise shows as unrenderable). */
+export function json(value: unknown): string {
+  try {
+    return JSON.stringify(value, null, 2) ?? PLACEHOLDER;
+  } catch {
+    return "[value cannot be displayed]";
+  }
+}
+
+/** Wall-clock time, read per request in server components (kept out of render bodies for the purity lint rule). */
+export function currentTimeMs(): number {
+  return Date.now();
+}

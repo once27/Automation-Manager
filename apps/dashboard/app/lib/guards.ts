@@ -1,0 +1,105 @@
+// Parse functions for API responses. Each builds a NEW object from the displayed fields only, so a field the
+// dashboard does not show (a job's input or result, for instance) is never carried into the page.
+//
+// Rule: a response is rejected (the caller shows "invalid response") when it cannot be keyed or iterated:
+// not an object, no string `id`, `items` not an array, or an item that is not an object. Every other field is
+// coerced: a string stays, a finite number or a boolean becomes text where text is expected, and null,
+// undefined, an object or an array becomes null, which the pages show as a placeholder.
+// No runtime imports, so tests can load this file directly.
+
+import type { JobAttempt, JobEvent, JobSummary, Page, Worker } from "./types";
+
+type Raw = Record<string, unknown>;
+
+function isRecord(value: unknown): value is Raw {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function text(value: unknown): string | null {
+  if (typeof value === "string") return value;
+  if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  if (typeof value === "boolean") return String(value);
+  return null;
+}
+
+function num(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function record(value: unknown): Raw {
+  return isRecord(value) ? value : {};
+}
+
+function entity<T>(build: (raw: Raw, id: string) => T): (value: unknown) => T | undefined {
+  return (value) => {
+    if (!isRecord(value) || typeof value.id !== "string") return undefined;
+    return build(value, value.id);
+  };
+}
+
+function page<T>(parseItem: (value: unknown) => T | undefined): (value: unknown) => Page<T> | undefined {
+  return (value) => {
+    if (!isRecord(value) || !Array.isArray(value.items)) return undefined;
+    const items: T[] = [];
+    for (const raw of value.items) {
+      const item = parseItem(raw);
+      if (item === undefined) return undefined;
+      items.push(item);
+    }
+    return { items };
+  };
+}
+
+export const parseJob = entity<JobSummary>((raw, id) => ({
+  id,
+  workflow_name: text(raw.workflow_name),
+  workflow_version: text(raw.workflow_version),
+  status: text(raw.status),
+  attempt_count: num(raw.attempt_count),
+  max_attempts: num(raw.max_attempts),
+  created_at: text(raw.created_at),
+  updated_at: text(raw.updated_at),
+  version: num(raw.version),
+}));
+
+export const parseAttempt = entity<JobAttempt>((raw, id) => ({
+  id,
+  attempt_number: num(raw.attempt_number),
+  worker_id: text(raw.worker_id),
+  status: text(raw.status),
+  started_at: text(raw.started_at),
+  finished_at: text(raw.finished_at),
+  error_code: text(raw.error_code),
+  error_message: text(raw.error_message),
+  outcome_unknown: raw.outcome_unknown === true,
+}));
+
+export const parseEvent = entity<JobEvent>((raw, id) => ({
+  id,
+  event_type: text(raw.event_type),
+  source: text(raw.source),
+  payload: record(raw.payload),
+  created_at: text(raw.created_at),
+}));
+
+export const parseWorker = entity<Worker>((raw, id) => ({
+  id,
+  name: text(raw.name),
+  platform: text(raw.platform),
+  environment: text(raw.environment),
+  status: text(raw.status),
+  capabilities: record(raw.capabilities),
+  resource_capacity: record(raw.resource_capacity),
+  resource_usage: record(raw.resource_usage),
+  max_concurrency: num(raw.max_concurrency),
+  active_jobs: num(raw.active_jobs),
+  worker_version: text(raw.worker_version),
+  protocol_version: text(raw.protocol_version),
+  last_heartbeat_at: text(raw.last_heartbeat_at),
+  lease_expires_at: text(raw.lease_expires_at),
+}));
+
+export const parseJobPage = page(parseJob);
+export const parseAttemptPage = page(parseAttempt);
+export const parseEventPage = page(parseEvent);
+export const parseWorkerPage = page(parseWorker);
