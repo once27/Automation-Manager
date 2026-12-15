@@ -29,6 +29,7 @@ from browserfleet_api.db.models import (
 )
 from browserfleet_api.db.session import create_session_factory
 from browserfleet_api.jobs.leases import job_lease_seconds, requeue_delay
+from browserfleet_api.process_signals import install_stop_handlers
 from browserfleet_api.scheduler import main as scheduler_main
 from browserfleet_api.scheduler.expiry import expire_dispatches
 from fastapi.testclient import TestClient
@@ -127,14 +128,19 @@ def test_dispatch_stores_the_lease_the_worker_is_told_about(
         _register(websocket, seed.worker_id)
         dispatch = _dispatch(api_client, websocket, seed.job_id)
 
+    # The consumer stamps the delivery after the send, so it may come a moment later.
+    _wait_until(
+        migrated_engine,
+        lambda session: (
+            session.scalars(select(JobAttempt)).one().delivered_at is not None
+        ),
+    )
     [attempt] = _attempts(migrated_engine, seed.job_id)
     sent = datetime.fromisoformat(dispatch["lease_expires_at"])
     assert attempt.lease_expires_at == sent
     assert attempt.status == "DISPATCHED"
     remaining = (sent - datetime.now(UTC)).total_seconds()
     assert 50 < remaining <= 60
-    # The socket was held when the job was assigned: that is a delivery.
-    assert attempt.delivered_at is not None
 
 
 def test_dispatch_to_a_worker_with_no_socket_is_not_a_delivery(
@@ -1339,7 +1345,7 @@ def test_scheduler_loop_survives_a_failed_pass(caplog: pytest.LogCaptureFixture)
 def test_scheduler_stops_on_sigterm() -> None:
     """The handler itself. On Windows a child cannot be sent SIGTERM, only Ctrl+Break."""
     stop = threading.Event()
-    restore = scheduler_main._install_stop_handlers(stop)
+    restore = install_stop_handlers(stop.set)
     try:
         signal.raise_signal(signal.SIGTERM)
         assert stop.wait(2)

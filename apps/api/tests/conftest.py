@@ -19,6 +19,7 @@ def pytest_configure(config: pytest.Config) -> None:
     for name in (
         "BROWSERFLEET_TEST_DATABASE_URL",
         "BROWSERFLEET_TEST_ARTIFACT_ENDPOINT",
+        "BROWSERFLEET_TEST_RABBITMQ_URL",
     ):
         if in_ci and not os.environ.get(name):
             raise pytest.UsageError(

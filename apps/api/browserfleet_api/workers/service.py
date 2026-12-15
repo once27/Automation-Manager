@@ -19,6 +19,7 @@ from browserfleet_api.artifacts.storage import ArtifactStore
 from browserfleet_api.db.models import (
     Artifact,
     JobAttempt,
+    OutboxEvent,
     Tenant,
     Worker,
     WorkerCredential,
@@ -303,6 +304,10 @@ def set_worker_enabled(
             worker.disabled_at = now
         worker.connection_id = None
         worker.lease_expires_at = None
+        if not enabled:
+            # Written with the change, so the process that holds the socket hears
+            # about it even when this one does not (D19). Enabling needs no message.
+            _append_worker_outbox(session, worker, "worker.disabled")
         return worker
 
 
@@ -319,7 +324,21 @@ def request_worker_drain(
         if worker is None or worker.status == "DISABLED":
             raise WorkerConnectionError
         worker.status = "DRAINING"
+        _append_worker_outbox(session, worker, "worker.drain_requested")
         return worker
+
+
+def _append_worker_outbox(session: Session, worker: Worker, event_type: str) -> None:
+    session.add(
+        OutboxEvent(
+            aggregate_type="worker",
+            aggregate_id=worker.id,
+            event_type=event_type,
+            payload={"tenant_id": str(worker.tenant_id), "worker_id": str(worker.id)},
+            status="pending",
+        )
+    )
+    session.flush()
 
 
 def _active_credential_worker(

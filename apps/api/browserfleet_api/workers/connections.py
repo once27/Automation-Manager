@@ -5,8 +5,11 @@ connections owned by this API process; reconnecting workers reconcile from state
 """
 
 import asyncio
+import logging
 from collections.abc import Awaitable, Callable
 from uuid import UUID
+
+logger = logging.getLogger(__name__)
 
 SendCommand = Callable[[str], Awaitable[None]]
 Disconnect = Callable[[], None]
@@ -57,4 +60,34 @@ class WorkerConnectionRegistry:
         if existing is None:
             return False
         await existing[1](message)
+        return True
+
+    def worker_ids(self) -> list[UUID]:
+        """The workers whose socket this process holds, without waiting."""
+        return list(self._connections)
+
+    def connection_id_of(self, worker_id: UUID) -> UUID | None:
+        """The connection this process holds for the worker, without waiting."""
+        existing = self._connections.get(worker_id)
+        return None if existing is None else existing[0]
+
+    async def send_if_current(
+        self, worker_id: UUID, connection_id: UUID, message: str, *, timeout: float
+    ) -> bool:
+        """Send only if the socket held now is still the one the caller checked.
+
+        A worker that reconnects between the caller's check and this send must not
+        be given a message meant for its old connection. A send that does not finish
+        in ``timeout`` seconds closes the socket, which may be half written.
+        """
+        async with self._lock:
+            existing = self._connections.get(worker_id)
+        if existing is None or existing[0] != connection_id:
+            return False
+        try:
+            await asyncio.wait_for(existing[1](message), timeout)
+        except Exception:  # noqa: BLE001  (a socket that cannot be written to is gone)
+            logger.warning("could not send to worker %s; closing its socket", worker_id)
+            existing[2]()
+            return False
         return True

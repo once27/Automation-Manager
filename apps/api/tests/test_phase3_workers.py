@@ -15,6 +15,7 @@ from uuid import UUID, uuid4
 import pytest
 from alembic import command
 from alembic.config import Config
+from broker_support import delivery_pipeline
 from browserfleet_api.db.models import ApiKey, Tenant, Worker, WorkerCredential
 from browserfleet_api.db.session import create_session_factory
 from browserfleet_api.errors import (
@@ -24,6 +25,7 @@ from browserfleet_api.errors import (
     validation_error_handler,
 )
 from browserfleet_api.workers import router as worker_routes
+from browserfleet_api.workers.connections import WorkerConnectionRegistry
 from browserfleet_api.workers.router import router as workers_router
 from browserfleet_api.workers.service import expire_worker_leases
 from fastapi import FastAPI
@@ -73,7 +75,11 @@ def api_client(migrated_engine: Engine) -> Iterator[TestClient]:
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
         application.state.session_factory = create_session_factory(migrated_engine)
-        yield
+        application.state.worker_connections = WorkerConnectionRegistry()
+        # Drain and disable reach a socket through the outbox, the publisher and the
+        # consumer (ADR-0006); here all three run in memory.
+        async with delivery_pipeline(application, application.state.session_factory):
+            yield
 
     test_app = FastAPI(
         exception_handlers={

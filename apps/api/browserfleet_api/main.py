@@ -12,6 +12,9 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from browserfleet_api.artifacts.router import router as artifacts_router
 from browserfleet_api.artifacts.storage import load_artifact_store
+from browserfleet_api.broker.config import load_broker_settings
+from browserfleet_api.broker.consumer import DeliveryRuntime
+from browserfleet_api.broker.transport import aio_pika_consumer
 from browserfleet_api.db.config import get_database_url
 from browserfleet_api.db.schema_version import verify_schema_is_current
 from browserfleet_api.db.session import create_engine, create_session_factory
@@ -58,6 +61,10 @@ async def lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
     """
     configure_request_logging()
     job_lease_seconds()  # a bad setting stops the start, not the first dispatch
+    # A missing or unsafe broker setting stops the start (D17): a forgotten variable
+    # must not give workers that never receive jobs. A broker that is merely down
+    # does not: REST is served and delivery resumes when it is back (D16).
+    broker_settings = load_broker_settings()
     engine = create_engine(get_database_url())
     try:
         await asyncio.to_thread(verify_schema_is_current, engine)
@@ -68,6 +75,14 @@ async def lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
     application.state.worker_connections = WorkerConnectionRegistry()
     application.state.artifact_store = load_artifact_store()
     application.state.screenshot_checks = ScreenshotChecks()
+    delivery = DeliveryRuntime(
+        connect=aio_pika_consumer(broker_settings),
+        session_factory=application.state.session_factory,
+        registry=application.state.worker_connections,
+        store=lambda: application.state.artifact_store,
+    )
+    application.state.worker_bindings = delivery.bindings
+    delivery.start()
 
     expiry_task = asyncio.create_task(
         run_lease_sweep(
@@ -78,6 +93,7 @@ async def lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
     try:
         yield
     finally:
+        await delivery.stop()
         expiry_task.cancel()
         with suppress(asyncio.CancelledError):
             await expiry_task

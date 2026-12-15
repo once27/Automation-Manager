@@ -90,9 +90,13 @@ def dispatch_queued_job(
 ) -> tuple[Job, JobAttempt]:
     """Assign a queued job to an eligible worker and create an initial attempt record.
 
-    ``lease_expires_at`` is on the database clock. ``delivered_at`` is set when the
-    dispatch is being handed to a connected worker, which is what makes a lost one
-    count against the job (``dispatch_failures``).
+    ``lease_expires_at`` is on the database clock. ``delivered_at`` stays unset: the
+    consumer that sends the dispatch to the worker stamps it afterwards, which is what
+    makes a lost one count against the job (``dispatch_failures``).
+
+    The outbox row, written in this transaction, names the worker, dispatch and lease
+    so the publisher can route it. They are not added to the job event, which an API
+    client reads.
     """
     _require_transaction(session)
     job = session.scalar(
@@ -133,6 +137,11 @@ def dispatch_queued_job(
             "attempt_count": new_attempt_number,
         },
         attempt_id=attempt.id,
+        outbox_extra={
+            "worker_id": str(worker_id),
+            "dispatch_id": str(dispatch_id),
+            "lease_id": str(lease_id),
+        },
     )
     return job, attempt
 
@@ -802,6 +811,7 @@ def _apply_transition(
     attempt_id: UUID | None = None,
     source: str = "api",
     event_extra: dict[str, str | int | None] | None = None,
+    outbox_extra: dict[str, str] | None = None,
 ) -> None:
     new_version = expected_version + 1
     update_values: dict[str, object] = {
@@ -847,6 +857,7 @@ def _apply_transition(
         attempt_id=attempt_id,
         source=source,
         extra=event_extra,
+        outbox_extra=outbox_extra,
     )
 
 
@@ -860,6 +871,7 @@ def _append_event_and_outbox(
     attempt_id: UUID | None = None,
     source: str = "api",
     extra: dict[str, str | int | None] | None = None,
+    outbox_extra: dict[str, str] | None = None,
 ) -> None:
     payload: dict[str, str | int | None] = {
         "from_status": from_status,
@@ -882,6 +894,7 @@ def _append_event_and_outbox(
         "tenant_id": str(job.tenant_id),
         "job_id": str(job.id),
         **payload,
+        **(outbox_extra or {}),
     }
     session.add(
         OutboxEvent(

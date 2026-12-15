@@ -23,8 +23,12 @@ import pytest
 import uvicorn
 from alembic import command
 from alembic.config import Config
+from broker_support import PublisherThread, delete_topology, rabbitmq_test_url
 from browserfleet_api import main as api_main
-from browserfleet_api.db.models import ApiKey, Tenant
+from browserfleet_api.broker.config import PREFIX_ENV, URL_ENV, load_broker_settings
+from browserfleet_api.broker.messages import classify
+from browserfleet_api.broker.transport import AioPikaPublisher
+from browserfleet_api.db.models import ApiKey, OutboxEvent, Tenant
 from browserfleet_api.main import app
 from browserfleet_api.workers import router as worker_routes
 from browserfleet_api.workers import service as worker_service
@@ -35,7 +39,7 @@ from browserfleet_worker.environments.docker_linux import DockerLinuxEnvironment
 from playwright.async_api import Browser, BrowserContext
 from playwright.sync_api import sync_playwright
 from pydantic import SecretStr
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, select
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session
 
@@ -182,18 +186,34 @@ def api(database_url: str, monkeypatch: pytest.MonkeyPatch) -> Iterator[httpx2.C
                 f"BROWSERFLEET_ARTIFACT_{name}",
                 os.environ[f"BROWSERFLEET_TEST_ARTIFACT_{name}"],
             )
+    # The API refuses to start without a broker, and a dispatch is delivered only
+    # while a publisher runs: both are the real thing, against the real RabbitMQ.
+    broker_url = rabbitmq_test_url()
+    if broker_url is None:
+        pytest.skip("set BROWSERFLEET_TEST_RABBITMQ_URL to run the end-to-end test")
+    settings = load_broker_settings(
+        {URL_ENV: broker_url, PREFIX_ENV: f"bftest{uuid4().hex[:12]}"}
+    )
+    monkeypatch.setenv(URL_ENV, settings.url)
+    monkeypatch.setenv(PREFIX_ENV, settings.names.dispatch.removesuffix(".dispatch"))
+    publisher = PublisherThread(database_url, settings)
+    publisher.start()
     server = uvicorn.Server(uvicorn.Config(app, port=0, log_level="warning"))
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()
-    _wait_for(lambda: server.started, "the API to start")
-    port = server.servers[0].sockets[0].getsockname()[1]
-    with httpx2.Client(
-        base_url=f"http://127.0.0.1:{port}",
-        headers={"Authorization": f"Bearer {API_KEY}"},
-    ) as client:
-        yield client
-    server.should_exit = True
-    thread.join(10)
+    try:
+        _wait_for(lambda: server.started, "the API to start")
+        port = server.servers[0].sockets[0].getsockname()[1]
+        with httpx2.Client(
+            base_url=f"http://127.0.0.1:{port}",
+            headers={"Authorization": f"Bearer {API_KEY}"},
+        ) as client:
+            yield client
+    finally:
+        server.should_exit = True
+        thread.join(10)
+        publisher.stop()
+        asyncio.run(delete_topology(settings))
 
 
 @pytest.fixture
@@ -710,3 +730,77 @@ def test_slow_storage_delays_only_the_screenshot(
     held_storage.set()
 
     _wait_for(lambda: [artifacts(job) for job in jobs] == [1, 1], "the screenshots")
+
+
+def test_duplicate_broker_delivery_executes_once(
+    api: httpx2.Client,
+    worker: UUID,
+    database_url: str,
+    environment: _RecordingEnvironment,
+    demo_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The broker may deliver a dispatch twice (ADR-0004): the job still runs once."""
+    registry = app.state.worker_connections
+    original = registry.send_if_current
+    sends: list[str] = []
+
+    async def counting(*args: Any, **kwargs: Any) -> bool:
+        sent = await original(*args, **kwargs)
+        if sent:
+            sends.append("job.dispatch or another message")
+        return sent  # type: ignore[no-any-return]
+
+    monkeypatch.setattr(registry, "send_if_current", counting)
+    job = _submit_job(api, "demo_extraction", demo_url)
+
+    # What a publisher that crashed after the confirm does: the same message again.
+    engine = create_engine(database_url)
+    with Session(engine) as session:
+        row = session.scalars(
+            select(OutboxEvent).where(OutboxEvent.event_type == "job.dispatched")
+        ).one()
+        outgoing = classify(
+            row_id=row.id,
+            aggregate_type=row.aggregate_type,
+            aggregate_id=row.aggregate_id,
+            event_type=row.event_type,
+            payload=row.payload,
+        )
+    engine.dispose()
+    settings = load_broker_settings()
+
+    async def publish_copies() -> None:
+        publisher = AioPikaPublisher(settings)
+        try:
+            for index in range(3):
+                await publisher.publish(
+                    "dispatch",
+                    outgoing.routing_key,
+                    outgoing.body,
+                    message_id=f"copy-{index}",
+                    mandatory=False,
+                )
+        finally:
+            await publisher.close()
+
+    asyncio.run(publish_copies())
+    _wait_for(
+        lambda: (
+            api.get(f"/api/v1/jobs/{job['id']}").json()["status"]
+            in ("SUCCEEDED", "FAILED", "TIMED_OUT")
+        ),
+        "the job to finish",
+    )
+
+    assert api.get(f"/api/v1/jobs/{job['id']}").json()["status"] == "SUCCEEDED"
+    attempts = api.get(f"/api/v1/jobs/{job['id']}/attempts").json()["items"]
+    assert len(attempts) == 1
+    events = [
+        e["event_type"]
+        for e in api.get(f"/api/v1/jobs/{job['id']}/events").json()["items"]
+    ]
+    assert events.count("job.started") == 1
+    assert events.count("job.dispatched") == 1
+    assert environment.contexts == 1
+    assert len(sends) >= 2, "the duplicates must actually have been delivered"

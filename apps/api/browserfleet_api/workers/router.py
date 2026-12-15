@@ -168,6 +168,13 @@ def _registry(application: Any) -> WorkerConnectionRegistry:
     return registry
 
 
+def _bindings_changed(application: Any) -> None:
+    """Tell the broker consumer to bind or unbind. Absent when there is no broker."""
+    bindings = getattr(application.state, "worker_bindings", None)
+    if bindings is not None:
+        bindings.changed()
+
+
 def _screenshot_checks(application: Any) -> ScreenshotChecks:
     checks = getattr(application.state, "screenshot_checks", None)
     if checks is None:
@@ -399,6 +406,7 @@ async def connect_worker(websocket: WebSocket) -> None:
             send=lambda message: websocket.send_text(message),
             disconnect=closing.set,
         )
+        _bindings_changed(websocket.app)
         if registered.status == "DRAINING":
             await _send_drain(websocket, principal.worker_id)
 
@@ -533,6 +541,7 @@ async def connect_worker(websocket: WebSocket) -> None:
             await registry.remove(
                 worker_id=principal.worker_id, connection_id=connection_id
             )
+            _bindings_changed(websocket.app)
             await run_in_threadpool(
                 disconnect_worker, session_factory, principal, connection_id
             )
@@ -625,8 +634,14 @@ async def _set_enabled(
 
 
 @router.post("/{worker_id}/disable", status_code=status.HTTP_204_NO_CONTENT)
-async def disable_worker(worker_id: UUID, principal: WorkerWriter, request: Request) -> None:
-    """Disable a tenant worker, revoke its lease and close its local socket."""
+async def disable_worker(
+    worker_id: UUID, principal: WorkerWriter, request: Request
+) -> None:
+    """Disable a tenant worker, revoke its lease and close its socket.
+
+    A socket held by this process closes at once. The outbox row written with the
+    change closes one held by another process, through the publisher and the broker.
+    """
     await _set_enabled(
         request=request, principal=principal, worker_id=worker_id, enabled=False
     )
@@ -642,8 +657,14 @@ async def enable_worker(worker_id: UUID, principal: WorkerWriter, request: Reque
 
 
 @router.post("/{worker_id}/drain", response_model=WorkerResponse)
-async def drain_worker(worker_id: UUID, principal: WorkerWriter, request: Request) -> WorkerResponse:
-    """Persist a no-new-work drain request and deliver it to a local socket."""
+async def drain_worker(
+    worker_id: UUID, principal: WorkerWriter, request: Request
+) -> WorkerResponse:
+    """Persist a no-new-work drain request.
+
+    The outbox row written with it reaches the API process that holds the socket
+    (through the publisher and the broker), which sends the drain (D19).
+    """
     try:
         worker = await run_in_threadpool(
             request_worker_drain,
@@ -657,10 +678,4 @@ async def drain_worker(worker_id: UUID, principal: WorkerWriter, request: Reques
             code="WORKER_NOT_FOUND",
             message="The worker was not found.",
         ) from None
-    await _registry(request.app).send(
-        worker.id,
-        _to_json(
-            server_envelope(message_type="worker.drain", worker_id=worker.id, payload={})
-        ),
-    )
     return WorkerResponse.model_validate(worker)

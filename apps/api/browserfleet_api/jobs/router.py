@@ -1,19 +1,14 @@
 """Tenant-scoped job submission and lifecycle API."""
 
-import json
 from collections.abc import Generator
-from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, NoReturn, Protocol
 from uuid import UUID, uuid4
 
-from anyio import from_thread
 from fastapi import APIRouter, Depends, Header, Query, Request, Response, status
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from browserfleet_api.artifacts.keys import artifact_object_key, screenshot_artifact_id
-from browserfleet_api.artifacts.storage import ArtifactStore
 from browserfleet_api.auth import APIKeyPrincipal, require_api_key
 from browserfleet_api.db.models import (
     Job,
@@ -24,6 +19,13 @@ from browserfleet_api.db.models import (
     WorkflowFamily,
 )
 from browserfleet_api.errors import APIError
+from browserfleet_api.jobs.dispatch_message import (
+    DispatchTooLarge,
+    build_payload,
+    encode,
+    reserve_upload_room,
+    runs_with_leases,
+)
 from browserfleet_api.jobs.leases import lease_length
 from browserfleet_api.jobs.schemas import (
     JobAccepted,
@@ -36,8 +38,6 @@ from browserfleet_api.jobs.schemas import (
     JobListResponse,
     JobSubmission,
     JobSummary,
-    artifact_policy_spec,
-    execution_spec,
 )
 from browserfleet_api.jobs.service import (
     cancel_job,
@@ -59,11 +59,6 @@ from browserfleet_api.jobs.state_machine import (
 )
 from browserfleet_api.workers.protocol import (
     FEATURE_JOB_LEASE,
-    MAX_MESSAGE_BYTES,
-    ArtifactUploadSpec,
-    JobDispatchPayload,
-    WorkflowRef,
-    server_envelope,
 )
 
 router = APIRouter(prefix="/api/v1/jobs", tags=["jobs"])
@@ -726,12 +721,6 @@ def retry_job_route(
     return result
 
 
-def _runs_with_leases(worker: Worker) -> bool:
-    """A worker that does not wait for a grant must never be given a job (D4)."""
-    features = worker.capabilities.get("features")
-    return isinstance(features, list) and FEATURE_JOB_LEASE in features
-
-
 def _not_dispatchable(reason: str) -> APIError:
     return APIError(
         status_code=409,
@@ -748,7 +737,6 @@ def _not_dispatchable(reason: str) -> APIError:
 def dispatch_job_route(
     job_id: UUID,
     principal: JobWriter,
-    request: Request,
     session: Annotated[Session, Depends(_session)],
     response: Response,
     worker_id: Annotated[UUID | None, Query()] = None,
@@ -756,9 +744,8 @@ def dispatch_job_route(
     """Dispatch a queued job to an eligible online worker."""
     # A sync route: row locks are never held across an await on the event loop,
     # where a second dispatch waiting for them would stop the first committing.
-    store: ArtifactStore | None = getattr(request.app.state, "artifact_store", None)
-    if store is not None and not store.ensure_bucket():
-        store = None
+    # The route only assigns the job and writes an outbox row. The publisher and
+    # the API process holding the worker's socket deliver it (ADR-0006).
     try:
         with session.begin():
             # Locked at the first read: a second dispatch or a cancel waits here and
@@ -793,7 +780,7 @@ def dispatch_job_route(
                         code="WORKER_NOT_FOUND",
                         message="The worker was not found.",
                     )
-                if worker.status not in ("ONLINE", "BUSY") or not _runs_with_leases(
+                if worker.status not in ("ONLINE", "BUSY") or not runs_with_leases(
                     worker
                 ):
                     raise APIError(
@@ -835,31 +822,32 @@ def dispatch_job_route(
             dispatch_id = uuid4()
             lease_id = uuid4()
             lease_expires_at = database_now(session) + lease_length()
-            registry = getattr(request.app.state, "worker_connections", None)
-            # Not yet a delivery: the socket is checked before commit, because
-            # nothing may touch the database after the send (see below).
-            delivered_at = (
-                datetime.now(UTC)
-                if registry is not None and registry.is_connected(worker.id)
-                else None
-            )
-            # Build the message before assigning: a job that cannot be sent stays queued.
+            # Build the message before assigning: a job that cannot be sent stays
+            # queued. It is built again, from the database, when it is sent.
             try:
-                payload = JobDispatchPayload(
+                payload = build_payload(
                     job_id=job.id,
                     attempt_number=job.attempt_count + 1,
                     dispatch_id=dispatch_id,
                     lease_id=lease_id,
                     lease_expires_at=lease_expires_at,
-                    workflow=WorkflowRef(name=workflow.name, version=workflow.version),
-                    execution=execution_spec(job.execution_config, job.timeout_seconds),
-                    input=job.input_payload,
-                    artifact_policy=artifact_policy_spec(job.artifact_policy),
+                    workflow_name=workflow.name,
+                    workflow_version=workflow.version,
+                    execution_config=job.execution_config,
+                    timeout_seconds=job.timeout_seconds,
+                    input_payload=job.input_payload,
+                    artifact_policy=job.artifact_policy,
                 )
+                reserve_upload_room(payload)
+                encode(worker.id, payload)
+            except DispatchTooLarge:
+                raise _not_dispatchable(
+                    "Its input is larger than one protocol message."
+                ) from None
             except ValueError:
                 raise _not_dispatchable("Its execution settings are not supported.") from None
 
-            job, attempt = dispatch_queued_job(
+            job, _ = dispatch_queued_job(
                 session,
                 tenant_id=principal.tenant_id,
                 job_id=job.id,
@@ -867,34 +855,7 @@ def dispatch_job_route(
                 dispatch_id=dispatch_id,
                 lease_id=lease_id,
                 lease_expires_at=lease_expires_at,
-                delivered_at=delivered_at,
             )
-
-            if store is not None and payload.artifact_policy.screenshots != "never":
-                artifact_id = screenshot_artifact_id(attempt.id)
-                url = store.upload_url(
-                    artifact_object_key(
-                        tenant_id=principal.tenant_id,
-                        job_id=job.id,
-                        attempt_id=attempt.id,
-                        artifact_id=artifact_id,
-                    ),
-                    expires=timedelta(seconds=payload.execution.timeout_seconds + 300),
-                )
-                payload.screenshot_upload = ArtifactUploadSpec(
-                    artifact_id=artifact_id, url=url
-                )
-
-            envelope = server_envelope(
-                message_type="job.dispatch",
-                worker_id=worker.id,
-                payload=payload,
-                correlation_id=job.id,
-            )
-            message = json.dumps(envelope.model_dump(mode="json"), separators=(",", ":"))
-            if len(message.encode("utf-8")) > MAX_MESSAGE_BYTES:
-                # Raising rolls the assignment back.
-                raise _not_dispatchable("Its input is larger than one protocol message.")
 
             # Built before the commit: a query afterwards would need a second pool
             # connection while queued dispatches hold the rest, waiting on row locks.
@@ -902,9 +863,6 @@ def dispatch_job_route(
             result = _detail(job, workflow_row, family_row)
     except JobDomainError as error:
         _raise_job_error(error)
-
-    if registry is not None:
-        from_thread.run(registry.send, worker.id, message)
 
     _set_etag(response, result.version)
     return result

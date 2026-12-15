@@ -4,6 +4,8 @@ version = "0.1.0"
 description = "BrowserFleet FastAPI control plane."
 requires-python = ">=3.12"
 dependencies = [
+    "aio-pika==10.2.6",
+    "yarl==1.25.1",
     "alembic==1.17.2",
     "fastapi==0.136.1",
     "httpx2==2.16.2",
