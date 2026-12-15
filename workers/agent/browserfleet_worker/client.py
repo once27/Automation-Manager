@@ -9,7 +9,6 @@ import urllib.request
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Coroutine
 from contextlib import suppress
-from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Protocol
 from uuid import UUID, uuid4
@@ -24,13 +23,17 @@ from browserfleet_worker.agent.execution_manager import (
 from browserfleet_worker.config import WorkerConfig
 from browserfleet_worker.environments.docker_linux import DockerLinuxEnvironment
 from browserfleet_worker.protocol import (
+    FEATURE_JOB_LEASE,
+    FEATURE_REPORT_ACK,
     HeartbeatPayload,
     JobAcceptedPayload,
     JobCompletedPayload,
     JobDispatchPayload,
     JobFailedPayload,
+    JobLeaseRenewPayload,
     JobProgressPayload,
     JobRejectedPayload,
+    JobReportAckPayload,
     JobStartedPayload,
     MessageEnvelope,
     MessageType,
@@ -40,6 +43,7 @@ from browserfleet_worker.protocol import (
     WorkerConfigPayload,
     WorkerDrainingPayload,
     WorkerStatus,
+    WorkflowRef,
     decode_message,
     encode_message,
     make_envelope,
@@ -68,6 +72,9 @@ _MAX_ACTIVE_LEASES = 100
 # How many dispatch IDs are remembered in order to ignore a repeat.
 _REMEMBERED_DISPATCHES = 10_000
 _INVALID_MESSAGE = "server protocol message was invalid"
+# How long a job waits for the server to say it may run, before it gives up and
+# hands the job back. Longer than a healthy answer takes, shorter than a lease.
+_GRANT_WAIT_SECONDS = 10.0
 
 
 class WorkerTransport(Protocol):
@@ -181,14 +188,6 @@ def _put_in_background(url: str, data: bytes) -> asyncio.Future[None]:
     return done
 
 
-@dataclass(frozen=True, slots=True)
-class _Report:
-    """One job's outcome, encoded, until a send of it succeeds."""
-
-    started: str
-    outcome: str
-
-
 class WorkerClient:
     """Reconnectable Phase 3/4 worker control-plane and execution client."""
 
@@ -224,7 +223,11 @@ class WorkerClient:
         self._jobs: set[asyncio.Task[None]] = set()
         self._seen_dispatches: OrderedDict[UUID, None] = OrderedDict()
         self._transport: WorkerTransport | None = None  # registered, or None
-        self._unsent: dict[UUID, _Report] = {}  # lease_id -> report
+        # Reports the server has not yet acknowledged, as sent: message_id -> text.
+        # The same text goes out again after a reconnect, so its id stays the same.
+        self._unsent: dict[UUID, str] = {}
+        self._grants: dict[UUID, asyncio.Future[JobLeaseRenewPayload]] = {}
+        self._executions: dict[UUID, UUID] = {}  # lease_id -> execution_id, granted
         self._send_failed = False
         self._wake = asyncio.Event()  # something other than a message to act on
 
@@ -237,6 +240,11 @@ class WorkerClient:
     def active_jobs_count(self) -> int:
         """Number of jobs currently actively executing on this worker."""
         return len(self._active_leases)
+
+    @property
+    def unconfirmed_reports_count(self) -> int:
+        """Reports the server has not yet acknowledged; they are sent again on reconnect."""
+        return len(self._unsent)
 
     @property
     def heartbeat_interval_seconds(self) -> int:
@@ -279,7 +287,8 @@ class WorkerClient:
             await self._cancel_jobs()
             if self._unsent:
                 logger.warning(
-                    "%d job report(s) could not be delivered", len(self._unsent)
+                    "%d job report(s) were not confirmed by the server",
+                    len(self._unsent),
                 )
             await self._stop_browser_runtime()
 
@@ -400,6 +409,13 @@ class WorkerClient:
             worker_version=self._config.worker_version,
             capabilities=self._config.capabilities,
             resources=self._config.resources,
+            # What it still runs, so that a reconnect keeps their leases.
+            active_execution_ids=list(self._executions.values())[:_MAX_ACTIVE_LEASES],
+            features=[FEATURE_JOB_LEASE, FEATURE_REPORT_ACK],
+            workflows=[
+                WorkflowRef(name=name, version=version)
+                for name, version in self._execution_manager.approved_workflows()
+            ],
         )
         await self._send(transport, MessageType.WORKER_REGISTER, payload)
 
@@ -528,6 +544,16 @@ class WorkerClient:
             case MessageType.JOB_DISPATCH:
                 assert isinstance(payload, JobDispatchPayload)
                 await self._handle_job_dispatch(transport, payload)
+            case MessageType.JOB_LEASE_RENEW:
+                assert isinstance(payload, JobLeaseRenewPayload)
+                waiting = self._grants.get(payload.lease_id)
+                # An answer to a job that has since given up is of no use.
+                if waiting is not None and not waiting.done():
+                    waiting.set_result(payload)
+            case MessageType.JOB_REPORT_ACK:
+                assert isinstance(payload, JobReportAckPayload)
+                self._unsent.pop(payload.message_id, None)
+                self._wake.set()
             case _:
                 raise ProtocolError(
                     f"unexpected server message: {envelope.message_type}"
@@ -580,8 +606,46 @@ class WorkerClient:
         self._wake.set()
 
     async def _run_job(self, dispatch: JobDispatchPayload) -> None:
-        """Accept, start, execute and report one job."""
+        """Run one dispatched job, whatever goes wrong inside the task."""
         execution_id = uuid4()
+        try:
+            await self._run_granted_job(dispatch, execution_id)
+        except Exception as error:
+            # One job must not take the others down, and must not be left unreported.
+            logger.error(
+                "job %s failed unexpectedly: %s", dispatch.job_id, type(error).__name__,
+                exc_info=error,
+            )
+            await self._report_task_error(dispatch, execution_id)
+        finally:
+            self._executions.pop(dispatch.lease_id, None)
+
+    async def _report_task_error(
+        self, dispatch: JobDispatchPayload, execution_id: UUID
+    ) -> None:
+        """Tell the server the job failed, so that it is not stranded."""
+        try:
+            message_id, text = self._encode_with_id(
+                MessageType.JOB_FAILED,
+                JobFailedPayload(
+                    job_id=dispatch.job_id,
+                    dispatch_id=dispatch.dispatch_id,
+                    lease_id=dispatch.lease_id,
+                    execution_id=execution_id,
+                    finished_at=datetime.now(UTC),
+                    error_code="EXECUTION_ERROR",
+                    error_message="the worker failed unexpectedly while running the job",
+                ),
+                correlation_id=dispatch.job_id,
+            )
+            await self._deliver(message_id, text)
+        except Exception:  # noqa: BLE001
+            logger.error("job %s could not be reported as failed", dispatch.job_id)
+
+    async def _run_granted_job(
+        self, dispatch: JobDispatchPayload, execution_id: UUID
+    ) -> None:
+        """Accept, wait for the server's grant, run, and report one job."""
         accepted = self._encode(
             MessageType.JOB_ACCEPTED,
             JobAcceptedPayload(
@@ -593,23 +657,40 @@ class WorkerClient:
             ),
             correlation_id=dispatch.job_id,
         )
-        started = self._encode(
-            MessageType.JOB_STARTED,
-            JobStartedPayload(
-                job_id=dispatch.job_id,
-                dispatch_id=dispatch.dispatch_id,
-                lease_id=dispatch.lease_id,
-                execution_id=execution_id,
-                started_at=datetime.now(UTC),
-            ),
-            correlation_id=dispatch.job_id,
+        grant: asyncio.Future[JobLeaseRenewPayload] = (
+            asyncio.get_running_loop().create_future()
         )
-        # A job the API has not been told about is not run.
-        if not await self._send_for_job(accepted):
+        self._grants[dispatch.lease_id] = grant
+        try:
+            # A job the API has not been told about is not run.
+            if not await self._send_for_job(accepted):
+                return
+            answer = await self._wait_for_grant(grant)
+        finally:
+            self._grants.pop(dispatch.lease_id, None)
+        if answer is None:
+            await self._hand_back(dispatch, "no grant to run the job was received")
             return
-        started_on = self._transport
-        if not await self._send_for_job(started):
+        if not answer.granted:
+            # The server has already dealt with the dispatch: nothing to report.
+            logger.warning("the server did not grant the run of job %s", dispatch.job_id)
             return
+
+        self._executions[dispatch.lease_id] = execution_id
+        # Advisory: the job is running whether or not this arrives.
+        await self._send_for_job(
+            self._encode(
+                MessageType.JOB_STARTED,
+                JobStartedPayload(
+                    job_id=dispatch.job_id,
+                    dispatch_id=dispatch.dispatch_id,
+                    lease_id=dispatch.lease_id,
+                    execution_id=execution_id,
+                    started_at=datetime.now(UTC),
+                ),
+                correlation_id=dispatch.job_id,
+            )
+        )
 
         async def report(percent: int, message: str) -> None:
             # Advisory: a lost progress message must not fail the job.
@@ -629,8 +710,39 @@ class WorkerClient:
         result = await self._execution_manager.execute_job(
             dispatch, report, self._shutdown
         )
-        outcome = await self._encode_outcome(dispatch, execution_id, result)
-        await self._deliver(dispatch.lease_id, _Report(started, outcome), started_on)
+        message_id, outcome = await self._encode_outcome(dispatch, execution_id, result)
+        await self._deliver(message_id, outcome)
+
+    async def _wait_for_grant(
+        self, grant: asyncio.Future[JobLeaseRenewPayload]
+    ) -> JobLeaseRenewPayload | None:
+        """The server's answer, or None if it did not come in time or we are leaving."""
+        stopping = asyncio.create_task(self._shutdown.wait())
+        try:
+            await asyncio.wait(
+                {grant, stopping},
+                timeout=_GRANT_WAIT_SECONDS,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        finally:
+            stopping.cancel()
+        if grant.done() and not grant.cancelled():
+            return grant.result()
+        return None
+
+    async def _hand_back(self, dispatch: JobDispatchPayload, reason: str) -> None:
+        """Say that the job was not run. The server puts it back in the queue."""
+        message_id, text = self._encode_with_id(
+            MessageType.JOB_REJECTED,
+            JobRejectedPayload(
+                job_id=dispatch.job_id,
+                dispatch_id=dispatch.dispatch_id,
+                lease_id=dispatch.lease_id,
+                reason=reason,
+            ),
+            correlation_id=dispatch.job_id,
+        )
+        await self._deliver(message_id, text)
 
     async def _send_for_job(self, message: str) -> bool:
         """Send on the current connection; False if there is none or it fails."""
@@ -646,47 +758,27 @@ class WorkerClient:
             return False
         return True
 
-    async def _deliver(
-        self,
-        lease_id: UUID,
-        report: _Report,
-        started_on: WorkerTransport | None,
-    ) -> None:
-        """Send a job's outcome, or hold it for the next connection.
+    async def _deliver(self, message_id: UUID, message: str) -> None:
+        """Send a report and keep it until the server acknowledges it.
 
-        The protocol has no acknowledgement, so a send that succeeds is the
-        last that is known of it.
+        A send that succeeds says only that the bytes left. The report goes out
+        again after a reconnect, as the same message, until its acknowledgement
+        arrives. The server ignores a repeat it has already dealt with.
         """
-        while True:
-            transport = self._transport
-            if transport is None:
-                break
-            # On a later connection the API may never have handled job.started,
-            # and only a running job can succeed. A repeat of it is ignored.
-            if (
-                transport is started_on or await self._send_for_job(report.started)
-            ) and await self._send_for_job(report.outcome):
-                self._unsent.pop(lease_id, None)
-                return
-            if self._transport is transport:
-                break
-        self._unsent[lease_id] = report
+        self._unsent[message_id] = message
+        await self._send_for_job(message)
 
     async def _send_held_reports(self) -> None:
-        for lease_id, report in list(self._unsent.items()):
-            if not (
-                await self._send_for_job(report.started)
-                and await self._send_for_job(report.outcome)
-            ):
+        for message in list(self._unsent.values()):
+            if not await self._send_for_job(message):
                 return
-            self._unsent.pop(lease_id, None)
 
     async def _encode_outcome(
         self,
         dispatch: JobDispatchPayload,
         execution_id: UUID,
         result: ExecutionResult,
-    ) -> str:
+    ) -> tuple[UUID, str]:
         artifact_ids = await self._upload_screenshot(dispatch, result.screenshot)
         failure = (
             None
@@ -698,7 +790,7 @@ class WorkerClient:
         )
         if failure is None:
             try:
-                return self._encode(
+                return self._encode_with_id(
                     MessageType.JOB_COMPLETED,
                     JobCompletedPayload(
                         job_id=dispatch.job_id,
@@ -723,7 +815,7 @@ class WorkerClient:
                     "RESULT_NOT_SERIALIZABLE",
                     "the workflow result cannot be encoded as JSON",
                 )
-        return self._encode(
+        return self._encode_with_id(
             MessageType.JOB_FAILED,
             JobFailedPayload(
                 job_id=dispatch.job_id,
@@ -804,10 +896,19 @@ class WorkerClient:
         payload: _Payload,
         correlation_id: UUID | None = None,
     ) -> str:
+        return self._encode_with_id(message_type, payload, correlation_id)[1]
+
+    def _encode_with_id(
+        self,
+        message_type: MessageType,
+        payload: _Payload,
+        correlation_id: UUID | None = None,
+    ) -> tuple[UUID, str]:
+        """The encoded message and its ``message_id``, which an acknowledgement quotes."""
         envelope = make_envelope(
             message_type=message_type,
             worker_id=self._config.worker_id,
             payload=payload,
             correlation_id=correlation_id,
         )
-        return encode_message(envelope)
+        return envelope.message_id, encode_message(envelope)

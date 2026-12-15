@@ -136,6 +136,7 @@ def seed(migrated_engine: Engine) -> Seed:
             platform="linux",
             environment="docker",
             max_concurrency=2,
+            capabilities={"features": FEATURES},
         )
         family = WorkflowFamily(tenant_id=tenant.id, name="demo_extraction")
         session.add_all([worker, family])
@@ -209,7 +210,10 @@ def _heartbeat_applied(seed: Seed, cpu: float) -> Callable[[Session], bool]:
     )
 
 
-def _register(websocket: Any, worker_id: UUID) -> None:
+FEATURES = ["job.lease", "job.report.ack"]
+
+
+def _register(websocket: Any, worker_id: UUID, **extra: Any) -> None:
     websocket.send_text(
         _envelope(
             worker_id,
@@ -221,6 +225,8 @@ def _register(websocket: Any, worker_id: UUID) -> None:
                 "worker_version": "0.1.0",
                 "capabilities": {"browsers": ["chromium"]},
                 "resources": {"cpu_cores": 2},
+                "features": FEATURES,
+                **extra,
             },
         )
     )
@@ -231,9 +237,17 @@ def _dispatch(api_client: TestClient, websocket: Any, job_id: UUID) -> dict[str,
     response = api_client.post(f"/api/v1/jobs/{job_id}/dispatch", headers=AUTH)
     assert response.status_code == 200, response.text
     assert response.json()["status"] == "DISPATCHED"
-    message = websocket.receive_json()
-    assert message["message_type"] == "job.dispatch"
-    return message["payload"]
+    return _next_dispatch(websocket)
+
+
+def _next_dispatch(websocket: Any) -> dict[str, Any]:
+    """The next dispatch, past the answers to reports sent earlier."""
+    while True:
+        message = websocket.receive_json()
+        if message["message_type"] in ("job.lease.renew", "job.report.ack"):
+            continue
+        assert message["message_type"] == "job.dispatch"
+        return message["payload"]
 
 
 def _lease(dispatch: dict[str, Any]) -> dict[str, Any]:
@@ -342,15 +356,13 @@ def test_result_from_a_later_connection_is_accepted(
         websocket.send_text(_envelope(seed.worker_id, "job.accepted", execution))
         if started_was_handled:
             websocket.send_text(_envelope(seed.worker_id, "job.started", started))
-        expected = "RUNNING" if started_was_handled else "DISPATCHED"
+        # The grant is what made the job RUNNING; job.started adds only its time.
         _wait_until(
             migrated_engine,
             lambda session: (
-                session.get_one(Job, seed.job_id).status == expected
-                and session.scalar(
-                    select(JobEvent.id).where(JobEvent.event_type == "job.accepted")
-                )
-                is not None
+                session.get_one(Job, seed.job_id).status == "RUNNING"
+                and (session.scalars(select(JobAttempt)).one().started_at is not None)
+                == started_was_handled
             ),
         )
 
@@ -362,7 +374,6 @@ def test_result_from_a_later_connection_is_accepted(
         "/api/v1/workers/connect", headers=WORKER_AUTH
     ) as websocket:
         _register(websocket, seed.worker_id)
-        websocket.send_text(_envelope(seed.worker_id, "job.started", started))
         completed = {
             **started,
             "finished_at": now,
@@ -378,8 +389,10 @@ def test_result_from_a_later_connection_is_accepted(
     with Session(migrated_engine) as session:
         job = session.get_one(Job, seed.job_id)
         assert job.result_payload == {"title": "Example"}
-        assert session.scalars(select(JobAttempt)).one().status == "SUCCEEDED"
-        # A repeated job.started is ignored, not recorded a second time.
+        attempt = session.scalars(select(JobAttempt)).one()
+        assert attempt.status == "SUCCEEDED"
+        assert attempt.started_at is not None
+        # The grant is the only job.started event, whatever the worker sent.
         events = session.scalars(
             select(JobEvent.event_type).where(JobEvent.event_type == "job.started")
         ).all()
@@ -606,9 +619,10 @@ def test_out_of_order_job_messages_are_ignored_and_keep_the_connection(
             "job.started",
             {**execution, "lease_id": str(uuid4()), "started_at": now},
         )
+        accepted = ("job.accepted", execution)
         messages, expected = {
             "duplicate_completed": (
-                [started, completed, completed, started],
+                [accepted, started, completed, completed, started],
                 "SUCCEEDED",
             ),
             "completed_before_started": ([completed], "DISPATCHED"),
@@ -711,6 +725,7 @@ def test_failure_is_reported_with_its_message_and_state(
         execution = {**_lease(dispatch), "execution_id": str(uuid4())}
         now = datetime.now(UTC).isoformat()
         for message_type, payload in (
+            ("job.accepted", execution),
             ("job.started", {**execution, "started_at": now}),
             (
                 "job.progress",
@@ -943,6 +958,7 @@ def test_null_characters_from_a_page_do_not_strand_the_job(
             if message_type == "job.completed"
             else {"error_code": "WORKFLOW_ERROR", "error_message": error_message}
         )
+        websocket.send_text(_envelope(seed.worker_id, "job.accepted", execution))
         websocket.send_text(
             _envelope(seed.worker_id, "job.started", {**execution, "started_at": now})
         )
@@ -1346,8 +1362,10 @@ def test_each_job_report_says_whether_it_changed_the_job(
         failed = payload(JobFailedPayload, "job.failed")
         rejected = payload(JobRejectedPayload, "job.rejected")
 
-        assert record_worker_job_accepted(factory, principal, accepted) is True
-        assert record_worker_job_accepted(factory, principal, accepted) is False
+        first = record_worker_job_accepted(factory, principal, accepted)
+        assert first.granted and first.changed
+        repeat = record_worker_job_accepted(factory, principal, accepted)
+        assert repeat.granted and not repeat.changed
         assert record_worker_job_started(factory, principal, started) is True
         assert record_worker_job_started(factory, principal, started) is False
         assert record_worker_job_rejected(factory, principal, rejected) is False
@@ -1414,9 +1432,7 @@ def test_report_for_a_cancelled_job_does_not_read_storage(
         _register(websocket, seed.worker_id)
         dispatch = _dispatch(api_client, websocket, seed.job_id)
         execution = {**_lease(dispatch), "execution_id": str(uuid4())}
-        websocket.send_text(
-            _envelope(seed.worker_id, "job.started", _report("job.started", execution))
-        )
+        websocket.send_text(_envelope(seed.worker_id, "job.accepted", execution))
         _wait_until(
             migrated_engine,
             lambda session: session.get_one(Job, seed.job_id).status == "RUNNING",
@@ -1463,9 +1479,7 @@ def _start_job(
     websocket: Any, seed: Seed, dispatch: dict[str, Any], engine: Engine
 ) -> dict[str, Any]:
     execution = {**_lease(dispatch), "execution_id": str(uuid4())}
-    websocket.send_text(
-        _envelope(seed.worker_id, "job.started", _report("job.started", execution))
-    )
+    websocket.send_text(_envelope(seed.worker_id, "job.accepted", execution))
     job_id = UUID(dispatch["job_id"])
     _wait_until(
         engine, lambda session: session.get_one(Job, job_id).status == "RUNNING"

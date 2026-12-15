@@ -26,6 +26,7 @@ from browserfleet_worker.workflows.base import WorkflowNotFoundError
 from browserfleet_worker.workflows.demo import DemoExtractionWorkflow
 from browserfleet_worker.workflows.registry import WorkflowRegistry
 from pydantic import SecretStr
+from server_replies import reply_to
 
 
 class FakePage:
@@ -230,6 +231,8 @@ class FakeTransport:
 
     async def send(self, data: str) -> None:
         self.sent.append(data)
+        if (answer := reply_to(data)) is not None:
+            self.incoming.append(answer)
 
     async def recv(self) -> str:
         if not self.incoming:  # a quiet socket, not a broken one

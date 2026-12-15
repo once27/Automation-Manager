@@ -76,3 +76,46 @@ def test_lease_expiry_outside_the_utc_range_is_rejected(timestamp: str) -> None:
 
     with pytest.raises(ProtocolError, match="invalid server message payload"):
         parse_payload(envelope)
+
+
+def test_lease_and_acknowledgement_messages_are_server_messages() -> None:
+    from browserfleet_worker.protocol import JobLeaseRenewPayload, JobReportAckPayload
+
+    lease = make_envelope(
+        message_type=MessageType.JOB_LEASE_RENEW,
+        worker_id=uuid4(),
+        payload={
+            "job_id": str(uuid4()),
+            "dispatch_id": str(uuid4()),
+            "lease_id": str(uuid4()),
+            "granted": False,
+        },
+    )
+    ack = make_envelope(
+        message_type=MessageType.JOB_REPORT_ACK,
+        worker_id=uuid4(),
+        payload={"message_id": str(uuid4()), "job_id": str(uuid4())},
+    )
+
+    parsed_lease = parse_payload(lease)
+    assert isinstance(parsed_lease, JobLeaseRenewPayload)
+    assert parsed_lease.granted is False and parsed_lease.lease_expires_at is None
+    assert isinstance(parse_payload(ack), JobReportAckPayload)
+
+
+@pytest.mark.parametrize("timestamp", OUT_OF_RANGE)
+def test_granted_lease_expiry_outside_the_utc_range_is_rejected(timestamp: str) -> None:
+    envelope = make_envelope(
+        message_type=MessageType.JOB_LEASE_RENEW,
+        worker_id=uuid4(),
+        payload={
+            "job_id": str(uuid4()),
+            "dispatch_id": str(uuid4()),
+            "lease_id": str(uuid4()),
+            "granted": True,
+            "lease_expires_at": timestamp,
+        },
+    )
+
+    with pytest.raises(ProtocolError, match="invalid server message payload"):
+        parse_payload(envelope)

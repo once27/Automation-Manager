@@ -24,6 +24,7 @@ from browserfleet_api.db.models import (
     WorkflowFamily,
 )
 from browserfleet_api.errors import APIError
+from browserfleet_api.jobs.leases import lease_length
 from browserfleet_api.jobs.schemas import (
     JobAccepted,
     JobAttemptListResponse,
@@ -41,6 +42,7 @@ from browserfleet_api.jobs.schemas import (
 from browserfleet_api.jobs.service import (
     cancel_job,
     create_queued_job,
+    database_now,
     dispatch_queued_job,
     retry_failed_job,
 )
@@ -56,6 +58,7 @@ from browserfleet_api.jobs.state_machine import (
     parse_storage_state,
 )
 from browserfleet_api.workers.protocol import (
+    FEATURE_JOB_LEASE,
     MAX_MESSAGE_BYTES,
     ArtifactUploadSpec,
     JobDispatchPayload,
@@ -723,6 +726,12 @@ def retry_job_route(
     return result
 
 
+def _runs_with_leases(worker: Worker) -> bool:
+    """A worker that does not wait for a grant must never be given a job (D4)."""
+    features = worker.capabilities.get("features")
+    return isinstance(features, list) and FEATURE_JOB_LEASE in features
+
+
 def _not_dispatchable(reason: str) -> APIError:
     return APIError(
         status_code=409,
@@ -784,7 +793,9 @@ def dispatch_job_route(
                         code="WORKER_NOT_FOUND",
                         message="The worker was not found.",
                     )
-                if worker.status not in ("ONLINE", "BUSY"):
+                if worker.status not in ("ONLINE", "BUSY") or not _runs_with_leases(
+                    worker
+                ):
                     raise APIError(
                         status_code=409,
                         code="WORKER_NOT_AVAILABLE",
@@ -796,6 +807,7 @@ def dispatch_job_route(
                     .where(
                         Worker.tenant_id == principal.tenant_id,
                         Worker.status.in_(("ONLINE", "BUSY")),
+                        Worker.capabilities.contains({"features": [FEATURE_JOB_LEASE]}),
                     )
                     .limit(1)
                     .with_for_update(key_share=True)
@@ -822,6 +834,15 @@ def dispatch_job_route(
 
             dispatch_id = uuid4()
             lease_id = uuid4()
+            lease_expires_at = database_now(session) + lease_length()
+            registry = getattr(request.app.state, "worker_connections", None)
+            # Not yet a delivery: the socket is checked before commit, because
+            # nothing may touch the database after the send (see below).
+            delivered_at = (
+                datetime.now(UTC)
+                if registry is not None and registry.is_connected(worker.id)
+                else None
+            )
             # Build the message before assigning: a job that cannot be sent stays queued.
             try:
                 payload = JobDispatchPayload(
@@ -829,7 +850,7 @@ def dispatch_job_route(
                     attempt_number=job.attempt_count + 1,
                     dispatch_id=dispatch_id,
                     lease_id=lease_id,
-                    lease_expires_at=datetime.now(UTC) + timedelta(seconds=60),
+                    lease_expires_at=lease_expires_at,
                     workflow=WorkflowRef(name=workflow.name, version=workflow.version),
                     execution=execution_spec(job.execution_config, job.timeout_seconds),
                     input=job.input_payload,
@@ -845,6 +866,8 @@ def dispatch_job_route(
                 worker_id=worker.id,
                 dispatch_id=dispatch_id,
                 lease_id=lease_id,
+                lease_expires_at=lease_expires_at,
+                delivered_at=delivered_at,
             )
 
             if store is not None and payload.artifact_policy.screenshots != "never":
@@ -880,7 +903,6 @@ def dispatch_job_route(
     except JobDomainError as error:
         _raise_job_error(error)
 
-    registry = getattr(request.app.state, "worker_connections", None)
     if registry is not None:
         from_thread.run(registry.send, worker.id, message)
 

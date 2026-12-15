@@ -81,7 +81,7 @@ def dispatch_transition(state: str) -> StateTransition:
 
 
 def start_transition(state: str) -> StateTransition:
-    """Transition a dispatched job to running when the worker begins execution."""
+    """Run a dispatched job: the server's grant after the worker accepted it."""
     current = parse_storage_state(state)
     if current is JobState.DISPATCHED:
         return StateTransition(
@@ -95,9 +95,13 @@ def start_transition(state: str) -> StateTransition:
 
 
 def reject_transition(state: str) -> StateTransition:
-    """Requeue a dispatched job that the worker declined to run."""
+    """Requeue a job the worker declined to run.
+
+    From ``RUNNING`` when the grant reached the worker too late, or not at all:
+    the worker never started it.
+    """
     current = parse_storage_state(state)
-    if current is JobState.DISPATCHED:
+    if current in (JobState.DISPATCHED, JobState.RUNNING):
         return StateTransition(
             from_state=current,
             to_state=JobState.QUEUED,
@@ -105,6 +109,50 @@ def reject_transition(state: str) -> StateTransition:
         )
     raise InvalidJobTransitionError(
         f"Cannot requeue a job from state '{current.value}'."
+    )
+
+
+def expire_transition(state: str) -> StateTransition:
+    """Requeue a dispatched job whose lease ran out before the worker accepted."""
+    current = parse_storage_state(state)
+    if current is JobState.DISPATCHED:
+        return StateTransition(
+            from_state=current,
+            to_state=JobState.QUEUED,
+            event_type="job.dispatch_expired",
+        )
+    raise InvalidJobTransitionError(
+        f"Cannot expire a dispatch of a job in state '{current.value}'."
+    )
+
+
+def cancel_unstarted_transition(state: str) -> StateTransition:
+    """Finish a cancel request for a job that provably never ran."""
+    current = parse_storage_state(state)
+    if current is JobState.CANCEL_REQUESTED:
+        return StateTransition(
+            from_state=current,
+            to_state=JobState.CANCELLED,
+            event_type="job.cancelled",
+            finish_job=True,
+        )
+    raise InvalidJobTransitionError(
+        f"Cannot cancel an unstarted job in state '{current.value}'."
+    )
+
+
+def exhaust_transition(state: str) -> StateTransition:
+    """Fail a queued job that has been dispatched and lost too many times."""
+    current = parse_storage_state(state)
+    if current is JobState.QUEUED:
+        return StateTransition(
+            from_state=current,
+            to_state=JobState.FAILED,
+            event_type="job.failed",
+            finish_job=True,
+        )
+    raise InvalidJobTransitionError(
+        f"Cannot fail a job in state '{current.value}' as undeliverable."
     )
 
 

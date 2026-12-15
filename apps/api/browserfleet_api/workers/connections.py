@@ -43,6 +43,14 @@ class WorkerConnectionRegistry:
         if existing is not None:
             existing[2]()
 
+    def is_connected(self, worker_id: UUID) -> bool:
+        """Whether this process holds a socket for the worker.
+
+        Not async and without the lock, so a route that holds database locks can
+        ask without waiting on the event loop; one lookup in a dict.
+        """
+        return worker_id in self._connections
+
     async def send(self, worker_id: UUID, message: str) -> bool:
         async with self._lock:
             existing = self._connections.get(worker_id)

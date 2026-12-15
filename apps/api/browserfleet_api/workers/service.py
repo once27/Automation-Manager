@@ -23,7 +23,9 @@ from browserfleet_api.db.models import (
     Worker,
     WorkerCredential,
 )
+from browserfleet_api.jobs.leases import renew_running_leases
 from browserfleet_api.jobs.service import (
+    GrantDecision,
     record_job_accepted,
     record_job_completed,
     record_job_failed,
@@ -136,9 +138,19 @@ def register_worker(
     now = datetime.now(UTC)
     connection_id = uuid4()
     with session_factory.begin() as session:
-        worker = _active_credential_worker(session, principal, lock=True, now=now)
+        # NO KEY UPDATE: it renews attempt rows below, while a report being applied
+        # holds one and waits for a key-share lock on this row (ADR-0007).
+        worker = _active_credential_worker(
+            session, principal, lock=True, now=now, no_key_update=True
+        )
         _verify_provisioned_identity(worker, payload)
-        worker.capabilities = payload.capabilities
+        worker.capabilities = {
+            **payload.capabilities,
+            "features": sorted(set(payload.features)),
+            "workflows": [
+                {"name": ref.name, "version": ref.version} for ref in payload.workflows
+            ],
+        }
         worker.resource_capacity = payload.resources
         worker.worker_version = payload.worker_version
         worker.protocol_version = "v1"
@@ -148,6 +160,14 @@ def register_worker(
         worker.last_heartbeat_at = now
         worker.lease_expires_at = now + timedelta(
             seconds=WORKER_LEASE_DURATION_SECONDS
+        )
+        # Jobs the worker still runs keep their leases, in the transaction that
+        # makes the worker eligible again (D43).
+        renew_running_leases(
+            session,
+            tenant_id=principal.tenant_id,
+            worker_id=principal.worker_id,
+            execution_ids=payload.active_execution_ids,
         )
     return RegisteredWorker(
         worker_id=principal.worker_id,
@@ -165,7 +185,12 @@ def record_heartbeat(
     """Extend the server-issued worker lease only for the current connection."""
     now = datetime.now(UTC)
     with session_factory.begin() as session:
-        worker = _active_credential_worker(session, principal, lock=True, now=now)
+        # NO KEY UPDATE, not UPDATE: see register_worker. Dispatch takes the same
+        # lock, so it still waits for a heartbeat, and for a drain, which does not
+        # share it.
+        worker = _active_credential_worker(
+            session, principal, lock=True, now=now, no_key_update=True
+        )
         if worker.connection_id != connection_id:
             raise WorkerConnectionError
         if payload.free_concurrency > worker.max_concurrency:
@@ -176,6 +201,12 @@ def record_heartbeat(
         worker.last_heartbeat_at = now
         worker.lease_expires_at = now + timedelta(
             seconds=WORKER_LEASE_DURATION_SECONDS
+        )
+        renew_running_leases(
+            session,
+            tenant_id=principal.tenant_id,
+            worker_id=principal.worker_id,
+            lease_ids=payload.active_lease_ids,
         )
 
 
@@ -297,6 +328,7 @@ def _active_credential_worker(
     *,
     lock: bool,
     now: datetime,
+    no_key_update: bool = False,
 ) -> Worker:
     statement = (
         select(Worker)
@@ -315,7 +347,7 @@ def _active_credential_worker(
         )
     )
     if lock:
-        statement = statement.with_for_update()
+        statement = statement.with_for_update(key_share=no_key_update)
     worker = session.scalar(statement)
     if worker is None or worker.status == "DISABLED":
         raise WorkerAuthenticationError
@@ -336,10 +368,10 @@ def record_worker_job_accepted(
     session_factory: sessionmaker[Session],
     principal: WorkerPrincipal,
     payload: JobAcceptedPayload,
-) -> bool:
-    """Record job acceptance; True if this was the attempt's first one."""
+) -> GrantDecision:
+    """Decide whether the worker may run the job it accepted."""
     with session_factory.begin() as session:
-        return record_job_accepted(
+        decision = record_job_accepted(
             session,
             tenant_id=principal.tenant_id,
             worker_id=principal.worker_id,
@@ -348,6 +380,14 @@ def record_worker_job_accepted(
             lease_id=payload.lease_id,
             execution_id=payload.execution_id,
         )
+    if not decision.granted:
+        logger.info(
+            "refused the run of job %s to worker %s: %s",
+            payload.job_id,
+            principal.worker_id,
+            decision.reason,
+        )
+    return decision
 
 
 def record_worker_job_rejected(
@@ -390,9 +430,9 @@ def record_worker_job_started(
     principal: WorkerPrincipal,
     payload: JobStartedPayload,
 ) -> bool:
-    """Transition a job to running upon worker notification; False if ignored."""
+    """Note that a granted execution began; False if ignored or already noted."""
     with _ignoring_stale("job.started", payload.job_id), session_factory.begin() as session:
-        record_job_started(
+        return record_job_started(
             session,
             tenant_id=principal.tenant_id,
             worker_id=principal.worker_id,
@@ -402,7 +442,6 @@ def record_worker_job_started(
             execution_id=payload.execution_id,
             started_at=payload.started_at,
         )
-        return True
     return False
 
 
