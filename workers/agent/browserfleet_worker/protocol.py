@@ -13,6 +13,10 @@ from browserfleet_worker.config import WorkerCapabilities, WorkerResources
 
 PROTOCOL_VERSION = "v1"
 MAX_MESSAGE_BYTES = 65_536
+# What this worker tells the API it understands, in ``worker.register``. The API
+# sends the matching message only to a worker that said so.
+FEATURE_JOB_LEASE = "job.lease"  # waits for ``job.lease.renew`` before running
+FEATURE_REPORT_ACK = "job.report.ack"  # holds reports until ``job.report.ack``
 
 
 class ProtocolError(ValueError):
@@ -38,6 +42,8 @@ class MessageType(StrEnum):
     # Phase 4 Job Execution Messages
     JOB_DISPATCH = "job.dispatch"
     JOB_ACCEPTED = "job.accepted"
+    JOB_LEASE_RENEW = "job.lease.renew"
+    JOB_REPORT_ACK = "job.report.ack"
     JOB_REJECTED = "job.rejected"
     JOB_STARTED = "job.started"
     JOB_PROGRESS = "job.progress"
@@ -81,6 +87,15 @@ class MessageEnvelope(BaseModel):
         return _to_utc(value)
 
 
+class WorkflowRef(BaseModel):
+    """Approved workflow identifier and version reference."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=160)
+    version: str = Field(min_length=1, max_length=40)
+
+
 class RegistrationPayload(BaseModel):
     """Initial capability and resource declaration from a provisioned worker."""
 
@@ -93,6 +108,12 @@ class RegistrationPayload(BaseModel):
     worker_version: str = Field(min_length=1, max_length=30)
     capabilities: WorkerCapabilities
     resources: WorkerResources
+    # Executions still running here, so that a reconnect keeps their leases.
+    active_execution_ids: list[UUID] = Field(default_factory=list[UUID], max_length=100)
+    features: list[str] = Field(default_factory=list[str], max_length=20)
+    workflows: list[WorkflowRef] = Field(
+        default_factory=list[WorkflowRef], max_length=500
+    )
 
 
 class RegisteredPayload(BaseModel):
@@ -137,15 +158,6 @@ class ServerControlPayload(BaseModel):
 
 
 # Phase 4 Job Execution Models
-class WorkflowRef(BaseModel):
-    """Approved workflow identifier and version reference."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    name: str = Field(min_length=1, max_length=160)
-    version: str = Field(min_length=1, max_length=40)
-
-
 class ExecutionSpec(BaseModel):
     """Runtime execution environment requirements for a job."""
 
@@ -198,6 +210,36 @@ class JobDispatchPayload(BaseModel):
         if value.tzinfo is None or value.utcoffset() is None:
             raise ValueError("lease_expires_at must include a UTC offset")
         return _to_utc(value)
+
+
+class JobLeaseRenewPayload(BaseModel):
+    """The server's answer to ``job.accepted``: run the job, or do not."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    job_id: UUID
+    dispatch_id: UUID
+    lease_id: UUID
+    granted: bool
+    lease_expires_at: datetime | None = None
+
+    @field_validator("lease_expires_at")
+    @classmethod
+    def require_utc_expiry(cls, value: datetime | None) -> datetime | None:
+        if value is None:
+            return None
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("lease_expires_at must include a UTC offset")
+        return _to_utc(value)
+
+
+class JobReportAckPayload(BaseModel):
+    """The server dealt with the report whose ``message_id`` this carries."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    message_id: UUID
+    job_id: UUID
 
 
 class JobAcceptedPayload(BaseModel):
@@ -359,6 +401,10 @@ def parse_payload(envelope: MessageEnvelope) -> BaseModel:
             payload_type = ServerControlPayload
         case MessageType.JOB_DISPATCH:
             payload_type = JobDispatchPayload
+        case MessageType.JOB_LEASE_RENEW:
+            payload_type = JobLeaseRenewPayload
+        case MessageType.JOB_REPORT_ACK:
+            payload_type = JobReportAckPayload
         case _:
             raise ProtocolError(f"unexpected server message: {envelope.message_type}")
     try:

@@ -207,3 +207,104 @@ def test_rejection_with_a_nul_only_reason_is_still_recorded() -> None:
 
     assert isinstance(payload, JobRejectedPayload)
     assert payload.reason == "no reason given"
+
+
+def _registration(**extra: object) -> str:
+    return _envelope(
+        message_type="worker.register",
+        payload={
+            "worker_name": "linux-01",
+            "platform": "linux",
+            "environment": "docker",
+            "worker_version": "0.1.0",
+            "capabilities": {},
+            "resources": {},
+            **extra,
+        },
+    )
+
+
+def test_registration_without_features_still_parses_as_an_old_worker() -> None:
+    _, payload = parse_worker_message(_registration())
+
+    assert isinstance(payload, RegistrationPayload)
+    assert payload.features == []
+    assert payload.workflows == []
+
+
+def test_registration_carries_features_and_approved_workflows() -> None:
+    _, payload = parse_worker_message(
+        _registration(
+            features=["job.lease", "job.report.ack"],
+            workflows=[{"name": "demo_extraction", "version": "1.0.0"}],
+        )
+    )
+
+    assert isinstance(payload, RegistrationPayload)
+    assert payload.features == ["job.lease", "job.report.ack"]
+    assert [(w.name, w.version) for w in payload.workflows] == [
+        ("demo_extraction", "1.0.0")
+    ]
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"features": ["x"] * 21},
+        {"features": [""]},
+        {"workflows": [{"name": "a", "version": "1", "extra": 1}]},
+        {"workflows": [{"name": "a", "version": "1"}] * 501},
+    ],
+)
+def test_registration_bounds_features_and_workflows(extra: dict[str, object]) -> None:
+    with pytest.raises(ProtocolValidationError):
+        parse_worker_message(_registration(**extra))
+
+
+def test_the_worker_reads_what_the_api_sends_and_the_api_reads_what_it_sends() -> None:
+    """The two ``protocol.py`` files describe the same messages."""
+    from browserfleet_api.workers import protocol as api
+    from browserfleet_worker import protocol as worker
+
+    lease = api.JobLeaseRenewPayload(
+        job_id=uuid4(),
+        dispatch_id=uuid4(),
+        lease_id=uuid4(),
+        granted=True,
+        lease_expires_at=datetime.now(UTC),
+    )
+    ack = api.JobReportAckPayload(message_id=uuid4(), job_id=uuid4())
+    for message_type, payload in (
+        (worker.MessageType.JOB_LEASE_RENEW, lease),
+        (worker.MessageType.JOB_REPORT_ACK, ack),
+    ):
+        envelope = worker.make_envelope(
+            message_type=message_type, worker_id=uuid4(), payload=payload
+        )
+        parsed = worker.parse_payload(envelope)
+        assert parsed.model_dump(mode="json") == payload.model_dump(mode="json")
+
+    assert api.FEATURE_JOB_LEASE == worker.FEATURE_JOB_LEASE
+    assert api.FEATURE_REPORT_ACK == worker.FEATURE_REPORT_ACK
+    assert set(api.RegistrationPayload.model_fields) == set(
+        worker.RegistrationPayload.model_fields
+    )
+    registration = worker.RegistrationPayload(
+        worker_name="w",
+        platform="linux",
+        environment="docker",
+        worker_version="0.1.0",
+        capabilities=worker.WorkerCapabilities(
+            browsers=["chromium"],
+            execution_modes=["headless"],
+            session_modes=["ephemeral"],
+            max_concurrency=1,
+        ),
+        resources=worker.WorkerResources(cpu_cores=1, memory_mb=1024),
+        active_execution_ids=[uuid4()],
+        features=[worker.FEATURE_JOB_LEASE],
+        workflows=[worker.WorkflowRef(name="demo_extraction", version="1.0.0")],
+    )
+    sent = api.RegistrationPayload.model_validate(registration.model_dump(mode="json"))
+    assert sent.features == [worker.FEATURE_JOB_LEASE]
+    assert sent.active_execution_ids == registration.active_execution_ids

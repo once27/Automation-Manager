@@ -29,6 +29,7 @@ from browserfleet_worker.protocol import (
     make_envelope,
 )
 from browserfleet_worker.workflows.registry import WorkflowRegistry
+from server_replies import reply_to
 from test_client import registered
 from test_config import config_payload
 from test_execution import FakeEnvironment, dispatch_payload_for
@@ -51,6 +52,8 @@ class _OpenTransport:
 
     async def send(self, data: str) -> None:
         self.sent.append(data)
+        if (answer := reply_to(data)) is not None:
+            self.incoming.put_nowait(answer)
 
     async def recv(self) -> str:
         return await self.incoming.get()

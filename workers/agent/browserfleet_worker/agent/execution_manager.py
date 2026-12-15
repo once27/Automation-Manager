@@ -93,6 +93,10 @@ class ExecutionManager:
         self._environment = environment
         self._registry = registry or default_registry()
 
+    def approved_workflows(self) -> list[tuple[str, str]]:
+        """The ``(name, version)`` pairs this worker will run, for registration."""
+        return self._registry.approved()
+
     async def close(self) -> None:
         """Stop the browser runtime once no more jobs will run."""
         await self._environment.stop()

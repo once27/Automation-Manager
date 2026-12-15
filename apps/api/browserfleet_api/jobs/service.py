@@ -1,10 +1,12 @@
 """Transactional persistence operations for job state and event records."""
 
+import logging
+from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any, NoReturn
+from typing import Any, NoReturn, cast
 from uuid import UUID
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from browserfleet_api.db.models import (
@@ -12,25 +14,39 @@ from browserfleet_api.db.models import (
     JobAttempt,
     JobEvent,
     OutboxEvent,
+    Tenant,
+    Worker,
     Workflow,
     WorkflowFamily,
+)
+from browserfleet_api.jobs.leases import (
+    MAX_DISPATCH_FAILURES,
+    REQUEUED_ATTEMPT_STATUSES,
+    lease_length,
+    requeue_delay,
 )
 from browserfleet_api.jobs.state_machine import (
     InvalidJobTransitionError,
     JobNotFoundError,
+    JobState,
     JobVersionConflictError,
     RetryLimitExceededError,
     StateTransition,
     WorkflowDisabledError,
+    cancel_unstarted_transition,
     cancellation_transition,
     complete_transition,
     dispatch_transition,
+    exhaust_transition,
+    expire_transition,
     fail_transition,
     manual_retry_transition,
     reject_transition,
     start_transition,
     timeout_transition,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def create_queued_job(session: Session, job: Job) -> Job:
@@ -69,8 +85,15 @@ def dispatch_queued_job(
     worker_id: UUID,
     dispatch_id: UUID,
     lease_id: UUID,
+    lease_expires_at: datetime,
+    delivered_at: datetime | None = None,
 ) -> tuple[Job, JobAttempt]:
-    """Assign a queued job to an eligible worker and create an initial attempt record."""
+    """Assign a queued job to an eligible worker and create an initial attempt record.
+
+    ``lease_expires_at`` is on the database clock. ``delivered_at`` is set when the
+    dispatch is being handed to a connected worker, which is what makes a lost one
+    count against the job (``dispatch_failures``).
+    """
     _require_transaction(session)
     job = session.scalar(
         select(Job)
@@ -93,6 +116,8 @@ def dispatch_queued_job(
         dispatch_id=dispatch_id,
         lease_id=lease_id,
         status="DISPATCHED",
+        lease_expires_at=lease_expires_at,
+        delivered_at=delivered_at,
     )
     session.add(attempt)
     session.flush()
@@ -112,6 +137,45 @@ def dispatch_queued_job(
     return job, attempt
 
 
+@dataclass(frozen=True, slots=True)
+class GrantDecision:
+    """The server's answer to ``job.accepted``."""
+
+    granted: bool
+    lease_expires_at: datetime | None
+    # Whether the job itself changed, which is what the heartbeat limit looks at.
+    changed: bool
+    reason: str
+
+
+def _refused(reason: str, *, changed: bool = False) -> GrantDecision:
+    return GrantDecision(
+        granted=False, lease_expires_at=None, changed=changed, reason=reason
+    )
+
+
+def _lock_job(session: Session, tenant_id: UUID, job_id: UUID) -> Job | None:
+    return session.scalar(
+        select(Job)
+        .where(Job.tenant_id == tenant_id, Job.id == job_id)
+        .with_for_update()
+    )
+
+
+def _lock_attempt(
+    session: Session, tenant_id: UUID, job_id: UUID, dispatch_id: UUID
+) -> JobAttempt | None:
+    return session.scalar(
+        select(JobAttempt)
+        .where(
+            JobAttempt.tenant_id == tenant_id,
+            JobAttempt.job_id == job_id,
+            JobAttempt.dispatch_id == dispatch_id,
+        )
+        .with_for_update()
+    )
+
+
 def record_job_accepted(
     session: Session,
     *,
@@ -121,37 +185,64 @@ def record_job_accepted(
     dispatch_id: UUID,
     lease_id: UUID,
     execution_id: UUID,
-) -> bool:
-    """Record worker acceptance and bind the execution ID to the attempt.
+) -> GrantDecision:
+    """Decide whether a worker that accepted a dispatch may run it.
 
-    True only the first time: a repeat is recorded too, but binds nothing new.
+    Granted only when the dispatch is still the job's current one, its lease has
+    not run out, its tenant is active and its workflow is enabled. A grant makes
+    the job ``RUNNING`` and renews the lease. A refusal changes nothing, except
+    that a job with a cancel request, which provably never ran, is cancelled.
+    Lock order is job, then attempt, then workflow, as everywhere else.
     """
     _require_transaction(session)
-    job = session.scalar(
-        select(Job)
-        .where(Job.tenant_id == tenant_id, Job.id == job_id)
-        .with_for_update()
-    )
+    job = _lock_job(session, tenant_id, job_id)
     if (
         job is None
         or job.assigned_worker_id != worker_id
         or job.current_lease_id != lease_id
     ):
-        return False
+        return _refused("the dispatch is no longer current")
+    attempt = _lock_attempt(session, tenant_id, job_id, dispatch_id)
+    if attempt is None or attempt.lease_id != lease_id or attempt.worker_id != worker_id:
+        return _refused("no attempt matches the dispatch")
 
-    attempt = session.scalar(
-        select(JobAttempt)
-        .where(
-            JobAttempt.tenant_id == tenant_id,
-            JobAttempt.job_id == job_id,
-            JobAttempt.dispatch_id == dispatch_id,
+    if (
+        attempt.status == "RUNNING"
+        and job.status == "RUNNING"
+        and attempt.execution_id == execution_id
+    ):
+        # A repeat of an accept that was already granted: say so again.
+        return GrantDecision(
+            granted=True,
+            lease_expires_at=attempt.lease_expires_at,
+            changed=False,
+            reason="repeat",
         )
-        .with_for_update()
-    )
-    if attempt is None:
-        return False
-    first = attempt.execution_id is None
+    if attempt.status != "DISPATCHED" or job.status not in (
+        JobState.DISPATCHED.value,
+        JobState.CANCEL_REQUESTED.value,
+    ):
+        return _refused(f"the job is {job.status} and the attempt {attempt.status}")
+
+    now = database_now(session)
+    if job.status == JobState.CANCEL_REQUESTED.value:
+        _cancel_unstarted(session, job, attempt, now=now, source="worker")
+        return _refused("cancellation was requested", changed=True)
+    if attempt.lease_expires_at is not None and attempt.lease_expires_at <= now:
+        return _refused("the lease has run out")
+    if not _tenant_is_active(session, tenant_id):
+        return _refused("the tenant is not active")
+    if _worker_is_disabled(session, tenant_id, worker_id):
+        return _refused("the worker is disabled")
+    try:
+        _require_workflow_enabled(session, tenant_id=tenant_id, job=job, shared=True)
+    except WorkflowDisabledError:
+        return _refused("the workflow is disabled")
+
+    expires = now + lease_length()
+    attempt.status = "RUNNING"
     attempt.execution_id = execution_id
+    attempt.lease_expires_at = expires
     session.add(
         JobEvent(
             tenant_id=tenant_id,
@@ -160,10 +251,21 @@ def record_job_accepted(
             event_type="job.accepted",
             source="worker",
             payload={"execution_id": str(execution_id)},
+            created_at=_event_time(),
         )
     )
-    session.flush()
-    return first
+    session.flush()  # so that the next event is later than this one
+    _apply_transition(
+        session,
+        job,
+        transition=start_transition(job.status),
+        expected_version=job.version,
+        values={"started_at": now, "dispatch_failures": 0},
+        attempt_id=attempt.id,
+    )
+    return GrantDecision(
+        granted=True, lease_expires_at=expires, changed=True, reason="granted"
+    )
 
 
 def record_job_rejected(
@@ -176,48 +278,47 @@ def record_job_rejected(
     lease_id: UUID,
     reason: str,
 ) -> bool:
-    """Return a declined job to the queue; False for a stale or repeated rejection."""
+    """Return a declined job to the queue; False for a stale or repeated rejection.
+
+    Also what a worker says when the grant never reached it: the attempt is then
+    ``RUNNING`` but was never started. A job with a cancel request is cancelled
+    instead, since it never ran. A refusal never counts against the job.
+    """
     _require_transaction(session)
-    job = session.scalar(
-        select(Job)
-        .where(Job.tenant_id == tenant_id, Job.id == job_id)
-        .with_for_update()
-    )
+    job = _lock_job(session, tenant_id, job_id)
     if (
         job is None
-        or job.status != "DISPATCHED"
         or job.assigned_worker_id != worker_id
         or job.current_lease_id != lease_id
     ):
         return False
-
-    attempt = session.scalar(
-        select(JobAttempt)
-        .where(
-            JobAttempt.tenant_id == tenant_id,
-            JobAttempt.job_id == job_id,
-            JobAttempt.dispatch_id == dispatch_id,
-        )
-        .with_for_update()
-    )
-    if attempt is None:
+    attempt = _lock_attempt(session, tenant_id, job_id, dispatch_id)
+    if attempt is None or attempt.lease_id != lease_id or attempt.worker_id != worker_id:
         return False
-    attempt.status = "REJECTED"
-    attempt.finished_at = datetime.now(UTC)
-    attempt.error_code = "DISPATCH_REJECTED"
-    attempt.error_message = reason
+    never_ran = attempt.status == "DISPATCHED" or (
+        attempt.status == "RUNNING" and attempt.started_at is None
+    )
+    if not never_ran:
+        return False
 
-    # The attempt stays in history, so its number is not reused.
-    _apply_transition(
+    now = database_now(session)
+    if job.status == JobState.CANCEL_REQUESTED.value:
+        _cancel_unstarted(session, job, attempt, now=now, source="worker")
+        return True
+    if job.status not in (JobState.DISPATCHED.value, JobState.RUNNING.value):
+        return False
+    _requeue(
         session,
         job,
+        attempt,
         transition=reject_transition(job.status),
-        expected_version=job.version,
-        values={"assigned_worker_id": None, "current_lease_id": None},
-        attempt_id=attempt.id,
+        attempt_status="REJECTED",
+        error_code="DISPATCH_REJECTED",
+        error_message=reason,
+        now=now,
         source="worker",
+        counts_against_job=False,
     )
-    session.flush()
     return True
 
 
@@ -272,46 +373,53 @@ def record_job_started(
     lease_id: UUID,
     execution_id: UUID,
     started_at: datetime,
-) -> Job:
-    """Transition a dispatched job to running state upon worker notification."""
+) -> bool:
+    """Note that the granted execution began; True the first time only.
+
+    The grant already made the job ``RUNNING``. This only records when the worker
+    began, and marks the attempt as one that can no longer be handed back. A
+    dispatch made before leases were stored (``lease_expires_at`` null) was never
+    granted: for that one, this still makes the job ``RUNNING``, as it used to.
+    """
     _require_transaction(session)
-    job = session.scalar(
-        select(Job)
-        .where(Job.tenant_id == tenant_id, Job.id == job_id)
-        .with_for_update()
-    )
+    job = _lock_job(session, tenant_id, job_id)
     if job is None:
         raise JobNotFoundError("The job was not found.")
     if job.assigned_worker_id != worker_id or job.current_lease_id != lease_id:
         raise InvalidJobTransitionError("Worker or lease does not match assigned job.")
-
-    transition = start_transition(job.status)
-
-    attempt = session.scalar(
-        select(JobAttempt)
-        .where(
-            JobAttempt.tenant_id == tenant_id,
-            JobAttempt.job_id == job_id,
-            JobAttempt.dispatch_id == dispatch_id,
-        )
-        .with_for_update()
-    )
+    attempt = _lock_attempt(session, tenant_id, job_id, dispatch_id)
     if attempt is None or attempt.lease_id != lease_id:
         raise InvalidJobTransitionError("No attempt matches this dispatch.")
-    attempt.status = "RUNNING"
-    attempt.started_at = started_at
-    attempt.execution_id = execution_id
 
-    _apply_transition(
-        session,
-        job,
-        transition=transition,
-        expected_version=job.version,
-        values={"started_at": started_at},
-        attempt_id=attempt.id,
-        source="worker",
-    )
-    return job
+    if (
+        job.status == JobState.DISPATCHED.value
+        and attempt.status == "DISPATCHED"
+        and attempt.lease_expires_at is None
+    ):
+        attempt.status = "RUNNING"
+        attempt.started_at = started_at
+        attempt.execution_id = execution_id
+        _apply_transition(
+            session,
+            job,
+            transition=start_transition(job.status),
+            expected_version=job.version,
+            values={"started_at": started_at},
+            attempt_id=attempt.id,
+            source="worker",
+        )
+        return True
+    if (
+        job.status not in (JobState.RUNNING.value, JobState.CANCEL_REQUESTED.value)
+        or attempt.status != "RUNNING"
+        or attempt.execution_id != execution_id
+    ):
+        raise InvalidJobTransitionError("The execution was not granted.")
+    if attempt.started_at is not None:
+        return False
+    attempt.started_at = started_at
+    session.flush()
+    return True
 
 
 def record_job_completed(
@@ -330,11 +438,7 @@ def record_job_completed(
 ) -> Job:
     """Transition a running job to succeeded and record structured results."""
     _require_transaction(session)
-    job = session.scalar(
-        select(Job)
-        .where(Job.tenant_id == tenant_id, Job.id == job_id)
-        .with_for_update()
-    )
+    job = _lock_job(session, tenant_id, job_id)
     if job is None:
         raise JobNotFoundError("The job was not found.")
     if job.assigned_worker_id != worker_id or job.current_lease_id != lease_id:
@@ -342,18 +446,11 @@ def record_job_completed(
 
     transition = complete_transition(job.status)
 
-    attempt = session.scalar(
-        select(JobAttempt)
-        .where(
-            JobAttempt.tenant_id == tenant_id,
-            JobAttempt.job_id == job_id,
-            JobAttempt.dispatch_id == dispatch_id,
-        )
-        .with_for_update()
-    )
+    attempt = _lock_attempt(session, tenant_id, job_id, dispatch_id)
     if attempt is None or attempt.lease_id != lease_id:
         raise InvalidJobTransitionError("No attempt matches this dispatch.")
     attempt.status = "SUCCEEDED"
+    attempt.started_at = attempt.started_at or started_at
     attempt.finished_at = finished_at
     attempt.execution_id = execution_id
     attempt.metrics = {"duration_ms": duration_ms}
@@ -390,11 +487,7 @@ def record_job_failed(
 ) -> Job:
     """Transition an active job to failed upon execution error."""
     _require_transaction(session)
-    job = session.scalar(
-        select(Job)
-        .where(Job.tenant_id == tenant_id, Job.id == job_id)
-        .with_for_update()
-    )
+    job = _lock_job(session, tenant_id, job_id)
     if job is None:
         raise JobNotFoundError("The job was not found.")
     if job.assigned_worker_id != worker_id or job.current_lease_id != lease_id:
@@ -405,18 +498,11 @@ def record_job_failed(
         timeout_transition(job.status) if timed_out else fail_transition(job.status)
     )
 
-    attempt = session.scalar(
-        select(JobAttempt)
-        .where(
-            JobAttempt.tenant_id == tenant_id,
-            JobAttempt.job_id == job_id,
-            JobAttempt.dispatch_id == dispatch_id,
-        )
-        .with_for_update()
-    )
+    attempt = _lock_attempt(session, tenant_id, job_id, dispatch_id)
     if attempt is None or attempt.lease_id != lease_id:
         raise InvalidJobTransitionError("No attempt matches this dispatch.")
     attempt.status = "TIMED_OUT" if timed_out else "FAILED"
+    attempt.started_at = attempt.started_at or started_at
     attempt.finished_at = finished_at
     attempt.execution_id = execution_id
     attempt.error_code = error_code
@@ -435,6 +521,218 @@ def record_job_failed(
         source="worker",
     )
     return job
+
+
+def find_expired_dispatches(
+    session: Session, *, limit: int = 100
+) -> list[tuple[UUID, UUID, UUID]]:
+    """``(tenant_id, job_id, attempt_id)`` of dispatches whose lease has run out.
+
+    The one query that reads across tenants: the process that expires dispatches
+    serves all of them. Reads only; ``expire_dispatch`` does the locking.
+    """
+    rows = session.execute(
+        select(JobAttempt.tenant_id, JobAttempt.job_id, JobAttempt.id)
+        .where(
+            JobAttempt.status == "DISPATCHED",
+            JobAttempt.lease_expires_at <= func.now(),
+        )
+        .order_by(JobAttempt.lease_expires_at)
+        .limit(limit)
+    )
+    return [(row[0], row[1], row[2]) for row in rows]
+
+
+def expire_dispatch(
+    session: Session, *, tenant_id: UUID, job_id: UUID, attempt_id: UUID
+) -> bool:
+    """Put back a dispatch that was never granted, once its lease has run out.
+
+    A granted (``RUNNING``) attempt is left alone, whatever its lease (D7). Locks
+    the job, then the attempt, and tests status and lease only after both are held.
+    A grant that commits first makes the attempt ``RUNNING``, so the status recheck
+    makes this do nothing; the lease test is defence in depth.
+    """
+    _require_transaction(session)
+    job = _lock_job(session, tenant_id, job_id)
+    if job is None:
+        return False
+    attempt = session.scalar(
+        select(JobAttempt)
+        .where(
+            JobAttempt.tenant_id == tenant_id,
+            JobAttempt.id == attempt_id,
+            JobAttempt.status == "DISPATCHED",
+            JobAttempt.lease_expires_at <= func.now(),
+        )
+        .with_for_update()
+    )
+    if attempt is None:
+        return False
+    now = database_now(session)
+    current = job.current_lease_id == attempt.lease_id
+    if current and job.status == JobState.CANCEL_REQUESTED.value:
+        _cancel_unstarted(session, job, attempt, now=now, source="api")
+        return True
+    if current and job.status == JobState.DISPATCHED.value:
+        _requeue(
+            session,
+            job,
+            attempt,
+            transition=expire_transition(job.status),
+            attempt_status="EXPIRED",
+            error_code="DISPATCH_EXPIRED",
+            error_message="The worker did not accept the dispatch in time.",
+            now=now,
+            source="api",
+            counts_against_job=attempt.delivered_at is not None,
+        )
+        return True
+    # The job has moved on without this attempt: close the attempt, touch no job.
+    logger.warning("closing attempt %s of job %s, which is not current", attempt.id, job_id)
+    attempt.status = "EXPIRED"
+    attempt.finished_at = now
+    attempt.error_code = "DISPATCH_EXPIRED"
+    attempt.error_message = "The dispatch was no longer current."
+    return True
+
+
+def _event_time() -> datetime:
+    """The moment of the insert, not of the transaction.
+
+    One transaction can now write two events, such as an accept and the start it
+    grants. Both would get the transaction's time, and the timeline sorts equal
+    times by random ID.
+    """
+    return cast(datetime, func.clock_timestamp())
+
+
+def database_now(session: Session) -> datetime:
+    """The database clock (D36): several hosts must agree on when a lease ends."""
+    now = session.scalar(select(func.now()))
+    assert isinstance(now, datetime)
+    return now
+
+
+def _tenant_is_active(session: Session, tenant_id: UUID) -> bool:
+    return session.scalar(select(Tenant.status).where(Tenant.id == tenant_id)) == "active"
+
+
+def _worker_is_disabled(session: Session, tenant_id: UUID, worker_id: UUID) -> bool:
+    # Read without a lock: a heartbeat may hold the worker row while it waits for
+    # an attempt row this transaction holds.
+    return (
+        session.scalar(
+            select(Worker.status).where(
+                Worker.tenant_id == tenant_id, Worker.id == worker_id
+            )
+        )
+        == "DISABLED"
+    )
+
+
+def _requeue(
+    session: Session,
+    job: Job,
+    attempt: JobAttempt,
+    *,
+    transition: StateTransition,
+    attempt_status: str,
+    error_code: str,
+    error_message: str,
+    now: datetime,
+    source: str,
+    counts_against_job: bool,
+) -> None:
+    """Close the attempt without a run and queue the job again, after a delay.
+
+    The attempt stays in history, so its number is not reused. With
+    ``counts_against_job`` the job's ``dispatch_failures`` goes up, and at
+    ``MAX_DISPATCH_FAILURES`` the job fails instead of waiting for another try.
+    """
+    attempt.status = attempt_status
+    attempt.finished_at = now
+    attempt.error_code = error_code
+    attempt.error_message = error_message
+    session.flush()
+
+    failures = job.dispatch_failures + (1 if counts_against_job else 0)
+    exhausted = failures >= MAX_DISPATCH_FAILURES
+    in_a_row = _consecutive_requeues(session, job)
+    _apply_transition(
+        session,
+        job,
+        transition=transition,
+        expected_version=job.version,
+        values={
+            "assigned_worker_id": None,
+            "current_lease_id": None,
+            "started_at": None,  # a granted job that is rejected never ran
+            "available_at": now + requeue_delay(in_a_row),
+            "dispatch_failures": failures,
+        },
+        attempt_id=attempt.id,
+        source=source,
+    )
+    if exhausted:
+        attempt.error_code = "DISPATCH_EXHAUSTED"
+        attempt.error_message = (
+            f"The job was dispatched {failures} times and never accepted."
+        )
+        _apply_transition(
+            session,
+            job,
+            transition=exhaust_transition(job.status),
+            expected_version=job.version,
+            values={"finished_at": now, "available_at": None},
+            attempt_id=attempt.id,
+            source=source,
+            event_extra={
+                "error_code": "DISPATCH_EXHAUSTED",
+                "dispatch_failures": failures,
+            },
+        )
+
+
+def _consecutive_requeues(session: Session, job: Job) -> int:
+    """How many of the job's latest attempts in a row were put back unrun."""
+    statuses = session.scalars(
+        select(JobAttempt.status)
+        .where(JobAttempt.tenant_id == job.tenant_id, JobAttempt.job_id == job.id)
+        .order_by(JobAttempt.attempt_number.desc())
+        .limit(8)
+    )
+    count = 0
+    for status in statuses:
+        if status not in REQUEUED_ATTEMPT_STATUSES:
+            break
+        count += 1
+    return count
+
+
+def _cancel_unstarted(
+    session: Session,
+    job: Job,
+    attempt: JobAttempt,
+    *,
+    now: datetime,
+    source: str,
+) -> None:
+    """A cancel was requested and the worker never ran the job: it is cancelled."""
+    attempt.status = "CANCELLED"
+    attempt.finished_at = now
+    attempt.error_code = "CANCELLED_BEFORE_START"
+    attempt.error_message = "Cancellation was requested before the job started."
+    session.flush()
+    _apply_transition(
+        session,
+        job,
+        transition=cancel_unstarted_transition(job.status),
+        expected_version=job.version,
+        values={"current_lease_id": None, "started_at": None},
+        attempt_id=attempt.id,
+        source=source,
+    )
 
 
 def cancel_job(
@@ -484,7 +782,12 @@ def retry_failed_job(
         job,
         transition=transition,
         expected_version=expected_version,
-        values={"max_attempts": new_max_attempts, "finished_at": None},
+        values={
+            "max_attempts": new_max_attempts,
+            "finished_at": None,
+            "available_at": None,
+            "dispatch_failures": 0,
+        },
     )
     return job
 
@@ -498,6 +801,7 @@ def _apply_transition(
     values: dict[str, object] | None = None,
     attempt_id: UUID | None = None,
     source: str = "api",
+    event_extra: dict[str, str | int | None] | None = None,
 ) -> None:
     new_version = expected_version + 1
     update_values: dict[str, object] = {
@@ -542,6 +846,7 @@ def _apply_transition(
         to_status=transition.to_state.value,
         attempt_id=attempt_id,
         source=source,
+        extra=event_extra,
     )
 
 
@@ -554,11 +859,13 @@ def _append_event_and_outbox(
     to_status: str,
     attempt_id: UUID | None = None,
     source: str = "api",
+    extra: dict[str, str | int | None] | None = None,
 ) -> None:
     payload: dict[str, str | int | None] = {
         "from_status": from_status,
         "to_status": to_status,
         "version": job.version,
+        **(extra or {}),
     }
     session.add(
         JobEvent(
@@ -568,6 +875,7 @@ def _append_event_and_outbox(
             event_type=event_type,
             source=source,
             payload=payload,
+            created_at=_event_time(),
         )
     )
     outbox_payload = {

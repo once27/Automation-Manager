@@ -330,6 +330,12 @@ class Job(UUIDPrimaryKey, CreatedUpdatedAt, Base):
     deadline_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     assigned_worker_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True))
     current_lease_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True))
+    # A requeued job is not dispatched before this time; the scheduler honours it.
+    available_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Dispatches that reached a worker and were never accepted; five fail the job.
+    dispatch_failures: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default="0"
+    )
     version: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default="1")
     created_by: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True))
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -354,6 +360,13 @@ Index(
     "ix_jobs_assigned_worker_status", Job.tenant_id, Job.assigned_worker_id, Job.status
 )
 Index("ix_jobs_tenant_created", Job.tenant_id, Job.created_at)
+# What the scheduler reads across all tenants.
+Index(
+    "ix_jobs_queued_claim",
+    Job.priority.desc(),
+    Job.created_at,
+    postgresql_where=Job.status == "QUEUED",
+)
 Index(
     "ix_jobs_nonterminal_created",
     Job.tenant_id,
@@ -392,6 +405,10 @@ class JobAttempt(UUIDPrimaryKey, CreatedAt, Base):
     lease_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
     execution_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True))
     status: Mapped[str] = mapped_column(String(30), nullable=False)
+    # Database clock. Null on attempts made before leases were stored.
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Set when the dispatch was handed to a connected worker.
+    delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     error_code: Mapped[str | None] = mapped_column(String(80))
@@ -402,6 +419,13 @@ class JobAttempt(UUIDPrimaryKey, CreatedAt, Base):
     metrics: Mapped[dict[str, Any]] = mapped_column(
         JsonObject, nullable=False, default=dict, server_default=text("'{}'::jsonb")
     )
+
+
+Index(
+    "ix_job_attempts_active_lease",
+    JobAttempt.lease_expires_at,
+    postgresql_where=JobAttempt.status.in_(("DISPATCHED", "RUNNING")),
+)
 
 
 class JobEvent(UUIDPrimaryKey, CreatedAt, Base):

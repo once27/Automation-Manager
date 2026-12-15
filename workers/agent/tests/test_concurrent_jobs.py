@@ -25,6 +25,7 @@ from browserfleet_worker.protocol import (
     make_envelope,
 )
 from browserfleet_worker.workflows.registry import WorkflowRegistry
+from server_replies import reply_to
 from test_client import registered, server_message
 from test_config import config_payload
 from test_execution import FakeEnvironment, dispatch_payload_for
@@ -42,11 +43,19 @@ class Socket:
         self.sent: list[str] = []
         self.closed = False
         self.failing: set[MessageType] = set()
+        self.answers = True  # grants and acknowledgements, as the API sends them
+        self.unanswered: set[MessageType] = set()  # requests the "server" ignores
 
     async def send(self, data: str) -> None:
         if decode_message(data).message_type in self.failing:
             raise ConnectionError("lost")
         self.sent.append(data)
+        if (
+            self.answers
+            and decode_message(data).message_type not in self.unanswered
+            and (answer := reply_to(data)) is not None
+        ):
+            self.incoming.put_nowait(answer)
 
     async def recv(self) -> str:
         item = await self.incoming.get()
@@ -304,6 +313,7 @@ def test_result_is_delivered_after_reconnect(finishes: str) -> None:
             await until(lambda: MessageType.WORKER_HEARTBEAT in second.types())
             workflow.release.set()
         await until(lambda: MessageType.JOB_COMPLETED in second.types())
+        await until(lambda: client.unconfirmed_reports_count == 0)
         await stop(client, running)
 
     drive(client, steps)
@@ -315,16 +325,10 @@ def test_result_is_delivered_after_reconnect(finishes: str) -> None:
         assert completed.payload[key] == started.payload[key]
     assert completed.payload["result"] == {"ok": True}
     assert first.messages(MessageType.JOB_COMPLETED) == []
-    # The API may never have handled job.started, and only a running job can
-    # succeed, so on a later connection it is sent again ahead of the result.
-    job_messages = second.messages(MessageType.JOB_STARTED, MessageType.JOB_COMPLETED)
-    assert [m.message_type for m in job_messages] == [
-        MessageType.JOB_STARTED,
-        MessageType.JOB_COMPLETED,
-    ]
-    assert job_messages[0].payload == started.payload
-    # job.accepted is not repeated: the API would record a second acceptance.
-    assert second.messages(MessageType.JOB_ACCEPTED) == []
+    # The grant made the job RUNNING, so the result needs nothing sent ahead of it,
+    # and neither job.accepted nor job.started is repeated.
+    assert second.messages(MessageType.JOB_STARTED, MessageType.JOB_ACCEPTED) == []
+    assert client.unconfirmed_reports_count == 0
 
 
 def test_result_that_fails_to_send_reconnects_and_is_sent_again() -> None:
@@ -454,11 +458,10 @@ def test_server_shutdown_waits_to_deliver_a_held_result() -> None:
     assert len(second.messages(MessageType.JOB_COMPLETED)) == 1
 
 
-@pytest.mark.parametrize("lost", [MessageType.JOB_ACCEPTED, MessageType.JOB_STARTED])
-def test_job_the_api_was_not_told_about_is_not_run(lost: MessageType) -> None:
+def test_job_the_api_was_not_told_about_is_not_run() -> None:
     worker = config()
     first = Socket(registered(worker.worker_id), dispatch(worker))
-    first.failing = {lost}
+    first.failing = {MessageType.JOB_ACCEPTED}
     second = Socket(registered(worker.worker_id))
     workflow = Immediate()
     client = client_for(worker, Connections(first, second), workflow)
@@ -773,5 +776,5 @@ def test_shutdown_notes_results_that_could_not_be_delivered(
     drive(client, steps)
 
     assert workflow.cancelled == 1
-    assert "1 job report(s) could not be delivered" in caplog.text
+    assert "1 job report(s) were not confirmed by the server" in caplog.text
     assert client_module.__name__ in {record.name for record in caplog.records}

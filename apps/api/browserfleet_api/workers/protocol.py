@@ -2,13 +2,18 @@
 
 import math
 from datetime import UTC, datetime
-from typing import Any, Literal, cast
+from typing import Annotated, Any, Literal, cast
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 PROTOCOL_VERSION = "v1"
 MAX_MESSAGE_BYTES = 64 * 1024
+# What a worker says it understands, in ``worker.register``. The API sends a
+# message type only to a connection that declared the feature for it, because a
+# worker that does not know a message type stops for good.
+FEATURE_JOB_LEASE = "job.lease"  # waits for ``job.lease.renew`` before running
+FEATURE_REPORT_ACK = "job.report.ack"  # holds reports until ``job.report.ack``
 SUPPORTED_WORKER_MESSAGE_TYPES = frozenset(
     {
         "worker.register",
@@ -57,6 +62,15 @@ class MessageEnvelope(BaseModel):
         return _to_utc(value)
 
 
+class WorkflowRef(BaseModel):
+    """Approved workflow identifier and version reference."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=160)
+    version: str = Field(min_length=1, max_length=40)
+
+
 class RegistrationPayload(BaseModel):
     """Capabilities and immutable identity properties reported on connection."""
 
@@ -71,6 +85,12 @@ class RegistrationPayload(BaseModel):
     resources: dict[str, Any] = Field(default_factory=dict)
     active_execution_ids: list[UUID] = Field(
         default_factory=lambda: list[UUID](), max_length=100
+    )
+    features: list[Annotated[str, Field(min_length=1, max_length=50)]] = Field(
+        default_factory=lambda: list[str](), max_length=20
+    )
+    workflows: list[WorkflowRef] = Field(
+        default_factory=lambda: list[WorkflowRef](), max_length=500
     )
 
     @field_validator(
@@ -118,15 +138,6 @@ class WorkerRegisteredPayload(BaseModel):
 
 
 # Phase 4 Job Execution Models
-class WorkflowRef(BaseModel):
-    """Approved workflow identifier and version reference."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    name: str = Field(min_length=1, max_length=160)
-    version: str = Field(min_length=1, max_length=40)
-
-
 class ExecutionSpec(BaseModel):
     """Runtime execution environment requirements for a job."""
 
@@ -179,6 +190,35 @@ class JobDispatchPayload(BaseModel):
         if value.tzinfo is None or value.utcoffset() is None:
             raise ValueError("lease_expires_at must include a UTC offset")
         return _to_utc(value)
+
+
+class JobLeaseRenewPayload(BaseModel):
+    """Server answer to ``job.accepted``: run the job, or do not.
+
+    ``lease_expires_at`` is the lease's new end when granted, and null when not.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    job_id: UUID
+    dispatch_id: UUID
+    lease_id: UUID
+    granted: bool
+    lease_expires_at: datetime | None = None
+
+
+class JobReportAckPayload(BaseModel):
+    """Server confirmation that a worker's report was dealt with.
+
+    Sent for ``job.rejected``, ``job.completed`` and ``job.failed``, including a
+    report that was ignored because the job had moved on. ``message_id`` is the
+    ``message_id`` of the report.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    message_id: UUID
+    job_id: UUID
 
 
 class JobAcceptedPayload(BaseModel):

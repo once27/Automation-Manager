@@ -23,6 +23,7 @@ from browserfleet_worker.protocol import (
     make_envelope,
 )
 from browserfleet_worker.reconnect import ExponentialBackoff
+from server_replies import reply_to
 from test_config import config_payload
 from test_execution import dispatch_payload_for
 
@@ -35,6 +36,8 @@ class FakeTransport:
 
     async def send(self, data: str) -> None:
         self.sent.append(data)
+        if (answer := reply_to(data)) is not None:
+            self.incoming.append(answer)
 
     async def recv(self) -> str:
         if not self.incoming:  # a quiet socket, not a broken one

@@ -195,6 +195,7 @@ def test_extreme_worker_timestamps_are_readable_in_any_session_zone(
                             "worker_version": "0.1.0",
                             "capabilities": {"browsers": ["chromium"]},
                             "resources": {"cpu_cores": 2},
+                            "features": ["job.lease", "job.report.ack"],
                         },
                     )
                 )
@@ -207,6 +208,7 @@ def test_extreme_worker_timestamps_are_readable_in_any_session_zone(
                     "execution_id": str(uuid4()),
                 }
                 for message_type, payload in (
+                    ("job.accepted", execution),
                     ("job.started", {**execution, "started_at": timestamp}),
                     (
                         "job.completed",

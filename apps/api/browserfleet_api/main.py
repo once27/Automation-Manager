@@ -22,6 +22,7 @@ from browserfleet_api.errors import (
     unhandled_error_handler,
     validation_error_handler,
 )
+from browserfleet_api.jobs.leases import job_lease_seconds
 from browserfleet_api.jobs.router import router as jobs_router
 from browserfleet_api.request_id import RequestIdMiddleware, configure_request_logging
 from browserfleet_api.workers.connections import WorkerConnectionRegistry
@@ -56,6 +57,7 @@ async def lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
     so the API never serves requests against a stale schema.
     """
     configure_request_logging()
+    job_lease_seconds()  # a bad setting stops the start, not the first dispatch
     engine = create_engine(get_database_url())
     try:
         await asyncio.to_thread(verify_schema_is_current, engine)

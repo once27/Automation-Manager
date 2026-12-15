@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import time
 from collections.abc import Callable, Generator
 from datetime import UTC, datetime
@@ -26,15 +27,20 @@ from browserfleet_api.artifacts.storage import ArtifactStore
 from browserfleet_api.auth import APIKeyPrincipal, require_api_key
 from browserfleet_api.db.models import Worker
 from browserfleet_api.errors import APIError
+from browserfleet_api.jobs.service import GrantDecision
 from browserfleet_api.workers.connections import WorkerConnectionRegistry
 from browserfleet_api.workers.protocol import (
+    FEATURE_JOB_LEASE,
+    FEATURE_REPORT_ACK,
     DrainingPayload,
     HeartbeatPayload,
     JobAcceptedPayload,
     JobCompletedPayload,
     JobFailedPayload,
+    JobLeaseRenewPayload,
     JobProgressPayload,
     JobRejectedPayload,
+    JobReportAckPayload,
     JobStartedPayload,
     MessageEnvelope,
     ProtocolValidationError,
@@ -75,6 +81,8 @@ WORKER_IDLE_TIMEOUT_SECONDS: float = WORKER_LEASE_DURATION_SECONDS
 # accepted registration or heartbeat. Time spent applying a report that changes
 # a job is not counted: heartbeats queue behind it.
 WORKER_HEARTBEAT_LIMIT_SECONDS: float = WORKER_LEASE_DURATION_SECONDS
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1/workers", tags=["workers"])
 WorkerReader = Annotated[APIKeyPrincipal, Depends(require_api_key("worker:read"))]
@@ -233,6 +241,55 @@ async def _send_registered(
     )
 
 
+async def _send_text(websocket: WebSocket, text: str) -> None:
+    """Send, treating a socket that is already closing as a disconnect."""
+    try:
+        await websocket.send_text(text)
+    except RuntimeError as error:
+        raise WebSocketDisconnect(code=status.WS_1006_ABNORMAL_CLOSURE) from error
+
+
+async def _send_lease_answer(
+    websocket: WebSocket,
+    worker_id: UUID,
+    payload: JobAcceptedPayload,
+    decision: GrantDecision,
+) -> None:
+    await _send_text(
+        websocket,
+        _to_json(
+            server_envelope(
+                message_type="job.lease.renew",
+                worker_id=worker_id,
+                payload=JobLeaseRenewPayload(
+                    job_id=payload.job_id,
+                    dispatch_id=payload.dispatch_id,
+                    lease_id=payload.lease_id,
+                    granted=decision.granted,
+                    lease_expires_at=decision.lease_expires_at,
+                ),
+                correlation_id=payload.job_id,
+            )
+        ),
+    )
+
+
+async def _send_report_ack(
+    websocket: WebSocket, worker_id: UUID, message_id: UUID, job_id: UUID
+) -> None:
+    await _send_text(
+        websocket,
+        _to_json(
+            server_envelope(
+                message_type="job.report.ack",
+                worker_id=worker_id,
+                payload=JobReportAckPayload(message_id=message_id, job_id=job_id),
+                correlation_id=job_id,
+            )
+        ),
+    )
+
+
 async def _send_drain(websocket: WebSocket, worker_id: UUID) -> None:
     await websocket.send_text(
         _to_json(
@@ -320,6 +377,14 @@ async def connect_worker(websocket: WebSocket) -> None:
             )
         ):
             raise ProtocolValidationError("registration is required before heartbeats")
+        # Read from this connection's own registration: an older worker that
+        # reconnects must not be sent a message type it stops on.
+        features = frozenset(first_payload.features)
+        if FEATURE_JOB_LEASE not in features:
+            logger.warning(
+                "worker %s does not support job leases and will be given no jobs",
+                principal.worker_id,
+            )
         registered = await run_in_threadpool(
             register_worker, session_factory, principal, first_payload
         )
@@ -370,12 +435,16 @@ async def connect_worker(websocket: WebSocket) -> None:
             elif envelope.message_type == "job.accepted" and isinstance(
                 payload, JobAcceptedPayload
             ):
-                heartbeat_due += await _apply_report(
-                    record_worker_job_accepted,
-                    session_factory,
-                    principal,
-                    payload,
+                applying = time.monotonic()
+                decision = await run_in_threadpool(
+                    record_worker_job_accepted, session_factory, principal, payload
                 )
+                if decision.changed:
+                    heartbeat_due += time.monotonic() - applying
+                if FEATURE_JOB_LEASE in features:
+                    await _send_lease_answer(
+                        websocket, principal.worker_id, payload, decision
+                    )
             elif envelope.message_type == "job.rejected" and isinstance(
                 payload, JobRejectedPayload
             ):
@@ -385,6 +454,10 @@ async def connect_worker(websocket: WebSocket) -> None:
                     principal,
                     payload,
                 )
+                if FEATURE_REPORT_ACK in features:
+                    await _send_report_ack(
+                        websocket, principal.worker_id, envelope.message_id, payload.job_id
+                    )
             elif envelope.message_type == "job.progress" and isinstance(
                 payload, JobProgressPayload
             ):
@@ -420,6 +493,10 @@ async def connect_worker(websocket: WebSocket) -> None:
                         payload,
                     ),
                 )
+                if FEATURE_REPORT_ACK in features:
+                    await _send_report_ack(
+                        websocket, principal.worker_id, envelope.message_id, payload.job_id
+                    )
             elif envelope.message_type == "job.failed" and isinstance(
                 payload, JobFailedPayload
             ):
@@ -437,6 +514,10 @@ async def connect_worker(websocket: WebSocket) -> None:
                         payload,
                     ),
                 )
+                if FEATURE_REPORT_ACK in features:
+                    await _send_report_ack(
+                        websocket, principal.worker_id, envelope.message_id, payload.job_id
+                    )
             else:
                 raise ProtocolValidationError("unhandled or invalid message type")
             # Checked after every message: a flood never lets the receive time out.

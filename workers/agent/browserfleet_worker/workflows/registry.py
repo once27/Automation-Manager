@@ -26,6 +26,10 @@ class WorkflowRegistry:
             )
         return workflow
 
+    def approved(self) -> list[tuple[str, str]]:
+        """Every approved ``(name, version)``, in a stable order."""
+        return sorted(self._registry)
+
     def is_approved(self, name: str, version: str) -> bool:
         """Check if a given workflow and version is approved."""
         return (name.strip(), version.strip()) in self._registry
