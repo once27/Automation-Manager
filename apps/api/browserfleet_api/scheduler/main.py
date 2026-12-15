@@ -69,7 +69,7 @@ def _install_stop_handlers(stop: threading.Event) -> Callable[[], None]:
         stop.set()
 
     numbers = [signal.SIGTERM, signal.SIGINT]
-    if hasattr(signal, "SIGBREAK"):  # Windows: Ctrl+Break
+    if sys.platform == "win32":  # Ctrl+Break
         numbers.append(signal.SIGBREAK)
     previous = {number: signal.signal(number, handle) for number in numbers}
 
