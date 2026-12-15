@@ -10,6 +10,7 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from alembic.script import ScriptDirectory
+from browserfleet_api.broker.config import BrokerConfigError
 from browserfleet_api.db.schema_version import (
     SchemaVersionError,
     expected_head,
@@ -58,6 +59,9 @@ def empty_schema() -> Iterator[EmptySchema]:
         with admin_engine.begin() as connection:
             connection.exec_driver_sql(f'DROP SCHEMA "{schema}" CASCADE')
         admin_engine.dispose()
+
+
+_UNREACHABLE_BROKER = "amqp://nobody:secret@127.0.0.1:1/"
 
 
 def _migrate(schema: EmptySchema, revision: str) -> None:
@@ -125,6 +129,7 @@ def test_api_refuses_to_start_on_stale_schema(
 ) -> None:
     _migrate(empty_schema, _previous_revision())
     monkeypatch.setenv("BROWSERFLEET_DATABASE_URL", empty_schema.url)
+    monkeypatch.setenv("BROWSERFLEET_RABBITMQ_URL", _UNREACHABLE_BROKER)
 
     with pytest.raises(SchemaVersionError), TestClient(app):
         pass
@@ -135,6 +140,22 @@ def test_api_starts_at_head(
 ) -> None:
     _migrate(empty_schema, "head")
     monkeypatch.setenv("BROWSERFLEET_DATABASE_URL", empty_schema.url)
+    # Nothing listens here: the API still starts and serves REST (D16).
+    monkeypatch.setenv("BROWSERFLEET_RABBITMQ_URL", _UNREACHABLE_BROKER)
 
     with TestClient(app) as client:
         assert client.get("/health").json() == {"status": "ok"}
+
+
+def test_api_refuses_to_start_without_a_broker_url(
+    empty_schema: EmptySchema, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _migrate(empty_schema, "head")
+    monkeypatch.setenv("BROWSERFLEET_DATABASE_URL", empty_schema.url)
+    monkeypatch.delenv("BROWSERFLEET_RABBITMQ_URL", raising=False)
+
+    with (
+        pytest.raises(BrokerConfigError, match="BROWSERFLEET_RABBITMQ_URL"),
+        TestClient(app),
+    ):
+        pass

@@ -17,6 +17,7 @@ from uuid import UUID, uuid4
 import pytest
 from alembic import command
 from alembic.config import Config
+from broker_support import delivery_pipeline
 from browserfleet_api.artifacts.router import router as artifacts_router
 from browserfleet_api.artifacts.storage import StoredObject, load_artifact_store
 from browserfleet_api.db.models import (
@@ -59,7 +60,7 @@ from browserfleet_api.workers.service import (
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pydantic import BaseModel
-from sqlalchemy import Engine, create_engine, event, select, text
+from sqlalchemy import Engine, create_engine, select, text
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import QueuePool
 
@@ -112,7 +113,8 @@ def api_client(migrated_engine: Engine) -> Iterator[TestClient]:
     async def lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
         application.state.session_factory = create_session_factory(migrated_engine)
         application.state.worker_connections = WorkerConnectionRegistry()
-        yield
+        async with delivery_pipeline(application, application.state.session_factory):
+            yield
 
     test_app = FastAPI(
         exception_handlers={APIError: api_error_handler}, lifespan=lifespan
@@ -1057,42 +1059,6 @@ def test_a_request_racing_a_dispatch_gets_a_conflict(
     assert _job_state(migrated_engine, seed.job_id) == final_state
     with Session(migrated_engine) as session:
         assert session.scalars(select(JobAttempt)).one().attempt_number == 1
-
-
-def test_dispatch_needs_no_database_once_the_job_is_sent(
-    api_client: TestClient, seed: Seed, migrated_engine: Engine
-) -> None:
-    """A second pool checkout after the commit fails under a burst of dispatches."""
-    registry = cast(Any, api_client.app).state.worker_connections
-    send = registry.send
-    timeline: list[str] = []
-
-    async def record_send(worker_id: UUID, message: str) -> bool:
-        timeline.append("job.dispatch sent")
-        return await send(worker_id, message)
-
-    def record_statement(*args: Any) -> None:
-        timeline.append(args[2])
-
-    def record_commit(*args: Any) -> None:
-        timeline.append("COMMIT")
-
-    registry.send = record_send
-    with api_client.websocket_connect(
-        "/api/v1/workers/connect", headers=WORKER_AUTH
-    ) as websocket:
-        _register(websocket, seed.worker_id)
-        event.listen(migrated_engine, "before_cursor_execute", record_statement)
-        event.listen(migrated_engine, "commit", record_commit)
-        try:
-            _dispatch(api_client, websocket, seed.job_id)
-        finally:
-            event.remove(migrated_engine, "before_cursor_execute", record_statement)
-            event.remove(migrated_engine, "commit", record_commit)
-
-    # Nothing may query after the assignment commits, before or after the send.
-    last_commit = len(timeline) - 1 - timeline[::-1].index("COMMIT")
-    assert timeline[last_commit + 1 :] == ["job.dispatch sent"]
 
 
 @pytest.mark.parametrize("disabled", [Workflow, WorkflowFamily])

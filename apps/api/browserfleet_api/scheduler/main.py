@@ -7,12 +7,9 @@ Several copies may run; every step is a row lock and a recheck.
 
 import logging
 import os
-import signal
 import sys
 import threading
 from collections.abc import Callable
-from contextlib import suppress
-from types import FrameType
 
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -20,6 +17,7 @@ from browserfleet_api.db.config import get_database_url
 from browserfleet_api.db.schema_version import verify_schema_is_current
 from browserfleet_api.db.session import create_engine, create_session_factory
 from browserfleet_api.jobs.leases import job_lease_seconds
+from browserfleet_api.process_signals import install_stop_handlers
 from browserfleet_api.scheduler.expiry import PASS_LIMIT, expire_dispatches
 
 logger = logging.getLogger(__name__)
@@ -61,26 +59,6 @@ def run(
         stop.wait(interval)
 
 
-def _install_stop_handlers(stop: threading.Event) -> Callable[[], None]:
-    """Stop on SIGTERM and Ctrl+C. As PID 1 in a container an unhandled SIGTERM is ignored."""
-
-    def handle(signum: int, frame: FrameType | None) -> None:
-        del signum, frame
-        stop.set()
-
-    numbers = [signal.SIGTERM, signal.SIGINT]
-    if sys.platform == "win32":  # Ctrl+Break
-        numbers.append(signal.SIGBREAK)
-    previous = {number: signal.signal(number, handle) for number in numbers}
-
-    def restore() -> None:
-        for number, handler in previous.items():
-            with suppress(TypeError, ValueError):
-                signal.signal(number, signal.SIG_DFL if handler is None else handler)
-
-    return restore
-
-
 def main() -> int:
     logging.basicConfig(
         level=logging.INFO, format="%(levelname)s %(name)s: %(message)s"
@@ -93,7 +71,7 @@ def main() -> int:
         logger.error("scheduler not started: %s", error)
         return 2
     stop = threading.Event()
-    restore = _install_stop_handlers(stop)
+    restore = install_stop_handlers(stop.set)
     try:
         verify_schema_is_current(engine)
         logger.info(

@@ -14,6 +14,7 @@ from uuid import UUID, uuid4
 import pytest
 from alembic import command
 from alembic.config import Config
+from broker_support import delivery_pipeline
 from browserfleet_api.db.models import (
     ApiKey,
     Job,
@@ -172,7 +173,8 @@ def test_extreme_worker_timestamps_are_readable_in_any_session_zone(
     async def lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
         application.state.session_factory = create_session_factory(engine)
         application.state.worker_connections = WorkerConnectionRegistry()
-        yield
+        async with delivery_pipeline(application, application.state.session_factory):
+            yield
 
     app = FastAPI(lifespan=lifespan)
     app.include_router(jobs_router)

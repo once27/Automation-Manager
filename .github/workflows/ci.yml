@@ -29,6 +29,22 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 12
+      # Same image as compose.yaml. The default user is set because the built-in
+      # `guest` user may only connect from inside the container. The API tests
+      # create their own exchanges and queues under a unique prefix and delete them.
+      rabbitmq:
+        image: rabbitmq:4.1.3-management-alpine
+        env:
+          RABBITMQ_DEFAULT_USER: browserfleet
+          RABBITMQ_DEFAULT_PASS: browserfleet-ci
+        ports:
+          - 5672:5672
+        options: >-
+          --health-cmd "rabbitmq-diagnostics -q ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 12
+          --health-start-period 20s
     steps:
       - uses: actions/checkout@v7.0.1
 
@@ -80,6 +96,7 @@ jobs:
           BROWSERFLEET_TEST_ARTIFACT_ENDPOINT: http://127.0.0.1:9000
           BROWSERFLEET_TEST_ARTIFACT_ACCESS_KEY: browserfleet
           BROWSERFLEET_TEST_ARTIFACT_SECRET_KEY: browserfleet-ci
+          BROWSERFLEET_TEST_RABBITMQ_URL: amqp://browserfleet:browserfleet-ci@127.0.0.1:5672/
         run: pnpm run test:python
 
       - name: Smoke-test Chromium launch
