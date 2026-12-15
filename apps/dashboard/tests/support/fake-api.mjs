@@ -1,0 +1,237 @@
+import { createServer } from "node:http";
+import { once } from "node:events";
+
+export const API_KEY = "bf_testkey0123456789_SENTINEL_secret";
+export const SECRET_INPUT = "SECRET-JOB-INPUT-VALUE";
+export const SECRET_RESULT = "SECRET-JOB-RESULT-VALUE";
+
+export const JOB_STATES = [
+  "QUEUED",
+  "DISPATCHED",
+  "RUNNING",
+  "CANCEL_REQUESTED",
+  "RETRY_PENDING",
+  "SUCCEEDED",
+  "FAILED",
+  "CANCELLED",
+  "TIMED_OUT",
+];
+
+export const WORKER_STATUSES = ["REGISTERING", "ONLINE", "BUSY", "DRAINING", "OFFLINE", "DISABLED", "ERROR"];
+
+export const JOB_ID = "11111111-1111-4111-8111-111111111111";
+export const WORKER_ID = "22222222-2222-4222-8222-222222222222";
+export const MISSING_ID = "99999999-9999-4999-8999-999999999999";
+
+/** A timestamp resolved when the fake API answers, so "10 seconds ago" is exact whenever the page is fetched. */
+export function secondsAgo(seconds) {
+  return `__ago:${seconds}`;
+}
+
+function resolveTime(value) {
+  if (typeof value === "string" && value.startsWith("__ago:")) {
+    return new Date(Date.now() - Number(value.slice(6)) * 1000).toISOString();
+  }
+  return value;
+}
+
+export function job(overrides = {}) {
+  return {
+    id: JOB_ID,
+    workflow_family_id: "33333333-3333-4333-8333-333333333333",
+    workflow_name: "example.page_title",
+    workflow_version_id: "44444444-4444-4444-8444-444444444444",
+    workflow_version: "1.0.0",
+    status: "RUNNING",
+    attempt_count: 1,
+    max_attempts: 3,
+    created_at: "2026-12-15T10:00:00Z",
+    updated_at: "2026-12-15T10:00:05Z",
+    version: 4,
+    links: { self: `/api/v1/jobs/${JOB_ID}`, events: `/api/v1/jobs/${JOB_ID}/events` },
+    ...overrides,
+  };
+}
+
+export function jobDetail(overrides = {}) {
+  return {
+    ...job(),
+    execution: { note: "EXECUTION-HIDDEN" },
+    requirements: { note: "REQUIREMENTS-HIDDEN" },
+    input: { url: SECRET_INPUT },
+    retry_policy: { max_attempts: 3 },
+    artifacts: {},
+    result: { title: SECRET_RESULT },
+    ...overrides,
+  };
+}
+
+export function worker(overrides = {}) {
+  return {
+    id: WORKER_ID,
+    name: "worker-one",
+    platform: "linux",
+    environment: "docker",
+    status: "ONLINE",
+    capabilities: { browsers: ["chromium"] },
+    resource_capacity: { cpu: 4 },
+    resource_usage: { cpu: 1 },
+    max_concurrency: 2,
+    active_jobs: 1,
+    worker_version: "0.1.0",
+    protocol_version: "v1",
+    last_heartbeat_at: secondsAgo(1),
+    lease_expires_at: null,
+    ...overrides,
+  };
+}
+
+export function attempt(overrides = {}) {
+  return {
+    id: "55555555-5555-4555-8555-555555555555",
+    attempt_number: 1,
+    worker_id: WORKER_ID,
+    status: "RUNNING",
+    started_at: "2026-12-15T10:00:01Z",
+    finished_at: null,
+    error_code: "ATTEMPT_CODE",
+    error_message: "attempt failed message",
+    outcome_unknown: false,
+    ...overrides,
+  };
+}
+
+export function event(overrides = {}) {
+  return {
+    id: "66666666-6666-4666-8666-666666666666",
+    event_type: "job.status_changed",
+    source: "api",
+    attempt_id: null,
+    payload: { message: "<script>alert('x')</script>", to_status: "RUNNING" },
+    created_at: "2026-12-15T10:00:02Z",
+    ...overrides,
+  };
+}
+
+/** `count` distinct rows built by `make(index)`. Ids are unique UUID-shaped strings. */
+export function many(count, make) {
+  return Array.from({ length: count }, (_, index) => {
+    const suffix = String(index).padStart(12, "0");
+    return make({ id: `00000000-0000-4000-8000-${suffix}`, index });
+  });
+}
+
+export function envelope(status, code, requestId = "req-fake-1") {
+  return {
+    status,
+    headers: { "X-Request-ID": requestId },
+    body: { error: { code, message: "Safe message.", request_id: requestId, details: {} } },
+  };
+}
+
+/**
+ * A scripted stand-in for the control-plane API. `handler(url, request)` returns
+ * `{status?, body, headers?}`; every request is recorded, and any method other
+ * than GET or a wrong bearer key is recorded as a violation the test can assert on.
+ */
+export async function startFakeApi(handler) {
+  const state = { requests: [], violations: [], handler };
+  const server = createServer((request, response) => {
+    const url = new URL(request.url ?? "/", "http://fake");
+    state.requests.push({ method: request.method, path: url.pathname, search: url.search });
+    if (request.method !== "GET") {
+      state.violations.push(`non-GET request: ${request.method} ${url.pathname}`);
+    }
+    if (request.headers.authorization !== `Bearer ${API_KEY}`) {
+      state.violations.push(`bad authorization on ${url.pathname}`);
+    }
+    const result = state.handler(url, request) ?? envelope(404, "NOT_FOUND");
+    response.writeHead(result.status ?? 200, {
+      "Content-Type": "application/json",
+      ...(result.headers ?? {}),
+    });
+    response.end(typeof result.body === "string" ? result.body : JSON.stringify(result.body));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  return {
+    url: `http://127.0.0.1:${address.port}`,
+    state,
+    async close() {
+      server.closeAllConnections();
+      await new Promise((resolve) => server.close(resolve));
+    },
+  };
+}
+
+/** Parse limit/offset the way the real API does (limit 1-1000, offset >= 0); null means "422". */
+function pagingOf(url) {
+  const limitText = url.searchParams.get("limit");
+  const offsetText = url.searchParams.get("offset");
+  const limit = limitText === null ? 100 : Number(limitText);
+  const offset = offsetText === null ? 0 : Number(offsetText);
+  if (!Number.isInteger(limit) || limit < 1 || limit > 1000) return null;
+  if (!Number.isInteger(offset) || offset < 0) return null;
+  return { limit, offset };
+}
+
+function listResponse(url, items) {
+  const paging = pagingOf(url);
+  if (paging === null) return envelope(422, "VALIDATION_ERROR");
+  return {
+    body: {
+      items: items.slice(paging.offset, paging.offset + paging.limit),
+      limit: paging.limit,
+      offset: paging.offset,
+    },
+  };
+}
+
+/**
+ * Routes backed by a mutable dataset: `handler.data.jobs`, `.workers`, `.attempts`, `.events`, `.jobDetail`.
+ * Like the real API it honours `limit` and `offset`, filters jobs by `status`, and answers 422 for an
+ * invalid `limit`, `offset` or `status`. Timestamps written with `secondsAgo(n)` are resolved per request.
+ */
+export function makeHandler(initial = {}) {
+  const data = {
+    jobs: [job()],
+    workers: [worker()],
+    attempts: [attempt()],
+    events: [event()],
+    jobDetail: jobDetail(),
+    ...initial,
+  };
+  function handler(url) {
+    const path = url.pathname;
+    if (path === "/api/v1/workers") {
+      return listResponse(
+        url,
+        data.workers.map((item) => ({ ...item, last_heartbeat_at: resolveTime(item.last_heartbeat_at) })),
+      );
+    }
+    const workerMatch = /^\/api\/v1\/workers\/([^/]+)$/.exec(path);
+    if (workerMatch) {
+      const found = data.workers.find((item) => item.id === workerMatch[1]);
+      if (!found) return envelope(404, "WORKER_NOT_FOUND");
+      return { body: { ...found, last_heartbeat_at: resolveTime(found.last_heartbeat_at) } };
+    }
+    if (path === "/api/v1/jobs") {
+      const status = url.searchParams.get("status");
+      if (status !== null && !JOB_STATES.includes(status)) return envelope(422, "VALIDATION_ERROR");
+      return listResponse(url, status === null ? data.jobs : data.jobs.filter((item) => item.status === status));
+    }
+    const jobMatch = /^\/api\/v1\/jobs\/([^/]+)(\/attempts|\/events)?$/.exec(path);
+    if (jobMatch) {
+      if (jobMatch[1] !== data.jobDetail.id) return envelope(404, "JOB_NOT_FOUND");
+      if (jobMatch[2] === "/attempts") return listResponse(url, data.attempts);
+      if (jobMatch[2] === "/events") return listResponse(url, data.events);
+      return { body: data.jobDetail };
+    }
+    return undefined;
+  }
+  handler.data = data;
+  return handler;
+}
+
+export const defaultHandler = makeHandler();

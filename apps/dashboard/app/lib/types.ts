@@ -1,0 +1,78 @@
+// Only the fields the dashboard renders, after coercion by guards.ts. Job `input`, `result`, `execution`
+// and `requirements` are not declared and never copied, so they cannot be rendered by accident.
+// This file must stay free of imports so tests can load it directly.
+
+export const JOB_STATES = [
+  "QUEUED",
+  "DISPATCHED",
+  "RUNNING",
+  "CANCEL_REQUESTED",
+  "RETRY_PENDING",
+  "SUCCEEDED",
+  "FAILED",
+  "CANCELLED",
+  "TIMED_OUT",
+] as const;
+export type JobState = (typeof JOB_STATES)[number];
+
+export const WORKER_STATUSES = [
+  "REGISTERING",
+  "ONLINE",
+  "BUSY",
+  "DRAINING",
+  "OFFLINE",
+  "DISABLED",
+  "ERROR",
+] as const;
+
+/** Every displayed field is a string, a number or null (shown as a placeholder), never an object. */
+export type JobSummary = {
+  id: string;
+  workflow_name: string | null;
+  workflow_version: string | null;
+  status: string | null;
+  attempt_count: number | null;
+  max_attempts: number | null;
+  created_at: string | null;
+  updated_at: string | null;
+  version: number | null;
+};
+
+export type JobAttempt = {
+  id: string;
+  attempt_number: number | null;
+  worker_id: string | null;
+  status: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  error_code: string | null;
+  error_message: string | null;
+  outcome_unknown: boolean;
+};
+
+export type JobEvent = {
+  id: string;
+  event_type: string | null;
+  source: string | null;
+  payload: Record<string, unknown>;
+  created_at: string | null;
+};
+
+export type Worker = {
+  id: string;
+  name: string | null;
+  platform: string | null;
+  environment: string | null;
+  status: string | null;
+  capabilities: Record<string, unknown>;
+  resource_capacity: Record<string, unknown>;
+  resource_usage: Record<string, unknown>;
+  max_concurrency: number | null;
+  active_jobs: number | null;
+  worker_version: string | null;
+  protocol_version: string | null;
+  last_heartbeat_at: string | null;
+  lease_expires_at: string | null;
+};
+
+export type Page<T> = { items: T[] };

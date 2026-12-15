@@ -29,3 +29,7 @@ node_modules/
 .next/
 .pnpm-store/
 coverage/
+.next-build-check/
+tsconfig.build-check.json
+.next-test/
+tsconfig.test.json
