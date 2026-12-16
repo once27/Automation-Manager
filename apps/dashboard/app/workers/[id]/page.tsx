@@ -1,20 +1,33 @@
 import type { Metadata } from "next";
+import Link from "next/link";
 import { notFound } from "next/navigation";
+import { cache } from "react";
+import { beatState } from "../../components/heartbeat";
 import { ProblemPanel } from "../../components/problem";
+import { Slots } from "../../components/slots";
+import { StatusPill } from "../../components/status";
+import { Card } from "../../components/ui/card";
 import { Ratio, Value } from "../../components/value";
 import { apiGet } from "../../lib/api";
-import { currentTimeMs, heartbeat, isUuid, json, label } from "../../lib/format";
+import { isOff, isSilent } from "../../lib/fleet";
+import { currentTimeMs, heartbeat, isUuid, json, label, shortId } from "../../lib/format";
 import { parseWorker } from "../../lib/guards";
+
+// The title and the page read the same record; `cache` makes that one request per view.
+const getWorker = cache((id: string) => apiGet(`/api/v1/workers/${id}`, {}, parseWorker));
 
 export async function generateMetadata({ params }: PageProps<"/workers/[id]">): Promise<Metadata> {
   const { id } = await params;
-  return { title: isUuid(id) ? `Worker ${id}` : "Not found" };
+  if (!isUuid(id)) return { title: "Not found" };
+  // Only a worker that does not exist is titled "Not found"; after any other error the tab keeps the id.
+  const result = await getWorker(id);
+  return { title: !result.ok && result.problem.kind === "not_found" ? "Not found" : `Worker ${id}` };
 }
 
 export default async function WorkerPage({ params }: PageProps<"/workers/[id]">) {
   const { id } = await params;
   if (!isUuid(id)) notFound();
-  const result = await apiGet(`/api/v1/workers/${id}`, {}, parseWorker);
+  const result = await getWorker(id);
   if (!result.ok) {
     if (result.problem.kind === "not_found") notFound();
     return (
@@ -26,42 +39,73 @@ export default async function WorkerPage({ params }: PageProps<"/workers/[id]">)
   }
   const worker = result.data;
   const beat = heartbeat(worker.last_heartbeat_at, currentTimeMs());
+  const silent = isSilent(worker.status, beat.stale);
 
   return (
     <>
+      <p className="eyebrow crumbs">
+        <Link href="/">Overview</Link> / <Link href="/workers">Workers</Link> / {shortId(id)}
+      </p>
       <h1>{label(worker.name, worker.id)}</h1>
-      <dl>
-        <dt>ID</dt>
-        <dd>{worker.id}</dd>
-        <dt>Status</dt>
-        <dd>
-          <Value value={worker.status} />
-        </dd>
-        <dt>Platform / environment</dt>
-        <dd>
-          <Value value={worker.platform} /> / <Value value={worker.environment} />
-        </dd>
-        <dt>Active / max jobs</dt>
-        <dd>
-          <Ratio left={worker.active_jobs} right={worker.max_concurrency} />
-        </dd>
-        <dt>Last heartbeat</dt>
-        <dd>
-          <span data-testid="worker-heartbeat">{beat.text}</span>
-          {beat.valid ? ` (${worker.last_heartbeat_at})` : ""}
-          {beat.stale ? <strong className="warn"> stale</strong> : null}
-        </dd>
-        <dt>Lease expires</dt>
-        <dd>{worker.lease_expires_at ?? "none"}</dd>
-        <dt>Worker version / protocol</dt>
-        <dd>{`${worker.worker_version ?? "unknown"} / ${worker.protocol_version ?? "unknown"}`}</dd>
-      </dl>
-      <h2>Capabilities</h2>
-      <pre>{json(worker.capabilities)}</pre>
-      <h2>Resource capacity</h2>
-      <pre>{json(worker.resource_capacity)}</pre>
-      <h2>Resource usage</h2>
-      <pre>{json(worker.resource_usage)}</pre>
+      <p>
+        <StatusPill status={worker.status} kind="worker" testid="worker-status" />
+      </p>
+
+      <div className="stack">
+        <Card>
+          <dl className="facts">
+            <div>
+              <dt>ID</dt>
+              <dd className="mono">{worker.id}</dd>
+            </div>
+            <div>
+              <dt>Platform / environment</dt>
+              <dd>
+                <Value value={worker.platform} /> / <Value value={worker.environment} />
+              </dd>
+            </div>
+            <div>
+              <dt>Active / max jobs</dt>
+              <dd>
+                <span data-testid="worker-capacity">
+                  <Ratio left={worker.active_jobs} right={worker.max_concurrency} />
+                </span>
+                <Slots className="pips" active={worker.active_jobs} max={worker.max_concurrency} />
+              </dd>
+            </div>
+            <div>
+              <dt>Last heartbeat</dt>
+              <dd>
+                <span className="beat" data-state={beatState(beat, silent)}>
+                  <span data-testid="worker-heartbeat">{beat.text}</span>
+                </span>
+                {beat.valid ? ` (${worker.last_heartbeat_at})` : ""}
+                {beat.stale ? <strong className={isOff(worker.status) && beat.valid ? "warn quietly" : "warn"}> stale</strong> : null}
+              </dd>
+            </div>
+            <div>
+              <dt>Lease expires</dt>
+              <dd>{worker.lease_expires_at ?? "none"}</dd>
+            </div>
+            <div>
+              <dt>Worker version / protocol</dt>
+              <dd>{`${worker.worker_version ?? "unknown"} / ${worker.protocol_version ?? "unknown"}`}</dd>
+            </div>
+          </dl>
+        </Card>
+        <Card>
+          <h2 className="mb-3">Capabilities</h2>
+          <pre>{json(worker.capabilities)}</pre>
+        </Card>
+        <Card>
+          <h2 className="mb-3">Resource capacity</h2>
+          <pre>{json(worker.resource_capacity)}</pre>
+        </Card>
+        <Card>
+          <h2 className="mb-3">Resource usage</h2>
+          <pre>{json(worker.resource_usage)}</pre>
+        </Card>
+      </div>
     </>
   );
 }

@@ -1,0 +1,69 @@
+// Ordering, caps and counts for the overview's fleet and waiting reasons. No runtime imports, so tests can
+// load this file directly; whether a heartbeat is stale is decided by the caller and passed in.
+
+/** The most worker cards on the overview, and the most slot boxes on one. */
+export const FLEET_CARD_CAP = 24;
+export const SLOT_CAP = 8;
+
+/**
+ * The slot boxes to draw. None when the maximum is unknown, not positive or above the cap: eight boxes out of
+ * a hundred would read as a full worker, so the "a of m slots" text stands alone instead.
+ */
+export function slotView(active: number | null, max: number | null): { boxes: number; busy: number } {
+  const boxes = max === null ? 0 : Math.floor(max);
+  if (boxes < 1 || boxes > SLOT_CAP) return { boxes: 0, busy: 0 };
+  return { boxes, busy: Math.min(boxes, Math.max(0, Math.floor(active ?? 0))) };
+}
+
+export function isOnline(status: string | null): boolean {
+  return status === "ONLINE" || status === "BUSY";
+}
+
+/** A worker that should be sending heartbeats and has not for too long. */
+// A worker that is off is expected to stop sending heartbeats.
+export function isOff(status: string | null): boolean {
+  return status === "OFFLINE" || status === "DISABLED";
+}
+
+export function isSilent(status: string | null, stale: boolean): boolean {
+  return stale && (status === "ONLINE" || status === "BUSY" || status === "DRAINING");
+}
+
+const ORDER = ["ERROR", "BUSY", "DRAINING", "ONLINE", "REGISTERING", "OFFLINE", "DISABLED"];
+
+/** Silent workers first, then by status; unknown statuses last. The sort is stable. */
+export function fleetOrder<T extends { status: string | null; silent: boolean }>(entries: ReadonlyArray<T>): T[] {
+  const rank = (entry: T) => {
+    if (entry.silent) return -1;
+    const index = entry.status === null ? -1 : ORDER.indexOf(entry.status);
+    return index === -1 ? ORDER.length : index;
+  };
+  return [...entries].sort((a, b) => rank(a) - rank(b));
+}
+
+const REASONS: Record<string, string> = {
+  NO_WORKER_ONLINE: "No worker online",
+  NO_COMPATIBLE_WORKER: "No compatible worker",
+  WORKFLOW_NOT_ADVERTISED: "Workflow not advertised",
+  NO_FREE_CAPACITY: "No free capacity",
+  REQUIREMENTS_UNSUPPORTED: "Requirements unsupported",
+  WORKFLOW_DISABLED: "Workflow disabled",
+};
+
+/** The label of a waiting reason. The API's text is never shown: an unlisted value is "Other reason". */
+export function reasonLabel(reason: string | null): string {
+  if (reason === null) return "Not checked yet";
+  return Object.hasOwn(REASONS, reason) ? REASONS[reason] : "Other reason";
+}
+
+/** How many of the queued jobs wait for each reason, most common first. */
+export function reasonCounts(
+  queued: ReadonlyArray<{ scheduling_reason: string | null }>,
+): Array<{ label: string; count: number }> {
+  const counts = new Map<string, number>();
+  for (const job of queued) {
+    const label = reasonLabel(job.scheduling_reason);
+    counts.set(label, (counts.get(label) ?? 0) + 1);
+  }
+  return [...counts].map(([label, count]) => ({ label, count })).sort((a, b) => b.count - a.count);
+}

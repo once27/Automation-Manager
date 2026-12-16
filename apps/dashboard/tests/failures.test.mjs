@@ -4,7 +4,18 @@ import { join } from "node:path";
 import test from "node:test";
 import { createServer } from "node:http";
 import { once } from "node:events";
-import { API_KEY, defaultHandler, envelope, startFakeApi } from "./support/fake-api.mjs";
+import {
+  API_KEY,
+  JOB_ID,
+  SECRET_INPUT,
+  SECRET_RESULT,
+  WORKER_ID,
+  defaultHandler,
+  envelope,
+  jobDetail,
+  makeHandler,
+  startFakeApi,
+} from "./support/fake-api.mjs";
 import { appDirectory, startDashboard } from "./support/dashboard.mjs";
 import { h1Count, testid, titleOf } from "./support/html.mjs";
 
@@ -230,4 +241,28 @@ test("client components never import the API module and no NEXT_PUBLIC variable 
   assert.match(api, /^import "server-only";/m);
   assert.match(api, /method: "GET"/);
   assert.doesNotMatch(api, /method: "(POST|PUT|PATCH|DELETE)"/);
+});
+
+test("hidden job fields are absent from every page's HTML and RSC payload", { timeout: 90_000 }, async () => {
+  // Every job response here carries the fields the dashboard must not show, list rows included.
+  const handler = makeHandler({ jobs: [jobDetail(), jobDetail({ id: "99999999-0000-4000-8000-000000000001", status: "QUEUED" })] });
+  const api = await startFakeApi(handler);
+  const dashboard = await startDashboard({
+    BROWSERFLEET_DASHBOARD_API_URL: api.url,
+    BROWSERFLEET_DASHBOARD_API_KEY: API_KEY,
+  });
+  try {
+    for (const page of [...PAGES, `/jobs/${JOB_ID}`, `/workers/${WORKER_ID}`]) {
+      for (const rsc of [false, true]) {
+        const { status, body } = await dashboard.get(page, { rsc });
+        assert.equal(status, 200, `${page} rsc=${rsc}`);
+        for (const hidden of [SECRET_INPUT, SECRET_RESULT, "EXECUTION-HIDDEN", "REQUIREMENTS-HIDDEN"]) {
+          assert.equal(body.includes(hidden), false, `${page} rsc=${rsc} contains ${hidden}`);
+        }
+      }
+    }
+  } finally {
+    await dashboard.stop();
+    await api.close();
+  }
 });

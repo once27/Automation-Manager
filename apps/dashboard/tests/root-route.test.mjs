@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { API_KEY, JOB_STATES, job, makeHandler, many, startFakeApi, worker } from "./support/fake-api.mjs";
+import { API_KEY, JOB_STATES, job, makeHandler, many, secondsAgo, startFakeApi, worker } from "./support/fake-api.mjs";
 import { startDashboard } from "./support/dashboard.mjs";
-import { h1Count, testid, titleOf, visibleText } from "./support/html.mjs";
+import { h1Count, testid, testids, titleOf, visibleText } from "./support/html.mjs";
 
 let api;
 let dashboard;
@@ -136,4 +136,81 @@ test("with 1000 or more jobs other and total are lower bounds and the page says 
   assert.equal(testid(body, "job-count-FAILED"), "600");
   assert.equal(testid(body, "job-count-TOTAL"), "1200+");
   assert.match(visibleText(body), /oldest 1000 jobs/);
+});
+
+const UUID = (n) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+const headline = (body) => visibleText(/<h1[^>]*>([\s\S]*?)<\/h1>/.exec(body)[1]).trim().replace(/\s+,/g, ",");
+
+test("the headline counts running and queued jobs, online workers and silent ones", async () => {
+  handler.data.workers = [
+    worker({ id: "w1", status: "ONLINE" }),
+    worker({ id: "w2", status: "BUSY", last_heartbeat_at: secondsAgo(240) }),
+    worker({ id: "w3", status: "DRAINING" }),
+    worker({ id: "w4", status: "OFFLINE", last_heartbeat_at: secondsAgo(7200) }),
+  ];
+  handler.data.jobs = [job({ id: "j1", status: "RUNNING" }), job({ id: "j2", status: "QUEUED" })];
+  const { body } = await dashboard.get("/");
+  assert.equal(headline(body), "1 browser in the air, 1 job waiting");
+  assert.equal(testid(body, "workers-online"), "2 of 4 workers online.");
+  assert.equal(testid(body, "workers-silent"), "1 has gone quiet and needs a look.");
+});
+
+test("the fleet shows silent workers first, clamps slots and links only real ids", async () => {
+  handler.data.jobs = [];
+  handler.data.workers = [
+    worker({ id: UUID(1), name: "fine", max_concurrency: 2 ** 31 - 1, active_jobs: 3 }),
+    worker({ id: "not-a-uuid", name: "odd-id", status: "BRAND_NEW_STATUS" }),
+    worker({ id: UUID(2), name: "quiet-one", last_heartbeat_at: secondsAgo(240) }),
+  ];
+  const { body } = await dashboard.get("/");
+  const cards = body.split('data-testid="fleet-card"').slice(1);
+  assert.equal(cards.length, 3);
+  assert.match(cards[0], /quiet-one/);
+  assert.match(cards[0], /silent, last seen 4 min ago/);
+  assert.equal((cards[0].split("</article>")[0].match(/class="slot( busy)?"/g) ?? []).length, 2);
+  assert.match(cards[1], /fine/);
+  assert.match(visibleText(`<a ${cards[1].split("</article>")[0]}`), /3 of 2147483647 slots/);
+  assert.equal((cards[1].split("</article>")[0].match(/class="slot( busy)?"/g) ?? []).length, 0, "too many to draw");
+  assert.match(cards[2], /Other \/ unknown/);
+  assert.equal(body.includes("BRAND_NEW_STATUS"), false);
+  assert.match(body, new RegExp(`href="/workers/${UUID(1)}"`));
+  assert.doesNotMatch(body, /href="\/workers\/not-a-uuid"/);
+});
+
+test("the fleet draws at most 24 cards and says how many are left out", async () => {
+  handler.data.jobs = [];
+  handler.data.workers = many(30, ({ id, index }) => worker({ id, name: `w${index}` }));
+  let { body } = await dashboard.get("/");
+  assert.equal(body.split('data-testid="fleet-card"').length - 1, 24);
+  assert.equal(testid(body, "fleet-more"), "and 6 more");
+  handler.data.workers = [];
+  ({ body } = await dashboard.get("/"));
+  assert.match(body, /No workers are registered/);
+  assert.equal(testid(body, "fleet-more"), undefined);
+});
+
+test("the oldest queued job and the waiting reasons come from the queued list", async () => {
+  handler.data.workers = [];
+  handler.data.jobs = [
+    job({ id: UUID(7), status: "QUEUED", created_at: secondsAgo(1), scheduling_reason: "NO_FREE_CAPACITY" }),
+    job({ id: UUID(8), status: "QUEUED", scheduling_reason: "NO_FREE_CAPACITY" }),
+    job({ id: UUID(9), status: "QUEUED", scheduling_reason: "<b>BRAND_NEW_REASON</b>" }),
+  ];
+  let { body } = await dashboard.get("/");
+  assert.match(body, new RegExp(`href="/jobs/${UUID(7)}"`));
+  assert.deepEqual(testids(body, "reason-label"), ["No free capacity", "Other reason"]);
+  assert.deepEqual(testids(body, "reason-count"), ["2", "1"]);
+  assert.equal(body.includes("BRAND_NEW_REASON"), false);
+  handler.data.jobs = [];
+  ({ body } = await dashboard.get("/"));
+  assert.match(body, /No jobs waiting/);
+  assert.deepEqual(testids(body, "reason-label"), []);
+});
+
+test("waiting reason counts over a full queued list are lower bounds", async () => {
+  handler.data.workers = [];
+  handler.data.jobs = jobs(1000, () => ({ status: "QUEUED" }));
+  const { body } = await dashboard.get("/");
+  assert.deepEqual(testids(body, "reason-count"), ["1000+"]);
+  assert.match(visibleText(body), /oldest 1000 queued jobs/);
 });

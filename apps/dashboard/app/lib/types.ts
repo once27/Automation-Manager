@@ -36,6 +36,8 @@ export type JobSummary = {
   created_at: string | null;
   updated_at: string | null;
   version: number | null;
+  /** Why the scheduler has not placed a queued job yet (API_ENDPOINTS.md, "Scheduling"). */
+  scheduling_reason: string | null;
 };
 
 export type JobAttempt = {
@@ -54,6 +56,8 @@ export type JobEvent = {
   id: string;
   event_type: string | null;
   source: string | null;
+  /** The attempt the event belongs to, when it belongs to one. */
+  attempt_id: string | null;
   payload: Record<string, unknown>;
   created_at: string | null;
 };

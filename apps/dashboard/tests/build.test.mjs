@@ -80,6 +80,12 @@ test("a production build makes no API calls, bundles no key and renders every ro
       );
     }
 
+    // The built stylesheet loads nothing from anywhere. Comments are removed first: Tailwind's licence has a URL.
+    const sheets = files(join(appDirectory, DIST_DIR, "static")).filter((file) => file.endsWith(".css"));
+    assert(sheets.length > 0, "a stylesheet is built");
+    const css = sheets.map((file) => readFileSync(file, "utf8")).join("\n").replace(/\/\*[\s\S]*?\*\//g, "");
+    assert.doesNotMatch(css, /url\(\s*["']?(https?:)?\/\/|@import|@font-face/i);
+
     // Dynamic routes are read from the build manifests, not from the console table, whose glyphs and layout
     // vary with the terminal, locale and CI. A route that is prerendered appears in prerender-manifest.json;
     // /_not-found is static, which shows the manifest does distinguish the two.
@@ -100,6 +106,19 @@ test("a production build makes no API calls, bundles no key and renders every ro
     );
     try {
       const pages = ["/", "/jobs", "/workers", `/jobs/${JOB_ID}`, `/workers/${WORKER_ID}`];
+      // Every class on a page has a rule. Tailwind says nothing about a class it cannot build, such as a
+      // colour that is not one of the tokens, so this is where that shows.
+      for (const page of [...pages, "/no-such-page"]) {
+        const { body } = await server.get(page);
+        assert.doesNotMatch(body, /<(link|script|img)[^>]*(href|src)="(https?:)?\/\//, `${page} loads from another host`);
+        const markup = body.replace(/<script[\s\S]*?<\/script>/g, "");
+        for (const [, list] of markup.matchAll(/ class="([^"]+)"/g)) {
+          for (const name of list.replaceAll("&#x27;", "'").split(/\s+/).filter(Boolean)) {
+            const selector = `.${name.replace(/[^a-zA-Z0-9_-]/g, "\\$&")}`;
+            assert(css.includes(selector), `${page}: the class ${name} has no rule in the built CSS`);
+          }
+        }
+      }
       for (const page of pages) {
         for (const rsc of [false, true]) {
           const { status, body } = await server.get(page, { rsc });
