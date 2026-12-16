@@ -74,6 +74,10 @@ jobs:
       - name: Type-check Python
         run: pnpm run typecheck:python
 
+      # Tests import the SDK from source, so packaging is checked on its own.
+      - name: Build the Python SDK
+        run: uv build --package browserfleet-sdk
+
       - name: Install pinned Chromium
         run: uv run --package browserfleet-worker playwright install --with-deps chromium
 

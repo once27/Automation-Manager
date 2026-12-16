@@ -1,0 +1,143 @@
+"""Response models.
+
+A newer server may add states, reasons, artifact types and fields. Those values
+are therefore plain strings, and unknown fields are ignored.
+"""
+
+from datetime import datetime
+from enum import StrEnum
+from typing import Any
+from uuid import UUID
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class JobStatus(StrEnum):
+    """The job states known to this version. ``Job.status`` is a ``str``."""
+
+    QUEUED = "QUEUED"
+    DISPATCHED = "DISPATCHED"
+    RUNNING = "RUNNING"
+    CANCEL_REQUESTED = "CANCEL_REQUESTED"
+    RETRY_PENDING = "RETRY_PENDING"
+    SUCCEEDED = "SUCCEEDED"
+    FAILED = "FAILED"
+    CANCELLED = "CANCELLED"
+    TIMED_OUT = "TIMED_OUT"
+
+
+class _Model(BaseModel):
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+
+class JobLinks(_Model):
+    self: str
+    events: str
+
+
+class JobAccepted(_Model):
+    """What ``jobs.create`` returns. A replayed submission may be finished."""
+
+    id: UUID
+    status: str
+    created_at: datetime
+    version: int
+    links: JobLinks
+
+
+class JobSummary(_Model):
+    id: UUID
+    workflow_family_id: UUID
+    workflow_name: str
+    workflow_version_id: UUID
+    workflow_version: str
+    status: str
+    attempt_count: int
+    max_attempts: int
+    created_at: datetime
+    updated_at: datetime
+    version: int
+    #: Why a queued job has not been placed on a worker yet.
+    scheduling_reason: str | None = None
+    links: JobLinks
+
+
+class Job(JobSummary):
+    execution: dict[str, Any]
+    requirements: dict[str, Any]
+    input: dict[str, Any]
+    retry_policy: dict[str, Any]
+    artifacts: dict[str, Any]
+    result: dict[str, Any] | None
+
+
+class JobEvent(_Model):
+    id: UUID
+    event_type: str
+    source: str
+    attempt_id: UUID | None
+    payload: dict[str, Any]
+    created_at: datetime
+
+
+class JobAttempt(_Model):
+    id: UUID
+    attempt_number: int
+    worker_id: UUID | None
+    status: str
+    started_at: datetime | None
+    finished_at: datetime | None
+    error_code: str | None
+    error_message: str | None
+    outcome_unknown: bool
+
+
+class Artifact(_Model):
+    id: UUID
+    attempt_id: UUID | None
+    artifact_type: str
+    content_type: str
+    size_bytes: int
+    #: ``sha256:<hex>`` of the stored bytes.
+    checksum: str
+    created_at: datetime
+
+
+class ArtifactList(_Model):
+    items: list[Artifact]
+
+
+class DownloadLink(_Model):
+    #: Grants access to the artifact by itself: do not log or share it.
+    url: str = Field(repr=False)
+    expires_in_seconds: int
+
+
+class Workflow(_Model):
+    """A workflow family. Its ``id`` is what ``jobs.list(workflow_id=)`` takes."""
+
+    id: UUID
+    name: str
+    enabled: bool
+    created_at: datetime
+
+
+class WorkflowVersion(_Model):
+    id: UUID
+    version: str
+    package_ref: str
+    entrypoint: str
+    checksum: str
+    config_schema: dict[str, Any]
+    enabled: bool
+    created_at: datetime
+
+
+class WorkflowDetail(Workflow):
+    versions: list[WorkflowVersion]
+
+
+class Page[Item](_Model):
+    items: list[Item]
+    limit: int
+    offset: int
