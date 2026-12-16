@@ -14,7 +14,7 @@
     "typecheck:python": "uv run --all-packages pyright",
     "typecheck:web": "pnpm --filter @browserfleet/dashboard typecheck",
     "test": "pnpm run test:python && pnpm run test:web",
-    "test:python": "uv run --all-packages pytest",
+    "test:python": "uv run --all-packages pytest -n auto",
     "test:web": "pnpm --filter @browserfleet/dashboard test",
     "build": "pnpm run build:web",
     "build:web": "pnpm --filter @browserfleet/dashboard build",
