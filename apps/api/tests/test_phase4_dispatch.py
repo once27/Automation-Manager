@@ -394,11 +394,13 @@ def test_result_from_a_later_connection_is_accepted(
                 == started_was_handled
             ),
         )
+        # TestClient cancels the handler on exit, which can skip its disconnect cleanup.
+        websocket.close()
+        _wait_until(
+            migrated_engine,
+            lambda session: session.get_one(Worker, seed.worker_id).status == "OFFLINE",
+        )
 
-    _wait_until(
-        migrated_engine,
-        lambda session: session.get_one(Worker, seed.worker_id).status == "OFFLINE",
-    )
     with api_client.websocket_connect(
         "/api/v1/workers/connect", headers=WORKER_AUTH
     ) as websocket:

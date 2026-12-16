@@ -625,13 +625,16 @@ def test_reconnect_to_the_same_process_keeps_the_binding(
                 "/api/v1/workers/connect", headers=WORKER_AUTH
             ) as second:
                 _register(second, seed.worker_id)
-            # The newer connection is gone; the older one was replaced earlier.
-            _wait(
-                lambda: (
-                    cast(Any, client.app).state.worker_connections.worker_ids() == []
-                ),
-                "both sockets to be cleaned up",
-            )
+                # TestClient cancels the handler on exit, which can skip its cleanup.
+                second.close()
+                # The newer connection is gone; the older one was replaced earlier.
+                _wait(
+                    lambda: (
+                        cast(Any, client.app).state.worker_connections.worker_ids()
+                        == []
+                    ),
+                    "both sockets to be cleaned up",
+                )
         _wait(lambda: key not in broker.queues[0].keys, "the unbind")
 
         with client.websocket_connect(
@@ -645,9 +648,10 @@ def test_reconnect_to_the_same_process_keeps_the_binding(
                 "/api/v1/workers/connect", headers=WORKER_AUTH
             ) as fourth:
                 _register(fourth, seed.worker_id)
+                fourth.close()
+                registry = cast(Any, client.app).state.worker_connections
+                _wait(lambda: registry.worker_ids() == [], "cleanup")
             third.close()
-            registry = cast(Any, client.app).state.worker_connections
-            _wait(lambda: registry.worker_ids() == [], "cleanup")
     assert broker.queues[0].keys == set()
 
 
