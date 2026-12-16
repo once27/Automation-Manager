@@ -31,6 +31,7 @@ type AttemptTimes = {
   id: string;
   attempt_number: number | null;
   worker_id: string | null;
+  error_code: string | null;
   started_at: string | null;
   finished_at: string | null;
 };
@@ -98,9 +99,12 @@ export function flightPath(
     if (event.event_type !== "job.dispatched" || id === null) return;
     const later = events.slice(index + 1).filter((other) => other.attempt_id === id);
     const closing = later.find(closes);
-    // job.started is written at the grant, before the worker begins. A rejection, or a cancellation that names
-    // the attempt, is only written for one that never ran. Re-check once Phase 6 can cancel a running attempt.
-    const neverRan = closing?.event_type === "job.rejected" || closing?.event_type === "job.cancelled";
+    const attempt = attempts.find((item) => item.id === id);
+    // job.started is written at the grant, before the worker begins. A rejection is only written for an attempt
+    // that never ran; so is a cancellation that names one, unless the worker stopped its workflow part-way.
+    const neverRan =
+      closing?.event_type === "job.rejected" ||
+      (closing?.event_type === "job.cancelled" && attempt?.error_code !== "CANCELLED_DURING_RUN");
     const begun = neverRan ? undefined : later.find((other) => other.event_type === "job.started");
     const dispatched = time(event.created_at);
     const closedAt = closing ? time(closing.created_at) : end;
@@ -114,7 +118,6 @@ export function flightPath(
     } else {
       segments = [segment(closing ? "lost" : "handoff", dispatched, closedAt)];
     }
-    const attempt = attempts.find((item) => item.id === id);
     const ranFrom = time(attempt?.started_at ?? null);
     const ranTo = time(attempt?.finished_at ?? null);
     lanes.push({
