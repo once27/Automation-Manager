@@ -1,0 +1,151 @@
+// The job timeline: where the queue, attempt and run segments sit. No runtime imports, so tests can load this
+// file directly.
+//
+// Every position comes from event times, which the database stamps. An attempt's own start and finish come
+// from the worker's clock, so they give a duration and never a position.
+
+/** The most attempt lanes drawn; the attempts table has all of them. */
+export const LANE_CAP = 10;
+
+export type SegmentKind = "wait" | "handoff" | "lost" | "run" | "done" | "fail" | "stopped";
+/** `left` and `width` are percentages of the timeline, always finite and within 0 to 100. */
+export type Segment = { kind: SegmentKind; left: number; width: number; seconds: number };
+export type Lane = {
+  id: string;
+  number: number | null;
+  workerId: string | null;
+  /** Seconds the run took on the worker's clock, when it recorded both ends. */
+  ran: number | null;
+  started: boolean;
+  segments: Segment[];
+};
+export type FlightPath = { queue: Segment[]; lanes: Lane[]; hiddenLanes: number; start: number; end: number };
+
+type EventTimes = {
+  event_type: string | null;
+  attempt_id: string | null;
+  created_at: string | null;
+  payload: Record<string, unknown>;
+};
+type AttemptTimes = {
+  id: string;
+  attempt_number: number | null;
+  worker_id: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+};
+
+const TERMINAL = ["SUCCEEDED", "FAILED", "CANCELLED", "TIMED_OUT"];
+
+function time(iso: string | null): number | null {
+  if (iso === null || !/^\d{4}-\d{2}-\d{2}/.test(iso)) return null;
+  const value = Date.parse(iso);
+  return Number.isNaN(value) ? null : value;
+}
+
+const toStatus = (event: EventTimes): string | null =>
+  typeof event.payload.to_status === "string" ? event.payload.to_status : null;
+
+/** True for an event after which the job is queued again or over, which closes an attempt. */
+function closes(event: EventTimes): boolean {
+  const status = toStatus(event);
+  return status !== null && (status === "QUEUED" || TERMINAL.includes(status));
+}
+
+/** Null when the events do not hold enough times to draw anything. */
+export function flightPath(
+  events: ReadonlyArray<EventTimes>,
+  attempts: ReadonlyArray<AttemptTimes>,
+  jobStatus: string | null,
+  now: number,
+): FlightPath | null {
+  const times = events.map((event) => time(event.created_at)).filter((value) => value !== null);
+  if (times.length === 0) return null;
+  const finished = jobStatus !== null && TERMINAL.includes(jobStatus);
+  const start = times.reduce((a, b) => Math.min(a, b));
+  const last = times.reduce((a, b) => Math.max(a, b));
+  const end = finished ? last : Math.max(last, now);
+  const total = Math.max(1, end - start);
+  const position = (value: number) => Math.min(100, Math.max(0, ((value - start) / total) * 100));
+
+  // Null when an end is unknown or the times are out of order.
+  function segment(kind: SegmentKind, from: number | null, to: number | null): Segment | null {
+    if (from === null || to === null || to < from) return null;
+    const left = position(from);
+    return { kind, left, width: Math.max(0, position(to) - left), seconds: Math.round((to - from) / 1000) };
+  }
+  const present = (list: Array<Segment | null>) => list.filter((item) => item !== null);
+  /** When the first later event that matches happened; the end of the timeline when there is none. */
+  function until(index: number, matches: (event: EventTimes) => boolean): number | null {
+    const found = events.slice(index + 1).find(matches);
+    return found ? time(found.created_at) : end;
+  }
+
+  const queue = present(
+    events.map((event, index) => {
+      if (toStatus(event) !== "QUEUED") return null;
+      return segment(
+        "wait",
+        time(event.created_at),
+        until(index, (later) => later.event_type === "job.dispatched" || TERMINAL.includes(toStatus(later) ?? "")),
+      );
+    }),
+  );
+
+  const lanes: Lane[] = [];
+  events.forEach((event, index) => {
+    const id = event.attempt_id;
+    if (event.event_type !== "job.dispatched" || id === null) return;
+    const later = events.slice(index + 1).filter((other) => other.attempt_id === id);
+    const closing = later.find(closes);
+    // job.started is written at the grant, before the worker begins. A rejection, or a cancellation that names
+    // the attempt, is only written for one that never ran. Re-check once Phase 6 can cancel a running attempt.
+    const neverRan = closing?.event_type === "job.rejected" || closing?.event_type === "job.cancelled";
+    const begun = neverRan ? undefined : later.find((other) => other.event_type === "job.started");
+    const dispatched = time(event.created_at);
+    const closedAt = closing ? time(closing.created_at) : end;
+    let segments: Array<Segment | null>;
+    if (begun) {
+      const status = closing ? toStatus(closing) : null;
+      const kind: SegmentKind =
+        status === "SUCCEEDED" ? "done" : status === "FAILED" || status === "TIMED_OUT" ? "fail" : closing ? "stopped" : "run";
+      const began = time(begun.created_at);
+      segments = [segment("handoff", dispatched, began), segment(kind, began, closedAt)];
+    } else {
+      segments = [segment(closing ? "lost" : "handoff", dispatched, closedAt)];
+    }
+    const attempt = attempts.find((item) => item.id === id);
+    const ranFrom = time(attempt?.started_at ?? null);
+    const ranTo = time(attempt?.finished_at ?? null);
+    lanes.push({
+      id,
+      number: attempt?.attempt_number ?? null,
+      workerId: attempt?.worker_id ?? null,
+      ran: ranFrom !== null && ranTo !== null && ranTo >= ranFrom ? Math.round((ranTo - ranFrom) / 1000) : null,
+      started: begun !== undefined,
+      segments: present(segments),
+    });
+  });
+
+  if (queue.length === 0 && lanes.length === 0) return null;
+  return {
+    queue,
+    lanes: lanes.slice(-LANE_CAP),
+    hiddenLanes: Math.max(0, lanes.length - LANE_CAP),
+    start,
+    end,
+  };
+}
+
+/** Seconds from submission to the event that finished the job, when both are known. */
+export function finishedAfter(
+  events: ReadonlyArray<EventTimes>,
+  jobStatus: string | null,
+  createdAt: string | null,
+): number | null {
+  if (jobStatus === null || !TERMINAL.includes(jobStatus)) return null;
+  const terminal = [...events].reverse().find((event) => toStatus(event) === jobStatus);
+  const from = time(createdAt);
+  const to = time(terminal?.created_at ?? null);
+  return from !== null && to !== null && to >= from ? Math.round((to - from) / 1000) : null;
+}

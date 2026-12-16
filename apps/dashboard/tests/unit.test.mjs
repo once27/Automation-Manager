@@ -7,6 +7,8 @@ import {
   attemptError,
   countByStatus,
   countLabel,
+  formatDuration,
+  formatUtc,
   heartbeat,
   isMissing,
   json,
@@ -16,8 +18,12 @@ import {
   ratio,
   relative,
   secondsSince,
+  shortId,
   show,
+  statusTone,
 } from "../app/lib/format.ts";
+import { LANE_CAP, finishedAfter, flightPath } from "../app/lib/flight-path.ts";
+import { FLEET_CARD_CAP, SLOT_CAP, fleetOrder, isOnline, isSilent, reasonCounts, slotView } from "../app/lib/fleet.ts";
 import {
   parseAttemptPage,
   parseEventPage,
@@ -138,6 +144,7 @@ test("parseJob keeps only the displayed fields", () => {
     "created_at",
     "id",
     "max_attempts",
+    "scheduling_reason",
     "status",
     "updated_at",
     "version",
@@ -339,4 +346,241 @@ test("the wiring reads the current pending value on every tick, not the one at s
   pending = false;
   log.intervals[0].callback();
   assert.equal(log.refreshes, 2);
+});
+
+test("statusTone gives each known status a tone from a closed set and never passes text through", () => {
+  const job = Object.fromEntries(JOB_STATES.map((state) => [state, statusTone(state, "job")]));
+  assert.deepEqual(job, {
+    QUEUED: "neutral",
+    DISPATCHED: "info",
+    RUNNING: "info",
+    CANCEL_REQUESTED: "warn",
+    RETRY_PENDING: "warn",
+    SUCCEEDED: "success",
+    FAILED: "danger",
+    CANCELLED: "neutral",
+    TIMED_OUT: "danger",
+  });
+  const workers = Object.fromEntries(WORKER_STATUSES.map((status) => [status, statusTone(status, "worker")]));
+  assert.deepEqual(workers, {
+    REGISTERING: "neutral",
+    ONLINE: "success",
+    BUSY: "info",
+    DRAINING: "warn",
+    OFFLINE: "neutral",
+    DISABLED: "neutral",
+    ERROR: "danger",
+  });
+  for (const hostile of [null, "", "__proto__", "constructor", "toString", "failed", '"><img src=x onerror=1>', "ONLINE"]) {
+    assert.equal(statusTone(hostile, "job"), "unknown", String(hostile));
+  }
+});
+
+test("times are written in UTC and durations in the two largest units", () => {
+  assert.equal(formatUtc("2026-12-15T10:00:00.123456+00:00"), "2026-12-15 10:00:00 UTC");
+  assert.equal(formatUtc("2026-12-15T15:30:00+05:30"), "2026-12-15 10:00:00 UTC");
+  for (const bad of [null, undefined, "", "garbage", "2026-13-45T99:00:00Z", 12]) assert.equal(formatUtc(bad), null);
+  assert.deepEqual([0, 48, 60, 252, 7500, 90000].map(formatDuration), ["0 s", "48 s", "1m 0s", "4m 12s", "2 h 5 min", "1 d 1 h"]);
+  for (const bad of [-1, Number.NaN, Number.POSITIVE_INFINITY]) assert.equal(formatDuration(bad), PLACEHOLDER);
+  assert.equal(shortId("2b81e0d4-0000-4000-8000-000000000000"), "2b81e0d4");
+});
+
+test("slot boxes are clamped and never drawn from huge, missing or impossible numbers", () => {
+  assert.deepEqual(slotView(1, 2), { boxes: 2, busy: 1 });
+  assert.deepEqual(slotView(5, 2), { boxes: 2, busy: 2 }, "more active than the maximum");
+  assert.deepEqual(slotView(-3, 4), { boxes: 4, busy: 0 });
+  assert.deepEqual(slotView(2.7, 3.2), { boxes: 3, busy: 2 });
+  assert.deepEqual(slotView(null, 2), { boxes: 2, busy: 0 });
+  assert.deepEqual(slotView(1, SLOT_CAP), { boxes: SLOT_CAP, busy: 1 });
+  for (const max of [SLOT_CAP + 1, 2 ** 31 - 1, null, 0, -1]) {
+    assert.deepEqual(slotView(3, max), { boxes: 0, busy: 0 }, String(max));
+  }
+});
+
+test("the fleet lists silent workers first, then by status, keeping the API order within each", () => {
+  const entry = (name, status, silent = false) => ({ name, status, silent });
+  const ordered = fleetOrder([
+    entry("off", "OFFLINE"),
+    entry("on-1", "ONLINE"),
+    entry("odd", "BRAND_NEW"),
+    entry("disabled", "DISABLED"),
+    entry("registering", "REGISTERING"),
+    entry("drain", "DRAINING"),
+    entry("busy", "BUSY"),
+    entry("on-2", "ONLINE"),
+    entry("error", "ERROR"),
+    entry("quiet", "ONLINE", true),
+    entry("none", null),
+  ]);
+  assert.deepEqual(
+    ordered.map((item) => item.name),
+    ["quiet", "error", "busy", "drain", "on-1", "on-2", "registering", "off", "disabled", "odd", "none"],
+  );
+  assert.equal(FLEET_CARD_CAP, 24);
+});
+
+test("online is ONLINE or BUSY; silent is ONLINE, BUSY or DRAINING with a stale heartbeat", () => {
+  assert.deepEqual(WORKER_STATUSES.filter(isOnline), ["ONLINE", "BUSY"]);
+  assert.deepEqual(WORKER_STATUSES.filter((status) => isSilent(status, true)), ["ONLINE", "BUSY", "DRAINING"]);
+  assert.deepEqual(WORKER_STATUSES.filter((status) => isSilent(status, false)), []);
+  assert.equal(isOnline(null), false);
+  assert.equal(isSilent(null, true), false);
+});
+
+test("waiting reasons are counted under fixed labels, most common first", () => {
+  const jobs = [
+    "NO_FREE_CAPACITY",
+    "NO_FREE_CAPACITY",
+    "NO_WORKER_ONLINE",
+    "NO_COMPATIBLE_WORKER",
+    "WORKFLOW_NOT_ADVERTISED",
+    "REQUIREMENTS_UNSUPPORTED",
+    "WORKFLOW_DISABLED",
+    null,
+    "BRAND_NEW_REASON",
+    "constructor",
+  ].map((scheduling_reason) => ({ scheduling_reason }));
+  assert.deepEqual(reasonCounts(jobs), [
+    { label: "No free capacity", count: 2 },
+    { label: "Other reason", count: 2 },
+    { label: "No worker online", count: 1 },
+    { label: "No compatible worker", count: 1 },
+    { label: "Workflow not advertised", count: 1 },
+    { label: "Requirements unsupported", count: 1 },
+    { label: "Workflow disabled", count: 1 },
+    { label: "Not checked yet", count: 1 },
+  ]);
+  assert.deepEqual(reasonCounts([]), []);
+});
+
+test("parseJob keeps the scheduling reason as text or nothing", () => {
+  assert.equal(parseJob(jobRaw({ scheduling_reason: "NO_FREE_CAPACITY" })).scheduling_reason, "NO_FREE_CAPACITY");
+  assert.equal(parseJob(jobRaw({ scheduling_reason: { x: 1 } })).scheduling_reason, null);
+  assert.equal(parseJob(jobRaw()).scheduling_reason, null);
+});
+
+const at = (seconds) => new Date(NOW + seconds * 1000).toISOString();
+const ev = (seconds, event_type, to_status, attempt_id = null) => ({
+  id: `${event_type}-${seconds}`,
+  event_type,
+  attempt_id,
+  created_at: seconds === null ? null : at(seconds),
+  payload: to_status === undefined ? {} : { to_status },
+});
+const att = (id, attempt_number, started = null, finished = null) => ({
+  id,
+  attempt_number,
+  worker_id: `worker-${id}`,
+  started_at: started === null ? null : at(started),
+  finished_at: finished === null ? null : at(finished),
+});
+const rounded = (segments) => segments.map(({ kind, left, width }) => [kind, Math.round(left), Math.round(width)]);
+
+test("the flight path draws queue time, a lost attempt and a failed run on event times", () => {
+  const events = [
+    ev(0, "job.queued", "QUEUED"),
+    ev(20, "job.dispatched", "DISPATCHED", "a1"),
+    ev(40, "job.rejected", "QUEUED", "a1"),
+    ev(50, "job.dispatched", "DISPATCHED", "a2"),
+    ev(52, "job.accepted", undefined, "a2"),
+    ev(52, "job.started", "RUNNING", "a2"),
+    ev(100, "job.failed", "FAILED", "a2"),
+  ];
+  // The worker's clock is an hour ahead: it gives the duration, never a position.
+  const path = flightPath(events, [att("a1", 1), att("a2", 2, 3652, 3700)], "FAILED", NOW + 9_999_000);
+  assert.deepEqual(rounded(path.queue), [["wait", 0, 20], ["wait", 40, 10]]);
+  assert.deepEqual(rounded(path.lanes[0].segments), [["lost", 20, 20]]);
+  assert.deepEqual(rounded(path.lanes[1].segments), [["handoff", 50, 2], ["fail", 52, 48]]);
+  assert.deepEqual(path.lanes.map((lane) => [lane.number, lane.ran, lane.started]), [[1, null, false], [2, 48, true]]);
+  assert.equal(path.end - path.start, 100_000, "a finished job's timeline stops at its last event");
+  assert.equal(finishedAfter(events, "FAILED", at(1)), 99);
+  assert.equal(finishedAfter(events, "RUNNING", at(1)), null);
+  assert.equal(finishedAfter(events, "SUCCEEDED", at(1)), null, "the terminal event is missing");
+});
+
+test("an attempt handed back or cancelled after the grant never ran", () => {
+  // job.started is written when the server grants the run, before the worker has begun.
+  const granted = [
+    ev(0, "job.queued", "QUEUED"),
+    ev(10, "job.dispatched", "DISPATCHED", "a1"),
+    ev(20, "job.accepted", undefined, "a1"),
+    ev(20, "job.started", "RUNNING", "a1"),
+  ];
+  const endings = [
+    [[ev(60, "job.rejected", "QUEUED", "a1")], "QUEUED"],
+    [[ev(30, "job.cancel_requested", "CANCEL_REQUESTED"), ev(60, "job.cancelled", "CANCELLED", "a1")], "CANCELLED"],
+  ];
+  for (const [ending, status] of endings) {
+    const [lane] = flightPath([...granted, ...ending], [att("a1", 1)], status, NOW + 100_000).lanes;
+    assert.deepEqual(lane.segments.map((segment) => [segment.kind, segment.seconds]), [["lost", 50]], status);
+    assert.equal(lane.started, false, status);
+  }
+});
+
+test("an unfinished job's timeline runs on to now and keeps the open segment", () => {
+  const running = flightPath(
+    [ev(0, "job.queued", "QUEUED"), ev(10, "job.dispatched", "DISPATCHED", "a1"), ev(20, "job.started", "RUNNING", "a1")],
+    [att("a1", 1, 20)],
+    "RUNNING",
+    NOW + 100_000,
+  );
+  assert.deepEqual(rounded(running.lanes[0].segments), [["handoff", 10, 10], ["run", 20, 80]]);
+  const waiting = flightPath([ev(0, "job.queued", "QUEUED")], [], "QUEUED", NOW + 60_000);
+  assert.deepEqual(rounded(waiting.queue), [["wait", 0, 100]]);
+  const offered = flightPath(
+    [ev(0, "job.queued", "QUEUED"), ev(30, "job.dispatched", "DISPATCHED", "a1")],
+    [],
+    "DISPATCHED",
+    NOW + 60_000,
+  );
+  assert.deepEqual(rounded(offered.lanes[0].segments), [["handoff", 50, 50]]);
+  assert.equal(offered.lanes[0].number, null, "an attempt that was not listed has no number");
+});
+
+test("missing, reversed and identical times never give NaN or a negative width", () => {
+  const shapes = [
+    [ev(null, "job.queued", "QUEUED"), ev(10, "job.dispatched", "DISPATCHED", "a1"), ev(20, "job.failed", "FAILED", "a1")],
+    [ev(30, "job.queued", "QUEUED"), ev(10, "job.dispatched", "DISPATCHED", "a1"), ev(5, "job.failed", "FAILED", "a1")],
+    [ev(0, "job.queued", "QUEUED"), ev(0, "job.dispatched", "DISPATCHED", "a1"), ev(0, "job.failed", "FAILED", "a1")],
+    [ev(0, "job.queued", "QUEUED"), ev(null, "job.dispatched", "DISPATCHED", "a1")],
+  ];
+  for (const events of shapes) {
+    const path = flightPath(events, [att("a1", 1, 50, 40)], "FAILED", NOW);
+    const segments = path ? [...path.queue, ...path.lanes.flatMap((lane) => lane.segments)] : [];
+    for (const { left, width, seconds } of segments) {
+      for (const value of [left, width, seconds]) assert(Number.isFinite(value) && value >= 0, String(value));
+      assert(left + width <= 100.000001);
+    }
+    assert.equal(path?.lanes[0]?.ran ?? null, null, "a finish before the start gives no duration");
+  }
+  assert.equal(flightPath([], [], "QUEUED", NOW), null);
+  assert.equal(flightPath([ev(null, "job.queued", "QUEUED")], [], "QUEUED", NOW), null);
+});
+
+test("hostile event text only selects nothing", () => {
+  const events = [
+    ev(0, "job.queued", "__proto__"),
+    ev(5, "job.dispatched", { evil: 1 }, "constructor"),
+    ev(10, "<script>", "toString", "constructor"),
+  ];
+  const path = flightPath(events, [], "<img>", NOW + 20_000);
+  assert.deepEqual(path.queue, []);
+  assert.deepEqual(path.lanes.map((lane) => lane.segments.map((segment) => segment.kind)), [["handoff"]]);
+});
+
+test("only the last attempts get a lane", () => {
+  const events = Array.from({ length: LANE_CAP + 3 }, (_, index) =>
+    ev(index, "job.dispatched", "DISPATCHED", `a${index}`),
+  );
+  const path = flightPath(events, [], "DISPATCHED", NOW + 100_000);
+  assert.equal(path.lanes.length, 10);
+  assert.equal(path.hiddenLanes, 3);
+  assert.equal(path.lanes[0].id, "a3");
+});
+
+test("parseEvent keeps the attempt id as text or nothing", () => {
+  const parse = (attempt_id) => parseEventPage({ items: [{ id: "e1", attempt_id }] }).items[0].attempt_id;
+  assert.equal(parse("a1"), "a1");
+  assert.equal(parse({ x: 1 }), null);
+  assert.equal(parse(null), null);
 });

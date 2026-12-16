@@ -126,3 +126,60 @@ export function json(value: unknown): string {
 export function currentTimeMs(): number {
   return Date.now();
 }
+
+export type StatusKind = "job" | "worker";
+export type Tone = "neutral" | "info" | "success" | "warn" | "danger" | "unknown";
+
+const TONES: Record<StatusKind, Record<string, Tone>> = {
+  job: {
+    QUEUED: "neutral",
+    DISPATCHED: "info",
+    RUNNING: "info",
+    CANCEL_REQUESTED: "warn",
+    RETRY_PENDING: "warn",
+    SUCCEEDED: "success",
+    FAILED: "danger",
+    CANCELLED: "neutral",
+    TIMED_OUT: "danger",
+  },
+  worker: {
+    REGISTERING: "neutral",
+    ONLINE: "success",
+    BUSY: "info",
+    DRAINING: "warn",
+    OFFLINE: "neutral",
+    DISABLED: "neutral",
+    ERROR: "danger",
+  },
+};
+
+/**
+ * The colour of a status, as a name from a closed set. The API's text only selects an entry and never reaches
+ * a class or an attribute; anything not listed is "unknown".
+ */
+export function statusTone(status: string | null, kind: StatusKind): Tone {
+  return status !== null && Object.hasOwn(TONES[kind], status) ? TONES[kind][status] : "unknown";
+}
+
+/** "2026-12-15 10:00:00 UTC", or null when the value is not a parsable ISO timestamp. */
+export function formatUtc(iso: unknown): string | null {
+  if (typeof iso !== "string" || !/^\d{4}-\d{2}-\d{2}/.test(iso)) return null;
+  const time = Date.parse(iso);
+  if (Number.isNaN(time)) return null;
+  return `${new Date(time).toISOString().slice(0, 19).replace("T", " ")} UTC`;
+}
+
+/** A length of time in its two largest units, rounded to whole seconds. */
+export function formatDuration(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) return PLACEHOLDER;
+  const total = Math.round(seconds);
+  if (total < 60) return `${total} s`;
+  if (total < 3600) return `${Math.floor(total / 60)}m ${total % 60}s`;
+  if (total < 86400) return `${Math.floor(total / 3600)} h ${Math.floor((total % 3600) / 60)} min`;
+  return `${Math.floor(total / 86400)} d ${Math.floor((total % 86400) / 3600)} h`;
+}
+
+/** The first 8 characters of an id, for places where the whole one does not fit. */
+export function shortId(id: string): string {
+  return id.slice(0, 8);
+}
