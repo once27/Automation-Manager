@@ -536,6 +536,61 @@ def test_shutting_the_worker_down_fails_its_running_job(
     )
 
 
+def _request_cancel(api: httpx2.Client, job_path: str) -> dict[str, Any]:
+    response = api.post(
+        f"{job_path}/cancel", headers={"If-Match": api.get(job_path).headers["etag"]}
+    )
+    assert response.status_code == 202, response.text
+    return response.json()
+
+
+@pytest.mark.parametrize("max_concurrency", [2])
+def test_cancel_stops_a_running_job_end_to_end(
+    api: httpx2.Client,
+    worker: UUID,
+    environment: _RecordingEnvironment,
+    demo_url: str,
+) -> None:
+    """Through RabbitMQ to the shipped worker; the job beside it is left alone."""
+    del worker
+    other = _submit_job(api, "demo_extraction", demo_url.replace("index.html", "slow"))
+    job = _submit_job(
+        api, "demo_extraction", demo_url.replace("index.html", "never-loads")
+    )
+    job_path, other_path = (f"/api/v1/jobs/{item['id']}" for item in (job, other))
+
+    def timeline() -> list[str]:
+        items = api.get(f"{job_path}/events").json()["items"]
+        return [event["event_type"] for event in items]
+
+    # The second progress report is sent just before the workflow begins.
+    _wait_for(
+        lambda: timeline().count("job.progress") == 2 and environment.contexts == 2,
+        "both jobs to be running",
+    )
+
+    requested = time.monotonic()
+    assert _request_cancel(api, job_path)["status"] == "CANCEL_REQUESTED"
+    _wait_for(
+        lambda: api.get(job_path).json()["status"] == "CANCELLED", "the job to stop"
+    )
+
+    # The page takes 10 seconds and the next heartbeat comes after 15.
+    assert time.monotonic() - requested < 5
+    [attempt] = api.get(f"{job_path}/attempts").json()["items"]
+    assert (attempt["status"], attempt["error_code"]) == (
+        "CANCELLED",
+        "CANCELLED_DURING_RUN",
+    )
+    assert attempt["outcome_unknown"] is True
+    assert timeline()[-2:] == ["job.cancel_requested", "job.cancelled"]
+    _wait_for(
+        lambda: api.get(other_path).json()["status"] == "SUCCEEDED",
+        "the other job to finish",
+    )
+    environment.assert_everything_closed()
+
+
 def test_result_survives_a_lost_connection(
     api: httpx2.Client,
     worker_process: _Worker,

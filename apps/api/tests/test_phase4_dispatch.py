@@ -394,11 +394,13 @@ def test_result_from_a_later_connection_is_accepted(
                 == started_was_handled
             ),
         )
+        # TestClient cancels the handler on exit, which can skip its disconnect cleanup.
+        websocket.close()
+        _wait_until(
+            migrated_engine,
+            lambda session: session.get_one(Worker, seed.worker_id).status == "OFFLINE",
+        )
 
-    _wait_until(
-        migrated_engine,
-        lambda session: session.get_one(Worker, seed.worker_id).status == "OFFLINE",
-    )
     with api_client.websocket_connect(
         "/api/v1/workers/connect", headers=WORKER_AUTH
     ) as websocket:
@@ -1439,12 +1441,13 @@ class _WatchedStore(_FakeStore):
 
 
 @pytest.mark.parametrize("message_type", ["job.completed", "job.failed"])
-def test_report_for_a_cancelled_job_does_not_read_storage(
+def test_report_after_a_cancel_request_records_its_screenshot_once(
     api_client: TestClient,
     seed: Seed,
     migrated_engine: Engine,
     message_type: str,
 ) -> None:
+    """The result counts, so its screenshot does; a repeat reads no storage."""
     store = _WatchedStore()
     cast(Any, api_client.app).state.artifact_store = store
 
@@ -1469,11 +1472,15 @@ def test_report_for_a_cancelled_job_does_not_read_storage(
             **_report(message_type, execution),
             "artifact_ids": [dispatch["screenshot_upload"]["artifact_id"]],
         }
-        websocket.send_text(_envelope(seed.worker_id, message_type, report))
+        for _ in range(2):  # the second one changes no job
+            websocket.send_text(_envelope(seed.worker_id, message_type, report))
         _settle_screenshot_checks(api_client, websocket, migrated_engine, seed)
 
-    assert store.reads == 0
-    assert _job_state(migrated_engine, seed.job_id)[0] == "CANCEL_REQUESTED"
+    assert store.reads == 1
+    assert _artifacts(migrated_engine) == 1
+    assert _job_state(migrated_engine, seed.job_id)[0] == (
+        "SUCCEEDED" if message_type == "job.completed" else "FAILED"
+    )
 
 
 def _settle_screenshot_checks(

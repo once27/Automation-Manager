@@ -1,17 +1,22 @@
 """Linux Docker / Container browser execution environment using Playwright."""
+# pyright: reportPrivateUsage=false
 
 from __future__ import annotations
 
 import asyncio
 import logging
 import os
-from typing import Any
+from contextlib import suppress
+from typing import Any, cast
 
+# Private, because ``async_playwright()`` hands out nothing that can stop a driver
+# until its start has succeeded. The Playwright version is pinned, and
+# test_browser_processes.py runs this against the real one.
+from playwright._impl.out_of_process import PlaywrightClient
 from playwright.async_api import (
     Browser,
     BrowserContext,
     Playwright,
-    async_playwright,
 )
 from playwright.async_api import (
     Error as PlaywrightError,
@@ -21,29 +26,76 @@ from browserfleet_worker.environments.base import BrowserEnvironment
 
 logger = logging.getLogger(__name__)
 
+# How long the driver may take to start; normally about a second. All jobs share
+# one start, so this has nothing to do with any job's own timeout.
+_DRIVER_START_SECONDS = 30
+_DRIVER_KILL_SECONDS = 0.5  # for a killed driver to be gone; within a worker's stop
+# How long one browser may take to launch; normally under a second. Without it the
+# driver allows three minutes, also to a launch whose job has been reported.
+_LAUNCH_SECONDS = 30
+
 
 class DockerLinuxEnvironment(BrowserEnvironment):
     """Linux container execution adapter with headless Chromium default."""
 
     def __init__(self) -> None:
         self._playwright: Playwright | None = None
-        self._starting = asyncio.Lock()
+        self._client: PlaywrightClient | None = None
+        self._starting: asyncio.Task[None] | None = None
 
     async def start(self) -> None:
-        """Start Playwright driver instance if not already running."""
-        async with self._starting:  # jobs running together share one driver
-            if self._playwright is None:
-                self._playwright = await async_playwright().start()
+        """Start Playwright driver instance if not already running.
+
+        A driver that has died is replaced. One that is only hung is not noticed.
+
+        Jobs that need it together share one start. It goes on if a caller is
+        cancelled, and fails for all of them if it takes too long; the next call
+        then starts another.
+        """
+        if self._client is not None and self._client._close_promise.done():
+            logger.error("the browser driver has stopped; starting another")
+            _read_exit_error(self._client)
+            self._playwright = self._client = None
+        if self._playwright is not None:
+            return
+        if self._starting is None:
+            self._starting = asyncio.create_task(self._start_driver())
+            # Read even if every caller has gone, so that asyncio does not log it.
+            self._starting.add_done_callback(lambda t: t.cancelled() or t.exception())
+        await asyncio.shield(self._starting)
+
+    async def _start_driver(self) -> None:
+        client = PlaywrightClient()
+        limit = asyncio.timeout(_DRIVER_START_SECONDS)
+        try:
+            async with limit:
+                started = await asyncio.shield(client._playwright)
+            self._playwright, self._client = Playwright(started), client
+            self._starting = None
+        except BaseException as error:
+            self._starting = None  # first, so that a new job does not join this one
+            await _kill_driver(client)
+            if limit.expired():
+                message = f"the browser driver did not start in {_DRIVER_START_SECONDS} seconds"
+                logger.error("%s; stopped it", message)
+                raise RuntimeError(message) from error
+            raise
 
     async def stop(self) -> None:
         """Stop Playwright driver instance."""
-        if self._playwright is not None:
+        if self._starting is not None:
+            starting = self._starting
+            starting.cancel()
+            await asyncio.wait({starting})
+            self._starting = None
+        if self._client is not None:
             try:
-                await self._playwright.stop()
+                await self._client.stop()
+                _read_exit_error(self._client)  # it may have died before this
             except (PlaywrightError, OSError, RuntimeError) as error:
                 logger.warning("error while stopping playwright driver: %s", error)
             finally:
-                self._playwright = None
+                self._playwright = self._client = None
 
     async def launch_browser(
         self,
@@ -64,6 +116,7 @@ class DockerLinuxEnvironment(BrowserEnvironment):
             args += ["--no-sandbox", "--disable-setuid-sandbox"]
         if extra_args:
             args.extend(extra_args)
+        timeout = _LAUNCH_SECONDS * 1000  # Playwright counts milliseconds
 
         match browser_name.lower():
             case "chromium":
@@ -71,14 +124,17 @@ class DockerLinuxEnvironment(BrowserEnvironment):
                     headless=headless,
                     args=args,
                     chromium_sandbox=sandbox,
+                    timeout=timeout,
                 )
             case "firefox":
                 return await self._playwright.firefox.launch(
                     headless=headless,
+                    timeout=timeout,
                 )
             case "webkit":
                 return await self._playwright.webkit.launch(
                     headless=headless,
+                    timeout=timeout,
                 )
             case _:
                 raise ValueError(f"unsupported browser: {browser_name}")
@@ -108,6 +164,19 @@ class DockerLinuxEnvironment(BrowserEnvironment):
             except (PlaywrightError, OSError, RuntimeError) as error:
                 logger.warning("error closing browser: %s", error)
 
+    async def kill_browser(self, browser: Any) -> None:
+        """Kill this browser's process and its children, and no other.
+
+        The driver does it. It started the process, so it has its id, knows whether
+        it has already ended, and goes on serving the other browsers. The call is
+        internal to Playwright, as the client above is.
+        """
+        try:
+            await browser._impl_obj._channel.killForTests()
+        except PlaywrightError:
+            if browser.is_connected():
+                raise  # otherwise it is already gone
+
     async def capture_screenshot(self, page: Any) -> bytes | None:
         """Capture PNG screenshot from the page."""
         if page is None:
@@ -117,3 +186,25 @@ class DockerLinuxEnvironment(BrowserEnvironment):
         except (PlaywrightError, OSError, RuntimeError) as error:
             logger.warning("failed to capture failure screenshot: %s", error)
             return None
+
+
+def _read_exit_error(client: PlaywrightClient) -> None:
+    """Read why a driver ended by itself, so that asyncio does not log it."""
+    ended = cast("asyncio.Future[None]", client._transport.on_error_future)  # pyright: ignore[reportUnknownMemberType]
+    if ended.done():
+        ended.exception()
+
+
+async def _kill_driver(client: PlaywrightClient) -> None:
+    """End a driver whose start failed, hung or was given up."""
+    starting = client._playwright
+    process = getattr(client._transport, "_proc", None)
+    if process is None:
+        starting.cancel()  # this also ends a process that is just being created
+    else:
+        client._transport.request_stop()  # so that its end is not taken for a crash
+        with suppress(ProcessLookupError):
+            process.kill()
+    await asyncio.wait({starting}, timeout=_DRIVER_KILL_SECONDS)
+    if starting.done() and not starting.cancelled():
+        starting.exception()  # expected; read, so that asyncio does not log it

@@ -33,6 +33,7 @@ from browserfleet_api.jobs.state_machine import (
     RetryLimitExceededError,
     StateTransition,
     WorkflowDisabledError,
+    cancel_stopped_transition,
     cancel_unstarted_transition,
     cancellation_transition,
     complete_transition,
@@ -475,7 +476,11 @@ def record_job_completed(
     result: dict[str, Any],
     duration_ms: int,
 ) -> Job:
-    """Transition a running job to succeeded and record structured results."""
+    """Transition a running job to succeeded and record structured results.
+
+    A cancel request that came first does not undo the work: the result is kept
+    (ADR-0009). It must still come from a run that was granted.
+    """
     _require_transaction(session)
     job = _lock_job(session, tenant_id, job_id)
     if job is None:
@@ -488,6 +493,8 @@ def record_job_completed(
     attempt = _lock_attempt(session, tenant_id, job_id, dispatch_id)
     if attempt is None or attempt.lease_id != lease_id:
         raise InvalidJobTransitionError("No attempt matches this dispatch.")
+    if job.status == JobState.CANCEL_REQUESTED.value and attempt.status != "RUNNING":
+        raise InvalidJobTransitionError("The execution was not granted.")
     attempt.status = "SUCCEEDED"
     attempt.started_at = attempt.started_at or started_at
     attempt.finished_at = finished_at
@@ -524,7 +531,11 @@ def record_job_failed(
     error_code: str,
     error_message: str,
 ) -> Job:
-    """Transition an active job to failed upon execution error."""
+    """Transition an active job to failed upon execution error.
+
+    With a cancel request pending, a run that was never granted is cancelled
+    instead: it did nothing that could have failed (ADR-0009).
+    """
     _require_transaction(session)
     job = _lock_job(session, tenant_id, job_id)
     if job is None:
@@ -540,6 +551,15 @@ def record_job_failed(
     attempt = _lock_attempt(session, tenant_id, job_id, dispatch_id)
     if attempt is None or attempt.lease_id != lease_id:
         raise InvalidJobTransitionError("No attempt matches this dispatch.")
+    if (
+        job.status == JobState.CANCEL_REQUESTED.value
+        and attempt.status == "DISPATCHED"
+    ):
+        logger.warning("job %s failed before its run was granted: %s", job_id, error_code)
+        _cancel_unstarted(
+            session, job, attempt, now=database_now(session), source="worker"
+        )
+        return job
     attempt.status = "TIMED_OUT" if timed_out else "FAILED"
     attempt.started_at = attempt.started_at or started_at
     attempt.finished_at = finished_at
@@ -556,6 +576,62 @@ def record_job_failed(
             "finished_at": finished_at,
             "current_lease_id": None,
         },
+        attempt_id=attempt.id,
+        source="worker",
+    )
+    return job
+
+
+def record_job_cancelled(
+    session: Session,
+    *,
+    tenant_id: UUID,
+    worker_id: UUID,
+    job_id: UUID,
+    dispatch_id: UUID,
+    lease_id: UUID,
+    execution_id: UUID,
+    finished_at: datetime,
+    workflow_started: bool,
+) -> Job:
+    """Finish a cancel request: the worker stopped the run it was granted.
+
+    A workflow that had begun may have been half way through something, so the
+    attempt's outcome is then unknown (ADR-0009).
+    """
+    _require_transaction(session)
+    job = _lock_job(session, tenant_id, job_id)
+    if job is None:
+        raise JobNotFoundError("The job was not found.")
+    if job.assigned_worker_id != worker_id or job.current_lease_id != lease_id:
+        raise InvalidJobTransitionError("Worker or lease does not match assigned job.")
+
+    transition = cancel_stopped_transition(job.status)
+
+    attempt = _lock_attempt(session, tenant_id, job_id, dispatch_id)
+    if attempt is None or attempt.lease_id != lease_id:
+        raise InvalidJobTransitionError("No attempt matches this dispatch.")
+    if attempt.status != "RUNNING" or attempt.execution_id != execution_id:
+        raise InvalidJobTransitionError("The execution was not granted.")
+    attempt.status = "CANCELLED"
+    attempt.finished_at = finished_at
+    attempt.outcome_unknown = workflow_started
+    if workflow_started:
+        attempt.error_code = "CANCELLED_DURING_RUN"
+        attempt.error_message = (
+            "Cancellation was requested and the worker stopped the workflow. "
+            "What it had already done is not known."
+        )
+    else:
+        attempt.error_code = "CANCELLED_BEFORE_START"
+        attempt.error_message = "Cancellation was requested before the workflow started."
+
+    _apply_transition(
+        session,
+        job,
+        transition=transition,
+        expected_version=job.version,
+        values={"finished_at": finished_at, "current_lease_id": None},
         attempt_id=attempt.id,
         source="worker",
     )
@@ -796,7 +872,11 @@ def cancel_job(
     job_id: UUID,
     expected_version: int,
 ) -> Job:
-    """Cancel a job or durably request cancellation using compare-and-swap."""
+    """Cancel a job or durably request cancellation using compare-and-swap.
+
+    The outbox row of a request names the worker, dispatch and lease, so that the
+    publisher can route it to the worker that holds the job.
+    """
     _require_transaction(session)
     job = _get_job(session, tenant_id=tenant_id, job_id=job_id)
     _require_version(job, expected_version)
@@ -809,8 +889,33 @@ def cancel_job(
         job,
         transition=transition,
         expected_version=expected_version,
+        outbox_extra=_current_run_ids(session, job),
     )
     return job
+
+
+def _current_run_ids(session: Session, job: Job) -> dict[str, str] | None:
+    """The worker, dispatch and lease that hold the job, or None if nothing does.
+
+    Read without a lock: the job's version changes whenever its lease does, and the
+    compare-and-swap that follows tests the version these were read under.
+    """
+    if job.assigned_worker_id is None or job.current_lease_id is None:
+        return None
+    dispatch_id = session.scalar(
+        select(JobAttempt.dispatch_id).where(
+            JobAttempt.tenant_id == job.tenant_id,
+            JobAttempt.job_id == job.id,
+            JobAttempt.lease_id == job.current_lease_id,
+        )
+    )
+    if dispatch_id is None:
+        return None
+    return {
+        "worker_id": str(job.assigned_worker_id),
+        "dispatch_id": str(dispatch_id),
+        "lease_id": str(job.current_lease_id),
+    }
 
 
 def retry_failed_job(

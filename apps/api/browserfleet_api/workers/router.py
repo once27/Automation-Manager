@@ -4,7 +4,7 @@ import asyncio
 import json
 import logging
 import time
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Sequence
 from datetime import UTC, datetime
 from functools import partial
 from typing import Annotated, Any, Literal, Self
@@ -31,11 +31,13 @@ from browserfleet_api.jobs.service import GrantDecision
 from browserfleet_api.scheduler.capacity import active_counts, count_active
 from browserfleet_api.workers.connections import WorkerConnectionRegistry
 from browserfleet_api.workers.protocol import (
+    FEATURE_JOB_CANCEL,
     FEATURE_JOB_LEASE,
     FEATURE_REPORT_ACK,
     DrainingPayload,
     HeartbeatPayload,
     JobAcceptedPayload,
+    JobCancelledPayload,
     JobCompletedPayload,
     JobFailedPayload,
     JobLeaseRenewPayload,
@@ -47,6 +49,7 @@ from browserfleet_api.workers.protocol import (
     ProtocolValidationError,
     RegistrationPayload,
     WorkerRegisteredPayload,
+    job_cancel_envelope,
     parse_worker_message,
     server_envelope,
 )
@@ -60,10 +63,12 @@ from browserfleet_api.workers.service import (
     WorkerPrincipal,
     authenticate_worker,
     disconnect_worker,
+    find_cancel_requests,
     mark_worker_draining,
     record_heartbeat,
     record_uploaded_screenshot,
     record_worker_job_accepted,
+    record_worker_job_cancelled,
     record_worker_job_completed,
     record_worker_job_failed,
     record_worker_job_progress,
@@ -306,6 +311,29 @@ async def _send_drain(websocket: WebSocket, worker_id: UUID) -> None:
     )
 
 
+async def _send_cancels(
+    websocket: WebSocket,
+    session_factory: sessionmaker[Session],
+    principal: WorkerPrincipal,
+    *,
+    lease_ids: Sequence[UUID] = (),
+    execution_ids: Sequence[UUID] = (),
+) -> None:
+    """Ask again for each listed run whose cancel may not have reached the worker."""
+    if not lease_ids and not execution_ids:
+        return
+    for payload in await run_in_threadpool(
+        find_cancel_requests,
+        session_factory,
+        principal,
+        lease_ids=lease_ids,
+        execution_ids=execution_ids,
+    ):
+        await _send_text(
+            websocket, _to_json(job_cancel_envelope(principal.worker_id, payload))
+        )
+
+
 async def _next_message(
     websocket: WebSocket, closing: asyncio.Event, limit: float | None = None
 ) -> str | None:
@@ -410,6 +438,13 @@ async def connect_worker(websocket: WebSocket) -> None:
         _bindings_changed(websocket.app)
         if registered.status == "DRAINING":
             await _send_drain(websocket, principal.worker_id)
+        if FEATURE_JOB_CANCEL in features:
+            await _send_cancels(
+                websocket,
+                session_factory,
+                principal,
+                execution_ids=first_payload.active_execution_ids,
+            )
 
         while True:
             message = await _next_message(
@@ -432,6 +467,13 @@ async def connect_worker(websocket: WebSocket) -> None:
                     payload,
                 )
                 heartbeat_due = time.monotonic() + WORKER_HEARTBEAT_LIMIT_SECONDS
+                if FEATURE_JOB_CANCEL in features:
+                    await _send_cancels(
+                        websocket,
+                        session_factory,
+                        principal,
+                        lease_ids=payload.active_lease_ids,
+                    )
             elif envelope.message_type == "worker.draining" and isinstance(
                 payload, DrainingPayload
             ):
@@ -522,6 +564,19 @@ async def connect_worker(websocket: WebSocket) -> None:
                         artifact_store,
                         payload,
                     ),
+                )
+                if FEATURE_REPORT_ACK in features:
+                    await _send_report_ack(
+                        websocket, principal.worker_id, envelope.message_id, payload.job_id
+                    )
+            elif envelope.message_type == "job.cancelled" and isinstance(
+                payload, JobCancelledPayload
+            ):
+                heartbeat_due += await _apply_report(
+                    record_worker_job_cancelled,
+                    session_factory,
+                    principal,
+                    payload,
                 )
                 if FEATURE_REPORT_ACK in features:
                     await _send_report_ack(

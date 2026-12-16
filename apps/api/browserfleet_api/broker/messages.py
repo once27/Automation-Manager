@@ -1,10 +1,10 @@
 """What goes through the broker: identifiers only (D2, D45, D46).
 
 An outbox row becomes one of three things. A ``job.dispatched`` row that has a
-``dispatch_id`` is a dispatch; a worker row asking for a drain or a disable is a
-control message; everything else is an event for later consumers (D48). Old
-``job.dispatched`` rows written before slice 3 carry no ``dispatch_id`` and are
-only ever events (D18).
+``dispatch_id`` is a dispatch; a worker row asking for a drain or a disable, and a
+``job.cancel_requested`` row that names the run to stop, is a control message;
+everything else is an event for later consumers (D48). Rows written before they
+carried those identifiers are only ever events (D18).
 """
 
 import json
@@ -13,9 +13,13 @@ from typing import Any, Literal
 from uuid import UUID
 
 JOB_DISPATCHED = "job.dispatched"
+JOB_CANCEL_REQUESTED = "job.cancel_requested"
 WORKER_DRAIN_REQUESTED = "worker.drain_requested"
 WORKER_DISABLED = "worker.disabled"
 _CONTROL_KINDS = {WORKER_DRAIN_REQUESTED: "drain", WORKER_DISABLED: "disable"}
+
+
+_JOB_KINDS = {JOB_DISPATCHED: "dispatch", JOB_CANCEL_REQUESTED: "cancel"}
 
 
 class MalformedMessage(ValueError):
@@ -35,6 +39,17 @@ class DispatchMessage:
 class ControlMessage:
     kind: Literal["drain", "disable"]
     tenant_id: UUID
+    worker_id: UUID
+
+
+@dataclass(frozen=True, slots=True)
+class CancelMessage:
+    """A control message about one run, not about the whole worker."""
+
+    tenant_id: UUID
+    job_id: UUID
+    dispatch_id: UUID
+    lease_id: UUID
     worker_id: UUID
 
 
@@ -70,14 +85,21 @@ def classify(
     payload: dict[str, Any],
 ) -> Outgoing:
     """Decide where an outbox row goes and build its body."""
-    if aggregate_type == "job" and event_type == JOB_DISPATCHED:
+    job_kind = _JOB_KINDS.get(event_type)
+    if aggregate_type == "job" and job_kind is not None:
         ids = {
             key: _uuid(payload, key)
             for key in ("tenant_id", "job_id", "dispatch_id", "lease_id", "worker_id")
         }
         if all(ids.values()):
-            body = _dumps({"kind": "dispatch", **{k: str(v) for k, v in ids.items()}})
-            return Outgoing("dispatch", str(ids["worker_id"]), body, True, "dispatch")
+            body = _dumps({"kind": job_kind, **{k: str(v) for k, v in ids.items()}})
+            return Outgoing(
+                "dispatch",
+                str(ids["worker_id"]),
+                body,
+                True,
+                "dispatch" if job_kind == "dispatch" else "control",
+            )
     kind = _CONTROL_KINDS.get(event_type)
     tenant_id = _uuid(payload, "tenant_id")
     if aggregate_type == "worker" and kind is not None and tenant_id is not None:
@@ -101,7 +123,7 @@ def classify(
     return Outgoing("events", event_type, body, False, "event")
 
 
-def parse_message(body: bytes) -> DispatchMessage | ControlMessage:
+def parse_message(body: bytes) -> DispatchMessage | ControlMessage | CancelMessage:
     """Read a body from the dispatch exchange; anything else is malformed."""
     try:
         data = json.loads(body)
@@ -121,8 +143,9 @@ def parse_message(body: bytes) -> DispatchMessage | ControlMessage:
     if kind in ("drain", "disable"):
         return ControlMessage(kind=kind, tenant_id=tenant_id, worker_id=worker_id)
     job_id, dispatch_id, lease_id = ids["job_id"], ids["dispatch_id"], ids["lease_id"]
-    if kind == "dispatch" and job_id and dispatch_id and lease_id:
-        return DispatchMessage(
+    if kind in ("dispatch", "cancel") and job_id and dispatch_id and lease_id:
+        message_type = DispatchMessage if kind == "dispatch" else CancelMessage
+        return message_type(
             tenant_id=tenant_id,
             job_id=job_id,
             dispatch_id=dispatch_id,

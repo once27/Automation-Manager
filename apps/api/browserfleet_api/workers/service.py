@@ -18,6 +18,7 @@ from browserfleet_api.artifacts.keys import artifact_object_key, screenshot_arti
 from browserfleet_api.artifacts.storage import ArtifactStore
 from browserfleet_api.db.models import (
     Artifact,
+    Job,
     JobAttempt,
     OutboxEvent,
     Tenant,
@@ -28,6 +29,7 @@ from browserfleet_api.jobs.leases import renew_running_leases
 from browserfleet_api.jobs.service import (
     GrantDecision,
     record_job_accepted,
+    record_job_cancelled,
     record_job_completed,
     record_job_failed,
     record_job_progress,
@@ -40,8 +42,11 @@ from browserfleet_api.jobs.state_machine import (
     JobVersionConflictError,
 )
 from browserfleet_api.workers.protocol import (
+    CANCEL_REQUESTED_REASON,
     HeartbeatPayload,
     JobAcceptedPayload,
+    JobCancelledPayload,
+    JobCancelPayload,
     JobCompletedPayload,
     JobFailedPayload,
     JobProgressPayload,
@@ -209,6 +214,54 @@ def record_heartbeat(
             worker_id=principal.worker_id,
             lease_ids=payload.active_lease_ids,
         )
+
+
+def find_cancel_requests(
+    session_factory: sessionmaker[Session],
+    principal: WorkerPrincipal,
+    *,
+    lease_ids: Sequence[UUID] = (),
+    execution_ids: Sequence[UUID] = (),
+) -> list[JobCancelPayload]:
+    """Which of the runs the worker says it holds have been asked to stop.
+
+    The broker's message can be lost, and then nothing else would tell the worker.
+    One read without row locks, in a transaction of its own: it waits for no report
+    or scheduler, and takes no part in the lock order (ADR-0008).
+    """
+    if not lease_ids and not execution_ids:
+        return []
+    listed: list[ColumnElement[bool]] = []
+    if lease_ids:
+        listed.append(JobAttempt.lease_id.in_(lease_ids))
+    if execution_ids:
+        listed.append(JobAttempt.execution_id.in_(execution_ids))
+    with session_factory() as session:
+        rows = session.execute(
+            select(JobAttempt.job_id, JobAttempt.dispatch_id, JobAttempt.lease_id)
+            .join(
+                Job,
+                (Job.tenant_id == JobAttempt.tenant_id)
+                & (Job.id == JobAttempt.job_id)
+                & (Job.current_lease_id == JobAttempt.lease_id),
+            )
+            .where(
+                JobAttempt.tenant_id == principal.tenant_id,
+                JobAttempt.worker_id == principal.worker_id,
+                JobAttempt.status.in_(("DISPATCHED", "RUNNING")),
+                or_(*listed),
+                Job.status == "CANCEL_REQUESTED",
+            )
+        ).all()
+    return [
+        JobCancelPayload(
+            job_id=job_id,
+            dispatch_id=dispatch_id,
+            lease_id=lease_id,
+            reason=CANCEL_REQUESTED_REASON,
+        )
+        for job_id, dispatch_id, lease_id in rows
+    ]
 
 
 def mark_worker_draining(
@@ -507,6 +560,28 @@ def record_worker_job_failed(
             finished_at=payload.finished_at,
             error_code=payload.error_code,
             error_message=payload.error_message,
+        )
+        return True
+    return False
+
+
+def record_worker_job_cancelled(
+    session_factory: sessionmaker[Session],
+    principal: WorkerPrincipal,
+    payload: JobCancelledPayload,
+) -> bool:
+    """Finish a cancel request once the worker has stopped; False if ignored."""
+    with _ignoring_stale("job.cancelled", payload.job_id), session_factory.begin() as session:
+        record_job_cancelled(
+            session,
+            tenant_id=principal.tenant_id,
+            worker_id=principal.worker_id,
+            job_id=payload.job_id,
+            dispatch_id=payload.dispatch_id,
+            lease_id=payload.lease_id,
+            execution_id=payload.execution_id,
+            finished_at=payload.finished_at,
+            workflow_started=payload.workflow_started,
         )
         return True
     return False

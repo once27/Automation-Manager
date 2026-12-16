@@ -11,7 +11,11 @@ class BrowserEnvironment(ABC):
 
     @abstractmethod
     async def start(self) -> None:
-        """Initialize the browser runtime driver."""
+        """Initialize the browser runtime driver, which all jobs share.
+
+        Interrupting one job cancels its call, and must neither stop the start for
+        the jobs after it nor leave a half-started driver behind.
+        """
         raise NotImplementedError
 
     @abstractmethod
@@ -47,6 +51,13 @@ class BrowserEnvironment(ABC):
     async def close_browser(self, browser: Any) -> None:
         """Close browser process and release system resources."""
         raise NotImplementedError
+
+    async def kill_browser(self, browser: Any) -> None:
+        """Kill one browser's processes, and no others, when it does not close.
+
+        Optional: without it, a browser that hangs is left running.
+        """
+        raise NotImplementedError("this environment cannot kill a browser")
 
     @abstractmethod
     async def capture_screenshot(self, page: Any) -> bytes | None:

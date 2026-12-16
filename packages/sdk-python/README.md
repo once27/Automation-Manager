@@ -142,9 +142,12 @@ client.jobs.retry(job_id, version=job.version)  # a FAILED job
 ```
 
 A queued job is cancelled at once. For a job already given to a worker the server
-records `CANCEL_REQUESTED`: one that has not started is then cancelled, but a
-running one is not yet told, so do not expect the run to stop. A retry runs the
-workflow again, including its side effects.
+records `CANCEL_REQUESTED` and the worker is told to stop it. The job then ends as
+what really happened: `CANCELLED` if it was stopped or never ran, but
+`SUCCEEDED`, `FAILED` or `TIMED_OUT` if it ended first, so read the status `wait`
+returns. A worker too old to be interrupted runs the job to its end, and a job
+whose worker has died stays `CANCEL_REQUESTED`. A retry runs the workflow again,
+including its side effects.
 
 ## Errors
 

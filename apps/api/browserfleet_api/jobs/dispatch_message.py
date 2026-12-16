@@ -33,10 +33,15 @@ class DispatchTooLarge(ValueError):
     """The input does not fit in one protocol message."""
 
 
+def declares_feature(worker: Worker, feature: str) -> bool:
+    """Whether the worker's latest registration listed this feature."""
+    features = worker.capabilities.get("features")
+    return isinstance(features, list) and feature in features
+
+
 def runs_with_leases(worker: Worker) -> bool:
     """A worker that does not wait for a grant must never be given a job (D4)."""
-    features = worker.capabilities.get("features")
-    return isinstance(features, list) and FEATURE_JOB_LEASE in features
+    return declares_feature(worker, FEATURE_JOB_LEASE)
 
 
 def build_payload(

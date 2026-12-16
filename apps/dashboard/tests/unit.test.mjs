@@ -467,8 +467,9 @@ const ev = (seconds, event_type, to_status, attempt_id = null) => ({
   created_at: seconds === null ? null : at(seconds),
   payload: to_status === undefined ? {} : { to_status },
 });
-const att = (id, attempt_number, started = null, finished = null) => ({
+const att = (id, attempt_number, started = null, finished = null, error_code = null) => ({
   id,
+  error_code,
   attempt_number,
   worker_id: `worker-${id}`,
   started_at: started === null ? null : at(started),
@@ -515,6 +516,26 @@ test("an attempt handed back or cancelled after the grant never ran", () => {
     assert.deepEqual(lane.segments.map((segment) => [segment.kind, segment.seconds]), [["lost", 50]], status);
     assert.equal(lane.started, false, status);
   }
+});
+
+test("a run that a cancel stopped is drawn as a run, not as a lost attempt", () => {
+  const events = [
+    ev(0, "job.queued", "QUEUED"),
+    ev(10, "job.dispatched", "DISPATCHED", "a1"),
+    ev(20, "job.started", "RUNNING", "a1"),
+    ev(30, "job.cancel_requested", "CANCEL_REQUESTED", "a1"),
+    ev(60, "job.cancelled", "CANCELLED", "a1"),
+  ];
+  const attempts = [att("a1", 1, 20, 60, "CANCELLED_DURING_RUN")];
+  const [lane] = flightPath(events, attempts, "CANCELLED", NOW + 100_000).lanes;
+  assert.deepEqual(lane.segments.map((segment) => [segment.kind, segment.seconds]), [["handoff", 10], ["stopped", 40]]);
+  assert.equal(lane.started, true);
+
+  // The workflow had not begun: still an attempt that never ran.
+  const unrun = [att("a1", 1, null, 60, "CANCELLED_BEFORE_START")];
+  const [never] = flightPath(events, unrun, "CANCELLED", NOW + 100_000).lanes;
+  assert.deepEqual(never.segments.map((segment) => segment.kind), ["lost"]);
+  assert.equal(never.started, false);
 });
 
 test("an unfinished job's timeline runs on to now and keeps the open segment", () => {

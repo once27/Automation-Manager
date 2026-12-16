@@ -17,6 +17,7 @@ from browserfleet_worker.protocol import (
 )
 
 _ACKNOWLEDGED = (
+    MessageType.JOB_CANCELLED,
     MessageType.JOB_COMPLETED,
     MessageType.JOB_FAILED,
     MessageType.JOB_REJECTED,

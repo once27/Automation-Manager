@@ -25,25 +25,45 @@ _SCREENSHOT_TIMEOUT_SECONDS = 10
 # How much longer each step may take once a shutdown is requested.
 _SCREENSHOT_GRACE_SECONDS = 1.5
 _CLOSE_GRACE_SECONDS = 1  # for the context, and again for the browser
+# Without a shutdown: closing one job's context and browser together. Normally well
+# under a second. A browser that takes longer is killed, so that a job always ends.
+_CLOSE_SECONDS = 30
+_KILL_SECONDS = 5
+# How long an interrupted job waits for the browser it was launching, in order to
+# close it before it frees its slot. After that it is closed whenever it comes.
+_LATE_LAUNCH_SECONDS = 5
+
+_CANCELLED = ("JOB_CANCELLED", "the job was stopped on request")
 
 ProgressReporter = Callable[[int, str], Awaitable[None]]
 
 
 async def finishes_in_time[T](
-    work: asyncio.Future[T], shutdown: asyncio.Event | None, grace_seconds: float
+    work: asyncio.Future[T],
+    shutdown: asyncio.Event | None,
+    grace_seconds: float,
+    limit_seconds: float | None = None,
 ) -> bool:
     """Wait for ``work``; once a shutdown is requested, only a grace period more.
 
-    Returns False, having cancelled ``work``, if it did not finish.
+    ``limit_seconds`` is the longest wait without a shutdown. Returns False, having
+    cancelled ``work``, if it did not finish.
     """
     try:
-        if shutdown is not None:
+        if shutdown is None:
+            await asyncio.wait({work}, timeout=limit_seconds)
+        else:
             requested = asyncio.create_task(shutdown.wait())
             try:
-                await asyncio.wait({work, requested}, return_when=asyncio.FIRST_COMPLETED)
+                await asyncio.wait(
+                    {work, requested},
+                    timeout=limit_seconds,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
             finally:
                 requested.cancel()
-        await asyncio.wait({work}, timeout=None if shutdown is None else grace_seconds)
+            if shutdown.is_set():
+                await asyncio.wait({work}, timeout=grace_seconds)
     finally:
         finished = work.done()
         if not finished:
@@ -52,19 +72,30 @@ async def finishes_in_time[T](
 
 
 @asynccontextmanager
-async def _interrupted_by(shutdown: asyncio.Event | None) -> AsyncGenerator[None]:
-    """Cancel the enclosed block, raising TimeoutError, if a shutdown is requested."""
+async def _interrupted_by(
+    *requests: asyncio.Event | None,
+    deadline: asyncio.Timeout,
+    came_first: list[asyncio.Event],
+) -> AsyncGenerator[None]:
+    """Cancel the enclosed block, raising TimeoutError, once any event is set.
+
+    The events go into ``came_first`` in the order they were set, except those set
+    after the ``deadline`` had passed: the block may take a while to stop.
+    """
     async with asyncio.timeout(None) as scope:
 
         async def expire(event: asyncio.Event) -> None:
             await event.wait()
-            scope.reschedule(asyncio.get_running_loop().time())
+            if not deadline.expired():
+                came_first.append(event)
+            if not scope.expired():  # a cancel and a shutdown can come together
+                scope.reschedule(asyncio.get_running_loop().time())
 
-        watcher = None if shutdown is None else asyncio.create_task(expire(shutdown))
+        watchers = [asyncio.create_task(expire(e)) for e in requests if e is not None]
         try:
             yield
         finally:
-            if watcher is not None:
+            for watcher in watchers:
                 watcher.cancel()
 
 
@@ -80,6 +111,8 @@ class ExecutionResult:
     started_at: datetime
     finished_at: datetime
     duration_ms: int
+    cancelled: bool = False  # stopped on request: neither a result nor a failure
+    workflow_started: bool = False
 
 
 class ExecutionManager:
@@ -92,6 +125,7 @@ class ExecutionManager:
     ) -> None:
         self._environment = environment
         self._registry = registry or default_registry()
+        self._late: set[asyncio.Task[None]] = set()  # keeps them from being collected
 
     def approved_workflows(self) -> list[tuple[str, str]]:
         """The ``(name, version)`` pairs this worker will run, for registration."""
@@ -106,6 +140,7 @@ class ExecutionManager:
         dispatch: JobDispatchPayload,
         report: ProgressReporter | None = None,
         shutdown: asyncio.Event | None = None,
+        cancel: asyncio.Event | None = None,
     ) -> ExecutionResult:
         """Execute a dispatched job to completion or structured failure.
 
@@ -114,14 +149,24 @@ class ExecutionManager:
         Setting ``shutdown`` interrupts browser startup and the workflow. Once the
         job has a result or a failure it keeps it: the screenshot and the cleanup
         still run, each with a limited grace period.
+
+        Setting ``cancel`` interrupts the same two for this job alone, and likewise
+        changes nothing once there is a result or a failure. It does not shorten the
+        cleanup: the worker goes on, and must not leave a browser behind.
+
+        Whichever of ``shutdown``, ``cancel`` and the job's deadline comes first is
+        the one reported. However the job ends, a browser that does not close within
+        ``_CLOSE_SECONDS`` is killed, so that the job is reported.
         """
         started_at = datetime.now(UTC)
+        workflow_started = False
 
         def outcome(
             *,
             result: dict[str, Any] | None = None,
             error: tuple[str, str] | None = None,
             screenshot: bytes | None = None,
+            cancelled: bool = False,
         ) -> ExecutionResult:
             finished_at = datetime.now(UTC)
             return ExecutionResult(
@@ -133,6 +178,8 @@ class ExecutionManager:
                 started_at=started_at,
                 finished_at=finished_at,
                 duration_ms=int((finished_at - started_at).total_seconds() * 1000),
+                cancelled=cancelled,
+                workflow_started=workflow_started,
             )
 
         # Refuse before launching a browser.
@@ -147,38 +194,63 @@ class ExecutionManager:
                 error=("SESSION_MODE_UNSUPPORTED", "only ephemeral sessions are supported")
             )
 
+        if cancel is not None and cancel.is_set():
+            return outcome(error=_CANCELLED, cancelled=True)
+
         browser: Browser | None = None
         context: BrowserContext | None = None
         page: Page | None = None
+        launching: asyncio.Task[Browser] | None = None
+        came_first: list[asyncio.Event] = []
         timeout_seconds = dispatch.execution.timeout_seconds
         policy = dispatch.artifact_policy.screenshots
         deadline = asyncio.timeout(timeout_seconds)
         try:
-            async with _interrupted_by(shutdown), deadline:
-                browser = await self._environment.launch_browser(
-                    browser_name=dispatch.execution.browser,
-                    headless=dispatch.execution.mode == "headless",
+            # The cancel is named first: set together, it wins.
+            async with (
+                _interrupted_by(
+                    cancel, shutdown, deadline=deadline, came_first=came_first
+                ),
+                deadline,
+            ):
+                await self._environment.start()
+                # Its own task: interrupted, the driver may still finish the launch,
+                # and only the answer to this call gives us the browser to close.
+                launching = asyncio.create_task(
+                    self._environment.launch_browser(
+                        browser_name=dispatch.execution.browser,
+                        headless=dispatch.execution.mode == "headless",
+                    )
                 )
+                browser = await asyncio.shield(launching)
                 context = await self._environment.create_context(browser)
                 assert context is not None
                 page = await context.new_page()
                 if report is not None:
                     await report(25, "browser ready")
                     await report(50, "running workflow")
+                workflow_started = True
                 result = await workflow.run(page, dispatch.input)
             screenshot = (
                 await self._screenshot(page, shutdown) if policy == "always" else None
             )
             return outcome(result=result, screenshot=screenshot)
         except Exception as error:
-            # Decided here, before any await: a shutdown that arrives later, say
-            # during the screenshot, does not change why the job failed.
-            stopping = shutdown is not None and shutdown.is_set()
-            if deadline.expired():
+            # Decided here, before any await: a shutdown or a cancel that arrives
+            # later, say during the screenshot, does not change why the job failed.
+            if came_first:
+                cancelled = came_first[0] is cancel
+                stopping = not cancelled
+            else:  # the deadline came first, or the job failed by itself
+                stopping = shutdown is not None and shutdown.is_set()
+                cancelled = cancel is not None and cancel.is_set()
+            if deadline.expired() and not came_first:
                 failure = (
                     "JOB_TIMEOUT",
                     f"execution exceeded deadline of {timeout_seconds} seconds",
                 )
+            elif cancelled:
+                return outcome(error=_CANCELLED, cancelled=True)
             elif stopping:
                 # Includes a browser that Ctrl+C killed before the cancel landed.
                 failure = (
@@ -198,29 +270,103 @@ class ExecutionManager:
                 screenshot = await self._screenshot(page, shutdown)
             return outcome(error=failure, screenshot=screenshot)
         finally:
-            if context is not None:
-                await self._close(
-                    "browser context",
-                    self._environment.close_context(context),
-                    shutdown,
-                )
             if browser is not None:
-                await self._close(
-                    "browser", self._environment.close_browser(browser), shutdown
-                )
+                await self._close_browser(context, browser, shutdown)
+            elif launching is not None:
+                await self._close_late_browser(launching, shutdown)
+
+    async def _close_late_browser(
+        self, launching: asyncio.Task[Browser], shutdown: asyncio.Event | None
+    ) -> None:
+        """Close the browser of an interrupted launch, whenever it comes.
+
+        Waits for that only for a limited time, so that the job can be reported.
+        """
+        if launching.done() and (launching.cancelled() or launching.exception()):
+            return  # the launch itself failed, and that is being reported
+
+        async def close() -> None:
+            try:
+                browser = await launching
+            except Exception as error:  # noqa: BLE001
+                logger.info("an interrupted browser launch failed: %s", error)
+                return
+            await self._close_browser(None, browser, shutdown)
+
+        closing = asyncio.create_task(close())
+        self._late.add(closing)
+        closing.add_done_callback(self._late.discard)
+        # Giving up this wait cancels neither the launch nor the closing.
+        launched = asyncio.create_task(asyncio.wait({launching}))
+        if await finishes_in_time(
+            launched, shutdown, _CLOSE_GRACE_SECONDS, _LATE_LAUNCH_SECONDS
+        ):
+            await asyncio.wait({closing})
+        else:
+            logger.warning("a browser is still launching; it is closed once it has")
+
+    async def _close_browser(
+        self,
+        context: BrowserContext | None,
+        browser: Browser,
+        shutdown: asyncio.Event | None,
+    ) -> None:
+        """Close a job's context and browser, or kill the browser if it hangs.
+
+        After a shutdown nothing is killed here: each close gets its grace, and the
+        browsers end with the driver.
+        """
+
+        def stopping() -> bool:
+            return shutdown is not None and shutdown.is_set()
+
+        loop = asyncio.get_running_loop()
+        close_by = loop.time() + _CLOSE_SECONDS
+        closed = context is None or await self._close(
+            "browser context",
+            self._environment.close_context(context),
+            shutdown,
+            _CLOSE_SECONDS,
+        )
+        if closed or stopping():
+            closed = await self._close(
+                "browser",
+                self._environment.close_browser(browser),
+                shutdown,
+                max(0, close_by - loop.time()),
+            )
+        if closed or stopping():
+            return
+
+        logger.warning("killing a browser that did not close in %s s", _CLOSE_SECONDS)
+        killing = asyncio.create_task(self._environment.kill_browser(browser))
+        if not await finishes_in_time(
+            killing, shutdown, _CLOSE_GRACE_SECONDS, _KILL_SECONDS
+        ):
+            logger.error("gave up killing a browser; it may still be running")
+        elif error := killing.exception():
+            logger.error("could not kill a browser: %s", error)
 
     async def _close(
         self,
         what: str,
         closing: Coroutine[Any, Any, None],
         shutdown: asyncio.Event | None,
-    ) -> None:
-        """Close one thing; a failure here must not cost the job its outcome."""
+        limit_seconds: float,
+    ) -> bool:
+        """Close one thing; a failure here must not cost the job its outcome.
+
+        Returns False if it did not finish.
+        """
         task = asyncio.create_task(closing)
-        if not await finishes_in_time(task, shutdown, _CLOSE_GRACE_SECONDS):
+        if not await finishes_in_time(
+            task, shutdown, _CLOSE_GRACE_SECONDS, limit_seconds
+        ):
             logger.warning("gave up closing the %s", what)
-        elif error := task.exception():
+            return False
+        if error := task.exception():
             logger.warning("could not close the %s: %s", what, error)
+        return True
 
     async def _screenshot(
         self, page: Page | None, shutdown: asyncio.Event | None
