@@ -2,9 +2,12 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import { DataTable } from "../components/data-table";
 import { ProblemPanel } from "../components/problem";
+import { StatusPill } from "../components/status";
+import { Time } from "../components/time";
+import { buttonVariants } from "../components/ui/button";
 import { Ratio, Value } from "../components/value";
 import { apiGet } from "../lib/api";
-import { pageSlice, parseOffset } from "../lib/format";
+import { currentTimeMs, pageSlice, parseOffset } from "../lib/format";
 import { parseJobPage } from "../lib/guards";
 import { JOB_STATES } from "../lib/types";
 
@@ -31,6 +34,7 @@ export default async function JobsPage({ searchParams }: PageProps<"/jobs">) {
   const result = await apiGet("/api/v1/jobs", { status, limit: PAGE_SIZE + 1, offset }, parseJobPage);
 
   const { shown, hasMore } = pageSlice(result.ok ? result.data.items : [], PAGE_SIZE);
+  const now = currentTimeMs();
 
   return (
     <>
@@ -56,40 +60,50 @@ export default async function JobsPage({ searchParams }: PageProps<"/jobs">) {
       {!result.ok ? (
         <ProblemPanel problem={result.problem} />
       ) : (
-        <>
+        <div className="stack">
           <DataTable
             caption="Jobs"
-            columns={["Job", "Workflow", "Status", "Attempts", "Created (UTC)", "Updated (UTC)"]}
+            columns={["Job", "Workflow", "Status", "Attempts", "Created", "Updated"]}
           >
             {shown.map((job) => (
               <tr key={job.id}>
                 <td>
-                  <Link href={`/jobs/${encodeURIComponent(job.id)}`}>{job.id}</Link>
+                  <span className="name mono" title={job.id}>
+                    <Link href={`/jobs/${encodeURIComponent(job.id)}`}>{job.id}</Link>
+                  </span>
                 </td>
                 <td>
-                  <Value value={job.workflow_name} /> <Value value={job.workflow_version} />
+                  <Value value={job.workflow_name} /> <span className="muted"><Value value={job.workflow_version} /></span>
                 </td>
-                <td data-testid="job-status">
-                  <Value value={job.status} />
+                <td>
+                  <StatusPill status={job.status} kind="job" testid="job-status" />
                 </td>
                 <td>
                   <Ratio left={job.attempt_count} right={job.max_attempts} />
                 </td>
                 <td>
-                  <Value value={job.created_at} />
+                  <Time value={job.created_at} now={now} />
                 </td>
                 <td>
-                  <Value value={job.updated_at} />
+                  <Time value={job.updated_at} now={now} />
                 </td>
               </tr>
             ))}
           </DataTable>
           {shown.length === 0 ? <p>No jobs match.</p> : null}
           <p className="paging">
-            {offset > 0 ? <Link href={href(status, Math.max(0, offset - PAGE_SIZE))}>Previous</Link> : null}
-            {hasMore ? <Link href={href(status, offset + PAGE_SIZE)}>Next</Link> : null}
+            {offset > 0 ? (
+              <Link className={buttonVariants()} href={href(status, Math.max(0, offset - PAGE_SIZE))}>
+                Previous
+              </Link>
+            ) : null}
+            {hasMore ? (
+              <Link className={buttonVariants()} href={href(status, offset + PAGE_SIZE)}>
+                Next
+              </Link>
+            ) : null}
           </p>
-        </>
+        </div>
       )}
     </>
   );

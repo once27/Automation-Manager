@@ -161,3 +161,62 @@ test("a missing value has a text alternative for screen readers", async () => {
   assert.equal(testid(body, "worker-platform"), "—");
   assert.equal(testid(body, "worker-capacity"), "1 / —");
 });
+
+test("each heartbeat has a shape for its state, and stale is drawn quietly on a worker that is off", async () => {
+  handler.data.workers = [
+    worker({ id: "a", name: "a" }),
+    worker({ id: "b", name: "b", last_heartbeat_at: secondsAgo(300) }),
+    worker({ id: "c", name: "c", status: "OFFLINE", last_heartbeat_at: secondsAgo(300) }),
+    worker({ id: "d", name: "d", status: "REGISTERING", last_heartbeat_at: null }),
+    worker({ id: "e", name: "e", status: "DISABLED", last_heartbeat_at: secondsAgo(300) }),
+    worker({ id: "f", name: "f", status: "ERROR", last_heartbeat_at: secondsAgo(300) }),
+  ];
+  const { body } = await dashboard.get("/workers");
+  assert.deepEqual([...body.matchAll(/class="beat" data-state="([a-z]+)"/g)].map((match) => match[1]), [
+    "fresh",
+    "silent",
+    "stale",
+    "never",
+    "stale",
+    "stale",
+  ]);
+  // Quiet only for the two states that mean the worker is off.
+  assert.deepEqual(
+    [...body.matchAll(/<strong class="warn( quietly)?"/g)].map((match) => match[1] ?? ""),
+    ["", " quietly", " quietly", ""],
+  );
+});
+
+test("slots are drawn beside the capacity text, on the list and the detail page", async () => {
+  handler.data.workers = [worker({ max_concurrency: 4, active_jobs: 1 })];
+  for (const page of ["/workers", `/workers/${WORKER_ID}`]) {
+    const { body } = await dashboard.get(page);
+    assert.equal(testid(body, "worker-capacity"), "1 / 4", page);
+    assert.equal((body.match(/class="slot busy"/g) ?? []).length, 1, page);
+    assert.equal((body.match(/class="slot"/g) ?? []).length, 3, page);
+  }
+});
+
+test("a hostile status gets the unknown pill and reaches no class or link", async () => {
+  const hostile = '"><img src=x onerror=alert(1)>';
+  handler.data.workers = [worker({ status: hostile, platform: hostile })];
+  for (const page of ["/workers", `/workers/${WORKER_ID}`]) {
+    const { body } = await dashboard.get(page);
+    const markup = body.replace(/<script[\s\S]*?<\/script>/g, "");
+    assert.equal(markup.includes("<img"), false, page);
+    assert.doesNotMatch(markup, /(class|style|href)="[^"]*onerror/, page);
+    assert.match(markup, /class="[^"]*border-dashed[^"]*"[^>]*data-testid="worker-status"/, page);
+  }
+});
+
+test("the tab title of a missing worker says so, and a detail view reads the worker once", async () => {
+  const count = () => api.state.requests.filter((request) => request.path === `/api/v1/workers/${WORKER_ID}`).length;
+  const before = count();
+  const found = await dashboard.get(`/workers/${WORKER_ID}`);
+  assert.equal(titleOf(found.body), `Worker ${WORKER_ID} | BrowserFleet`);
+  assert.equal(count() - before, 1, "the title and the page share one request");
+
+  const missing = await dashboard.get(`/workers/${MISSING_ID}`, { rsc: true });
+  assert.match(missing.body, /Not found \| BrowserFleet/);
+  assert.doesNotMatch(missing.body, new RegExp(`Worker ${MISSING_ID} \\| BrowserFleet`));
+});

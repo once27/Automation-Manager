@@ -60,6 +60,7 @@ export const parseJob = entity<JobSummary>((raw, id) => ({
   created_at: text(raw.created_at),
   updated_at: text(raw.updated_at),
   version: num(raw.version),
+  scheduling_reason: text(raw.scheduling_reason),
 }));
 
 export const parseAttempt = entity<JobAttempt>((raw, id) => ({
@@ -78,6 +79,7 @@ export const parseEvent = entity<JobEvent>((raw, id) => ({
   id,
   event_type: text(raw.event_type),
   source: text(raw.source),
+  attempt_id: text(raw.attempt_id),
   payload: record(raw.payload),
   created_at: text(raw.created_at),
 }));
