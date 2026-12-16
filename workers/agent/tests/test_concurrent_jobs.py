@@ -741,13 +741,20 @@ def test_two_launches_start_one_browser_driver(monkeypatch: pytest.MonkeyPatch) 
     started = 0
 
     class Driver:
-        async def start(self) -> object:
+        def __init__(self) -> None:
+            self._playwright = asyncio.ensure_future(self._start())
+
+        async def _start(self) -> object:
             nonlocal started
             started += 1
             await asyncio.sleep(0.05)
             return object()
 
-    monkeypatch.setattr(docker_linux, "async_playwright", Driver)
+    def playwright(driver: object) -> object:
+        return driver
+
+    monkeypatch.setattr(docker_linux, "PlaywrightClient", Driver)
+    monkeypatch.setattr(docker_linux, "Playwright", playwright)
 
     async def main() -> None:
         environment = docker_linux.DockerLinuxEnvironment()

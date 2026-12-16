@@ -14,6 +14,8 @@ MAX_MESSAGE_BYTES = 64 * 1024
 # worker that does not know a message type stops for good.
 FEATURE_JOB_LEASE = "job.lease"  # waits for ``job.lease.renew`` before running
 FEATURE_REPORT_ACK = "job.report.ack"  # holds reports until ``job.report.ack``
+FEATURE_JOB_CANCEL = "job.cancel"  # stops a job on ``job.cancel``
+CANCEL_REQUESTED_REASON = "cancel_requested"
 SUPPORTED_WORKER_MESSAGE_TYPES = frozenset(
     {
         "worker.register",
@@ -25,6 +27,7 @@ SUPPORTED_WORKER_MESSAGE_TYPES = frozenset(
         "job.progress",
         "job.completed",
         "job.failed",
+        "job.cancelled",
     }
 )
 
@@ -210,15 +213,26 @@ class JobLeaseRenewPayload(BaseModel):
 class JobReportAckPayload(BaseModel):
     """Server confirmation that a worker's report was dealt with.
 
-    Sent for ``job.rejected``, ``job.completed`` and ``job.failed``, including a
-    report that was ignored because the job had moved on. ``message_id`` is the
-    ``message_id`` of the report.
+    Sent for ``job.rejected``, ``job.completed``, ``job.failed`` and
+    ``job.cancelled``, including a report that was ignored because the job had
+    moved on. ``message_id`` is the ``message_id`` of the report.
     """
 
     model_config = ConfigDict(extra="forbid")
 
     message_id: UUID
     job_id: UUID
+
+
+class JobCancelPayload(BaseModel):
+    """Server request to stop one job. Safe to repeat; a stale one is ignored."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    job_id: UUID
+    dispatch_id: UUID
+    lease_id: UUID
+    reason: str = Field(min_length=1, max_length=80)
 
 
 class JobAcceptedPayload(BaseModel):
@@ -322,6 +336,30 @@ class JobFailedPayload(BaseModel):
         return _to_utc(value)
 
 
+class JobCancelledPayload(BaseModel):
+    """Worker report that it stopped a granted run on request.
+
+    ``workflow_started`` says whether the workflow had begun, and so whether what
+    it did is unknown. ``job.started`` cannot: it is advisory and can be lost.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    job_id: UUID
+    dispatch_id: UUID
+    lease_id: UUID
+    execution_id: UUID
+    finished_at: datetime
+    workflow_started: bool
+
+    @field_validator("finished_at")
+    @classmethod
+    def require_utc_timestamp(cls, value: datetime) -> datetime:
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("timestamps must include a UTC offset")
+        return _to_utc(value)
+
+
 def _storable(value: Any) -> Any:
     """Drop what PostgreSQL cannot store: U+0000 in text, NaN and infinity in JSON."""
     if isinstance(value, str):
@@ -378,6 +416,8 @@ def parse_worker_message(raw_text: str) -> tuple[MessageEnvelope, BaseModel]:
             return envelope, JobCompletedPayload.model_validate(payload)
         if envelope.message_type == "job.failed":
             return envelope, JobFailedPayload.model_validate(payload)
+        if envelope.message_type == "job.cancelled":
+            return envelope, JobCancelledPayload.model_validate(payload)
         raise ProtocolValidationError(f"unhandled message type: {envelope.message_type}")
     except ValueError as error:
         raise ProtocolValidationError("message payload does not match the protocol") from error
@@ -404,4 +444,14 @@ def server_envelope(
         worker_id=worker_id,
         correlation_id=correlation_id,
         payload=serialized_payload,
+    )
+
+
+def job_cancel_envelope(worker_id: UUID, payload: JobCancelPayload) -> MessageEnvelope:
+    """Only for a connection that declared ``FEATURE_JOB_CANCEL``."""
+    return server_envelope(
+        message_type="job.cancel",
+        worker_id=worker_id,
+        payload=payload,
+        correlation_id=payload.job_id,
     )

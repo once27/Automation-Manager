@@ -22,6 +22,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from browserfleet_api.artifacts.storage import ArtifactStore
 from browserfleet_api.broker.messages import (
+    CancelMessage,
     ControlMessage,
     DispatchMessage,
     MalformedMessage,
@@ -44,11 +45,18 @@ from browserfleet_api.jobs.dispatch_message import (
     DispatchTooLarge,
     add_upload,
     build_payload,
+    declares_feature,
     encode,
     runs_with_leases,
 )
 from browserfleet_api.workers.connections import WorkerConnectionRegistry
-from browserfleet_api.workers.protocol import server_envelope
+from browserfleet_api.workers.protocol import (
+    CANCEL_REQUESTED_REASON,
+    FEATURE_JOB_CANCEL,
+    JobCancelPayload,
+    job_cancel_envelope,
+    server_envelope,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -219,6 +227,37 @@ def control_applies(
         return worker.status == "DRAINING" and worker.connection_id == connection_id
 
 
+def cancel_applies(
+    session_factory: sessionmaker[Session],
+    message: CancelMessage,
+    *,
+    connection_id: UUID,
+) -> bool:
+    """Whether the worker on this connection still holds the run to be stopped.
+
+    Also false for a worker that did not declare the feature: it would stop for
+    good on a message it does not know. Its job runs on and reports as usual.
+    """
+    with session_factory() as session:
+        worker = session.scalar(
+            select(Worker)
+            .join(
+                Job,
+                (Job.tenant_id == Worker.tenant_id)
+                & (Job.assigned_worker_id == Worker.id),
+            )
+            .where(
+                Worker.tenant_id == message.tenant_id,
+                Worker.id == message.worker_id,
+                Worker.connection_id == connection_id,
+                Job.id == message.job_id,
+                Job.status == "CANCEL_REQUESTED",
+                Job.current_lease_id == message.lease_id,
+            )
+        )
+        return worker is not None and declares_feature(worker, FEATURE_JOB_CANCEL)
+
+
 class DeliveryHandler:
     """Decide what a message from the broker means, and settle it."""
 
@@ -247,6 +286,8 @@ class DeliveryHandler:
         try:
             if isinstance(message, DispatchMessage):
                 await self._dispatch(message)
+            elif isinstance(message, CancelMessage):
+                await self._cancel(message)
             else:
                 await self._control(message)
         except _TRANSIENT:
@@ -316,6 +357,35 @@ class DeliveryHandler:
             self._session_factory,
             tenant_id=message.tenant_id,
             attempt_id=plan.attempt_id,
+        )
+
+    async def _cancel(self, message: CancelMessage) -> None:
+        """If it is not sent, the worker's next heartbeat finds the request again."""
+        connection_id = self._registry.connection_id_of(message.worker_id)
+        if connection_id is None:
+            return
+        applies = await asyncio.to_thread(
+            cancel_applies, self._session_factory, message, connection_id=connection_id
+        )
+        if not applies:
+            logger.info(
+                "not sending the cancel of job %s to worker %s: the run has ended or "
+                "moved, or the worker cannot be interrupted",
+                message.job_id,
+                message.worker_id,
+            )
+            return
+        text = job_cancel_envelope(
+            message.worker_id,
+            JobCancelPayload(
+                job_id=message.job_id,
+                dispatch_id=message.dispatch_id,
+                lease_id=message.lease_id,
+                reason=CANCEL_REQUESTED_REASON,
+            ),
+        ).model_dump_json()
+        await self._registry.send_if_current(
+            message.worker_id, connection_id, text, timeout=self._send_timeout
         )
 
     async def _control(self, message: ControlMessage) -> None:

@@ -16,6 +16,15 @@ class JobState(StrEnum):
     TIMED_OUT = "TIMED_OUT"
 
 
+# A worker's failure report ends a job in any of these. A cancel request does not
+# change what happened, so it does not change how the job ends (ADR-0009).
+_ENDED_BY_A_REPORT = (
+    JobState.DISPATCHED,
+    JobState.RUNNING,
+    JobState.CANCEL_REQUESTED,
+)
+
+
 class JobDomainError(Exception):
     """Base class for safe domain failures that an API layer can map to HTTP."""
 
@@ -141,6 +150,21 @@ def cancel_unstarted_transition(state: str) -> StateTransition:
     )
 
 
+def cancel_stopped_transition(state: str) -> StateTransition:
+    """Finish a cancel request for a granted run that the worker stopped."""
+    current = parse_storage_state(state)
+    if current is JobState.CANCEL_REQUESTED:
+        return StateTransition(
+            from_state=current,
+            to_state=JobState.CANCELLED,
+            event_type="job.cancelled",
+            finish_job=True,
+        )
+    raise InvalidJobTransitionError(
+        f"Cannot mark job stopped from state '{current.value}'."
+    )
+
+
 def exhaust_transition(state: str) -> StateTransition:
     """Fail a queued job that has been dispatched and lost too many times."""
     current = parse_storage_state(state)
@@ -157,9 +181,12 @@ def exhaust_transition(state: str) -> StateTransition:
 
 
 def complete_transition(state: str) -> StateTransition:
-    """Transition a running job to succeeded upon successful completion."""
+    """Transition a running job to succeeded upon successful completion.
+
+    Also after a cancel request: a job that finished first did finish (ADR-0009).
+    """
     current = parse_storage_state(state)
-    if current is JobState.RUNNING:
+    if current in (JobState.RUNNING, JobState.CANCEL_REQUESTED):
         return StateTransition(
             from_state=current,
             to_state=JobState.SUCCEEDED,
@@ -172,9 +199,9 @@ def complete_transition(state: str) -> StateTransition:
 
 
 def fail_transition(state: str) -> StateTransition:
-    """Transition a dispatched or running job to failed upon execution error."""
+    """Transition an active job to failed upon execution error."""
     current = parse_storage_state(state)
-    if current in (JobState.DISPATCHED, JobState.RUNNING):
+    if current in _ENDED_BY_A_REPORT:
         return StateTransition(
             from_state=current,
             to_state=JobState.FAILED,
@@ -189,7 +216,7 @@ def fail_transition(state: str) -> StateTransition:
 def timeout_transition(state: str) -> StateTransition:
     """End an active job whose worker reports that its deadline passed."""
     current = parse_storage_state(state)
-    if current in (JobState.DISPATCHED, JobState.RUNNING):
+    if current in _ENDED_BY_A_REPORT:
         return StateTransition(
             from_state=current,
             to_state=JobState.TIMED_OUT,

@@ -23,10 +23,13 @@ from browserfleet_worker.agent.execution_manager import (
 from browserfleet_worker.config import WorkerConfig
 from browserfleet_worker.environments.docker_linux import DockerLinuxEnvironment
 from browserfleet_worker.protocol import (
+    FEATURE_JOB_CANCEL,
     FEATURE_JOB_LEASE,
     FEATURE_REPORT_ACK,
     HeartbeatPayload,
     JobAcceptedPayload,
+    JobCancelledPayload,
+    JobCancelPayload,
     JobCompletedPayload,
     JobDispatchPayload,
     JobFailedPayload,
@@ -99,6 +102,7 @@ _Payload = (
     | JobProgressPayload
     | JobCompletedPayload
     | JobFailedPayload
+    | JobCancelledPayload
 )
 
 
@@ -215,6 +219,8 @@ class WorkerClient:
         self._failures = 0
         self._heartbeat_interval_seconds = 15
         self._active_leases: dict[UUID, UUID] = {}  # lease_id -> job_id
+        # Set to stop one job alone. Keyed by what names its run: job, dispatch, lease.
+        self._cancels: dict[tuple[UUID, UUID, UUID], asyncio.Event] = {}
         self._slots = min(config.capabilities.max_concurrency, _MAX_ACTIVE_LEASES)
         if self._slots < config.capabilities.max_concurrency:
             logger.warning("running at most %d jobs at once", _MAX_ACTIVE_LEASES)
@@ -411,7 +417,7 @@ class WorkerClient:
             resources=self._config.resources,
             # What it still runs, so that a reconnect keeps their leases.
             active_execution_ids=list(self._executions.values())[:_MAX_ACTIVE_LEASES],
-            features=[FEATURE_JOB_LEASE, FEATURE_REPORT_ACK],
+            features=[FEATURE_JOB_LEASE, FEATURE_REPORT_ACK, FEATURE_JOB_CANCEL],
             workflows=[
                 WorkflowRef(name=name, version=version)
                 for name, version in self._execution_manager.approved_workflows()
@@ -554,10 +560,24 @@ class WorkerClient:
                 assert isinstance(payload, JobReportAckPayload)
                 self._unsent.pop(payload.message_id, None)
                 self._wake.set()
+            case MessageType.JOB_CANCEL:
+                assert isinstance(payload, JobCancelPayload)
+                self._cancel_job(payload)
             case _:
                 raise ProtocolError(
                     f"unexpected server message: {envelope.message_type}"
                 )
+
+    def _cancel_job(self, request: JobCancelPayload) -> None:
+        """Stop the job if it still runs here. The server repeats this; no harm."""
+        cancel = self._cancels.get(
+            (request.job_id, request.dispatch_id, request.lease_id)
+        )
+        if cancel is None:
+            logger.info("ignoring a cancel of job %s: not running", request.job_id)
+        elif not cancel.is_set():
+            logger.info("stopping job %s: %s", request.job_id, request.reason)
+            cancel.set()
 
     async def _handle_job_dispatch(
         self, transport: WorkerTransport, dispatch: JobDispatchPayload
@@ -581,7 +601,11 @@ class WorkerClient:
             reason = "worker max concurrency reached"
         else:
             self._active_leases[dispatch.lease_id] = dispatch.job_id
-            job = asyncio.create_task(self._run_job(dispatch))
+            cancel = asyncio.Event()
+            self._cancels[
+                (dispatch.job_id, dispatch.dispatch_id, dispatch.lease_id)
+            ] = cancel
+            job = asyncio.create_task(self._run_job(dispatch, cancel))
             self._jobs.add(job)
             job.add_done_callback(lambda done: self._job_ended(done, dispatch))
             return
@@ -601,15 +625,20 @@ class WorkerClient:
     def _job_ended(self, job: asyncio.Task[None], dispatch: JobDispatchPayload) -> None:
         self._jobs.discard(job)
         self._active_leases.pop(dispatch.lease_id, None)
+        self._cancels.pop(
+            (dispatch.job_id, dispatch.dispatch_id, dispatch.lease_id), None
+        )
         if not job.cancelled() and (error := job.exception()):
             logger.error("job %s was not reported", dispatch.job_id, exc_info=error)
         self._wake.set()
 
-    async def _run_job(self, dispatch: JobDispatchPayload) -> None:
+    async def _run_job(
+        self, dispatch: JobDispatchPayload, cancel: asyncio.Event
+    ) -> None:
         """Run one dispatched job, whatever goes wrong inside the task."""
         execution_id = uuid4()
         try:
-            await self._run_granted_job(dispatch, execution_id)
+            await self._run_granted_job(dispatch, execution_id, cancel)
         except Exception as error:
             # One job must not take the others down, and must not be left unreported.
             logger.error(
@@ -643,7 +672,7 @@ class WorkerClient:
             logger.error("job %s could not be reported as failed", dispatch.job_id)
 
     async def _run_granted_job(
-        self, dispatch: JobDispatchPayload, execution_id: UUID
+        self, dispatch: JobDispatchPayload, execution_id: UUID, cancel: asyncio.Event
     ) -> None:
         """Accept, wait for the server's grant, run, and report one job."""
         accepted = self._encode(
@@ -665,11 +694,18 @@ class WorkerClient:
             # A job the API has not been told about is not run.
             if not await self._send_for_job(accepted):
                 return
-            answer = await self._wait_for_grant(grant)
+            answer = await self._wait_for_grant(grant, cancel)
         finally:
             self._grants.pop(dispatch.lease_id, None)
         if answer is None:
-            await self._hand_back(dispatch, "no grant to run the job was received")
+            # Not run, even if the grant is on its way. The server cancels a job that
+            # was asked to stop, and queues any other again.
+            await self._hand_back(
+                dispatch,
+                "the job was cancelled before it started"
+                if cancel.is_set()
+                else "no grant to run the job was received",
+            )
             return
         if not answer.granted:
             # The server has already dealt with the dispatch: nothing to report.
@@ -708,24 +744,26 @@ class WorkerClient:
             )
 
         result = await self._execution_manager.execute_job(
-            dispatch, report, self._shutdown
+            dispatch, report, self._shutdown, cancel
         )
         message_id, outcome = await self._encode_outcome(dispatch, execution_id, result)
         await self._deliver(message_id, outcome)
 
     async def _wait_for_grant(
-        self, grant: asyncio.Future[JobLeaseRenewPayload]
+        self, grant: asyncio.Future[JobLeaseRenewPayload], cancel: asyncio.Event
     ) -> JobLeaseRenewPayload | None:
-        """The server's answer, or None if it did not come in time or we are leaving."""
+        """The server's answer, or None if none came in time or before a stop."""
         stopping = asyncio.create_task(self._shutdown.wait())
+        cancelled = asyncio.create_task(cancel.wait())
         try:
             await asyncio.wait(
-                {grant, stopping},
+                {grant, stopping, cancelled},
                 timeout=_GRANT_WAIT_SECONDS,
                 return_when=asyncio.FIRST_COMPLETED,
             )
         finally:
             stopping.cancel()
+            cancelled.cancel()
         if grant.done() and not grant.cancelled():
             return grant.result()
         return None
@@ -779,6 +817,19 @@ class WorkerClient:
         execution_id: UUID,
         result: ExecutionResult,
     ) -> tuple[UUID, str]:
+        if result.cancelled:
+            return self._encode_with_id(
+                MessageType.JOB_CANCELLED,
+                JobCancelledPayload(
+                    job_id=dispatch.job_id,
+                    dispatch_id=dispatch.dispatch_id,
+                    lease_id=dispatch.lease_id,
+                    execution_id=execution_id,
+                    finished_at=result.finished_at,
+                    workflow_started=result.workflow_started,
+                ),
+                correlation_id=dispatch.job_id,
+            )
         artifact_ids = await self._upload_screenshot(dispatch, result.screenshot)
         failure = (
             None

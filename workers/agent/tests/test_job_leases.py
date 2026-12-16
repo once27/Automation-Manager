@@ -46,7 +46,11 @@ def test_registration_offers_features_and_approved_workflows() -> None:
     drive(client, steps)
 
     [registration] = socket.messages(MessageType.WORKER_REGISTER)
-    assert registration.payload["features"] == ["job.lease", "job.report.ack"]
+    assert registration.payload["features"] == [
+        "job.lease",
+        "job.report.ack",
+        "job.cancel",
+    ]
     assert registration.payload["workflows"] == [
         {"name": "demo_extraction", "version": "1.0.0"}
     ]

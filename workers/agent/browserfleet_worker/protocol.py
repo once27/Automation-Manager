@@ -17,6 +17,7 @@ MAX_MESSAGE_BYTES = 65_536
 # sends the matching message only to a worker that said so.
 FEATURE_JOB_LEASE = "job.lease"  # waits for ``job.lease.renew`` before running
 FEATURE_REPORT_ACK = "job.report.ack"  # holds reports until ``job.report.ack``
+FEATURE_JOB_CANCEL = "job.cancel"  # stops a job on ``job.cancel``
 
 
 class ProtocolError(ValueError):
@@ -49,6 +50,8 @@ class MessageType(StrEnum):
     JOB_PROGRESS = "job.progress"
     JOB_COMPLETED = "job.completed"
     JOB_FAILED = "job.failed"
+    JOB_CANCEL = "job.cancel"
+    JOB_CANCELLED = "job.cancelled"
 
 
 def _to_utc(value: datetime) -> datetime:
@@ -242,6 +245,17 @@ class JobReportAckPayload(BaseModel):
     job_id: UUID
 
 
+class JobCancelPayload(BaseModel):
+    """The server asks for one job to be stopped. May be repeated, or come late."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    job_id: UUID
+    dispatch_id: UUID
+    lease_id: UUID
+    reason: str = Field(min_length=1, max_length=80)
+
+
 class JobAcceptedPayload(BaseModel):
     """Worker acknowledgement accepting a dispatched execution lease."""
 
@@ -343,6 +357,30 @@ class JobFailedPayload(BaseModel):
         return _to_utc(value)
 
 
+class JobCancelledPayload(BaseModel):
+    """Worker report that it stopped a granted run on request.
+
+    ``workflow_started`` says whether the workflow had begun, and so whether what
+    it did is unknown.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    job_id: UUID
+    dispatch_id: UUID
+    lease_id: UUID
+    execution_id: UUID
+    finished_at: datetime
+    workflow_started: bool
+
+    @field_validator("finished_at")
+    @classmethod
+    def require_utc_timestamp(cls, value: datetime) -> datetime:
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("timestamps must include a UTC offset")
+        return _to_utc(value)
+
+
 def make_envelope(
     *,
     message_type: MessageType,
@@ -405,6 +443,8 @@ def parse_payload(envelope: MessageEnvelope) -> BaseModel:
             payload_type = JobLeaseRenewPayload
         case MessageType.JOB_REPORT_ACK:
             payload_type = JobReportAckPayload
+        case MessageType.JOB_CANCEL:
+            payload_type = JobCancelPayload
         case _:
             raise ProtocolError(f"unexpected server message: {envelope.message_type}")
     try:
