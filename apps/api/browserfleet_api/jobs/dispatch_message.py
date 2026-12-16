@@ -7,7 +7,7 @@ broker.
 """
 
 import json
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -111,3 +111,50 @@ def encode(worker_id: UUID, payload: JobDispatchPayload) -> str:
     if len(message.encode("utf-8")) > MAX_MESSAGE_BYTES:
         raise DispatchTooLarge("the dispatch is larger than one protocol message")
     return message
+
+
+class NotDispatchable(Exception):
+    """A job that could never be sent. ``reason`` is for logs, not for a client."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+def check_sendable(
+    *,
+    job_id: UUID,
+    attempt_number: int,
+    workflow_name: str,
+    workflow_version: str,
+    execution_config: dict[str, Any],
+    timeout_seconds: Any,
+    input_payload: dict[str, Any],
+    artifact_policy: dict[str, Any],
+) -> None:
+    """Raise ``NotDispatchable`` unless the job can be sent in one message.
+
+    Builds the message as it will be built when it is sent, with a longest-possible
+    upload URL, so a job that passes here always fits later (D52). It never calls
+    the artifact store: the real URL is made when the message is sent.
+    """
+    try:
+        payload = build_payload(
+            job_id=job_id,
+            attempt_number=attempt_number,
+            dispatch_id=uuid4(),
+            lease_id=uuid4(),
+            lease_expires_at=datetime.now(UTC),
+            workflow_name=workflow_name,
+            workflow_version=workflow_version,
+            execution_config=execution_config,
+            timeout_seconds=timeout_seconds,
+            input_payload=input_payload,
+            artifact_policy=artifact_policy,
+        )
+        reserve_upload_room(payload)
+        encode(uuid4(), payload)
+    except DispatchTooLarge:
+        raise NotDispatchable("the input is larger than one protocol message") from None
+    except ValueError:
+        raise NotDispatchable("the execution settings are not supported") from None

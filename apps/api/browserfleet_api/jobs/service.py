@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from typing import Any, NoReturn, cast
 from uuid import UUID
 
-from sqlalchemy import func, select, update
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.orm import Session
 
 from browserfleet_api.db.models import (
@@ -45,6 +45,7 @@ from browserfleet_api.jobs.state_machine import (
     start_transition,
     timeout_transition,
 )
+from browserfleet_api.workflow_locks import lock_family_shared
 
 logger = logging.getLogger(__name__)
 
@@ -144,6 +145,35 @@ def dispatch_queued_job(
         },
     )
     return job, attempt
+
+
+NOT_DISPATCHABLE_CODE = "JOB_NOT_DISPATCHABLE"
+
+
+def fail_undispatchable(session: Session, *, job: Job) -> None:
+    """Fail a queued job that could never be sent to a worker.
+
+    Its settings are not supported, or its input does not fit in one protocol
+    message. It has no attempt, so the event carries the code instead. The same
+    transition is used for a job dispatched and lost too many times (D8).
+    """
+    _require_transaction(session)
+    _apply_transition(
+        session,
+        job,
+        transition=exhaust_transition(job.status),
+        expected_version=job.version,
+        values={"finished_at": database_now(session), "available_at": None},
+        source="scheduler",
+        event_extra={"error_code": NOT_DISPATCHABLE_CODE},
+    )
+
+
+def require_workflow_enabled(
+    session: Session, *, tenant_id: UUID, job: Job
+) -> None:
+    """Hold the job's workflow and family rows shared, or raise if either is disabled."""
+    _require_workflow_enabled(session, tenant_id=tenant_id, job=job, shared=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -533,23 +563,38 @@ def record_job_failed(
 
 
 def find_expired_dispatches(
-    session: Session, *, limit: int = 100
-) -> list[tuple[UUID, UUID, UUID]]:
-    """``(tenant_id, job_id, attempt_id)`` of dispatches whose lease has run out.
+    session: Session,
+    *,
+    limit: int = 100,
+    after: tuple[datetime, UUID] | None = None,
+) -> list[tuple[UUID, UUID, UUID, datetime]]:
+    """``(tenant_id, job_id, attempt_id, lease_expires_at)`` of lapsed dispatches.
 
     The one query that reads across tenants: the process that expires dispatches
-    serves all of them. Reads only; ``expire_dispatch`` does the locking.
+    serves all of them. Reads only; ``expire_dispatch`` does the locking. Pages by
+    ``(lease_expires_at, id)``: pass the last row's pair as ``after`` to continue.
+    An attempt with no lease is never due (ADR-0007).
     """
-    rows = session.execute(
-        select(JobAttempt.tenant_id, JobAttempt.job_id, JobAttempt.id)
-        .where(
-            JobAttempt.status == "DISPATCHED",
-            JobAttempt.lease_expires_at <= func.now(),
-        )
-        .order_by(JobAttempt.lease_expires_at)
-        .limit(limit)
+    statement = select(
+        JobAttempt.tenant_id,
+        JobAttempt.job_id,
+        JobAttempt.id,
+        JobAttempt.lease_expires_at,
+    ).where(
+        JobAttempt.status == "DISPATCHED",
+        JobAttempt.lease_expires_at <= func.now(),
     )
-    return [(row[0], row[1], row[2]) for row in rows]
+    if after is not None:
+        statement = statement.where(
+            or_(
+                JobAttempt.lease_expires_at > after[0],
+                and_(JobAttempt.lease_expires_at == after[0], JobAttempt.id > after[1]),
+            )
+        )
+    rows = session.execute(
+        statement.order_by(JobAttempt.lease_expires_at, JobAttempt.id).limit(limit)
+    )
+    return [(row[0], row[1], row[2], row[3]) for row in rows]
 
 
 def expire_dispatch(
@@ -779,8 +824,20 @@ def retry_failed_job(
     _require_transaction(session)
     job = _get_job(session, tenant_id=tenant_id, job_id=job_id)
     _require_version(job, expected_version)
+    # Lock order (ADR-0008): family advisory lock, job, workflow. The family is found
+    # first without a lock, the job is then read again under its own lock.
+    family_id = session.scalar(
+        select(Workflow.workflow_family_id).where(
+            Workflow.tenant_id == tenant_id, Workflow.id == job.workflow_id
+        )
+    )
+    if family_id is not None:
+        lock_family_shared(session, family_id)
+    job = _lock_job(session, tenant_id, job_id) or job
+    session.refresh(job)
+    _require_version(job, expected_version)
     transition = manual_retry_transition(job.status)
-    _require_workflow_enabled(session, tenant_id=tenant_id, job=job)
+    _require_workflow_enabled(session, tenant_id=tenant_id, job=job, shared=True)
 
     new_max_attempts = job.max_attempts + 1
     if new_max_attempts > 2_147_483_647:
@@ -817,6 +874,8 @@ def _apply_transition(
     update_values: dict[str, object] = {
         "status": transition.to_state.value,
         "version": Job.version + 1,
+        # The scheduler's note on a queued job is stale the moment the job moves.
+        "scheduling_reason": None,
     }
     if transition.finish_job:
         update_values["finished_at"] = datetime.now(UTC)
@@ -841,6 +900,7 @@ def _apply_transition(
 
     job.status = transition.to_state.value
     job.version = new_version
+    job.scheduling_reason = None
     job.updated_at = updated_at
     if transition.finish_job:
         job.finished_at = update_values["finished_at"]  # type: ignore[assignment]

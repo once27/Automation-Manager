@@ -29,7 +29,10 @@ from browserfleet_api.broker.config import PREFIX_ENV, URL_ENV, load_broker_sett
 from browserfleet_api.broker.messages import classify
 from browserfleet_api.broker.transport import AioPikaPublisher
 from browserfleet_api.db.models import ApiKey, OutboxEvent, Tenant
+from browserfleet_api.db.session import create_engine as create_api_engine
+from browserfleet_api.db.session import create_session_factory
 from browserfleet_api.main import app
+from browserfleet_api.scheduler import main as scheduler_main
 from browserfleet_api.workers import router as worker_routes
 from browserfleet_api.workers import service as worker_service
 from browserfleet_worker.agent.execution_manager import ExecutionManager
@@ -198,6 +201,16 @@ def api(database_url: str, monkeypatch: pytest.MonkeyPatch) -> Iterator[httpx2.C
     monkeypatch.setenv(PREFIX_ENV, settings.names.dispatch.removesuffix(".dispatch"))
     publisher = PublisherThread(database_url, settings)
     publisher.start()
+    # The scheduler places queued jobs, as its own process does (ADR-0008).
+    scheduler_engine = create_api_engine(database_url)
+    stop_scheduler = threading.Event()
+    scheduler = threading.Thread(
+        target=scheduler_main.run,
+        args=(create_session_factory(scheduler_engine), stop_scheduler),
+        kwargs={"interval": 0.05},
+        daemon=True,
+    )
+    scheduler.start()
     server = uvicorn.Server(uvicorn.Config(app, port=0, log_level="warning"))
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()
@@ -212,6 +225,9 @@ def api(database_url: str, monkeypatch: pytest.MonkeyPatch) -> Iterator[httpx2.C
     finally:
         server.should_exit = True
         thread.join(10)
+        stop_scheduler.set()
+        scheduler.join(10)
+        scheduler_engine.dispose()
         publisher.stop()
         asyncio.run(delete_topology(settings))
 
@@ -391,8 +407,6 @@ def _submit_job(
             "artifacts": artifacts or {},
         },
     ).json()
-    dispatched = api.post(f"/api/v1/jobs/{job['id']}/dispatch")
-    assert dispatched.status_code == 200, dispatched.text
     return job
 
 
@@ -443,22 +457,34 @@ def test_job_runs_in_chromium_and_reports_its_result(
     ]
 
 
-@pytest.mark.parametrize(
-    ("workflow", "url", "error_code"),
-    [
-        ("demo_extraction", "http://127.0.0.1:1/unreachable", "WORKFLOW_ERROR"),
-        ("not_approved", "http://127.0.0.1:1/unused", "WORKFLOW_NOT_APPROVED"),
-    ],
-)
-def test_failing_job_reports_why(
-    api: httpx2.Client, worker: UUID, workflow: str, url: str, error_code: str
-) -> None:
+def test_failing_job_reports_why(api: httpx2.Client, worker: UUID) -> None:
     del worker
-    job, attempt = _run_job(api, workflow, url)
+    job, attempt = _run_job(api, "demo_extraction", "http://127.0.0.1:1/unreachable")
 
     assert job["status"] == "FAILED"
-    assert attempt["error_code"] == error_code
+    assert attempt["error_code"] == "WORKFLOW_ERROR"
     assert attempt["error_message"]
+
+
+def test_a_workflow_no_worker_approves_is_never_sent(
+    api: httpx2.Client, worker: UUID
+) -> None:
+    """The scheduler only places a job on a worker that advertises its workflow; the
+    worker still refuses what it has not approved (covered by its own tests)."""
+    del worker
+    job = _submit_job(api, "not_approved", "http://127.0.0.1:1/unused")
+    job_path = f"/api/v1/jobs/{job['id']}"
+
+    _wait_for(
+        lambda: (
+            api.get(job_path).json()["scheduling_reason"] == "WORKFLOW_NOT_ADVERTISED"
+        ),
+        "the scheduler to say why the job waits",
+    )
+
+    detail = api.get(job_path).json()
+    assert detail["status"] == "QUEUED"
+    assert api.get(f"{job_path}/attempts").json()["items"] == []
 
 
 def test_job_past_its_deadline_times_out_and_closes_the_browser(
@@ -744,11 +770,25 @@ def test_duplicate_broker_delivery_executes_once(
     registry = app.state.worker_connections
     original = registry.send_if_current
     sends: list[str] = []
+    reached = 0
+    # The real dispatch and the three copies below.
+    expected = 4
 
     async def counting(*args: Any, **kwargs: Any) -> bool:
+        nonlocal reached
+        text = args[2]
+        if '"job.dispatch"' in text:
+            # Hold every dispatch until all of them have been checked against the
+            # database. Without this the real one reaches the worker first, the
+            # attempt becomes RUNNING, and the consumer rightly drops the copies
+            # (ADR-0004): the worker's own repeat check would then go untested.
+            reached += 1
+            deadline = time.monotonic() + 20
+            while reached < expected and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
         sent = await original(*args, **kwargs)
         if sent:
-            sends.append("job.dispatch or another message")
+            sends.append(text)
         return sent  # type: ignore[no-any-return]
 
     monkeypatch.setattr(registry, "send_if_current", counting)
@@ -756,6 +796,18 @@ def test_duplicate_broker_delivery_executes_once(
 
     # What a publisher that crashed after the confirm does: the same message again.
     engine = create_engine(database_url)
+
+    def placed() -> bool:
+        with Session(engine) as session:
+            return (
+                session.scalars(
+                    select(OutboxEvent).where(OutboxEvent.event_type == "job.dispatched")
+                ).first()
+                is not None
+            )
+
+    # The scheduler places the job a moment after it is submitted.
+    _wait_for(placed, "the scheduler to place the job")
     with Session(engine) as session:
         row = session.scalars(
             select(OutboxEvent).where(OutboxEvent.event_type == "job.dispatched")
@@ -803,4 +855,4 @@ def test_duplicate_broker_delivery_executes_once(
     assert events.count("job.started") == 1
     assert events.count("job.dispatched") == 1
     assert environment.contexts == 1
-    assert len(sends) >= 2, "the duplicates must actually have been delivered"
+    assert len(sends) == expected, "the copies must actually have reached the worker"

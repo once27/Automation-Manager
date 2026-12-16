@@ -26,6 +26,7 @@ from browserfleet_api.errors import (
     http_exception_handler,
     validation_error_handler,
 )
+from browserfleet_api.jobs.dispatch_message import check_sendable
 from browserfleet_api.jobs.router import router as jobs_router
 from browserfleet_api.workflows import router as workflows_router
 from fastapi import FastAPI
@@ -404,3 +405,73 @@ def test_validation_errors_do_not_echo_submitted_values(
     assert sensitive_marker not in response.text
     assert "Traceback" not in response.text
 
+
+
+@pytest.mark.parametrize("size", [70_000, 1_000_000])
+def test_submit_rejects_an_input_that_cannot_be_sent(
+    api_client: TestClient,
+    test_keys: dict[str, str],
+    migrated_engine: Engine,
+    size: int,
+) -> None:
+    key = test_keys["tenant_a"]
+    _create_workflow(api_client, key)
+    marker = "SYNTHETIC_INPUT_MARKER_"
+    body = _job_body()
+    body["input"] = {"blob": marker + "x" * size}
+
+    response = _submit_job(api_client, key, body, idempotency_key=f"too-big-{size}")
+
+    assert response.status_code == 422, response.text[:300]
+    assert response.json()["error"]["code"] == "JOB_NOT_SENDABLE"
+    assert marker not in response.text
+    assert "xxxxxxxx" not in response.text
+    with Session(migrated_engine) as session:
+        assert session.scalar(select(func.count()).select_from(Job)) == 0
+
+
+def test_an_accepted_input_still_fits_on_a_late_attempt(
+    api_client: TestClient, test_keys: dict[str, str], migrated_engine: Engine
+) -> None:
+    """The attempt number is in the message, so a late attempt makes it longer."""
+    key = test_keys["tenant_a"]
+    _create_workflow(api_client, key)
+    accepted, refused = 20_000, 70_000
+    while refused - accepted > 1:
+        size = (accepted + refused) // 2
+        body = _job_body()
+        body["input"] = {"blob": "x" * size}
+        response = _submit_job(api_client, key, body, idempotency_key=f"size-{size}")
+        if response.status_code == 202:
+            accepted = size
+        else:
+            assert response.json()["error"]["code"] == "JOB_NOT_SENDABLE"
+            refused = size
+
+    with Session(migrated_engine) as session:
+        job = session.scalars(
+            select(Job).where(Job.idempotency_key == f"size-{accepted}")
+        ).one()
+        check_sendable(
+            job_id=job.id,
+            attempt_number=2_147_483_647,
+            workflow_name="checkout",
+            workflow_version=job.workflow_version,
+            execution_config=job.execution_config,
+            timeout_seconds=job.timeout_seconds,
+            input_payload=job.input_payload,
+            artifact_policy=job.artifact_policy,
+        )
+
+
+def test_submit_accepts_a_normal_input(
+    api_client: TestClient, test_keys: dict[str, str]
+) -> None:
+    key = test_keys["tenant_a"]
+    _create_workflow(api_client, key)
+    body = _job_body()
+    body["input"] = {"blob": "x" * 20_000}
+
+    response = _submit_job(api_client, key, body, idempotency_key="normal-input")
+
+    assert response.status_code == 202, response.text[:300]

@@ -154,6 +154,9 @@ class Worker(UUIDPrimaryKey, CreatedUpdatedAt, Base):
     last_heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     disabled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Set under this row's lock when a job is assigned: the tie-break between
+    # equally loaded workers is "least recently assigned".
+    last_assigned_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 Index("ix_workers_tenant_status", Worker.tenant_id, Worker.status)
@@ -336,6 +339,9 @@ class Job(UUIDPrimaryKey, CreatedUpdatedAt, Base):
     dispatch_failures: Mapped[int] = mapped_column(
         Integer, nullable=False, server_default="0"
     )
+    # Why the scheduler has not placed this job yet; null unless it is queued.
+    # Written without bumping ``version``, so it never breaks a client's ETag.
+    scheduling_reason: Mapped[str | None] = mapped_column(String(40))
     version: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default="1")
     created_by: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True))
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

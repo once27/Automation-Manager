@@ -13,6 +13,7 @@ from pydantic import (
     field_validator,
 )
 
+from browserfleet_api.jobs.requirements import parse_requirements
 from browserfleet_api.jobs.state_machine import JobState
 from browserfleet_api.workers.protocol import ArtifactPolicySpec, ExecutionSpec
 
@@ -81,7 +82,6 @@ class JobSubmission(BaseModel):
                     "requirements": {
                         "platforms": ["linux"],
                         "environments": ["docker"],
-                        "worker_pool": "linux-general",
                         "min_memory_mb": 2048,
                     },
                     "input": {"record_id": "invoice-123"},
@@ -115,6 +115,17 @@ class JobSubmission(BaseModel):
             raise ValueError("timeout_seconds must be an integer")  # noqa: TRY004
         # Accept only what can be dispatched, using the dispatch contract itself.
         execution_spec(value, timeout)
+        return value
+
+    @field_validator("requirements")
+    @classmethod
+    def validate_requirements(cls, value: dict[str, Any]) -> dict[str, Any]:
+        # The message must not carry the submitted value (it is not echoed).
+        if parse_requirements(value) is None:
+            raise ValueError(
+                "requirements may only contain platforms, environments, "
+                "min_memory_mb and workflow_tags, with the right types"
+            )
         return value
 
     @field_validator("artifacts")
@@ -165,6 +176,8 @@ class JobSummary(BaseModel):
     created_at: datetime
     updated_at: datetime
     version: int
+    # Why the scheduler has not placed a queued job yet; null in every other state.
+    scheduling_reason: str | None = None
     links: JobLinks
 
     @field_serializer("created_at", "updated_at", when_used="json")

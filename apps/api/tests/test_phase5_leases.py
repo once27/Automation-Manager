@@ -31,8 +31,10 @@ from browserfleet_api.db.session import create_session_factory
 from browserfleet_api.jobs.leases import job_lease_seconds, requeue_delay
 from browserfleet_api.process_signals import install_stop_handlers
 from browserfleet_api.scheduler import main as scheduler_main
+from browserfleet_api.scheduler.dispatch import Outcome
 from browserfleet_api.scheduler.expiry import expire_dispatches
 from fastapi.testclient import TestClient
+from scheduling_support import assign, run_dispatch_pass
 from sqlalchemy import Engine, select, text
 from sqlalchemy.orm import Session
 from test_phase4_dispatch import (  # noqa: F401  (fixtures)
@@ -41,6 +43,7 @@ from test_phase4_dispatch import (  # noqa: F401  (fixtures)
     FEATURES,
     WORKER_AUTH,
     Seed,
+    _assign,
     _dispatch,
     _envelope,
     _lease,
@@ -49,6 +52,7 @@ from test_phase4_dispatch import (  # noqa: F401  (fixtures)
     _register,
     _wait_until,
     api_client,
+    make_schedulable,
     migrated_engine,
     seed,
 )
@@ -146,13 +150,10 @@ def test_dispatch_stores_the_lease_the_worker_is_told_about(
 def test_dispatch_to_a_worker_with_no_socket_is_not_a_delivery(
     api_client: TestClient, seed: Seed, migrated_engine: Engine
 ) -> None:
-    with Session(migrated_engine) as session:
-        session.get_one(Worker, seed.worker_id).status = "ONLINE"
-        session.commit()
+    make_schedulable(migrated_engine, seed.worker_id)
 
-    response = api_client.post(f"/api/v1/jobs/{seed.job_id}/dispatch", headers=AUTH)
+    _assign(api_client, seed.job_id)
 
-    assert response.status_code == 200
     [attempt] = _attempts(migrated_engine, seed.job_id)
     assert attempt.lease_expires_at is not None
     assert attempt.delivered_at is None
@@ -569,10 +570,8 @@ def test_unaccepted_dispatch_is_requeued_after_expiry(
 def test_a_dispatch_that_never_reached_a_socket_does_not_count(
     api_client: TestClient, seed: Seed, migrated_engine: Engine
 ) -> None:
-    with Session(migrated_engine) as session:
-        session.get_one(Worker, seed.worker_id).status = "ONLINE"
-        session.commit()
-    api_client.post(f"/api/v1/jobs/{seed.job_id}/dispatch", headers=AUTH)
+    make_schedulable(migrated_engine, seed.worker_id)
+    _assign(api_client, seed.job_id)
     _expire_lease(migrated_engine, seed.job_id)
 
     assert _expire(migrated_engine) == 1
@@ -821,20 +820,13 @@ def test_worker_without_the_lease_feature_gets_no_jobs(
         "/api/v1/workers/connect", headers=WORKER_AUTH
     ) as websocket:
         _register(websocket, seed.worker_id, features=[])
-        automatic = api_client.post(
-            f"/api/v1/jobs/{seed.job_id}/dispatch", headers=AUTH
-        )
-        chosen = api_client.post(
-            f"/api/v1/jobs/{seed.job_id}/dispatch",
-            params={"worker_id": str(seed.worker_id)},
-            headers=AUTH,
-        )
+        factory = create_session_factory(migrated_engine)
+        assert run_dispatch_pass(factory) == 0
+        assert assign(factory, seed.job_id, seed.worker_id) is Outcome.WORKER_UNFIT
 
-    assert automatic.status_code == 409
-    assert automatic.json()["error"]["code"] == "NO_AVAILABLE_WORKER"
-    assert chosen.status_code == 409
-    assert chosen.json()["error"]["code"] == "WORKER_NOT_AVAILABLE"
-    assert _job(migrated_engine, seed.job_id).status == "QUEUED"
+    job = _job(migrated_engine, seed.job_id)
+    assert job.status == "QUEUED"
+    assert job.scheduling_reason == "NO_WORKER_ONLINE"
     with Session(migrated_engine) as session:
         capabilities = session.get_one(Worker, seed.worker_id).capabilities
     assert capabilities["features"] == []
@@ -1107,12 +1099,11 @@ def test_dispatch_still_waits_for_a_heartbeat_that_holds_the_worker(
         "/api/v1/workers/connect", headers=WORKER_AUTH
     ) as websocket:
         _register(websocket, seed.worker_id)
-        responses: list[int] = []
+        responses: list[Outcome] = []
+        factory = create_session_factory(migrated_engine)
         dispatching = threading.Thread(
             target=lambda: responses.append(
-                api_client.post(
-                    f"/api/v1/jobs/{seed.job_id}/dispatch", headers=AUTH
-                ).status_code
+                assign(factory, seed.job_id, seed.worker_id)
             ),
             daemon=True,
         )
@@ -1134,7 +1125,7 @@ def test_dispatch_still_waits_for_a_heartbeat_that_holds_the_worker(
         assert not dispatching.is_alive()
         _next_dispatch(websocket)
 
-    assert responses == [200]
+    assert responses == [Outcome.PLACED]
 
 
 def test_reconnect_reattaches_running_leases_before_eligibility(

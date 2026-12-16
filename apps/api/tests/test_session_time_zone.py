@@ -26,10 +26,12 @@ from browserfleet_api.db.models import (
 )
 from browserfleet_api.db.session import create_engine, create_session_factory
 from browserfleet_api.jobs.router import router as jobs_router
+from browserfleet_api.scheduler.dispatch import Outcome
 from browserfleet_api.workers.connections import WorkerConnectionRegistry
 from browserfleet_api.workers.router import router as workers_router
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from scheduling_support import assign
 from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session
 
@@ -195,15 +197,22 @@ def test_extreme_worker_timestamps_are_readable_in_any_session_zone(
                             "platform": "linux",
                             "environment": "docker",
                             "worker_version": "0.1.0",
-                            "capabilities": {"browsers": ["chromium"]},
-                            "resources": {"cpu_cores": 2},
+                            "capabilities": {
+                                "browsers": ["chromium"],
+                                "execution_modes": ["headless"],
+                                "session_modes": ["ephemeral"],
+                            },
+                            "resources": {"cpu_cores": 2, "memory_mb": 4096},
                             "features": ["job.lease", "job.report.ack"],
+                            "workflows": [
+                                {"name": "demo_extraction", "version": "1.0.0"}
+                            ],
                         },
                     )
                 )
                 assert websocket.receive_json()["message_type"] == "worker.registered"
-                response = client.post(f"/api/v1/jobs/{job_id}/dispatch", headers=AUTH)
-                assert response.status_code == 200, response.text
+                outcome = assign(create_session_factory(engine), job_id)
+                assert outcome is Outcome.PLACED, outcome
                 dispatch = websocket.receive_json()["payload"]
                 execution = {
                     **{k: dispatch[k] for k in ("job_id", "dispatch_id", "lease_id")},

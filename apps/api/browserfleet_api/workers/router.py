@@ -28,6 +28,7 @@ from browserfleet_api.auth import APIKeyPrincipal, require_api_key
 from browserfleet_api.db.models import Worker
 from browserfleet_api.errors import APIError
 from browserfleet_api.jobs.service import GrantDecision
+from browserfleet_api.scheduler.capacity import active_counts, count_active
 from browserfleet_api.workers.connections import WorkerConnectionRegistry
 from browserfleet_api.workers.protocol import (
     FEATURE_JOB_LEASE,
@@ -590,8 +591,14 @@ def list_workers(
         .limit(limit)
         .offset(offset)
     )
+    page = list(workers)
+    counts = active_counts(
+        session,
+        tenant_id=principal.tenant_id,
+        worker_ids=[worker.id for worker in page],
+    )
     return WorkerListResponse(
-        items=[WorkerResponse.model_validate(worker) for worker in workers],
+        items=[_response(worker, counts.get(worker.id, 0)) for worker in page],
         limit=limit,
         offset=offset,
     )
@@ -611,7 +618,24 @@ def get_worker(
             code="WORKER_NOT_FOUND",
             message="The worker was not found.",
         )
-    return WorkerResponse.model_validate(worker)
+    return _response(
+        worker,
+        count_active(session, tenant_id=principal.tenant_id, worker_id=worker.id),
+    )
+
+
+def _response(worker: Worker, active_jobs: int) -> WorkerResponse:
+    """The stored ``active_jobs`` is never updated; the real count comes from attempts."""
+    response = WorkerResponse.model_validate(worker)
+    response.active_jobs = active_jobs
+    return response
+
+
+def _active_count(
+    session_factory: sessionmaker[Session], tenant_id: UUID, worker_id: UUID
+) -> int:
+    with session_factory() as session:
+        return count_active(session, tenant_id=tenant_id, worker_id=worker_id)
 
 
 async def _set_enabled(
@@ -678,4 +702,10 @@ async def drain_worker(
             code="WORKER_NOT_FOUND",
             message="The worker was not found.",
         ) from None
-    return WorkerResponse.model_validate(worker)
+    active = await run_in_threadpool(
+        _active_count,
+        request.app.state.session_factory,
+        principal.tenant_id,
+        worker_id,
+    )
+    return _response(worker, active)

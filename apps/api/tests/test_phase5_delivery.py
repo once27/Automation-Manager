@@ -38,6 +38,7 @@ from browserfleet_api.workers.router import router as workers_router
 from browserfleet_api.workers.service import request_worker_drain, set_worker_enabled
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from scheduling_support import run_dispatch_pass
 from sqlalchemy import Engine, select, text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
@@ -46,11 +47,13 @@ from test_phase4_dispatch import (  # noqa: F401  (fixtures)
     AUTH,
     WORKER_AUTH,
     Seed,
+    _assign,
     _dispatch,
     _envelope,
     _lease,
     _next_dispatch,
     _register,
+    make_schedulable,
     migrated_engine,
     seed,
 )
@@ -104,9 +107,7 @@ def _attempt(engine: Engine, job_id: UUID) -> JobAttempt:
 
 
 def _set_online(engine: Engine, seed: Seed) -> None:
-    with Session(engine) as session:
-        session.get_one(Worker, seed.worker_id).status = "ONLINE"
-        session.commit()
+    make_schedulable(engine, seed.worker_id)
 
 
 def _drain_publisher(engine: Engine, broker: FakeBroker) -> None:
@@ -237,8 +238,7 @@ def test_dispatch_is_built_from_the_database_at_send_time(
         client.websocket_connect("/api/v1/workers/connect", headers=WORKER_AUTH) as ws,
     ):
         _register(ws, seed.worker_id)
-        response = client.post(f"/api/v1/jobs/{seed.job_id}/dispatch", headers=AUTH)
-        assert response.status_code == 200
+        _assign(client, seed.job_id)
         with Session(migrated_engine) as session:
             session.get_one(Job, seed.job_id).input_payload = {"url": "https://changed"}
             session.commit()
@@ -326,12 +326,7 @@ def test_consumer_drops_a_dispatch_that_no_longer_matches(
         client.websocket_connect("/api/v1/workers/connect", headers=WORKER_AUTH) as ws,
     ):
         _register(ws, seed.worker_id)
-        assert (
-            client.post(
-                f"/api/v1/jobs/{seed.job_id}/dispatch", headers=AUTH
-            ).status_code
-            == 200
-        )
+        _assign(client, seed.job_id)
         reason = _make_no_longer_match(migrated_engine, seed, case)
         sends = _spy_sends(client)
         with caplog.at_level(logging.INFO, logger="browserfleet_api.broker"):
@@ -353,7 +348,7 @@ def test_consumer_never_crosses_tenants(migrated_engine: Engine, seed: Seed) -> 
         client.websocket_connect("/api/v1/workers/connect", headers=WORKER_AUTH) as ws,
     ):
         _register(ws, seed.worker_id)
-        client.post(f"/api/v1/jobs/{seed.job_id}/dispatch", headers=AUTH)
+        _assign(client, seed.job_id)
         attempt = _attempt(migrated_engine, seed.job_id)
         sends = _spy_sends(client)
         other_tenant = uuid4()
@@ -386,7 +381,7 @@ def test_job_that_can_never_be_sent_is_dropped_not_looped(
         client.websocket_connect("/api/v1/workers/connect", headers=WORKER_AUTH) as ws,
     ):
         _register(ws, seed.worker_id)
-        client.post(f"/api/v1/jobs/{seed.job_id}/dispatch", headers=AUTH)
+        _assign(client, seed.job_id)
         with Session(migrated_engine) as session:
             session.get_one(Job, seed.job_id).input_payload = {"blob": "x" * 70_000}
             session.commit()
@@ -402,17 +397,15 @@ def test_job_that_can_never_be_sent_is_dropped_not_looped(
         assert session.get_one(Job, seed.job_id).dispatch_failures == 0
 
 
-def test_dispatch_route_writes_the_outbox_row_and_sends_nothing(
+def test_placement_writes_the_outbox_row_and_sends_nothing(
     migrated_engine: Engine, seed: Seed
 ) -> None:
     broker = FakeBroker()
     _set_online(migrated_engine, seed)
     with api_process(migrated_engine, broker, publish=False) as client:
         sends = _spy_sends(client)
-        response = client.post(f"/api/v1/jobs/{seed.job_id}/dispatch", headers=AUTH)
+        _assign(client, seed.job_id)
 
-    assert response.status_code == 200
-    assert response.json()["status"] == "DISPATCHED"
     assert sends == []
     attempt = _attempt(migrated_engine, seed.job_id)
     assert attempt.delivered_at is None
@@ -422,7 +415,7 @@ def test_dispatch_route_writes_the_outbox_row_and_sends_nothing(
     assert "job.dispatched" in events
 
 
-def test_a_job_too_large_for_one_message_is_refused_at_assignment(
+def test_a_job_too_large_for_one_message_is_failed_at_assignment(
     migrated_engine: Engine, seed: Seed
 ) -> None:
     """The room for the upload URL is reserved, so the consumer cannot hit the limit."""
@@ -434,12 +427,12 @@ def test_a_job_too_large_for_one_message_is_refused_at_assignment(
         # Fits alone, but not together with the longest upload URL.
         job.input_payload = {"blob": "x" * (64 * 1024 - 2500)}
         session.commit()
-    with api_process(migrated_engine, broker, publish=False) as client:
-        response = client.post(f"/api/v1/jobs/{seed.job_id}/dispatch", headers=AUTH)
-    assert response.status_code == 409
-    assert response.json()["error"]["code"] == "JOB_NOT_DISPATCHABLE"
+    with api_process(migrated_engine, broker, publish=False):
+        placed = run_dispatch_pass(create_session_factory(migrated_engine))
+    assert placed == 0
     with Session(migrated_engine) as session:
-        assert session.get_one(Job, seed.job_id).status == "QUEUED"
+        assert session.get_one(Job, seed.job_id).status == "FAILED"
+        assert session.scalars(select(JobAttempt)).all() == []
 
 
 def test_malformed_message_is_dead_lettered_once(
@@ -530,7 +523,7 @@ def test_failed_send_is_not_stamped_delivered(
         client.websocket_connect("/api/v1/workers/connect", headers=WORKER_AUTH) as ws,
     ):
         _register(ws, seed.worker_id)
-        client.post(f"/api/v1/jobs/{seed.job_id}/dispatch", headers=AUTH)
+        _assign(client, seed.job_id)
         registry = cast(Any, client.app).state.worker_connections
 
         async def hang(*_args: Any, **_kwargs: Any) -> None:
@@ -852,8 +845,7 @@ def test_api_serves_rest_while_the_broker_is_down(
         assert (
             client.get(f"/api/v1/jobs/{seed.job_id}", headers=AUTH).status_code == 200
         )
-        response = client.post(f"/api/v1/jobs/{seed.job_id}/dispatch", headers=AUTH)
-        assert response.status_code == 200
+        _assign(client, seed.job_id)
         time.sleep(0.5)
         with Session(migrated_engine) as session:
             statuses = session.scalars(
@@ -971,3 +963,55 @@ def test_disabled_worker_is_dropped_by_its_next_heartbeat(
             while True:
                 ws.receive_json()
     assert closed.value.code == 1008
+
+
+def test_sync_in_flight_across_a_reconnect_records_nothing_for_the_new_connection() -> None:
+    """A bind made on the old connection must not make the new one look bound."""
+    from browserfleet_api.broker.consumer import BindingManager
+
+    async def scenario() -> tuple[set[str], set[str], set[str], str]:
+        registry = WorkerConnectionRegistry()
+        broker = FakeBroker()
+        old = cast(
+            FakeQueue,
+            await broker.connector()(lambda _d: asyncio.sleep(0), lambda: None),
+        )
+        new = cast(
+            FakeQueue,
+            await broker.connector()(lambda _d: asyncio.sleep(0), lambda: None),
+        )
+        worker = uuid4()
+        in_bind = asyncio.Event()
+        release = asyncio.Event()
+        real_bind = old.bind
+
+        async def slow_bind(routing_key: str) -> None:
+            in_bind.set()
+            await release.wait()
+            await real_bind(routing_key)
+
+        old.bind = slow_bind  # type: ignore[method-assign]
+
+        async def send(_m: str) -> None: ...
+
+        manager = BindingManager(registry)
+        manager.attach(old)
+        await registry.register(
+            worker_id=worker,
+            connection_id=uuid4(),
+            send=send,
+            disconnect=lambda: None,
+        )
+        syncing = asyncio.create_task(manager.sync())
+        await in_bind.wait()
+        manager.attach(new)  # the broker connection was replaced mid-call
+        release.set()
+        await syncing
+        recorded = (set(manager._bound), set(manager._maybe_bound))  # pyright: ignore[reportPrivateUsage]
+        await manager.sync()
+        return recorded[0], recorded[1], set(new.keys), str(worker)
+
+    bound, maybe, new_keys, worker_key = asyncio.run(scenario())
+    assert bound == set()
+    assert maybe == set()
+    assert new_keys == {worker_key}  # bound on the new connection by the next sync

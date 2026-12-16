@@ -5,8 +5,10 @@ Needs PostgreSQL, MinIO and RabbitMQ from `docker compose up -d`, and the image:
     docker build -f workers/docker/Dockerfile -t browserfleet-worker .
     uv run --all-packages python scripts/phase4_demo.py
 
-It starts the API and the outbox publisher (`python -m browserfleet_api.broker`):
-a dispatched job is delivered only while the publisher runs. It works in a
+It starts the API, the scheduler (`python -m browserfleet_api.scheduler`), which
+places queued jobs on workers, and the outbox publisher
+(`python -m browserfleet_api.broker`): a placed job is delivered only while the
+publisher runs. It works in a
 temporary database, a temporary folder and its own RabbitMQ exchanges, and removes
 all of them and the worker container afterwards. Docker Desktop is assumed: the container
 reaches this machine as `host.docker.internal`.
@@ -122,10 +124,22 @@ def _job(
     )
     created.raise_for_status()
     job_path = f"/api/v1/jobs/{created.json()['id']}"
-    api.post(f"{job_path}/dispatch").raise_for_status()
+    if workflow == "not_approved":
+        # No worker advertises it, so the scheduler never places it and says why.
+        _wait(
+            lambda: api.get(job_path).json()["scheduling_reason"] is not None,
+            f"{title} (the scheduler should say why the job waits)",
+        )
+        job = api.get(job_path).json()
+        print(f"\n== {title}")
+        print(f"status:   {job['status']} (never placed)")
+        print(f"reason:   {job['scheduling_reason']}")
+        return
     _wait(
-        lambda: api.get(job_path).json()["status"] not in ("DISPATCHED", "RUNNING"),
-        f"{title} (a job that stays DISPATCHED is not being delivered: is the "
+        lambda: api.get(job_path).json()["status"]
+        not in ("QUEUED", "DISPATCHED", "RUNNING"),
+        f"{title} (a job that stays QUEUED is not being placed: is the scheduler "
+        "running? one that stays DISPATCHED is not being delivered: is the "
         "publisher running?)",
     )
     job = api.get(job_path).json()
@@ -182,6 +196,7 @@ def main() -> None:
     }
     server: subprocess.Popen[bytes] | None = None
     publisher: subprocess.Popen[bytes] | None = None
+    scheduler: subprocess.Popen[bytes] | None = None
     site: ThreadingHTTPServer | None = None
     try:
         _certificate(folder)
@@ -220,6 +235,15 @@ def main() -> None:
         with (folder / "publisher.log").open("wb") as log:
             publisher = subprocess.Popen(
                 [sys.executable, "-m", "browserfleet_api.broker"],
+                cwd=ROOT / "apps" / "api",
+                env=env,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+            )
+
+        with (folder / "scheduler.log").open("wb") as log:
+            scheduler = subprocess.Popen(
+                [sys.executable, "-m", "browserfleet_api.scheduler"],
                 cwd=ROOT / "apps" / "api",
                 env=env,
                 stdout=log,
@@ -299,7 +323,7 @@ def main() -> None:
         _job(api, "local file refused", "file:///run/browserfleet/worker.json")
     finally:
         subprocess.run(["docker", "rm", "-f", CONTAINER], capture_output=True, check=False)
-        for process in (publisher, server):
+        for process in (scheduler, publisher, server):
             if process is not None:
                 process.terminate()
                 process.wait(10)

@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 from browserfleet_api.auth import APIKeyPrincipal, require_api_key
 from browserfleet_api.db.models import Workflow, WorkflowFamily
 from browserfleet_api.errors import APIError
+from browserfleet_api.workflow_locks import lock_family_exclusive
 
 router = APIRouter(prefix="/api/v1/workflows", tags=["workflows"])
 
@@ -183,8 +184,6 @@ def _get_family(
         WorkflowFamily.tenant_id == tenant_id,
         WorkflowFamily.id == workflow_id,
     )
-    if lock:
-        statement = statement.with_for_update()
     family = session.scalar(statement)
     if family is None:
         raise APIError(
@@ -192,6 +191,13 @@ def _get_family(
             code="WORKFLOW_NOT_FOUND",
             message="The workflow was not found.",
         )
+    if lock:
+        # The family is known to be this tenant's before the lock is asked for, so
+        # no tenant can queue behind another's family with a guessed ID. The
+        # advisory lock comes first (it waits out the jobs being scheduled), then
+        # the row, read again once the lock is held.
+        lock_family_exclusive(session, family.id)
+        session.refresh(family, with_for_update=True)
     return family
 
 

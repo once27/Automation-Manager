@@ -45,6 +45,7 @@ from test_phase4_dispatch import (  # noqa: F401  (fixtures)
     AUTH,
     WORKER_AUTH,
     Seed,
+    _assign,
     _dispatch,
     _next_dispatch,
     _register,
@@ -250,8 +251,7 @@ def test_rows_stay_pending_while_the_broker_is_unreachable_then_publish(
                 client.get(f"/api/v1/jobs/{seed.job_id}", headers=AUTH).status_code
                 == 200
             )
-            response = client.post(f"/api/v1/jobs/{seed.job_id}/dispatch", headers=AUTH)
-            assert response.status_code == 200
+            _assign(client, seed.job_id)
             time.sleep(1.0)
             assert _outbox_statuses(migrated_engine, "job.dispatched") == ["pending"]
 
@@ -270,10 +270,7 @@ def test_rows_stay_pending_while_the_broker_is_unreachable_then_publish(
             time.sleep(0.5)
             second = _second_job(migrated_engine, seed)
             proxy.start()
-            assert (
-                client.post(f"/api/v1/jobs/{second}/dispatch", headers=AUTH).status_code
-                == 200
-            )
+            _assign(client, second)
             assert _next_dispatch(websocket)["job_id"] == str(second)
     finally:
         proxy.close()
