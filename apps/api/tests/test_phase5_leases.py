@@ -120,6 +120,31 @@ def _expire_lease(engine: Engine, job_id: UUID, *, seconds: int = 5) -> None:
         session.commit()
 
 
+def _delivered(
+    api_client: TestClient, websocket: Any, engine: Engine, job_id: UUID
+) -> dict[str, Any]:
+    """Dispatch the job, and wait until the delivery is recorded.
+
+    The consumer stamps ``delivered_at`` after the send, so the frame can arrive
+    first. Only a stamped dispatch counts against the job when it expires: a test
+    that expires one and reads the count must not run ahead of the stamp.
+    """
+    dispatch = _dispatch(api_client, websocket, job_id)
+    dispatch_id = UUID(dispatch["dispatch_id"])
+    _wait_until(
+        engine,
+        lambda session: (
+            session.scalars(
+                select(JobAttempt).where(JobAttempt.dispatch_id == dispatch_id)
+            )
+            .one()
+            .delivered_at
+            is not None
+        ),
+    )
+    return dispatch
+
+
 # ---------------------------------------------------------------- the lease itself
 
 
@@ -547,7 +572,7 @@ def test_unaccepted_dispatch_is_requeued_after_expiry(
         "/api/v1/workers/connect", headers=WORKER_AUTH
     ) as websocket:
         _register(websocket, seed.worker_id)
-        _dispatch(api_client, websocket, seed.job_id)
+        _delivered(api_client, websocket, migrated_engine, seed.job_id)
 
     assert _expire(migrated_engine) == 0  # the lease has not run out
     assert _job(migrated_engine, seed.job_id).status == "DISPATCHED"
@@ -601,7 +626,7 @@ def test_a_job_lost_five_times_in_a_row_fails(
     ) as websocket:
         _register(websocket, seed.worker_id)
         for round_ in range(5):
-            _dispatch(api_client, websocket, seed.job_id)
+            _delivered(api_client, websocket, migrated_engine, seed.job_id)
             _expire_lease(migrated_engine, seed.job_id)
             assert _expire(migrated_engine) == 1
             expected = "FAILED" if round_ == 4 else "QUEUED"
@@ -626,7 +651,7 @@ def test_a_grant_clears_the_count_of_lost_dispatches(
     ) as websocket:
         _register(websocket, seed.worker_id)
         for _ in range(3):
-            _dispatch(api_client, websocket, seed.job_id)
+            _delivered(api_client, websocket, migrated_engine, seed.job_id)
             _expire_lease(migrated_engine, seed.job_id)
             _expire(migrated_engine)
         assert _job(migrated_engine, seed.job_id).dispatch_failures == 3
@@ -644,7 +669,7 @@ def test_manual_retry_starts_the_count_again(
     ) as websocket:
         _register(websocket, seed.worker_id)
         for _ in range(5):
-            _dispatch(api_client, websocket, seed.job_id)
+            _delivered(api_client, websocket, migrated_engine, seed.job_id)
             _expire_lease(migrated_engine, seed.job_id)
             _expire(migrated_engine)
     version = _job(migrated_engine, seed.job_id).version
