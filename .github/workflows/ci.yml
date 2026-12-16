@@ -138,6 +138,10 @@ jobs:
           --entrypoint /app/.venv/bin/python browserfleet-worker -
           < workers/docker/smoke.py
 
+      # Through the image's own entrypoint, which the step above replaces.
+      - name: Check that the image reaps orphaned processes and stops cleanly
+        run: python3 workers/docker/check_init.py browserfleet-worker
+
   dashboard:
     name: Dashboard quality and build
     runs-on: ubuntu-latest

@@ -17,11 +17,20 @@ COPY packages/sdk-python/pyproject.toml packages/sdk-python/pyproject.toml
 RUN uv sync --locked --no-dev --package browserfleet-worker --no-install-project \
     --python /usr/bin/python3 && rm -rf /root/.cache/uv
 
+# An init, because the base image has none. Chromium leaves processes behind when a
+# job ends, and only PID 1 can reap them; Python does not, so they pile up as
+# zombies until the container can start no more processes.
+RUN apt-get update && apt-get install -y --no-install-recommends tini=0.19.0-1 \
+    && rm -rf /var/lib/apt/lists/*
+
 COPY workers/agent/browserfleet_worker workers/agent/browserfleet_worker
 
 # The provisioned worker.json holds a credential: mount it, never copy it in.
 USER pwuser
 ENV BROWSERFLEET_CHROMIUM_SANDBOX=1
 WORKDIR /app/workers/agent
-ENTRYPOINT ["/app/.venv/bin/python", "-m", "browserfleet_worker"]
+# tini passes SIGTERM and SIGINT to the worker alone (no -g), which then closes its
+# browsers itself. -s: under `docker run --init` tini is not PID 1, and this has it
+# go on reaping, without a warning. --entrypoint replaces the init too.
+ENTRYPOINT ["/usr/bin/tini", "-s", "--", "/app/.venv/bin/python", "-m", "browserfleet_worker"]
 CMD ["--config", "/run/browserfleet/worker.json"]

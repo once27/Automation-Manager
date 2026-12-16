@@ -31,7 +31,12 @@ def test_profile_is_docker_default_plus_user_namespace_calls() -> None:
 
 @pytest.mark.parametrize(
     "launcher",
-    [".github/workflows/ci.yml", "scripts/phase4_demo.py", "workers/docker/smoke.py"],
+    [
+        ".github/workflows/ci.yml",
+        "scripts/phase4_demo.py",
+        "workers/docker/check_init.py",
+        "workers/docker/smoke.py",
+    ],
 )
 def test_launcher_uses_the_profile_without_weakening_the_container(
     launcher: str,
