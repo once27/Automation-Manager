@@ -1,0 +1,204 @@
+# BrowserFleet Python SDK
+
+A typed client for the BrowserFleet control-plane API: submit jobs, wait for
+them, read their history and download their artifacts.
+
+Python 3.12 or newer. The package is not published to a package index, so
+install it from a checkout of the repository:
+
+```sh
+pip install ./packages/sdk-python
+```
+
+## Before you start
+
+You need a running BrowserFleet: the control plane (API), its outbox publisher
+and scheduler processes, and at least one worker. This package does not set
+those up.
+
+You also need an API key. With `BROWSERFLEET_DATABASE_URL` set to the control
+plane's database, run from the repository root:
+
+```sh
+uv run --directory apps/api python -m browserfleet_api.cli bootstrap-tenant --tenant-name "Example" --tenant-slug example --key-name sdk --scope workflow:write --scope job:read --scope job:write
+```
+
+The key is printed once. Listing or reading workflows also needs
+`workflow:read`.
+
+**Jobs run only on workers of the API key's tenant.** A worker of another tenant
+is never chosen: with no worker of its own tenant, a job stays `QUEUED` with
+`scheduling_reason` `NO_WORKER_ONLINE`. Create the worker's identity with the
+same `--tenant-slug` as the key, here `example`:
+
+```sh
+uv run --directory apps/api python -m browserfleet_api.cli provision-worker --tenant-slug example --worker-name linux-worker-01 --platform linux --environment docker --max-concurrency 2
+```
+
+This prints the worker ID and a credential, shown once, which the worker's
+configuration needs. It does not start a worker.
+
+## Quickstart
+
+[`examples/run_demo_job.py`](examples/run_demo_job.py) registers the demo
+workflow, submits a job, waits for it and prints what it extracted:
+
+```sh
+export BROWSERFLEET_URL=https://browserfleet.example.com
+export BROWSERFLEET_API_KEY=...
+python packages/sdk-python/examples/run_demo_job.py https://example.com/
+```
+
+In PowerShell set the variables with `$env:BROWSERFLEET_URL = "..."`. The page
+to visit must be reachable **from the worker**: inside a worker container,
+`127.0.0.1` is the container itself.
+
+In your own code:
+
+```python
+from browserfleet import BrowserFleet, JobStatus
+
+with BrowserFleet(base_url="https://browserfleet.example.com", api_key=key) as client:
+    accepted = client.jobs.create(
+        "demo_extraction",
+        "1.0.0",
+        input={"url": "https://example.com/"},
+        execution={"mode": "headless", "timeout_seconds": 120},
+        idempotency_key=f"invoice-{invoice_id}",
+    )
+    job = client.jobs.wait(accepted.id, timeout=600)
+    if job.status == JobStatus.SUCCEEDED:
+        print(job.result)
+```
+
+A workflow is named with its version; there is no "latest". The shipped worker
+runs only `demo_extraction` 1.0.0, whose input needs an http(s) `url`.
+Registering another workflow with `client.workflows.create` does not give any
+worker its code.
+
+## Connecting
+
+```python
+BrowserFleet(
+    base_url=...,  # required; a path prefix is kept
+    api_key=...,  # required
+    timeout=30.0,  # seconds, for each network operation
+    max_retries=2,  # 0 turns retries off
+    ssl_context=None,  # for a private certificate authority
+    allow_insecure_http=False,
+)
+```
+
+- `https` is required, except to `localhost` and loopback addresses.
+  `allow_insecure_http=True` allows plain `http` elsewhere. It sends the key
+  unencrypted, so use it only on a network you trust. The same rule applies to
+  artifact download links.
+- Certificate checking cannot be turned off. For a private authority pass
+  `ssl_context=ssl.create_default_context(cafile="ca.pem")`, or set
+  `SSL_CERT_FILE`. An `ssl_context` is used for artifact storage too.
+- Proxy variables such as `HTTPS_PROXY` are honoured, except for `http` to this
+  machine.
+- Redirects are not followed.
+
+## Idempotency
+
+A submission carries an `Idempotency-Key` of 1 to 200 characters, unique per
+tenant. Sending the same key with the same arguments returns the same job. With
+different arguments it raises `ConflictError` (`IDEMPOTENCY_KEY_REUSED`).
+
+- **Pass your own key, derived from the business record** (`invoice-42`), if the
+  same work must not be submitted twice. It protects you when your process
+  restarts, or a queue redelivers, and `create` is called again.
+- Without one, `create` uses a random key. That makes the SDK's own retries safe,
+  and nothing else.
+- An error raised by `create` has `error.idempotency_key`. Submitting again with
+  it and the same arguments cannot create a second job.
+
+A replay can return a job that has already finished. Idempotency covers
+submission only: a job runs *at least* once, so make a workflow's side effects
+safe to repeat.
+
+Known server limitation: replaying a submission whose `input` holds a very large
+floating-point number (such as `1e300`) answers `IDEMPOTENCY_KEY_REUSED`.
+
+## Waiting
+
+`jobs.wait(job_id, timeout=600, poll_interval=1.0)` polls until the job is
+`SUCCEEDED`, `FAILED`, `CANCELLED` or `TIMED_OUT`, and returns it. It does not
+raise for a failed job: read `job.status`. The interval grows to 5 seconds.
+
+At the deadline it raises `WaitTimeoutError`, which has the job as last read
+(`error.job`) and, during an outage, `error.last_error`. It never cancels the
+job. A job can stay unfinished for a long time, for example `QUEUED` with no
+suitable worker (`job.scheduling_reason` says why). A state added by a newer
+server counts as unfinished.
+
+## Cancel and retry
+
+```python
+client.jobs.cancel(job_id)  # whatever it is doing
+client.jobs.cancel(job_id, version=job.version)  # only if unchanged
+client.jobs.retry(job_id, version=job.version)  # a FAILED job
+```
+
+A queued job is cancelled at once. For a job already given to a worker the server
+records `CANCEL_REQUESTED`: one that has not started is then cancelled, but a
+running one is not yet told, so do not expect the run to stop. A retry runs the
+workflow again, including its side effects.
+
+## Errors
+
+All errors the SDK raises for a call derive from `BrowserFleetError`.
+
+| Error | When |
+|---|---|
+| `AuthenticationError`, `PermissionDeniedError`, `NotFoundError`, `ConflictError`, `PreconditionFailedError`, `UnprocessableError`, `ServerError` | 401, 403, 404, 409, 412, 422, 5xx |
+| `APIError` | the base of those, and any other error status |
+| `TransportError` | no response |
+| `ResponseError` | a success status with a body that is not the API's |
+| `WaitTimeoutError` | `wait` reached its deadline |
+| `ArtifactIntegrityError` | the stored object does not match its record |
+
+`APIError` has `status_code`, `code`, `message`, `request_id` and `details`.
+Quote `request_id` when asking the operator. For a validation error,
+`details["errors"]` lists where the request was wrong.
+
+A `ValueError` or `TypeError` means an argument was refused before anything was
+sent, for example `NaN` in the input. Writing a downloaded file can raise
+`OSError`.
+
+`error.outcome_unknown` is true when a call that changes something may have taken
+effect although no answer said so. Read the job before doing it again.
+
+## Retries
+
+Up to `max_retries` times, with exponential backoff, honouring `Retry-After` up
+to 30 seconds:
+
+| Call | Repeated after |
+|---|---|
+| reads, `jobs.create`, `jobs.cancel` | a connection failure or timeout, 429, 500, 502, 503, 504 |
+| `jobs.retry` | only when nothing can have happened: not connected, or 429 |
+| `workflows.create`, `workflows.add_version` | only a failure to connect |
+| the download from storage | never; call `download` again for a new link |
+
+## Artifacts
+
+```python
+for artifact in client.artifacts.list(job.id):
+    client.artifacts.download(artifact, f"{artifact.id}.png")
+```
+
+Screenshots are the only artifacts produced today. One is recorded shortly
+*after* its job finishes, so poll for a little while (the example does).
+`download` writes the file only once its size and SHA-256 match, and sends no API
+key to storage. On Linux and macOS the file is readable only by your user. A link from `download_url` grants access by itself for five
+minutes: treat it as a secret.
+
+Links point at the storage address the control plane itself uses. A client that
+cannot reach that address cannot download.
+
+## Not covered
+
+Registering, draining or disabling workers, disabling workflows, traces and
+video, uploads, sessions and an async client.

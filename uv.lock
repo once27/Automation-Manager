@@ -10,6 +10,7 @@ resolution-markers = [
 [manifest]
 members = [
     "browserfleet-api",
+    "browserfleet-sdk",
     "browserfleet-worker",
     "browserfleet-workspace",
 ]
@@ -167,6 +168,21 @@ requires-dist = [
     { name = "sqlalchemy", specifier = "==2.0.44" },
     { name = "uvicorn", specifier = "==0.46.0" },
     { name = "yarl", specifier = "==1.25.1" },
+]
+
+[[package]]
+name = "browserfleet-sdk"
+version = "0.1.0"
+source = { editable = "packages/sdk-python" }
+dependencies = [
+    { name = "httpx2" },
+    { name = "pydantic" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "httpx2", specifier = ">=2.16.2,<3" },
+    { name = "pydantic", specifier = ">=2.14.3,<3" },
 ]
 
 [[package]]

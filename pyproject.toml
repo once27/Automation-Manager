@@ -18,7 +18,7 @@ dev = [
 package = false
 
 [tool.uv.workspace]
-members = ["apps/api", "workers/agent"]
+members = ["apps/api", "workers/agent", "packages/sdk-python"]
 
 [tool.ruff]
 target-version = "py312"
@@ -27,14 +27,14 @@ target-version = "py312"
 extend-select = ["I"]
 
 [tool.pytest.ini_options]
-testpaths = ["apps/api/tests", "workers/agent/tests"]
+testpaths = ["apps/api/tests", "workers/agent/tests", "packages/sdk-python/tests"]
 python_files = ["test_*.py"]
-pythonpath = ["apps/api", "workers/agent"]
+pythonpath = ["apps/api", "workers/agent", "packages/sdk-python/src"]
 
 [tool.pyright]
 pythonVersion = "3.12"
 typeCheckingMode = "strict"
-include = ["apps/api", "workers/agent"]
-# The same import roots as pytest, so tests may use both packages.
-extraPaths = ["apps/api", "workers/agent"]
+include = ["apps/api", "workers/agent", "packages/sdk-python"]
+# The same import roots as pytest, so tests may use every package.
+extraPaths = ["apps/api", "workers/agent", "packages/sdk-python/src"]
 exclude = ["**/__pycache__", ".venv"]

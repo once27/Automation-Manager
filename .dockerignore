@@ -4,5 +4,7 @@
 !uv.lock
 !apps/api/pyproject.toml
 !workers/agent/pyproject.toml
+# uv needs every workspace member's manifest to check the lockfile.
+!packages/sdk-python/pyproject.toml
 !workers/agent/browserfleet_worker/**
 **/__pycache__

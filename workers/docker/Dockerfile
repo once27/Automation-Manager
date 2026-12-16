@@ -12,6 +12,8 @@ ENV UV_PROJECT_ENVIRONMENT=/app/.venv UV_PYTHON_DOWNLOADS=never
 COPY pyproject.toml uv.lock ./
 COPY apps/api/pyproject.toml apps/api/pyproject.toml
 COPY workers/agent/pyproject.toml workers/agent/pyproject.toml
+# Not installed here: uv needs every workspace member's manifest to check the lockfile.
+COPY packages/sdk-python/pyproject.toml packages/sdk-python/pyproject.toml
 RUN uv sync --locked --no-dev --package browserfleet-worker --no-install-project \
     --python /usr/bin/python3 && rm -rf /root/.cache/uv
 

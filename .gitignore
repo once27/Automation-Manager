@@ -1,5 +1,7 @@
 # Documentation and task records are maintained locally.
 *.md
+# The SDK's user guide ships with the package.
+!/packages/sdk-python/README.md
 /CLAUDE.md
 /.claude/
 /LOCAL_DEVELOPMENT.md

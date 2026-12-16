@@ -1,0 +1,19 @@
+[project]
+name = "browserfleet-sdk"
+version = "0.1.0"
+description = "Python client for the BrowserFleet control-plane API."
+readme = "README.md"
+requires-python = ">=3.12"
+# Ranges, not pins: a library that pins exactly conflicts with its users' pins.
+# The lower bounds are the versions that are tested.
+dependencies = [
+    "httpx2>=2.16.2,<3",
+    "pydantic>=2.14.3,<3",
+]
+
+[build-system]
+requires = ["uv_build>=0.13,<0.14"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "browserfleet"
