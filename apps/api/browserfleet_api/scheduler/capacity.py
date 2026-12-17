@@ -1,4 +1,4 @@
-"""How many jobs a worker holds, counted from attempts (plan D14).
+"""How many jobs a worker or a tenant holds, counted from attempts (plan D14).
 
 A job counts against a worker while its attempt is ``DISPATCHED`` or ``RUNNING``
 and its lease has not run out, on the database clock. An attempt with no lease
@@ -6,7 +6,8 @@ and its lease has not run out, on the database clock. An attempt with no lease
 either (ADR-0007): counting it would take a slot from the worker for good.
 
 The worker's own report of what it is doing is not used here. The scheduler counts
-under the worker's row lock, so two schedulers cannot both take the last slot.
+under the worker's row lock, and for a tenant with a limit under the tenant's lock,
+so two schedulers cannot both take the last slot.
 """
 
 from collections.abc import Collection
@@ -54,6 +55,22 @@ def count_active(session: Session, *, tenant_id: UUID, worker_id: UUID) -> int:
                 JobAttempt.worker_id == worker_id,
                 counts_as_active(),
             )
+        )
+        or 0
+    )
+
+
+def count_tenant_active(session: Session, *, tenant_id: UUID) -> int:
+    """Active attempts on all the tenant's workers, for its own limit.
+
+    "Now" is when the transaction began: after a wait for a lock, a lease that ran out
+    meanwhile still counts, which can only place too few jobs, never too many.
+    """
+    return (
+        session.scalar(
+            select(func.count())
+            .select_from(JobAttempt)
+            .where(JobAttempt.tenant_id == tenant_id, counts_as_active())
         )
         or 0
     )

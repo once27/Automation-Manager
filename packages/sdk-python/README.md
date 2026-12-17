@@ -182,6 +182,9 @@ A job that is still waiting at `deadline_at` ends `TIMED_OUT`, and a run that
 starts near it is given only the time left. A job past its deadline cannot be
 retried (`ConflictError`, code `DEADLINE_PASSED`): submit a new one.
 
+`priority` (-100 to 100, default 0) orders your tenant's own waiting jobs, highest
+first. It never puts a job ahead of another tenant's.
+
 A lost worker can come back and report. Its job stays as it ended, but the attempt
 (`client.jobs.attempts(job_id)`) then shows what happened, with the workflow's
 `result` if it succeeded.

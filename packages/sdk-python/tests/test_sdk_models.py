@@ -26,6 +26,11 @@ def test_a_job_has_a_deadline_or_none() -> None:
     assert dated.deadline_at == datetime(2030, 1, 2, 3, 4, 5, tzinfo=UTC)
 
 
+def test_a_job_has_a_priority_zero_from_an_older_server() -> None:
+    assert Job.model_validate(job()).priority == 0
+    assert Job.model_validate(job(priority=-7)).priority == -7
+
+
 def test_the_known_states_compare_with_the_wire_strings() -> None:
     parsed = make_client(Script(ok(job("SUCCEEDED", result={"title": "x"})))).jobs.get(
         JOB_ID

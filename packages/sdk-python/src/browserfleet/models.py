@@ -71,6 +71,8 @@ class Job(JobSummary):
     result: dict[str, Any] | None
     #: The latest moment a run may still be going on; None for no limit.
     deadline_at: datetime | None = None
+    #: Orders the tenant's own waiting jobs, highest first.
+    priority: int = 0
 
 
 class JobEvent(_Model):

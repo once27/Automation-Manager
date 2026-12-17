@@ -773,7 +773,7 @@ def test_unsendable_job_with_unsupported_requirements_fails(
     assert _job(factory, kept_id).scheduling_reason == REQUIREMENTS_UNSUPPORTED
 
 
-def test_a_sendable_job_without_a_worker_is_not_claimed_again(
+def test_a_sendable_job_without_a_worker_is_checked_once_and_not_claimed(
     factory: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     with factory.begin() as session:
@@ -781,19 +781,26 @@ def test_a_sendable_job_without_a_worker_is_not_claimed_again(
         _, workflow = make_workflow(session, tenant)
         job_id = make_job(session, tenant, workflow).id
     claims: list[object] = []
-    real = scheduler_dispatch._claim  # pyright: ignore[reportPrivateUsage]
+    checks: list[object] = []
+    real = scheduler_dispatch.check_sendable
 
-    def counting(session: Session, candidate: Candidate) -> object:
+    def claim(_session: Session, candidate: Candidate) -> object:
         claims.append(candidate.job_id)
-        return real(session, candidate)
+        return Outcome.SKIPPED
 
-    monkeypatch.setattr(scheduler_dispatch, "_claim", counting)
+    def check(**values: Any) -> None:
+        checks.append(values["job_id"])
+        real(**values)
+
+    monkeypatch.setattr(scheduler_dispatch, "_claim", claim)
+    monkeypatch.setattr(scheduler_dispatch, "check_sendable", check)
     state = DispatchState()
 
     assert run_dispatch_pass(factory, state) == 0
     assert run_dispatch_pass(factory, state) == 0
 
-    assert claims == [job_id]
+    assert claims == []
+    assert checks == [job_id]
     assert state.sendable_checked == {job_id}
 
 

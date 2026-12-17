@@ -95,6 +95,18 @@ def _parser() -> argparse.ArgumentParser:
     provision_worker.add_argument(
         "--max-concurrency", required=True, type=_positive_int
     )
+    tenant_limit = commands.add_parser(
+        "set-tenant-limit",
+        help="limit how many of a tenant's jobs may be on workers at once",
+    )
+    tenant_limit.add_argument("--tenant-slug", required=True, type=_tenant_slug)
+    choice = tenant_limit.add_mutually_exclusive_group(required=True)
+    choice.add_argument(
+        "--max-concurrent-jobs",
+        type=_positive_int32,
+        help="jobs already running are never stopped, even above the new limit",
+    )
+    choice.add_argument("--unlimited", action="store_true", help="remove the limit")
     return parser
 
 
@@ -159,6 +171,40 @@ def _positive_int(value: str) -> int:
     if number <= 0:
         raise argparse.ArgumentTypeError("must be greater than zero")
     return number
+
+
+def _positive_int32(value: str) -> int:
+    """What a PostgreSQL ``integer`` column can hold."""
+    number = _positive_int(value)
+    if number > 2_147_483_647:
+        raise argparse.ArgumentTypeError("must be at most 2147483647")
+    return number
+
+
+def _set_tenant_limit(*, tenant_slug: str, limit: int | None) -> int | None:
+    """Set or clear (``None``) the tenant's limit; returns the one it replaced."""
+    engine = create_engine(get_database_url())
+    session_factory = create_session_factory(engine)
+    try:
+        with session_factory.begin() as session:
+            # NO KEY UPDATE: a plain FOR UPDATE would wait for, and hold up, every
+            # insert that names the tenant.
+            tenant = session.scalar(
+                select(Tenant)
+                .where(Tenant.slug == tenant_slug)
+                .with_for_update(key_share=True)
+            )
+            if tenant is None:
+                raise ValueError(f"Tenant '{tenant_slug}' does not exist")
+            previous = tenant.max_concurrent_jobs
+            tenant.max_concurrent_jobs = limit
+    finally:
+        engine.dispose()
+    return previous
+
+
+def _limit_text(limit: int | None) -> str:
+    return "unlimited" if limit is None else str(limit)
 
 
 def _provision_worker(
@@ -241,6 +287,21 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Worker ID: {worker_id}")
         print("Worker credential (shown once; store it securely):")
         print(raw_credential)
+        return 0
+
+    if args.command == "set-tenant-limit":
+        try:
+            previous = _set_tenant_limit(
+                tenant_slug=args.tenant_slug, limit=args.max_concurrent_jobs
+            )
+        except ValueError as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 1
+
+        print(
+            f"Tenant '{args.tenant_slug}' jobs at once: "
+            f"{_limit_text(previous)} -> {_limit_text(args.max_concurrent_jobs)}"
+        )
         return 0
 
     return 2
