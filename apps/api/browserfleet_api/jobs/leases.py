@@ -10,7 +10,7 @@ from collections.abc import Sequence
 from datetime import timedelta
 from uuid import UUID
 
-from sqlalchemy import exists, func, or_, update
+from sqlalchemy import exists, func, or_, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Session
 from sqlalchemy.sql import ColumnElement
@@ -80,8 +80,11 @@ def renew_running_leases(
         listed.append(JobAttempt.lease_id.in_(lease_ids))
     if execution_ids:
         listed.append(JobAttempt.execution_id.in_(execution_ids))
-    result = session.execute(
-        update(JobAttempt)
+    # Held before the clock is read, with the lock the update takes anyway. An update
+    # that waits for a row may keep the time it worked out before the wait, and the
+    # lease would be short by it.
+    held = session.scalars(
+        select(JobAttempt.id)
         .where(
             JobAttempt.tenant_id == tenant_id,
             JobAttempt.worker_id == worker_id,
@@ -93,7 +96,16 @@ def renew_running_leases(
                 Job.current_lease_id == JobAttempt.lease_id,
             ),
         )
-        .values(lease_expires_at=func.now() + lease_length())
+        .order_by(JobAttempt.id)
+        .with_for_update(key_share=True)
+    ).all()
+    if not held:
+        return 0
+    # Not now(): that is when the transaction began, before any wait for a row.
+    result = session.execute(
+        update(JobAttempt)
+        .where(JobAttempt.tenant_id == tenant_id, JobAttempt.id.in_(held))
+        .values(lease_expires_at=func.clock_timestamp() + lease_length())
         .execution_options(synchronize_session=False)
     )
     assert isinstance(result, CursorResult)

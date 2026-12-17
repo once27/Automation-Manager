@@ -155,6 +155,8 @@ def register_worker(
             session, principal, lock=True, now=now, no_key_update=True
         )
         _verify_provisioned_identity(worker, payload)
+        # Taken once the row is held: the wait for it must not shorten the lease.
+        registered_at = datetime.now(UTC)
         worker.capabilities = {
             **payload.capabilities,
             "features": sorted(set(payload.features)),
@@ -168,8 +170,8 @@ def register_worker(
         if worker.status != "DRAINING":
             worker.status = "ONLINE"
         worker.connection_id = connection_id
-        worker.last_heartbeat_at = now
-        worker.lease_expires_at = now + timedelta(
+        worker.last_heartbeat_at = registered_at
+        worker.lease_expires_at = registered_at + timedelta(
             seconds=WORKER_LEASE_DURATION_SECONDS
         )
         # Jobs the worker still runs keep their leases, in the transaction that
@@ -202,15 +204,32 @@ def record_heartbeat(
         worker = _active_credential_worker(
             session, principal, lock=True, now=now, no_key_update=True
         )
+        # The socket is closed on either refusal, and nothing else says why.
         if worker.connection_id != connection_id:
+            logger.warning(
+                "refused a heartbeat from worker %s on connection %s: "
+                "its current connection is %s",
+                principal.worker_id,
+                connection_id,
+                worker.connection_id,
+            )
             raise WorkerConnectionError
         if payload.free_concurrency > worker.max_concurrency:
+            logger.warning(
+                "refused a heartbeat from worker %s: it reports %d free job slots "
+                "and is provisioned for at most %d",
+                principal.worker_id,
+                payload.free_concurrency,
+                worker.max_concurrency,
+            )
             raise WorkerConnectionError
+        # Taken once the row is held: the wait for it must not shorten the lease.
+        received_at = datetime.now(UTC)
         if worker.status != "DRAINING":
             worker.status = payload.status
         worker.resource_usage = payload.resource_usage
-        worker.last_heartbeat_at = now
-        worker.lease_expires_at = now + timedelta(
+        worker.last_heartbeat_at = received_at
+        worker.lease_expires_at = received_at + timedelta(
             seconds=WORKER_LEASE_DURATION_SECONDS
         )
         renew_running_leases(
