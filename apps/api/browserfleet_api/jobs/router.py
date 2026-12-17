@@ -1,6 +1,7 @@
 """Tenant-scoped job submission and lifecycle API."""
 
 from collections.abc import Generator
+from functools import partial
 from typing import Annotated, Any, NoReturn, Protocol
 from uuid import UUID, uuid4
 
@@ -42,6 +43,7 @@ from browserfleet_api.jobs.state_machine import (
     JobNotFoundError,
     JobState,
     JobVersionConflictError,
+    OutcomeUnknownError,
     RetryLimitExceededError,
     TerminalJobError,
     WorkflowDisabledError,
@@ -55,9 +57,16 @@ JobReader = Annotated[APIKeyPrincipal, Depends(require_api_key("job:read"))]
 JobWriter = Annotated[APIKeyPrincipal, Depends(require_api_key("job:write"))]
 
 _SAFE_EVENT_FIELDS = frozenset(
-    {"from_status", "to_status", "version", "percent", "message"}
+    {"from_status", "to_status", "version", "percent", "message", "error_code"}
 )
-_PLAIN_FIELD_TYPES: dict[str, type] = {"version": int, "percent": int, "message": str}
+# ``error_code`` in an event is always one the server wrote itself; a worker's own
+# codes are on the attempt, never in an event.
+_PLAIN_FIELD_TYPES: dict[str, type] = {
+    "version": int,
+    "percent": int,
+    "message": str,
+    "error_code": str,
+}
 
 
 class JobMutation(Protocol):
@@ -317,6 +326,15 @@ def _raise_job_error(error: JobDomainError) -> NoReturn:
             status_code=409,
             code="WORKFLOW_DISABLED",
             message="The job workflow is disabled.",
+        ) from error
+    if isinstance(error, OutcomeUnknownError):
+        raise APIError(
+            status_code=409,
+            code="OUTCOME_UNKNOWN",
+            message=(
+                "What the job's last run did is not known. To retry anyway, add "
+                "confirm_unknown_outcome=true."
+            ),
         ) from error
     if isinstance(error, RetryLimitExceededError):
         raise APIError(
@@ -669,6 +687,7 @@ def list_job_attempts(
                 error_code=attempt.error_code,
                 error_message=attempt.error_message,
                 outcome_unknown=attempt.outcome_unknown,
+                result_payload=attempt.result_payload,
             )
             for attempt in rows
         ],
@@ -735,10 +754,14 @@ def retry_job_route(
     session: Annotated[Session, Depends(_session)],
     response: Response,
     if_match: Annotated[str | None, Header(alias="If-Match")] = None,
+    confirm_unknown_outcome: Annotated[
+        bool,
+        Query(description="Retry although what the last run did is not known."),
+    ] = False,
 ) -> JobDetailResponse:
     """Requeue one failed job after a current-version precondition."""
     result = _mutate_job(
-        retry_failed_job,
+        partial(retry_failed_job, confirm_unknown_outcome=confirm_unknown_outcome),
         session=session,
         tenant_id=principal.tenant_id,
         job_id=job_id,

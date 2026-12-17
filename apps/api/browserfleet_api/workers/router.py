@@ -30,6 +30,7 @@ from browserfleet_api.errors import APIError
 from browserfleet_api.jobs.service import GrantDecision
 from browserfleet_api.scheduler.capacity import active_counts, count_active
 from browserfleet_api.workers.connections import WorkerConnectionRegistry
+from browserfleet_api.workers.disabling import disconnect_disabled_worker
 from browserfleet_api.workers.protocol import (
     FEATURE_JOB_CANCEL,
     FEATURE_JOB_LEASE,
@@ -64,6 +65,7 @@ from browserfleet_api.workers.service import (
     authenticate_worker,
     disconnect_worker,
     find_cancel_requests,
+    find_lost_runs_held,
     mark_worker_draining,
     record_heartbeat,
     record_uploaded_screenshot,
@@ -319,19 +321,24 @@ async def _send_cancels(
     lease_ids: Sequence[UUID] = (),
     execution_ids: Sequence[UUID] = (),
 ) -> None:
-    """Ask again for each listed run whose cancel may not have reached the worker."""
+    """Ask again for each listed run that should stop.
+
+    A cancel may not have reached the worker, and a run may have been declared
+    lost while it was away.
+    """
     if not lease_ids and not execution_ids:
         return
-    for payload in await run_in_threadpool(
-        find_cancel_requests,
-        session_factory,
-        principal,
-        lease_ids=lease_ids,
-        execution_ids=execution_ids,
-    ):
-        await _send_text(
-            websocket, _to_json(job_cancel_envelope(principal.worker_id, payload))
-        )
+    for find in (find_cancel_requests, find_lost_runs_held):
+        for payload in await run_in_threadpool(
+            find,
+            session_factory,
+            principal,
+            lease_ids=lease_ids,
+            execution_ids=execution_ids,
+        ):
+            await _send_text(
+                websocket, _to_json(job_cancel_envelope(principal.worker_id, payload))
+            )
 
 
 async def _next_message(
@@ -716,15 +723,21 @@ async def _set_enabled(
 async def disable_worker(
     worker_id: UUID, principal: WorkerWriter, request: Request
 ) -> None:
-    """Disable a tenant worker, revoke its lease and close its socket.
+    """Disable a tenant worker, revoke its lease, stop its runs and close its socket.
 
-    A socket held by this process closes at once. The outbox row written with the
+    A socket held by this process closes at once, after a ``job.cancel`` for each
+    run if the worker knows that message. The outbox row written with the
     change closes one held by another process, through the publisher and the broker.
     """
     await _set_enabled(
         request=request, principal=principal, worker_id=worker_id, enabled=False
     )
-    await _registry(request.app).disconnect(worker_id)
+    await disconnect_disabled_worker(
+        _registry(request.app),
+        request.app.state.session_factory,
+        tenant_id=principal.tenant_id,
+        worker_id=worker_id,
+    )
 
 
 @router.post("/{worker_id}/enable", status_code=status.HTTP_204_NO_CONTENT)

@@ -5,6 +5,7 @@ import logging
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager, suppress
 from functools import partial
+from uuid import uuid4
 
 from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
@@ -27,6 +28,7 @@ from browserfleet_api.errors import (
 )
 from browserfleet_api.jobs.leases import job_lease_seconds
 from browserfleet_api.jobs.router import router as jobs_router
+from browserfleet_api.liveness import record_alive, run_liveness
 from browserfleet_api.request_id import RequestIdMiddleware, configure_request_logging
 from browserfleet_api.workers.connections import WorkerConnectionRegistry
 from browserfleet_api.workers.router import router as workers_router
@@ -84,6 +86,12 @@ async def lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
     application.state.worker_bindings = delivery.bindings
     delivery.start()
 
+    # The scheduler declares runs lost only while a process here says it is alive.
+    liveness_task = asyncio.create_task(
+        run_liveness(
+            partial(record_alive, application.state.session_factory, uuid4())
+        )
+    )
     expiry_task = asyncio.create_task(
         run_lease_sweep(
             partial(expire_worker_leases, application.state.session_factory),
@@ -94,6 +102,9 @@ async def lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
         yield
     finally:
         await delivery.stop()
+        liveness_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await liveness_task
         expiry_task.cancel()
         with suppress(asyncio.CancelledError):
             await expiry_task

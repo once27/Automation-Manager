@@ -1,7 +1,8 @@
 """Command-line entry point of the scheduler process.
 
 ``uv run --project apps/api python -m browserfleet_api.scheduler``. It puts back
-dispatches that ran out of lease and places queued jobs on workers. It talks to
+dispatches that ran out of lease, ends the runs of workers that have gone silent
+and places queued jobs on workers. It talks to
 PostgreSQL only: it never connects to a worker, an API process or the broker.
 Several copies may run; every step is a row lock and a recheck.
 """
@@ -21,6 +22,7 @@ from browserfleet_api.jobs.leases import job_lease_seconds
 from browserfleet_api.process_signals import install_stop_handlers
 from browserfleet_api.scheduler.dispatch import PLACE_LIMIT, Dispatcher
 from browserfleet_api.scheduler.expiry import PASS_LIMIT, expire_dispatches
+from browserfleet_api.scheduler.loss import LossPass
 
 logger = logging.getLogger(__name__)
 
@@ -48,16 +50,18 @@ def run(
     interval: float,
     step: Callable[[sessionmaker[Session]], int] = expire_dispatches,
     dispatch: Callable[[sessionmaker[Session]], int] | None = None,
+    lose: Callable[[sessionmaker[Session]], int] | None = None,
 ) -> None:
-    """Expire dispatches and place queued jobs until ``stop`` is set, then return.
+    """Run the passes until ``stop`` is set, then return.
 
-    Each iteration runs both passes, in that order, however busy either was, so
-    neither can starve the other. The wait is skipped only after a full pass: more
+    Each iteration runs all three, expiry, loss and placement, however busy any of
+    them was, so none can starve another. The wait is skipped only after a full pass: more
     is probably due.
     """
     place = dispatch if dispatch is not None else Dispatcher()
     passes: tuple[tuple[str, Callable[[sessionmaker[Session]], int], int], ...] = (
         ("expiry", step, PASS_LIMIT),
+        ("loss", lose if lose is not None else LossPass(), PASS_LIMIT),
         ("dispatch", place, PLACE_LIMIT),
     )
     while not stop.is_set():

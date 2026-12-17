@@ -30,6 +30,7 @@ from browserfleet_api.jobs.state_machine import (
     JobNotFoundError,
     JobState,
     JobVersionConflictError,
+    OutcomeUnknownError,
     RetryLimitExceededError,
     StateTransition,
     WorkflowDisabledError,
@@ -46,6 +47,7 @@ from browserfleet_api.jobs.state_machine import (
     start_transition,
     timeout_transition,
 )
+from browserfleet_api.liveness import an_api_has_been_alive
 from browserfleet_api.workflow_locks import lock_family_shared
 
 logger = logging.getLogger(__name__)
@@ -216,6 +218,65 @@ def _lock_attempt(
     )
 
 
+def _lock_lost_attempt(
+    session: Session,
+    job: Job,
+    *,
+    worker_id: UUID,
+    dispatch_id: UUID,
+    lease_id: UUID,
+    execution_id: UUID | None = None,
+) -> JobAttempt | None:
+    """The attempt a late report is about, if it was declared lost and not yet told.
+
+    The one exception to refusing a stale lease (ADR-0004, ADR-0009): the report
+    must come from the attempt's own worker and name its dispatch, lease and
+    execution, and it never changes the job. The job row is already locked.
+    """
+    attempt = _lock_attempt(session, job.tenant_id, job.id, dispatch_id)
+    if (
+        attempt is None
+        or attempt.status != LOST_STATUS
+        or attempt.worker_id != worker_id
+        or attempt.lease_id != lease_id
+        or (execution_id is not None and attempt.execution_id != execution_id)
+    ):
+        return None
+    return attempt
+
+
+def _record_late_report(
+    session: Session,
+    attempt: JobAttempt,
+    *,
+    status: str,
+    finished_at: datetime,
+    outcome_unknown: bool,
+    error_code: str | None = None,
+    error_message: str | None = None,
+) -> None:
+    """Put what really happened on a lost attempt. Its status leaving ``LOST`` is
+    what makes a repeat of the report do nothing."""
+    attempt.status = status
+    attempt.finished_at = finished_at
+    attempt.outcome_unknown = outcome_unknown
+    attempt.error_code = error_code
+    attempt.error_message = error_message
+    # No status change and nothing from the worker: clients read the attempt.
+    session.add(
+        JobEvent(
+            tenant_id=attempt.tenant_id,
+            job_id=attempt.job_id,
+            attempt_id=attempt.id,
+            event_type="job.late_result",
+            source="worker",
+            payload={},
+            created_at=_event_time(),
+        )
+    )
+    session.flush()
+
+
 def record_job_accepted(
     session: Session,
     *,
@@ -326,9 +387,26 @@ def record_job_rejected(
     """
     _require_transaction(session)
     job = _lock_job(session, tenant_id, job_id)
+    if job is None:
+        return False
+    lost = _lock_lost_attempt(
+        session, job, worker_id=worker_id, dispatch_id=dispatch_id, lease_id=lease_id
+    )
+    if lost is not None:
+        if lost.started_at is not None:
+            return False
+        _record_late_report(
+            session,
+            lost,
+            status="REJECTED",
+            finished_at=database_now(session),
+            outcome_unknown=False,
+            error_code="DISPATCH_REJECTED",
+            error_message=reason,
+        )
+        return True
     if (
-        job is None
-        or job.assigned_worker_id != worker_id
+        job.assigned_worker_id != worker_id
         or job.current_lease_id != lease_id
     ):
         return False
@@ -485,6 +563,26 @@ def record_job_completed(
     job = _lock_job(session, tenant_id, job_id)
     if job is None:
         raise JobNotFoundError("The job was not found.")
+    lost = _lock_lost_attempt(
+        session,
+        job,
+        worker_id=worker_id,
+        dispatch_id=dispatch_id,
+        lease_id=lease_id,
+        execution_id=execution_id,
+    )
+    if lost is not None:
+        lost.started_at = lost.started_at or started_at
+        lost.metrics = {"duration_ms": duration_ms}
+        lost.result_payload = result
+        _record_late_report(
+            session,
+            lost,
+            status="SUCCEEDED",
+            finished_at=finished_at,
+            outcome_unknown=False,
+        )
+        return job
     if job.assigned_worker_id != worker_id or job.current_lease_id != lease_id:
         raise InvalidJobTransitionError("Worker or lease does not match assigned job.")
 
@@ -517,6 +615,16 @@ def record_job_completed(
     return job
 
 
+# Failures that can cut a run short, so that what its workflow had done by then is
+# not known. A workflow that reports its own failure saw it through.
+_INTERRUPTING_CODES = frozenset({"JOB_TIMEOUT", "WORKER_SHUTDOWN", "EXECUTION_ERROR"})
+
+
+def _interrupted_unknown(error_code: str, workflow_started: bool | None) -> bool:
+    """Only for a granted run. A report that does not say is taken to have begun."""
+    return error_code in _INTERRUPTING_CODES and workflow_started is not False
+
+
 def record_job_failed(
     session: Session,
     *,
@@ -530,6 +638,7 @@ def record_job_failed(
     finished_at: datetime,
     error_code: str,
     error_message: str,
+    workflow_started: bool | None = None,
 ) -> Job:
     """Transition an active job to failed upon execution error.
 
@@ -540,10 +649,30 @@ def record_job_failed(
     job = _lock_job(session, tenant_id, job_id)
     if job is None:
         raise JobNotFoundError("The job was not found.")
+    timed_out = error_code == "JOB_TIMEOUT"
+    lost = _lock_lost_attempt(
+        session,
+        job,
+        worker_id=worker_id,
+        dispatch_id=dispatch_id,
+        lease_id=lease_id,
+        execution_id=execution_id,
+    )
+    if lost is not None:
+        lost.started_at = lost.started_at or started_at
+        _record_late_report(
+            session,
+            lost,
+            status="TIMED_OUT" if timed_out else "FAILED",
+            finished_at=finished_at,
+            outcome_unknown=_interrupted_unknown(error_code, workflow_started),
+            error_code=error_code,
+            error_message=error_message,
+        )
+        return job
     if job.assigned_worker_id != worker_id or job.current_lease_id != lease_id:
         raise InvalidJobTransitionError("Worker or lease does not match assigned job.")
 
-    timed_out = error_code == "JOB_TIMEOUT"
     transition = (
         timeout_transition(job.status) if timed_out else fail_transition(job.status)
     )
@@ -560,6 +689,10 @@ def record_job_failed(
             session, job, attempt, now=database_now(session), source="worker"
         )
         return job
+    # A run that was never granted did nothing, whatever cut it short.
+    attempt.outcome_unknown = attempt.status == "RUNNING" and _interrupted_unknown(
+        error_code, workflow_started
+    )
     attempt.status = "TIMED_OUT" if timed_out else "FAILED"
     attempt.started_at = attempt.started_at or started_at
     attempt.finished_at = finished_at
@@ -603,6 +736,33 @@ def record_job_cancelled(
     job = _lock_job(session, tenant_id, job_id)
     if job is None:
         raise JobNotFoundError("The job was not found.")
+    lost = _lock_lost_attempt(
+        session,
+        job,
+        worker_id=worker_id,
+        dispatch_id=dispatch_id,
+        lease_id=lease_id,
+        execution_id=execution_id,
+    )
+    if lost is not None:
+        _record_late_report(
+            session,
+            lost,
+            status="CANCELLED",
+            finished_at=finished_at,
+            outcome_unknown=workflow_started,
+            error_code=(
+                "CANCELLED_DURING_RUN" if workflow_started else "CANCELLED_BEFORE_START"
+            ),
+            error_message=(
+                "The worker reported late that it stopped the workflow. What it had "
+                "already done is not known."
+                if workflow_started
+                else "The worker reported late that it stopped the run before the "
+                "workflow started."
+            ),
+        )
+        return job
     if job.assigned_worker_id != worker_id or job.current_lease_id != lease_id:
         raise InvalidJobTransitionError("Worker or lease does not match assigned job.")
 
@@ -646,8 +806,8 @@ def find_expired_dispatches(
 ) -> list[tuple[UUID, UUID, UUID, datetime]]:
     """``(tenant_id, job_id, attempt_id, lease_expires_at)`` of lapsed dispatches.
 
-    The one query that reads across tenants: the process that expires dispatches
-    serves all of them. Reads only; ``expire_dispatch`` does the locking. Pages by
+    With ``find_lost_runs``, a query that reads across tenants: the process that
+    expires dispatches serves all of them. Reads only; ``expire_dispatch`` does the locking. Pages by
     ``(lease_expires_at, id)``: pass the last row's pair as ``after`` to continue.
     An attempt with no lease is never due (ADR-0007).
     """
@@ -724,6 +884,109 @@ def expire_dispatch(
     attempt.finished_at = now
     attempt.error_code = "DISPATCH_EXPIRED"
     attempt.error_message = "The dispatch was no longer current."
+    return True
+
+
+WORKER_LOST_CODE = "WORKER_LOST"
+# The attempt status of a run whose worker went silent. A later report from that
+# worker moves it to what really happened.
+LOST_STATUS = "LOST"
+
+
+def find_lost_runs(
+    session: Session,
+    *,
+    limit: int = 100,
+    after: tuple[datetime, UUID] | None = None,
+) -> list[tuple[UUID, UUID, UUID, datetime]]:
+    """``(tenant_id, job_id, attempt_id, lease_expires_at)`` of silent granted runs.
+
+    Across all tenants, for the scheduler. Reads only; ``record_run_lost`` does the
+    locking. Pages like ``find_expired_dispatches``. An attempt with no lease is
+    never due (ADR-0007).
+    """
+    statement = select(
+        JobAttempt.tenant_id,
+        JobAttempt.job_id,
+        JobAttempt.id,
+        JobAttempt.lease_expires_at,
+    ).where(
+        JobAttempt.status == "RUNNING",
+        JobAttempt.lease_expires_at <= func.now(),
+    )
+    if after is not None:
+        statement = statement.where(
+            or_(
+                JobAttempt.lease_expires_at > after[0],
+                and_(JobAttempt.lease_expires_at == after[0], JobAttempt.id > after[1]),
+            )
+        )
+    rows = session.execute(
+        statement.order_by(JobAttempt.lease_expires_at, JobAttempt.id).limit(limit)
+    )
+    return [(row[0], row[1], row[2], row[3]) for row in rows]
+
+
+def record_run_lost(
+    session: Session, *, tenant_id: UUID, job_id: UUID, attempt_id: UUID
+) -> bool:
+    """End one granted run whose lease has run out; False if it is no longer due.
+
+    Locks the job, then the attempt, and tests status, lease and the liveness guard
+    only after both are held: a renewal or a report that commits first wins. Neither
+    the tenant's status nor the workflow's is asked: a silent run of a suspended
+    tenant or a disabled workflow must end too.
+    """
+    _require_transaction(session)
+    job = _lock_job(session, tenant_id, job_id)
+    if job is None:
+        return False
+    attempt = session.scalar(
+        select(JobAttempt)
+        .where(
+            JobAttempt.tenant_id == tenant_id,
+            JobAttempt.id == attempt_id,
+            JobAttempt.status == "RUNNING",
+            JobAttempt.lease_expires_at <= func.now(),
+        )
+        .with_for_update()
+    )
+    if attempt is None or not an_api_has_been_alive(session):
+        return False
+    now = database_now(session)
+    current = job.current_lease_id == attempt.lease_id and job.status in (
+        JobState.RUNNING.value,
+        JobState.CANCEL_REQUESTED.value,
+    )
+    attempt.status = LOST_STATUS
+    attempt.finished_at = now
+    attempt.error_code = WORKER_LOST_CODE
+    attempt.error_message = (
+        "The worker stopped renewing the job's lease. What the run had done is "
+        "not known."
+    )
+    attempt.outcome_unknown = True
+    session.flush()
+    if not current:
+        logger.warning(
+            "closing attempt %s of job %s, which is not current", attempt.id, job_id
+        )
+        return True
+    transition = (
+        cancel_stopped_transition(job.status)
+        if job.status == JobState.CANCEL_REQUESTED.value
+        else fail_transition(job.status)
+    )
+    _apply_transition(
+        session,
+        job,
+        transition=transition,
+        expected_version=job.version,
+        values={"finished_at": now, "current_lease_id": None},
+        attempt_id=attempt.id,
+        source="scheduler",
+        event_extra={"error_code": WORKER_LOST_CODE},
+    )
     return True
 
 
@@ -924,8 +1187,13 @@ def retry_failed_job(
     tenant_id: UUID,
     job_id: UUID,
     expected_version: int,
+    confirm_unknown_outcome: bool = False,
 ) -> Job:
-    """Requeue a failed job once per current version, preserving its history."""
+    """Requeue a failed job once per current version, preserving its history.
+
+    If what its last run did is not known, running it again may do it twice, so the
+    caller has to say so.
+    """
     _require_transaction(session)
     job = _get_job(session, tenant_id=tenant_id, job_id=job_id)
     _require_version(job, expected_version)
@@ -943,6 +1211,9 @@ def retry_failed_job(
     _require_version(job, expected_version)
     transition = manual_retry_transition(job.status)
     _require_workflow_enabled(session, tenant_id=tenant_id, job=job, shared=True)
+    # Under the job lock, which a late report also takes before it settles this.
+    if not confirm_unknown_outcome and _last_run_outcome_unknown(session, job):
+        raise OutcomeUnknownError("The outcome of the job's last run is not known.")
 
     new_max_attempts = job.max_attempts + 1
     if new_max_attempts > 2_147_483_647:
@@ -961,6 +1232,21 @@ def retry_failed_job(
         },
     )
     return job
+
+
+def _last_run_outcome_unknown(session: Session, job: Job) -> bool:
+    """Of the latest attempt that was not put back unrun (rejected or expired)."""
+    unknown = session.scalar(
+        select(JobAttempt.outcome_unknown)
+        .where(
+            JobAttempt.tenant_id == job.tenant_id,
+            JobAttempt.job_id == job.id,
+            JobAttempt.status.not_in(REQUEUED_ATTEMPT_STATUSES),
+        )
+        .order_by(JobAttempt.attempt_number.desc())
+        .limit(1)
+    )
+    return unknown is True
 
 
 def _apply_transition(

@@ -2,7 +2,10 @@
 
 import asyncio
 import hashlib
+import logging
 import os
+import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -36,13 +39,18 @@ from browserfleet_api.scheduler import main as scheduler_main
 from browserfleet_api.workers import router as worker_routes
 from browserfleet_api.workers import service as worker_service
 from browserfleet_worker.agent.execution_manager import ExecutionManager
-from browserfleet_worker.client import WorkerClient, WorkerTransport, connect_websocket
+from browserfleet_worker.client import (
+    ConnectionRejectedError,
+    WorkerClient,
+    WorkerTransport,
+    connect_websocket,
+)
 from browserfleet_worker.config import WorkerCapabilities, WorkerConfig, WorkerResources
 from browserfleet_worker.environments.docker_linux import DockerLinuxEnvironment
 from playwright.async_api import Browser, BrowserContext
 from playwright.sync_api import sync_playwright
 from pydantic import SecretStr
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, select, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session
 
@@ -164,6 +172,7 @@ def database_url() -> Iterator[str]:
                         "job:read",
                         "job:write",
                         "worker:read",
+                        "worker:write",
                         "worker:provision",
                     ],
                 )
@@ -346,7 +355,8 @@ def worker_process(
         asyncio.run_coroutine_threadsafe(closing, loop).result(10)
 
     def serve() -> None:
-        with suppress(asyncio.CancelledError):
+        # A disabled worker's reconnect is refused, which ends it.
+        with suppress(asyncio.CancelledError, ConnectionRejectedError):
             loop.run_until_complete(task)
 
     thread = threading.Thread(target=serve, daemon=True)
@@ -911,3 +921,159 @@ def test_duplicate_broker_delivery_executes_once(
     assert events.count("job.dispatched") == 1
     assert environment.contexts == 1
     assert len(sends) == expected, "the copies must actually have reached the worker"
+
+
+# ------------------------------------------------------------------- worker loss
+
+# The shipped client, connector and Chromium adapter as a process of their own, so
+# that it can be killed. Only TLS is left out, as in ``worker_process``.
+_WORKER_PROGRAM = """
+import asyncio, os
+from uuid import UUID
+from browserfleet_worker.client import WorkerClient
+from browserfleet_worker.config import WorkerCapabilities, WorkerConfig, WorkerResources
+from pydantic import SecretStr
+
+config = WorkerConfig(
+    endpoint="wss://fleet.local/api/v1/workers/connect",
+    credential=SecretStr(os.environ["E2E_CREDENTIAL"]),
+    worker_id=UUID(os.environ["E2E_WORKER_ID"]),
+    worker_name="doomed-worker",
+    platform="linux",
+    environment="docker",
+    worker_version="0.1.0",
+    capabilities=WorkerCapabilities(
+        browsers=["chromium"],
+        execution_modes=["headless"],
+        session_modes=["ephemeral"],
+        max_concurrency=1,
+    ),
+    resources=WorkerResources(cpu_cores=2, memory_mb=2048),
+).model_copy(update={"endpoint": os.environ["E2E_ENDPOINT"]})
+asyncio.run(WorkerClient(config).run())
+"""
+
+
+def test_killed_worker_job_is_lost_end_to_end(
+    api: httpx2.Client,
+    chromium: None,
+    demo_url: str,
+    database_url: str,
+    tmp_path: Path,
+) -> None:
+    """A worker process dies mid-job. The scheduler ends its job once the lease is
+    out; the lease and the API's age are moved back instead of being waited for."""
+    registered = api.post(
+        "/api/v1/workers/register",
+        json={
+            "worker_name": "doomed-worker",
+            "platform": "linux",
+            "environment": "docker",
+            "max_concurrency": 1,
+        },
+    ).json()
+    worker_path = f"/api/v1/workers/{registered['worker']['id']}"
+    log = tmp_path / "worker.log"
+    with log.open("wb") as output:
+        process = subprocess.Popen(
+            [sys.executable, "-c", _WORKER_PROGRAM],
+            env={
+                **os.environ,
+                "PYTHONPATH": str(REPOSITORY_ROOT / "workers/agent"),
+                "E2E_CREDENTIAL": registered["credential"],
+                "E2E_WORKER_ID": registered["worker"]["id"],
+                "E2E_ENDPOINT": (
+                    f"ws://127.0.0.1:{api.base_url.port}/api/v1/workers/connect"
+                ),
+            },
+            stdout=output,
+            stderr=subprocess.STDOUT,
+        )
+    engine = create_engine(database_url)
+    try:
+        url = demo_url.replace("index.html", "never-loads")
+        job = _submit_job(api, "demo_extraction", url)
+        job_path = f"/api/v1/jobs/{job['id']}"
+
+        def workflow_running() -> bool:
+            assert process.poll() is None, log.read_text(errors="replace")
+            events = api.get(f"{job_path}/events").json()["items"]
+            return any(
+                event["payload"].get("message") == "running workflow"
+                for event in events
+            )
+
+        _wait_for(workflow_running, "the workflow to run")
+
+        process.kill()
+        process.wait(10)
+        _wait_for(
+            lambda: api.get(worker_path).json()["status"] == "OFFLINE",
+            "the dead worker's socket to be noticed",
+        )
+        assert api.get(job_path).json()["status"] == "RUNNING"
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "UPDATE job_attempts "
+                    "SET lease_expires_at = now() - interval '5 seconds'"
+                )
+            )
+            # The API itself writes this row: exactly one process is alive.
+            aged = connection.execute(
+                text(
+                    "UPDATE api_instances SET alive_since = now() - interval '2 minutes'"
+                )
+            )
+            assert aged.rowcount == 1
+
+        _wait_for(
+            lambda: api.get(job_path).json()["status"] != "RUNNING", "the job to end"
+        )
+
+        assert api.get(job_path).json()["status"] == "FAILED"
+        [attempt] = api.get(f"{job_path}/attempts").json()["items"]
+        assert (attempt["status"], attempt["error_code"]) == ("LOST", "WORKER_LOST")
+        assert attempt["outcome_unknown"] is True
+        refused = api.post(
+            f"{job_path}/retry",
+            headers={"If-Match": api.get(job_path).headers["etag"]},
+        )
+        assert refused.json()["error"]["code"] == "OUTCOME_UNKNOWN"
+    finally:
+        engine.dispose()
+        if process.poll() is None:
+            process.kill()
+            process.wait(10)
+
+
+def test_disabling_a_worker_stops_its_browser_end_to_end(
+    api: httpx2.Client,
+    worker: UUID,
+    environment: _RecordingEnvironment,
+    demo_url: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The worker must read ``job.cancel`` before it sees its socket close."""
+    caplog.set_level(logging.INFO, logger="browserfleet_worker.client")
+    url = demo_url.replace("index.html", "never-loads")
+    job = _submit_job(api, "demo_extraction", url)
+    job_path = f"/api/v1/jobs/{job['id']}"
+    _wait_for(
+        lambda: (
+            api.get(job_path).json()["status"] == "RUNNING"
+            and environment.contexts == 1
+        ),
+        "the job to be running",
+    )
+
+    asked = time.monotonic()
+    assert api.post(f"/api/v1/workers/{worker}/disable").status_code == 204
+    _wait_for(lambda: environment.contexts_closed == 1, "the browser to close")
+
+    # Well inside the job's own deadline, which is what ended it before.
+    assert time.monotonic() - asked < PROMPT_SECONDS
+    assert "worker_disabled" in caplog.text
+    # It cannot report, so the job waits for its lease to run out.
+    assert api.get(job_path).json()["status"] == "RUNNING"
+    environment.assert_everything_closed()

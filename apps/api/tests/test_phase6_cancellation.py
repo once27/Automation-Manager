@@ -458,12 +458,13 @@ def test_a_stop_report_nobody_asked_for_changes_nothing(
 
 
 @pytest.mark.parametrize(
-    ("message_type", "error_code", "expected"),
+    ("message_type", "error_code", "expected", "unknown"),
     [
-        ("job.completed", None, "SUCCEEDED"),
-        ("job.failed", "WORKFLOW_ERROR", "FAILED"),
-        ("job.failed", "WORKER_SHUTDOWN", "FAILED"),
-        ("job.failed", "JOB_TIMEOUT", "TIMED_OUT"),
+        ("job.completed", None, "SUCCEEDED", False),
+        ("job.failed", "WORKFLOW_ERROR", "FAILED", False),
+        # Cut short, and the report does not say the workflow had not begun.
+        ("job.failed", "WORKER_SHUTDOWN", "FAILED", True),
+        ("job.failed", "JOB_TIMEOUT", "TIMED_OUT", True),
     ],
 )
 def test_result_after_cancel_is_recorded(
@@ -473,6 +474,7 @@ def test_result_after_cancel_is_recorded(
     message_type: str,
     error_code: str | None,
     expected: str,
+    unknown: bool,
 ) -> None:
     with _connect(api_client) as websocket:
         _, execution = _run(api_client, websocket, seed)
@@ -494,7 +496,7 @@ def test_result_after_cancel_is_recorded(
     [attempt] = _attempts(migrated_engine, seed.job_id)
     assert attempt.status == expected
     assert attempt.error_code == error_code
-    assert attempt.outcome_unknown is False
+    assert attempt.outcome_unknown is unknown
 
 
 def test_a_result_for_a_run_that_was_never_granted_is_refused(
