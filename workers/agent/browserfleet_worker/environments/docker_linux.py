@@ -106,6 +106,16 @@ class DockerLinuxEnvironment(BrowserEnvironment):
         """Launch a Chromium browser process inside container."""
         if self._playwright is None:
             await self.start()
+        return await self._launch(browser_name, headless, extra_args)
+
+    async def _launch(
+        self,
+        browser_name: str,
+        headless: bool,
+        extra_args: list[str] | None = None,
+        **options: Any,
+    ) -> Browser:
+        """Launch with the started driver; ``options`` go to every browser type."""
         assert self._playwright is not None
 
         # The worker image turns the sandbox on. Elsewhere it stays off, because
@@ -125,16 +135,19 @@ class DockerLinuxEnvironment(BrowserEnvironment):
                     args=args,
                     chromium_sandbox=sandbox,
                     timeout=timeout,
+                    **options,
                 )
             case "firefox":
                 return await self._playwright.firefox.launch(
                     headless=headless,
                     timeout=timeout,
+                    **options,
                 )
             case "webkit":
                 return await self._playwright.webkit.launch(
                     headless=headless,
                     timeout=timeout,
+                    **options,
                 )
             case _:
                 raise ValueError(f"unsupported browser: {browser_name}")

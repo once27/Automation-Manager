@@ -23,6 +23,10 @@ RUN uv sync --locked --no-dev --package browserfleet-worker --no-install-project
 RUN apt-get update && apt-get install -y --no-install-recommends tini=0.19.0-1 \
     && rm -rf /var/lib/apt/lists/*
 
+# Where the displays of headed browsers put their sockets. Made here so that it is
+# root's, as on any Linux desktop, and not the worker's. The base image has Xvfb.
+RUN mkdir -m 1777 /tmp/.X11-unix
+
 COPY workers/agent/browserfleet_worker workers/agent/browserfleet_worker
 
 # The provisioned worker.json holds a credential: mount it, never copy it in.

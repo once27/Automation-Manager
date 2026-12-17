@@ -81,6 +81,10 @@ jobs:
       - name: Install pinned Chromium
         run: uv run --package browserfleet-worker playwright install --with-deps chromium
 
+      # It comes with the packages above. The headed tests fail in CI without it.
+      - name: Check that Xvfb is installed
+        run: command -v Xvfb
+
       # A service container cannot pass the `server` argument MinIO needs.
       - name: Start MinIO
         run: |
@@ -138,8 +142,16 @@ jobs:
           --entrypoint /app/.venv/bin/python browserfleet-worker -
           < workers/docker/smoke.py
 
-      # Through the image's own entrypoint, which the step above replaces.
-      - name: Check that the image reaps orphaned processes and stops cleanly
+      # Each headed job has a virtual display (Xvfb) of its own.
+      - name: Run a headed job in Chromium inside the image
+        run: >-
+          docker run --rm -i --cpus 2 --memory 2g --pids-limit 512
+          --security-opt seccomp=workers/docker/seccomp_profile.json
+          --entrypoint /app/.venv/bin/python browserfleet-worker - headed
+          < workers/docker/smoke.py
+
+      # Through the image's own entrypoint, which the steps above replace.
+      - name: Check that the image cleans up after its jobs and stops cleanly
         run: python3 workers/docker/check_init.py browserfleet-worker
 
   dashboard:
