@@ -1,8 +1,9 @@
 """End the granted runs whose worker has stopped renewing their lease.
 
-The job becomes ``FAILED``, or ``CANCELLED`` if that had been asked for, and the
-attempt ``LOST`` with an unknown outcome: the worker may have done some or all of
-it. Nothing is queued again (ADR-0009). Nothing is declared lost unless an API
+The attempt becomes ``LOST`` with an unknown outcome: the worker may have done
+some or all of the run. The job becomes ``FAILED``, or ``CANCELLED`` if that had
+been asked for (ADR-0009), or ``RETRY_PENDING`` if its workflow version is safe to
+repeat and it has runs left (ADR-0010). Nothing is declared lost unless an API
 process has been there to renew the leases (``liveness``).
 """
 

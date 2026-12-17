@@ -69,6 +69,8 @@ class Job(JobSummary):
     retry_policy: dict[str, Any]
     artifacts: dict[str, Any]
     result: dict[str, Any] | None
+    #: The latest moment a run may still be going on; None for no limit.
+    deadline_at: datetime | None = None
 
 
 class JobEvent(_Model):
@@ -132,6 +134,8 @@ class WorkflowVersion(_Model):
     entrypoint: str
     checksum: str
     config_schema: dict[str, Any]
+    #: Whether the server may run this version's failed jobs again by itself.
+    retry_safe: bool = False
     enabled: bool
     created_at: datetime
 

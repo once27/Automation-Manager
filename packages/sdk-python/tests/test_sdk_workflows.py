@@ -47,6 +47,24 @@ _FIELDS: dict[str, Any] = {
 }
 
 
+def test_retry_safe_is_sent_only_when_asked_for_and_read_back() -> None:
+    """An older server refuses a field it does not know, and answers without it."""
+    script = Script(
+        ok({**_family(), "versions": [_version()]}, 201),
+        ok({**_version("1.1.0"), "retry_safe": True}, 201),
+    )
+    client = make_client(script)
+
+    created = client.workflows.create("demo_extraction", "1.0.0", **_FIELDS)
+    added = client.workflows.add_version(FAMILY, "1.1.0", retry_safe=True, **_FIELDS)
+
+    first, second = (sent_body(request) for request in script.requests)
+    assert "retry_safe" not in first
+    assert second["retry_safe"] is True
+    assert created.versions[0].retry_safe is False
+    assert added.retry_safe is True
+
+
 def test_create_add_version_list_and_get() -> None:
     script = Script(
         ok({**_family(), "versions": [_version()]}, 201),

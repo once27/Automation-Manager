@@ -19,6 +19,7 @@ def _version_body(
     entrypoint: str,
     checksum: str,
     config_schema: Mapping[str, Any] | None,
+    retry_safe: bool,
 ) -> dict[str, Any]:
     body: dict[str, Any] = {
         "version": version,
@@ -28,6 +29,9 @@ def _version_body(
     }
     if config_schema is not None:
         body["config_schema"] = dict(config_schema)
+    # Left out when not asked for: an older server refuses fields it does not know.
+    if retry_safe:
+        body["retry_safe"] = True
     return body
 
 
@@ -50,11 +54,19 @@ class Workflows:
         entrypoint: str,
         checksum: str,
         config_schema: Mapping[str, Any] | None = None,
+        retry_safe: bool = False,
     ) -> WorkflowDetail:
-        """Register a workflow family with its first version."""
+        """Register a workflow family with its first version.
+
+        ``retry_safe=True`` lets the server run a failed job of this version again
+        by itself. Say so only if it is safe even when an earlier run did all or
+        part of its work, or is still running. It cannot be changed afterwards.
+        """
         body = {
             "name": name,
-            **_version_body(version, package_ref, entrypoint, checksum, config_schema),
+            **_version_body(
+                version, package_ref, entrypoint, checksum, config_schema, retry_safe
+            ),
         }
         response = self._transport.request(
             "POST", "api/v1/workflows", content=encode_body(body), retry=Retry.NOT_SENT
@@ -70,8 +82,12 @@ class Workflows:
         entrypoint: str,
         checksum: str,
         config_schema: Mapping[str, Any] | None = None,
+        retry_safe: bool = False,
     ) -> WorkflowVersion:
-        body = _version_body(version, package_ref, entrypoint, checksum, config_schema)
+        """Add a version. ``retry_safe`` is as in ``create``."""
+        body = _version_body(
+            version, package_ref, entrypoint, checksum, config_schema, retry_safe
+        )
         response = self._transport.request(
             "POST",
             f"api/v1/workflows/{resource_id(workflow_id)}/versions",

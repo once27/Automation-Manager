@@ -8,8 +8,8 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterator
-from contextlib import suppress
+from collections.abc import Callable, Generator, Iterator
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from functools import partial
 from http.server import (
@@ -295,10 +295,21 @@ def worker_process(
     max_concurrency: int,
 ) -> Iterator[_Worker]:
     """Run the shipped client, connector and Chromium adapter in a thread."""
+    with _running_worker(api, environment, max_concurrency) as worker:
+        yield worker
+
+
+@contextmanager
+def _running_worker(
+    api: httpx2.Client,
+    environment: _RecordingEnvironment,
+    max_concurrency: int = 1,
+    name: str = "e2e-worker",
+) -> Generator[_Worker]:
     registered = api.post(
         "/api/v1/workers/register",
         json={
-            "worker_name": "e2e-worker",
+            "worker_name": name,
             "platform": "linux",
             "environment": "docker",
             "max_concurrency": max_concurrency,
@@ -309,7 +320,7 @@ def worker_process(
         endpoint="wss://fleet.local/api/v1/workers/connect",
         credential=SecretStr(registered["credential"]),
         worker_id=worker_id,
-        worker_name="e2e-worker",
+        worker_name=name,
         platform="linux",
         environment="docker",
         worker_version="0.1.0",
@@ -1077,3 +1088,80 @@ def test_disabling_a_worker_stops_its_browser_end_to_end(
     # It cannot report, so the job waits for its lease to run out.
     assert api.get(job_path).json()["status"] == "RUNNING"
     environment.assert_everything_closed()
+
+
+def test_killed_worker_safe_job_succeeds_elsewhere_end_to_end(
+    api: httpx2.Client,
+    database_url: str,
+    worker_process: _Worker,
+    demo_url: str,
+) -> None:
+    """Cut off mid-run and never back: the run is lost, retried and done elsewhere."""
+    api.post(
+        "/api/v1/workflows",
+        json={
+            "name": "demo_extraction",
+            "version": "1.0.0",
+            "package_ref": "local/demo_extraction",
+            "entrypoint": "run",
+            "checksum": "sha256:demo_extraction",
+            "retry_safe": True,
+        },
+    ).raise_for_status()
+    submitted = api.post(
+        "/api/v1/jobs",
+        json={
+            "workflow": {"name": "demo_extraction", "version": "1.0.0"},
+            "execution": {"timeout_seconds": 60},
+            "requirements": {},
+            "input": {"url": demo_url.replace("index.html", "slow")},
+            "retry_policy": {"max_attempts": 2, "initial_backoff_seconds": 1},
+        },
+    )
+    submitted.raise_for_status()
+    job_path = f"/api/v1/jobs/{submitted.json()['id']}"
+
+    def status() -> str:
+        return api.get(job_path).json()["status"]
+
+    _wait_for(lambda: status() == "RUNNING", "the job to be running")
+    worker_process.cut_connection()
+    _wait_for(
+        lambda: (
+            api.get(f"/api/v1/workers/{worker_process.id}").json()["status"]
+            == "OFFLINE"
+        ),
+        "the API to notice",
+    )
+    # Not waited out: the job's lease has run out, and the loss pass, which waits
+    # until an API has been alive for a minute, is told that one has.
+    engine = create_engine(database_url)
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "UPDATE api_instances SET alive_since = alive_since "
+                "- interval '120 seconds'"
+            )
+        )
+        connection.execute(
+            text(
+                "UPDATE job_attempts SET lease_expires_at = now() - interval '1 second'"
+            )
+        )
+    engine.dispose()
+
+    with _running_worker(api, _RecordingEnvironment(), name="e2e-second") as second:
+        _wait_for(lambda: status() == "SUCCEEDED", "the retry to succeed")
+
+        first_attempt, retry = api.get(f"{job_path}/attempts").json()["items"]
+        assert (first_attempt["status"], first_attempt["error_code"]) == (
+            "LOST",
+            "WORKER_LOST",
+        )
+        assert first_attempt["worker_id"] == str(worker_process.id)
+        assert (retry["status"], retry["worker_id"]) == ("SUCCEEDED", str(second.id))
+        events = api.get(f"{job_path}/events").json()["items"]
+        types = [event["event_type"] for event in events]
+        assert types.count("job.retry_scheduled") == 1
+        assert types.count("job.retry_ready") == 1
+        assert "job.failed" not in types

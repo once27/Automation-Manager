@@ -1,6 +1,8 @@
 """What a newer server may add must not break an older client (T10)."""
 
-from browserfleet import JobStatus
+from datetime import UTC, datetime
+
+from browserfleet import Job, JobStatus
 from sdk_support import JOB_ID, Script, job, make_client, ok
 
 
@@ -16,6 +18,12 @@ def test_an_unknown_state_reason_and_field_are_kept_or_ignored() -> None:
     assert parsed.status == "PAUSED"
     assert parsed.scheduling_reason == "A_NEW_REASON"
     assert not hasattr(parsed, "a_new_field")
+
+
+def test_a_job_has_a_deadline_or_none() -> None:
+    assert Job.model_validate(job()).deadline_at is None
+    dated = Job.model_validate(job(deadline_at="2030-01-02T03:04:05Z"))
+    assert dated.deadline_at == datetime(2030, 1, 2, 3, 4, 5, tzinfo=UTC)
 
 
 def test_the_known_states_compare_with_the_wire_strings() -> None:

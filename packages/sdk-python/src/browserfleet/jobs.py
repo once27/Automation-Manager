@@ -2,6 +2,7 @@
 
 import math
 from collections.abc import Mapping
+from datetime import datetime
 from typing import Any, TypedDict
 from uuid import UUID, uuid4
 
@@ -88,6 +89,14 @@ def _idempotency_key(value: str | None) -> str:
     return key
 
 
+def _date_time(value: datetime | str) -> str:
+    if isinstance(value, str):
+        return value
+    if value.utcoffset() is None:
+        raise ValueError("deadline_at must carry a time zone")
+    return value.isoformat()
+
+
 def _if_match(version: int) -> dict[str, str]:
     if isinstance(version, bool) or version < 1:
         raise ValueError("version must be the job's version, a positive integer")
@@ -119,6 +128,7 @@ class Jobs:
         requirements: Requirements | Mapping[str, Any] | None = None,
         retry_policy: RetryPolicy | Mapping[str, Any] | None = None,
         artifacts: ArtifactPolicy | Mapping[str, Any] | None = None,
+        deadline_at: datetime | str | None = None,
         idempotency_key: str | None = None,
     ) -> JobAccepted:
         """Submit a job for one registered workflow version.
@@ -128,6 +138,11 @@ class Jobs:
         restarts. For that, derive the key from your business record. The same key
         with the same arguments returns the same job; with other arguments it
         raises ``ConflictError``. An error carries the key that was used.
+
+        ``deadline_at`` is the latest moment a run may still be going on: a job
+        that is still waiting then ends ``TIMED_OUT``. A ``datetime`` must carry
+        a time zone, and one in the past is refused. A replay names the same
+        moment, so compute it from your record, not from the current time.
         """
         key = _idempotency_key(idempotency_key)
         body: dict[str, Any] = {
@@ -139,6 +154,8 @@ class Jobs:
         }
         if artifacts is not None:
             body["artifacts"] = dict(artifacts)
+        if deadline_at is not None:
+            body["deadline_at"] = _date_time(deadline_at)
         content = encode_body(body)
         try:
             response = self._transport.request(
@@ -284,7 +301,7 @@ class Jobs:
         version: int,
         confirm_unknown_outcome: bool = False,
     ) -> Job:
-        """Queue a failed job again. It runs the workflow's side effects again.
+        """Queue a failed or timed-out job again. Its side effects run again.
 
         If what the last run did is not known, the API refuses with a
         ``ConflictError`` whose code is ``OUTCOME_UNKNOWN``. Check what the run did,

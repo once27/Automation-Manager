@@ -30,6 +30,7 @@ _CATEGORIES: dict[str, ErrorCategory] = {
     "WORKER_LOST": ErrorCategory.WORKER_LOST,
     "WORKER_SHUTDOWN": ErrorCategory.WORKER_LOST,
     "JOB_TIMEOUT": ErrorCategory.TIMEOUT,
+    "DEADLINE_PASSED": ErrorCategory.TIMEOUT,  # never started in time
     "EXECUTION_ERROR": ErrorCategory.EXECUTION,
     "WORKFLOW_ERROR": ErrorCategory.WORKFLOW,
     "JOB_NOT_DISPATCHABLE": ErrorCategory.UNSUPPORTED,

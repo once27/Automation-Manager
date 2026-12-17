@@ -299,7 +299,8 @@ def find_lost_runs_held(
 ) -> list[JobCancelPayload]:
     """Which of the runs the worker says it holds were declared lost: stop them.
 
-    Their jobs have ended, so what the worker does with them now is wasted, and may
+    Each job has ended or is being retried, so what the worker does with that run now
+    is wasted, and may
     run beside a retry. Read like ``find_cancel_requests``, without locks.
     """
     if not lease_ids and not execution_ids:

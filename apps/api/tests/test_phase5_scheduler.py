@@ -44,6 +44,7 @@ from browserfleet_api.scheduler.eligibility import (
     WORKFLOW_DISABLED,
     WORKFLOW_NOT_ADVERTISED,
 )
+from browserfleet_api.scheduler.promotion import promote_due_retries
 from browserfleet_api.workers.router import router as workers_router
 from browserfleet_api.workflow_locks import lock_family_exclusive, lock_family_shared
 from browserfleet_api.workflows import router as workflows_router
@@ -1689,7 +1690,7 @@ def test_a_worker_row_held_too_long_skips_the_job_for_this_pass(
     assert run_dispatch_pass(factory) == 1  # the next pass places it
 
 
-@pytest.mark.parametrize("path", ["submit", "placement", "retry"])
+@pytest.mark.parametrize("path", ["submit", "placement", "retry", "promotion"])
 def test_every_path_into_the_queue_waits_for_a_pending_disable(
     factory: sessionmaker[Session],
     client: TestClient,
@@ -1706,6 +1707,13 @@ def test_every_path_into_the_queue_waits_for_a_pending_disable(
         failed_job = make_job(session, tenant, workflow)
         failed_job.status = "FAILED"
         failed_id = failed_job.id
+        waiting_job = make_job(
+            session,
+            tenant,
+            workflow,
+            available_at=datetime.now(UTC) - timedelta(seconds=1),
+        )
+        waiting_job.status = "RETRY_PENDING"
         family_id, family_name = family.id, family.name
     version = _job(factory, failed_id).version
     done = threading.Event()
@@ -1715,6 +1723,8 @@ def test_every_path_into_the_queue_waits_for_a_pending_disable(
             client.post("/api/v1/jobs", json=_submission(), headers=AUTH)
         elif path == "placement":
             assign(factory, queued, skip_backoff=False)
+        elif path == "promotion":
+            assert promote_due_retries(factory) == 1
         else:
             client.post(
                 f"/api/v1/jobs/{failed_id}/retry",

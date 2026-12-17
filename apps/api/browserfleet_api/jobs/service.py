@@ -2,12 +2,13 @@
 
 import logging
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, NoReturn, cast
 from uuid import UUID
 
-from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy import and_, exists, func, or_, select, update
 from sqlalchemy.orm import Session
+from sqlalchemy.sql.elements import ColumnElement
 
 from browserfleet_api.db.models import (
     Job,
@@ -25,7 +26,9 @@ from browserfleet_api.jobs.leases import (
     lease_length,
     requeue_delay,
 )
+from browserfleet_api.jobs.retry import retry_delay
 from browserfleet_api.jobs.state_machine import (
+    DeadlinePassedError,
     InvalidJobTransitionError,
     JobNotFoundError,
     JobState,
@@ -38,12 +41,15 @@ from browserfleet_api.jobs.state_machine import (
     cancel_unstarted_transition,
     cancellation_transition,
     complete_transition,
+    deadline_transition,
     dispatch_transition,
     exhaust_transition,
     expire_transition,
     fail_transition,
     manual_retry_transition,
+    promote_retry_transition,
     reject_transition,
+    schedule_retry_transition,
     start_transition,
     timeout_transition,
 )
@@ -290,7 +296,8 @@ def record_job_accepted(
     """Decide whether a worker that accepted a dispatch may run it.
 
     Granted only when the dispatch is still the job's current one, its lease has
-    not run out, its tenant is active and its workflow is enabled. A grant makes
+    not run out, the job's deadline has not passed, its tenant is active and its
+    workflow is enabled. A grant makes
     the job ``RUNNING`` and renews the lease. A refusal changes nothing, except
     that a job with a cancel request, which provably never ran, is cancelled.
     Lock order is job, then attempt, then workflow, as everywhere else.
@@ -343,6 +350,8 @@ def record_job_accepted(
     now = database_clock(session)
     if attempt.lease_expires_at is not None and attempt.lease_expires_at <= now:
         return _refused("the lease has run out")
+    if job.deadline_at is not None and job.deadline_at <= now:
+        return _refused("the job's deadline has passed")
     expires = now + lease_length()
     attempt.status = "RUNNING"
     attempt.execution_id = execution_id
@@ -647,7 +656,8 @@ def record_job_failed(
     """Transition an active job to failed upon execution error.
 
     With a cancel request pending, a run that was never granted is cancelled
-    instead: it did nothing that could have failed (ADR-0009).
+    instead: it did nothing that could have failed (ADR-0009). A run of a version
+    that is safe to repeat may leave the job waiting for a retry (ADR-0010).
     """
     _require_transaction(session)
     job = _lock_job(session, tenant_id, job_id)
@@ -704,6 +714,10 @@ def record_job_failed(
     attempt.error_code = error_code
     attempt.error_message = error_message
 
+    delay = _automatic_retry_delay(session, job, error_code)
+    if delay is not None:
+        _schedule_retry(session, job, attempt, delay=delay, source="worker")
+        return job
     _apply_transition(
         session,
         job,
@@ -977,6 +991,17 @@ def record_run_lost(
             "closing attempt %s of job %s, which is not current", attempt.id, job_id
         )
         return True
+    delay = _automatic_retry_delay(session, job, WORKER_LOST_CODE)
+    if delay is not None:
+        _schedule_retry(
+            session,
+            job,
+            attempt,
+            delay=delay,
+            source="scheduler",
+            event_extra={"error_code": WORKER_LOST_CODE},
+        )
+        return True
     transition = (
         cancel_stopped_transition(job.status)
         if job.status == JobState.CANCEL_REQUESTED.value
@@ -991,6 +1016,280 @@ def record_run_lost(
         attempt_id=attempt.id,
         source="scheduler",
         event_extra={"error_code": WORKER_LOST_CODE},
+    )
+    return True
+
+
+def _automatic_retry_delay(
+    session: Session, job: Job, error_code: str
+) -> timedelta | None:
+    """Whether the run that just failed is run again, and after how long.
+
+    The job and attempt rows are held, and the failed attempt carries its new status.
+    No family lock is taken (it comes before the job's in ADR-0008's order): whether
+    the workflow is still enabled is asked when the retry is queued, and a version's
+    ``retry_safe`` never changes, so it is read without one.
+    """
+    retry_safe = session.scalar(
+        select(Workflow.retry_safe).where(
+            Workflow.tenant_id == job.tenant_id, Workflow.id == job.workflow_id
+        )
+    )
+    session.flush()
+    # A dispatch that was put back or cancelled before it started was not a run.
+    runs = session.scalar(
+        select(func.count())
+        .select_from(JobAttempt)
+        .where(
+            JobAttempt.tenant_id == job.tenant_id,
+            JobAttempt.job_id == job.id,
+            JobAttempt.status.not_in(REQUEUED_ATTEMPT_STATUSES),
+            JobAttempt.error_code.is_distinct_from("CANCELLED_BEFORE_START"),
+            _was_granted(),
+        )
+    )
+    seconds = retry_delay(
+        retry_safe=retry_safe is True,
+        error_code=error_code,
+        running=job.status == JobState.RUNNING.value,
+        runs=runs or 0,
+        max_attempts=job.max_attempts,
+        retry_policy=job.retry_policy,
+        seconds_left=seconds_until_deadline(session, job),
+    )
+    return None if seconds is None else timedelta(seconds=seconds)
+
+
+def _was_granted() -> ColumnElement[bool]:
+    """An attempt the server let run.
+
+    Both ways of granting write this event with the attempt's id. A failure reported
+    for a dispatch never granted leaves a FAILED or TIMED_OUT attempt without it.
+    """
+    return exists().where(
+        JobEvent.tenant_id == JobAttempt.tenant_id,
+        JobEvent.job_id == JobAttempt.job_id,
+        JobEvent.attempt_id == JobAttempt.id,
+        JobEvent.event_type == start_transition(JobState.DISPATCHED.value).event_type,
+    )
+
+
+def _schedule_retry(
+    session: Session,
+    job: Job,
+    attempt: JobAttempt,
+    *,
+    delay: timedelta,
+    source: str,
+    event_extra: dict[str, str | int | None] | None = None,
+) -> None:
+    """Leave the job waiting. In the transaction that records the failed run."""
+    _apply_transition(
+        session,
+        job,
+        transition=schedule_retry_transition(job.status),
+        expected_version=job.version,
+        values={
+            "assigned_worker_id": None,
+            "current_lease_id": None,
+            # The row locks are held: no wait is taken off the delay.
+            "available_at": database_clock(session) + delay,
+        },
+        attempt_id=attempt.id,
+        source=source,
+        event_extra=event_extra,
+    )
+
+
+def find_due_retries(
+    session: Session,
+    *,
+    limit: int = 100,
+    after: tuple[datetime, UUID] | None = None,
+) -> list[tuple[UUID, UUID, datetime]]:
+    """``(tenant_id, job_id, available_at)`` of retries that may be queued now.
+
+    Across all tenants, for the scheduler. Reads only; ``promote_retry`` does the
+    locking and asks everything again. Retries of a disabled workflow or an inactive
+    tenant are left out, so that they never fill a page. Pages by
+    ``(available_at, id)``.
+    """
+    statement = (
+        select(Job.tenant_id, Job.id, Job.available_at)
+        .join(
+            Workflow,
+            (Workflow.tenant_id == Job.tenant_id) & (Workflow.id == Job.workflow_id),
+        )
+        .join(
+            WorkflowFamily,
+            (WorkflowFamily.tenant_id == Workflow.tenant_id)
+            & (WorkflowFamily.id == Workflow.workflow_family_id),
+        )
+        .join(Tenant, Tenant.id == Job.tenant_id)
+        .where(
+            Job.status == "RETRY_PENDING",
+            Job.available_at <= func.now(),
+            _deadline_ahead(),
+            Tenant.status == "active",
+            Workflow.enabled.is_(True),
+            WorkflowFamily.enabled.is_(True),
+        )
+    )
+    if after is not None:
+        statement = statement.where(
+            or_(
+                Job.available_at > after[0],
+                and_(Job.available_at == after[0], Job.id > after[1]),
+            )
+        )
+    rows = session.execute(statement.order_by(Job.available_at, Job.id).limit(limit))
+    return [(row[0], row[1], cast(datetime, row[2])) for row in rows]
+
+
+def promote_retry(session: Session, *, tenant_id: UUID, job_id: UUID) -> bool:
+    """Queue one job whose retry delay has passed; False if it may not be.
+
+    Lock order (ADR-0008): family advisory lock, job, workflow. A job someone else
+    holds is skipped. One whose workflow or family is disabled, or whose tenant is
+    not active, stays ``RETRY_PENDING``.
+    """
+    _require_transaction(session)
+    family_id = session.scalar(
+        select(Workflow.workflow_family_id)
+        .join(
+            Job,
+            (Job.tenant_id == Workflow.tenant_id) & (Job.workflow_id == Workflow.id),
+        )
+        .where(Job.tenant_id == tenant_id, Job.id == job_id)
+    )
+    if family_id is None:
+        return False
+    lock_family_shared(session, family_id)
+    job = session.scalar(
+        select(Job)
+        .where(
+            Job.tenant_id == tenant_id,
+            Job.id == job_id,
+            Job.status == "RETRY_PENDING",
+            Job.available_at <= func.now(),
+            _deadline_ahead(),
+        )
+        .with_for_update(skip_locked=True)
+    )
+    if job is None or not _tenant_is_active(session, tenant_id):
+        return False
+    try:
+        _require_workflow_enabled(session, tenant_id=tenant_id, job=job, shared=True)
+    except WorkflowDisabledError:
+        return False
+    _apply_transition(
+        session,
+        job,
+        transition=promote_retry_transition(job.status),
+        expected_version=job.version,
+        values={"available_at": None},
+        source="scheduler",
+    )
+    return True
+
+
+DEADLINE_PASSED_CODE = "DEADLINE_PASSED"
+# The states in which a job has no run under way, so its deadline can end it.
+_WAITING_STATES = ("QUEUED", "RETRY_PENDING", "DISPATCHED")
+
+
+def _deadline_ahead() -> ColumnElement[bool]:
+    """A job that may still be given a run."""
+    return or_(Job.deadline_at.is_(None), Job.deadline_at > func.clock_timestamp())
+
+
+def seconds_until_deadline(session: Session, job: Job) -> float | None:
+    """What is left before the job's deadline, on the database clock."""
+    if job.deadline_at is None:
+        return None
+    return (job.deadline_at - database_clock(session)).total_seconds()
+
+
+def find_overdue_jobs(
+    session: Session,
+    *,
+    limit: int = 100,
+    after: tuple[datetime, UUID] | None = None,
+) -> list[tuple[UUID, UUID, datetime]]:
+    """``(tenant_id, job_id, deadline_at)`` of waiting jobs past their deadline.
+
+    Across all tenants, for the scheduler, whatever the state of their tenant or
+    workflow. Reads only; ``expire_deadline`` does the locking. A dispatch with no
+    lease (made before leases were stored) is left out. Pages by
+    ``(deadline_at, id)``.
+    """
+    leased = exists().where(
+        JobAttempt.tenant_id == Job.tenant_id,
+        JobAttempt.job_id == Job.id,
+        JobAttempt.lease_id == Job.current_lease_id,
+        JobAttempt.lease_expires_at.is_not(None),
+    )
+    statement = select(Job.tenant_id, Job.id, Job.deadline_at).where(
+        Job.status.in_(_WAITING_STATES),
+        Job.deadline_at <= func.now(),
+        or_(Job.status != "DISPATCHED", leased),
+    )
+    if after is not None:
+        statement = statement.where(
+            or_(
+                Job.deadline_at > after[0],
+                and_(Job.deadline_at == after[0], Job.id > after[1]),
+            )
+        )
+    rows = session.execute(statement.order_by(Job.deadline_at, Job.id).limit(limit))
+    return [(row[0], row[1], cast(datetime, row[2])) for row in rows]
+
+
+def expire_deadline(session: Session, *, tenant_id: UUID, job_id: UUID) -> bool:
+    """End one waiting job whose deadline has passed; False if it is not due.
+
+    Locks the job, then the attempt, and asks only after they are held: a grant that
+    commits first makes the job ``RUNNING``, which is left alone (its time limit was
+    shortened when it was dispatched), as is one being cancelled. Neither the
+    tenant's status nor the workflow's is asked.
+    """
+    _require_transaction(session)
+    job = _lock_job(session, tenant_id, job_id)
+    if job is None or job.status not in _WAITING_STATES or job.deadline_at is None:
+        return False
+    attempt: JobAttempt | None = None
+    if job.status == JobState.DISPATCHED.value:
+        attempt = session.scalar(
+            select(JobAttempt)
+            .where(
+                JobAttempt.tenant_id == tenant_id,
+                JobAttempt.job_id == job_id,
+                JobAttempt.lease_id == job.current_lease_id,
+                JobAttempt.status == "DISPATCHED",
+                JobAttempt.lease_expires_at.is_not(None),
+            )
+            .with_for_update()
+        )
+        if attempt is None:
+            return False
+    now = database_clock(session)
+    if job.deadline_at > now:
+        return False
+    if attempt is not None:
+        attempt.status = "EXPIRED"
+        attempt.finished_at = now
+        attempt.error_code = DEADLINE_PASSED_CODE
+        attempt.error_message = "The job's deadline passed before the run started."
+        session.flush()
+    _apply_transition(
+        session,
+        job,
+        transition=deadline_transition(job.status),
+        expected_version=job.version,
+        values={"finished_at": now, "available_at": None, "current_lease_id": None},
+        attempt_id=None if attempt is None else attempt.id,
+        source="scheduler",
+        event_extra={"error_code": DEADLINE_PASSED_CODE},
     )
     return True
 
@@ -1205,7 +1504,7 @@ def retry_failed_job(
     expected_version: int,
     confirm_unknown_outcome: bool = False,
 ) -> Job:
-    """Requeue a failed job once per current version, preserving its history.
+    """Requeue a failed or timed-out job once per current version, keeping history.
 
     If what its last run did is not known, running it again may do it twice, so the
     caller has to say so.
@@ -1227,6 +1526,10 @@ def retry_failed_job(
     _require_version(job, expected_version)
     transition = manual_retry_transition(job.status)
     _require_workflow_enabled(session, tenant_id=tenant_id, job=job, shared=True)
+    # The requeued job would be ended again at once, confirmed or not.
+    left = seconds_until_deadline(session, job)
+    if left is not None and left <= 0:
+        raise DeadlinePassedError("The job's deadline has passed.")
     # Under the job lock, which a late report also takes before it settles this.
     if not confirm_unknown_outcome and _last_run_outcome_unknown(session, job):
         raise OutcomeUnknownError("The outcome of the job's last run is not known.")
@@ -1251,13 +1554,14 @@ def retry_failed_job(
 
 
 def _last_run_outcome_unknown(session: Session, job: Job) -> bool:
-    """Of the latest attempt that was not put back unrun (rejected or expired)."""
+    """Of the latest granted attempt that was not put back unrun (rejected)."""
     unknown = session.scalar(
         select(JobAttempt.outcome_unknown)
         .where(
             JobAttempt.tenant_id == job.tenant_id,
             JobAttempt.job_id == job.id,
             JobAttempt.status.not_in(REQUEUED_ATTEMPT_STATUSES),
+            _was_granted(),
         )
         .order_by(JobAttempt.attempt_number.desc())
         .limit(1)

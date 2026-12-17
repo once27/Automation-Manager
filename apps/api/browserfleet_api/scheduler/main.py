@@ -2,7 +2,8 @@
 
 ``uv run --project apps/api python -m browserfleet_api.scheduler``. It puts back
 dispatches that ran out of lease, ends the runs of workers that have gone silent
-and places queued jobs on workers. It talks to
+and the waiting jobs that are past their deadline, queues the retries whose delay has passed and places queued jobs on workers. It
+talks to
 PostgreSQL only: it never connects to a worker, an API process or the broker.
 Several copies may run; every step is a row lock and a recheck.
 """
@@ -20,9 +21,11 @@ from browserfleet_api.db.schema_version import verify_schema_is_current
 from browserfleet_api.db.session import create_engine, create_session_factory
 from browserfleet_api.jobs.leases import job_lease_seconds
 from browserfleet_api.process_signals import install_stop_handlers
+from browserfleet_api.scheduler.deadline import time_out_overdue_jobs
 from browserfleet_api.scheduler.dispatch import PLACE_LIMIT, Dispatcher
 from browserfleet_api.scheduler.expiry import PASS_LIMIT, expire_dispatches
 from browserfleet_api.scheduler.loss import LossPass
+from browserfleet_api.scheduler.promotion import promote_due_retries
 
 logger = logging.getLogger(__name__)
 
@@ -51,17 +54,21 @@ def run(
     step: Callable[[sessionmaker[Session]], int] = expire_dispatches,
     dispatch: Callable[[sessionmaker[Session]], int] | None = None,
     lose: Callable[[sessionmaker[Session]], int] | None = None,
+    promote: Callable[[sessionmaker[Session]], int] = promote_due_retries,
+    deadline: Callable[[sessionmaker[Session]], int] = time_out_overdue_jobs,
 ) -> None:
     """Run the passes until ``stop`` is set, then return.
 
-    Each iteration runs all three, expiry, loss and placement, however busy any of
-    them was, so none can starve another. The wait is skipped only after a full pass: more
-    is probably due.
+    Each iteration runs all five, expiry, loss, deadline, promotion and placement,
+    however busy any of them was, so none can starve another. The wait is skipped
+    only after a full pass: more is probably due.
     """
     place = dispatch if dispatch is not None else Dispatcher()
     passes: tuple[tuple[str, Callable[[sessionmaker[Session]], int], int], ...] = (
         ("expiry", step, PASS_LIMIT),
         ("loss", lose if lose is not None else LossPass(), PASS_LIMIT),
+        ("deadline", deadline, PASS_LIMIT),
+        ("promotion", promote, PASS_LIMIT),
         ("dispatch", place, PLACE_LIMIT),
     )
     while not stop.is_set():

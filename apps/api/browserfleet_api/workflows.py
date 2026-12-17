@@ -6,7 +6,14 @@ from typing import Annotated, Any, NoReturn
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request, Response, status
-from pydantic import BaseModel, ConfigDict, Field, field_serializer, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    field_serializer,
+    field_validator,
+)
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -36,6 +43,8 @@ class WorkflowVersionInput(BaseModel):
     entrypoint: str = Field(max_length=255)
     checksum: str = Field(max_length=128)
     config_schema: dict[str, Any] = Field(default_factory=dict)
+    # Whether a run of this version may be repeated (ADR-0010). Set here only.
+    retry_safe: StrictBool = False
 
     @field_validator("version", "package_ref", "entrypoint", "checksum")
     @classmethod
@@ -69,6 +78,7 @@ class WorkflowVersionResponse(BaseModel):
     entrypoint: str
     checksum: str
     config_schema: dict[str, Any]
+    retry_safe: bool
     enabled: bool
     created_at: datetime
 
@@ -130,6 +140,7 @@ def _version_response(version: Workflow) -> WorkflowVersionResponse:
         entrypoint=version.entrypoint,
         checksum=version.checksum,
         config_schema=version.config_schema,
+        retry_safe=version.retry_safe,
         enabled=version.enabled,
         created_at=version.created_at,
     )
@@ -222,6 +233,7 @@ def create_workflow(
                 entrypoint=body.entrypoint,
                 checksum=body.checksum,
                 config_schema=body.config_schema,
+                retry_safe=body.retry_safe,
             )
             session.add(version)
             session.flush()
@@ -309,6 +321,7 @@ def create_workflow_version(
                 entrypoint=body.entrypoint,
                 checksum=body.checksum,
                 config_schema=body.config_schema,
+                retry_safe=body.retry_safe,
             )
             session.add(version)
             session.flush()

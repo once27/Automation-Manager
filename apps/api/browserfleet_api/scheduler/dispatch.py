@@ -158,6 +158,7 @@ def _load_candidates(session: Session) -> list[Candidate]:
         .where(
             Job.status == "QUEUED",
             or_(Job.available_at.is_(None), Job.available_at <= func.now()),
+            or_(Job.deadline_at.is_(None), Job.deadline_at > func.now()),
             Tenant.status == "active",
             Workflow.enabled.is_(True),
             WorkflowFamily.enabled.is_(True),
@@ -196,6 +197,8 @@ def _locked_job(session: Session, candidate: Candidate) -> Job | None:
             Job.id == candidate.job_id,
             Job.status == "QUEUED",
             or_(Job.available_at.is_(None), Job.available_at <= func.now()),
+            # Not the time the transaction began: the family lock may have been waited for.
+            or_(Job.deadline_at.is_(None), Job.deadline_at > func.clock_timestamp()),
         )
         .with_for_update(skip_locked=True)
     )
