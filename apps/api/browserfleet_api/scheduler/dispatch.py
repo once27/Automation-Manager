@@ -13,8 +13,9 @@ publisher sends the outbox row after the commit (ADR-0006).
 """
 
 import logging
+import time
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import timedelta
 from enum import Enum
 from typing import Any
 from uuid import UUID, uuid4
@@ -37,7 +38,7 @@ from browserfleet_api.jobs.leases import lease_length
 from browserfleet_api.jobs.requirements import parse_requirements
 from browserfleet_api.jobs.schemas import execution_spec
 from browserfleet_api.jobs.service import (
-    database_now,
+    database_clock,
     dispatch_queued_job,
     fail_undispatchable,
     require_workflow_enabled,
@@ -287,13 +288,10 @@ def _place_locked(
     )
     if worker is None:
         return Outcome.WORKER_UNFIT
-    lease_valid = bool(
-        session.scalar(
-            select(Worker.lease_expires_at > func.now()).where(
-                Worker.tenant_id == candidate.tenant_id, Worker.id == worker_id
-            )
-        )
-    )
+    # Every lock is held: no wait can be taken off the lease, or hide that the
+    # worker's own lease ran out.
+    now = database_clock(session)
+    lease_valid = worker.lease_expires_at is not None and worker.lease_expires_at > now
     active = count_active(session, tenant_id=candidate.tenant_id, worker_id=worker_id)
     verdict = match_workers(
         needs, [view_of(worker, active=active, lease_valid=lease_valid)]
@@ -303,7 +301,6 @@ def _place_locked(
     if verdict.reason is not None:
         return Outcome.WORKER_UNFIT
 
-    now = database_now(session)
     worker.last_assigned_at = now
     dispatch_queued_job(
         session,
@@ -419,6 +416,8 @@ def run_dispatch_pass(
         state.paused = False
         workers = _load_workers(session)
         candidates = _load_candidates(session)
+        # Ranked against stored times, so not this host's clock.
+        read_at, started = database_clock(session), time.perf_counter()
     # Forget jobs that are no longer candidates, so the set stays within the limit.
     state.sendable_checked &= {candidate.job_id for candidate in candidates}
 
@@ -444,7 +443,8 @@ def run_dispatch_pass(
                 replace(
                     view,
                     active=view.active + 1,
-                    last_assigned_at=datetime.now(UTC),
+                    last_assigned_at=read_at
+                    + timedelta(seconds=time.perf_counter() - started),
                 )
                 if view.id == used
                 else view

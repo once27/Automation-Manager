@@ -63,7 +63,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pydantic import BaseModel
 from scheduling_support import assign, full_capabilities, run_dispatch_pass
-from sqlalchemy import Engine, create_engine, select, text
+from sqlalchemy import Engine, create_engine, func, select, text
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import QueuePool
 
@@ -555,10 +555,16 @@ def test_drain_survives_until_the_worker_is_enabled(
         assert api_client.post(drain_url, headers=operator).status_code == 200
         assert websocket.receive_json()["message_type"] == "worker.drain"
         if lost_by == "lease_expiry":
-            later = datetime.now(UTC) + timedelta(hours=1)
+            with Session(migrated_engine) as session:
+                worker = session.get_one(Worker, seed.worker_id)
+                # The database's time, on which the sweep judges it.
+                worker.lease_expires_at = session.scalar(
+                    select(func.now() - timedelta(seconds=5))
+                )
+                session.commit()
             factory = create_session_factory(migrated_engine)
-            assert expire_worker_leases(factory, now=later) == 1
-            assert expire_worker_leases(factory, now=later) == 0
+            assert expire_worker_leases(factory) == 1
+            assert expire_worker_leases(factory) == 0
         # TestClient cancels the handler on exit, which can skip its disconnect cleanup.
         websocket.close()
         _wait_until(

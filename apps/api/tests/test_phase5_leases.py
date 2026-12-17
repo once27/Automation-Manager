@@ -33,22 +33,37 @@ from browserfleet_api.jobs.leases import (
     renew_running_leases,
     requeue_delay,
 )
+from browserfleet_api.jobs.service import (
+    GrantDecision,
+    expire_dispatch,
+    record_job_rejected,
+)
 from browserfleet_api.process_signals import install_stop_handlers
 from browserfleet_api.scheduler import main as scheduler_main
 from browserfleet_api.scheduler.dispatch import Outcome
 from browserfleet_api.scheduler.expiry import expire_dispatches
-from browserfleet_api.workers.protocol import HeartbeatPayload, RegistrationPayload
+from browserfleet_api.workers import service as worker_service
+from browserfleet_api.workers.protocol import (
+    HeartbeatPayload,
+    JobAcceptedPayload,
+    RegistrationPayload,
+    WorkflowRef,
+)
 from browserfleet_api.workers.service import (
     WORKER_LEASE_DURATION_SECONDS,
     WorkerConnectionError,
     WorkerPrincipal,
     authenticate_worker,
+    expire_worker_leases,
     record_heartbeat,
+    record_worker_job_accepted,
     register_worker,
 )
+from browserfleet_api.workflow_locks import FAMILY_LOCK_NAMESPACE
 from fastapi.testclient import TestClient
-from scheduling_support import assign, run_dispatch_pass
-from sqlalchemy import Engine, select, text
+from scheduling_support import assign, full_capabilities, run_dispatch_pass
+from sqlalchemy import Engine, String, func, select, text, update
+from sqlalchemy import cast as cast_sql
 from sqlalchemy.orm import Session
 from test_phase4_dispatch import (  # noqa: F401  (fixtures)
     API_ROOT,
@@ -1159,11 +1174,8 @@ def _principal(engine: Engine) -> WorkerPrincipal:
 
 def _run_behind_lock(
     engine: Engine, locked: Any, work: Callable[[], object]
-) -> tuple[datetime, datetime]:
-    """Make ``work`` wait for a row; return both clocks when the row was let go.
-
-    ``(host time, database time)``: the two clocks need not agree.
-    """
+) -> datetime:
+    """Make ``work`` wait for a row; return the database time the row was let go."""
     failures: list[BaseException] = []
 
     def run() -> None:
@@ -1180,13 +1192,12 @@ def _run_behind_lock(
         _wait_until(engine, lambda _: _lock_waiters(engine, blocker) == 1)
         time.sleep(WAIT_SECONDS)
         database_time = holder.scalar(text("SELECT clock_timestamp()"))
-        host_time = datetime.now(UTC)
         holder.commit()
     waiting.join(10)
     assert not waiting.is_alive()
     assert failures == []
     assert isinstance(database_time, datetime)
-    return host_time, database_time
+    return database_time
 
 
 @pytest.mark.parametrize("message", ["heartbeat", "registration"])
@@ -1215,7 +1226,7 @@ def test_leases_are_full_length_after_a_wait_for_the_worker_row(
             REGISTRATION.model_copy(update={"active_execution_ids": [execution_id]}),
         )
 
-    host_time, database_time = _run_behind_lock(
+    database_time = _run_behind_lock(
         migrated_engine,
         select(Worker).where(Worker.id == seed.worker_id).with_for_update(),
         work,
@@ -1225,8 +1236,8 @@ def test_leases_are_full_length_after_a_wait_for_the_worker_row(
         worker = session.get_one(Worker, seed.worker_id)
         assert worker.last_heartbeat_at is not None
         assert worker.lease_expires_at is not None
-        assert worker.last_heartbeat_at >= host_time - TOLERANCE
-        assert worker.lease_expires_at >= host_time - TOLERANCE + timedelta(
+        assert worker.last_heartbeat_at >= database_time - TOLERANCE
+        assert worker.lease_expires_at >= database_time - TOLERANCE + timedelta(
             seconds=WORKER_LEASE_DURATION_SECONDS
         )
     assert _lease_ends(migrated_engine, seed.job_id) >= (
@@ -1252,7 +1263,7 @@ def test_job_lease_is_full_length_after_a_wait_for_the_attempt_row(
             )
         assert renewed == 1
 
-    _, database_time = _run_behind_lock(
+    database_time = _run_behind_lock(
         migrated_engine,
         select(JobAttempt).where(JobAttempt.lease_id == lease_id).with_for_update(),
         work,
@@ -1261,6 +1272,285 @@ def test_job_lease_is_full_length_after_a_wait_for_the_attempt_row(
     assert _lease_ends(migrated_engine, seed.job_id) >= (
         database_time - TOLERANCE + timedelta(seconds=job_lease_seconds())
     )
+
+
+def _row_to_hold(seed: Seed, row: str) -> Any:
+    """Lock one row the grant or the placement needs, and let it go unchanged later."""
+    if row == "family lock":
+        return select(
+            func.pg_advisory_xact_lock(
+                FAMILY_LOCK_NAMESPACE, func.hashtext(cast_sql(WorkflowFamily.id, String))
+            )
+        )
+    return {
+        "job": select(Job).where(Job.id == seed.job_id),
+        "attempt": select(JobAttempt).where(JobAttempt.job_id == seed.job_id),
+        "workflow": select(Workflow),
+        "worker": select(Worker).where(Worker.id == seed.worker_id),
+    }[row].with_for_update()
+
+
+def _accept_behind_lock(
+    engine: Engine, seed: Seed, row: str, *, lease_left: timedelta | None = None
+) -> tuple[GrantDecision, datetime]:
+    """Accept a placed job while ``row`` is held: the answer, and when it was let go."""
+    make_schedulable(engine, seed.worker_id)
+    factory = create_session_factory(engine)
+    assert assign(factory, seed.job_id, seed.worker_id) is Outcome.PLACED
+    attempt = _attempts(engine, seed.job_id)[0]
+    assert attempt.dispatch_id is not None and attempt.lease_id is not None
+    payload = JobAcceptedPayload(
+        job_id=seed.job_id,
+        dispatch_id=attempt.dispatch_id,
+        lease_id=attempt.lease_id,
+        execution_id=uuid4(),
+    )
+    principal = _principal(engine)
+    if lease_left is not None:
+        with Session(engine) as session:
+            session.execute(
+                update(JobAttempt)
+                .where(JobAttempt.id == attempt.id)
+                .values(lease_expires_at=func.clock_timestamp() + lease_left)
+            )
+            session.commit()
+    decisions: list[GrantDecision] = []
+    database_time = _run_behind_lock(
+        engine,
+        _row_to_hold(seed, row),
+        lambda: decisions.append(
+            record_worker_job_accepted(factory, principal, payload)
+        ),
+    )
+    return decisions[0], database_time
+
+
+@pytest.mark.parametrize("row", ["job", "attempt", "workflow"])
+def test_a_granted_lease_is_full_length_after_a_wait(
+    seed: Seed, migrated_engine: Engine, row: str
+) -> None:
+    """A run whose lease runs out is declared lost: a wait must not shorten it."""
+    decision, database_time = _accept_behind_lock(migrated_engine, seed, row)
+
+    assert decision.granted
+    lease_ends = _lease_ends(migrated_engine, seed.job_id)
+    assert lease_ends >= (
+        database_time - TOLERANCE + timedelta(seconds=job_lease_seconds())
+    )
+    assert decision.lease_expires_at == lease_ends  # what the worker is told
+    started_at = _job(migrated_engine, seed.job_id).started_at
+    assert started_at is not None and started_at >= database_time - TOLERANCE
+
+
+@pytest.mark.parametrize("row", ["job", "attempt", "workflow"])
+def test_a_dispatch_that_ran_out_during_the_wait_is_not_granted(
+    seed: Seed, migrated_engine: Engine, row: str
+) -> None:
+    decision, _ = _accept_behind_lock(
+        migrated_engine, seed, row, lease_left=timedelta(seconds=WAIT_SECONDS / 2)
+    )
+
+    assert not decision.granted
+    assert decision.reason == "the lease has run out"
+    assert _job(migrated_engine, seed.job_id).status == "DISPATCHED"
+    assert _attempts(migrated_engine, seed.job_id)[0].status == "DISPATCHED"
+
+
+@pytest.mark.parametrize("row", ["family lock", "workflow", "worker"])
+def test_a_dispatch_lease_is_full_length_after_a_wait(
+    seed: Seed, migrated_engine: Engine, row: str
+) -> None:
+    make_schedulable(migrated_engine, seed.worker_id)
+    factory = create_session_factory(migrated_engine)
+    outcomes: list[Outcome] = []
+
+    database_time = _run_behind_lock(
+        migrated_engine,
+        _row_to_hold(seed, row),
+        lambda: outcomes.append(assign(factory, seed.job_id, seed.worker_id)),
+    )
+
+    assert outcomes == [Outcome.PLACED]
+    assert _lease_ends(migrated_engine, seed.job_id) >= (
+        database_time - TOLERANCE + timedelta(seconds=job_lease_seconds())
+    )
+    with Session(migrated_engine) as session:
+        assigned_at = session.get_one(Worker, seed.worker_id).last_assigned_at
+    assert assigned_at is not None and assigned_at >= database_time - TOLERANCE
+
+
+def test_a_worker_whose_lease_ran_out_during_the_wait_gets_no_job(
+    seed: Seed, migrated_engine: Engine
+) -> None:
+    make_schedulable(migrated_engine, seed.worker_id)
+    with Session(migrated_engine) as session:
+        session.execute(
+            update(Worker)
+            .where(Worker.id == seed.worker_id)
+            .values(
+                lease_expires_at=func.clock_timestamp()
+                + timedelta(seconds=WAIT_SECONDS / 2)
+            )
+        )
+        session.commit()
+    factory = create_session_factory(migrated_engine)
+    outcomes: list[Outcome] = []
+
+    _run_behind_lock(
+        migrated_engine,
+        _row_to_hold(seed, "worker"),
+        lambda: outcomes.append(assign(factory, seed.job_id, seed.worker_id)),
+    )
+
+    assert outcomes == [Outcome.WORKER_UNFIT]
+    assert _job(migrated_engine, seed.job_id).status == "QUEUED"
+
+
+@pytest.mark.parametrize("row", ["job", "attempt"])
+@pytest.mark.parametrize("put_back_by", ["rejection", "expiry"])
+def test_the_requeue_delay_is_full_length_after_a_wait(
+    seed: Seed, migrated_engine: Engine, put_back_by: str, row: str
+) -> None:
+    make_schedulable(migrated_engine, seed.worker_id)
+    factory = create_session_factory(migrated_engine)
+    assert assign(factory, seed.job_id, seed.worker_id) is Outcome.PLACED
+    attempt = _attempts(migrated_engine, seed.job_id)[0]
+    dispatch_id, lease_id = attempt.dispatch_id, attempt.lease_id
+    assert dispatch_id is not None and lease_id is not None
+    if put_back_by == "expiry":
+        _expire_lease(migrated_engine, seed.job_id)
+
+    def work() -> None:
+        with factory.begin() as session:
+            if put_back_by == "expiry":
+                done = expire_dispatch(
+                    session,
+                    tenant_id=attempt.tenant_id,
+                    job_id=seed.job_id,
+                    attempt_id=attempt.id,
+                )
+            else:
+                done = record_job_rejected(
+                    session,
+                    tenant_id=attempt.tenant_id,
+                    worker_id=seed.worker_id,
+                    job_id=seed.job_id,
+                    dispatch_id=dispatch_id,
+                    lease_id=lease_id,
+                    reason="busy",
+                )
+        assert done
+
+    database_time = _run_behind_lock(migrated_engine, _row_to_hold(seed, row), work)
+
+    job = _job(migrated_engine, seed.job_id)
+    assert job.status == "QUEUED"
+    assert job.available_at is not None
+    assert job.available_at >= database_time - TOLERANCE + requeue_delay(1)
+
+
+# ------------------------------------------------- an API host whose clock is wrong
+
+SKEW = timedelta(minutes=10)
+# (clock error of the API that hears the worker, of the API that sweeps)
+CLOCK_ERRORS = [
+    pytest.param(-SKEW, timedelta(0), id="slow-writer"),
+    pytest.param(SKEW, timedelta(0), id="fast-writer"),
+    pytest.param(timedelta(0), -SKEW, id="slow-sweeper"),
+    pytest.param(timedelta(0), SKEW, id="fast-sweeper"),
+    pytest.param(-SKEW, -SKEW, id="both-slow"),
+    pytest.param(SKEW, SKEW, id="both-fast"),
+]
+
+
+def _set_host_clock(
+    monkeypatch: pytest.MonkeyPatch, module: Any, error: timedelta
+) -> None:
+    """Make ``datetime.now`` in one module wrong by ``error``, as on a bad host."""
+
+    class HostClock(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:
+            return datetime.now(tz) + error
+
+    monkeypatch.setattr(module, "datetime", HostClock)
+
+
+def _connect_and_beat(engine: Engine) -> None:
+    factory = create_session_factory(engine)
+    principal = _principal(engine)
+    capabilities = full_capabilities()
+    registered = register_worker(
+        factory,
+        principal,
+        REGISTRATION.model_copy(
+            update={
+                "capabilities": capabilities,
+                "workflows": [WorkflowRef(name="demo_extraction", version="1.0.0")],
+            }
+        ),
+    )
+    record_heartbeat(
+        factory,
+        principal,
+        registered.connection_id,
+        HeartbeatPayload(status="ONLINE", free_concurrency=2),
+    )
+
+
+def _silence(engine: Engine, worker_id: UUID) -> None:
+    """Let the worker lease's length, and a second more, pass without a heartbeat."""
+    passed = timedelta(seconds=WORKER_LEASE_DURATION_SECONDS + 1)
+    with Session(engine) as session:
+        session.execute(
+            update(Worker)
+            .where(Worker.id == worker_id)
+            .values(
+                lease_expires_at=Worker.lease_expires_at - passed,
+                last_heartbeat_at=Worker.last_heartbeat_at - passed,
+            )
+        )
+        session.commit()
+
+
+@pytest.mark.parametrize(("writer", "sweeper"), CLOCK_ERRORS)
+def test_a_healthy_worker_gets_jobs_whatever_the_api_hosts_clocks_say(
+    seed: Seed,
+    migrated_engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    writer: timedelta,
+    sweeper: timedelta,
+) -> None:
+    factory = create_session_factory(migrated_engine)
+    _set_host_clock(monkeypatch, worker_service, writer)
+    _connect_and_beat(migrated_engine)
+
+    _set_host_clock(monkeypatch, worker_service, sweeper)
+    assert expire_worker_leases(factory) == 0
+    assert run_dispatch_pass(factory) == 1
+
+
+@pytest.mark.parametrize(("writer", "sweeper"), CLOCK_ERRORS)
+def test_a_silent_worker_gets_no_jobs_whatever_the_api_hosts_clocks_say(
+    seed: Seed,
+    migrated_engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    writer: timedelta,
+    sweeper: timedelta,
+) -> None:
+    factory = create_session_factory(migrated_engine)
+    _set_host_clock(monkeypatch, worker_service, writer)
+    _connect_and_beat(migrated_engine)
+    _silence(migrated_engine, seed.worker_id)
+
+    # Before any sweep: the scheduler judges the lease itself.
+    placed = run_dispatch_pass(factory)
+    _set_host_clock(monkeypatch, worker_service, sweeper)
+    swept = expire_worker_leases(factory)
+
+    assert (placed, swept) == (0, 1)
+    with Session(migrated_engine) as session:
+        assert session.get_one(Worker, seed.worker_id).status == "OFFLINE"
 
 
 def test_a_heartbeat_over_the_workers_capacity_says_why_it_was_refused(

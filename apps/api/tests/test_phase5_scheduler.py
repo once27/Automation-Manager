@@ -431,6 +431,43 @@ def test_ties_go_to_the_least_recently_assigned_worker(
     assert assigned == list(ids)
 
 
+def test_the_tie_rule_holds_on_a_scheduler_host_with_a_slow_clock(
+    factory: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Within a pass too, "assigned longest ago" compares times of one clock."""
+
+    class SlowClock(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:
+            return datetime.now(tz) - timedelta(minutes=10)
+
+    # Not there at all once the scheduler stops using the host clock.
+    monkeypatch.setattr(scheduler_dispatch, "datetime", SlowClock, raising=False)
+    with factory.begin() as session:
+        tenant = make_tenant(session)
+        _, workflow = make_workflow(session, tenant)
+        earlier = make_worker(session, tenant, name="earlier").id
+        first = make_job(session, tenant, workflow).id
+        tenant_ref, workflow_ref = tenant.id, workflow.id
+    assert assign(factory, first, earlier) is Outcome.PLACED
+    with factory.begin() as session:
+        tenant = session.get_one(Tenant, tenant_ref)
+        workflow = session.get_one(Workflow, workflow_ref)
+        make_worker(session, tenant, name="new")
+        for _ in range(2):
+            make_job(session, tenant, workflow)
+
+    # The free worker first. Then both are half free: the one assigned earlier.
+    assert run_dispatch_pass(factory) == 2
+    with factory() as session:
+        taken = session.scalar(
+            select(func.count())
+            .select_from(JobAttempt)
+            .where(JobAttempt.worker_id == earlier)
+        )
+    assert taken == 2
+
+
 # ---------------------------------------------------------------- what is claimed
 
 
