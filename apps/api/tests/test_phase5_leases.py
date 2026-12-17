@@ -28,11 +28,24 @@ from browserfleet_api.db.models import (
     WorkflowFamily,
 )
 from browserfleet_api.db.session import create_session_factory
-from browserfleet_api.jobs.leases import job_lease_seconds, requeue_delay
+from browserfleet_api.jobs.leases import (
+    job_lease_seconds,
+    renew_running_leases,
+    requeue_delay,
+)
 from browserfleet_api.process_signals import install_stop_handlers
 from browserfleet_api.scheduler import main as scheduler_main
 from browserfleet_api.scheduler.dispatch import Outcome
 from browserfleet_api.scheduler.expiry import expire_dispatches
+from browserfleet_api.workers.protocol import HeartbeatPayload, RegistrationPayload
+from browserfleet_api.workers.service import (
+    WORKER_LEASE_DURATION_SECONDS,
+    WorkerConnectionError,
+    WorkerPrincipal,
+    authenticate_worker,
+    record_heartbeat,
+    register_worker,
+)
 from fastapi.testclient import TestClient
 from scheduling_support import assign, run_dispatch_pass
 from sqlalchemy import Engine, select, text
@@ -42,6 +55,7 @@ from test_phase4_dispatch import (  # noqa: F401  (fixtures)
     AUTH,
     FEATURES,
     WORKER_AUTH,
+    WORKER_CREDENTIAL,
     Seed,
     _assign,
     _dispatch,
@@ -1064,8 +1078,6 @@ def test_heartbeat_does_not_renew_the_lease_of_another_worker(
             session.commit()
             other_id = other.id
             tenant_id = job.tenant_id
-    from browserfleet_api.jobs.leases import renew_running_leases
-
     with Session(migrated_engine) as session, session.begin():
         renewed = renew_running_leases(
             session,
@@ -1114,6 +1126,191 @@ def test_heartbeat_renewal_does_not_deadlock_with_a_report_being_applied(
             lambda session: session.get_one(Worker, seed.worker_id).resource_usage
             == {"cpu": 0.5},
         )
+
+
+REGISTRATION = RegistrationPayload(
+    worker_name="linux-01",
+    platform="linux",
+    environment="docker",
+    worker_version="0.1.0",
+    features=FEATURES,
+)
+# Long enough that a lease short by the wait cannot be taken for a slow machine.
+WAIT_SECONDS = 2.0
+TOLERANCE = timedelta(seconds=0.5)
+
+
+def _granted_run(client: TestClient, seed: Seed) -> tuple[UUID, UUID]:
+    """``(lease_id, execution_id)`` of a granted run; the socket is closed again."""
+    with client.websocket_connect(
+        "/api/v1/workers/connect", headers=WORKER_AUTH
+    ) as websocket:
+        _register(websocket, seed.worker_id)
+        dispatch = _dispatch(client, websocket, seed.job_id)
+        execution, answer = _accept(websocket, seed, dispatch)
+        assert answer["granted"] is True
+        websocket.close()
+    return UUID(dispatch["lease_id"]), UUID(execution["execution_id"])
+
+
+def _principal(engine: Engine) -> WorkerPrincipal:
+    return authenticate_worker(create_session_factory(engine), WORKER_CREDENTIAL)
+
+
+def _run_behind_lock(
+    engine: Engine, locked: Any, work: Callable[[], object]
+) -> tuple[datetime, datetime]:
+    """Make ``work`` wait for a row; return both clocks when the row was let go.
+
+    ``(host time, database time)``: the two clocks need not agree.
+    """
+    failures: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            work()
+        except BaseException as error:  # noqa: BLE001
+            failures.append(error)
+
+    waiting = threading.Thread(target=run, daemon=True)
+    with Session(engine) as holder:
+        holder.execute(locked)
+        blocker = _backend_pid(holder)
+        waiting.start()
+        _wait_until(engine, lambda _: _lock_waiters(engine, blocker) == 1)
+        time.sleep(WAIT_SECONDS)
+        database_time = holder.scalar(text("SELECT clock_timestamp()"))
+        host_time = datetime.now(UTC)
+        holder.commit()
+    waiting.join(10)
+    assert not waiting.is_alive()
+    assert failures == []
+    assert isinstance(database_time, datetime)
+    return host_time, database_time
+
+
+@pytest.mark.parametrize("message", ["heartbeat", "registration"])
+def test_leases_are_full_length_after_a_wait_for_the_worker_row(
+    api_client: TestClient, seed: Seed, migrated_engine: Engine, message: str
+) -> None:
+    """The time is taken once the row is held: a wait must not shorten the leases."""
+    lease_id, execution_id = _granted_run(api_client, seed)
+    factory = create_session_factory(migrated_engine)
+    principal = _principal(migrated_engine)
+    connection_id = register_worker(factory, principal, REGISTRATION).connection_id
+
+    def work() -> object:
+        if message == "heartbeat":
+            return record_heartbeat(
+                factory,
+                principal,
+                connection_id,
+                HeartbeatPayload(
+                    status="BUSY", free_concurrency=0, active_lease_ids=[lease_id]
+                ),
+            )
+        return register_worker(
+            factory,
+            principal,
+            REGISTRATION.model_copy(update={"active_execution_ids": [execution_id]}),
+        )
+
+    host_time, database_time = _run_behind_lock(
+        migrated_engine,
+        select(Worker).where(Worker.id == seed.worker_id).with_for_update(),
+        work,
+    )
+
+    with Session(migrated_engine) as session:
+        worker = session.get_one(Worker, seed.worker_id)
+        assert worker.last_heartbeat_at is not None
+        assert worker.lease_expires_at is not None
+        assert worker.last_heartbeat_at >= host_time - TOLERANCE
+        assert worker.lease_expires_at >= host_time - TOLERANCE + timedelta(
+            seconds=WORKER_LEASE_DURATION_SECONDS
+        )
+    assert _lease_ends(migrated_engine, seed.job_id) >= (
+        database_time - TOLERANCE + timedelta(seconds=job_lease_seconds())
+    )
+
+
+def test_job_lease_is_full_length_after_a_wait_for_the_attempt_row(
+    api_client: TestClient, seed: Seed, migrated_engine: Engine
+) -> None:
+    """The other row a renewal waits for, let go here without having been changed."""
+    lease_id, _ = _granted_run(api_client, seed)
+    factory = create_session_factory(migrated_engine)
+    principal = _principal(migrated_engine)
+
+    def work() -> None:
+        with factory.begin() as session:
+            renewed = renew_running_leases(
+                session,
+                tenant_id=principal.tenant_id,
+                worker_id=principal.worker_id,
+                lease_ids=[lease_id],
+            )
+        assert renewed == 1
+
+    _, database_time = _run_behind_lock(
+        migrated_engine,
+        select(JobAttempt).where(JobAttempt.lease_id == lease_id).with_for_update(),
+        work,
+    )
+
+    assert _lease_ends(migrated_engine, seed.job_id) >= (
+        database_time - TOLERANCE + timedelta(seconds=job_lease_seconds())
+    )
+
+
+def test_a_heartbeat_over_the_workers_capacity_says_why_it_was_refused(
+    migrated_engine: Engine, seed: Seed, caplog: pytest.LogCaptureFixture
+) -> None:
+    factory = create_session_factory(migrated_engine)
+    principal = _principal(migrated_engine)
+    connection_id = register_worker(factory, principal, REGISTRATION).connection_id
+    payload = HeartbeatPayload(
+        status="ONLINE", free_concurrency=3, resource_usage={"note": "from-the-worker"}
+    )
+
+    with pytest.raises(WorkerConnectionError):
+        record_heartbeat(factory, principal, connection_id, payload)
+
+    [record] = [r for r in caplog.records if "refused a heartbeat" in r.message]
+    assert record.levelname == "WARNING"
+    assert str(seed.worker_id) in record.message
+    assert "3 free job slots" in record.message
+    assert "at most 2" in record.message
+    assert "from-the-worker" not in caplog.text
+
+
+@pytest.mark.parametrize("current", ["another", "none"])
+def test_a_heartbeat_from_a_replaced_connection_says_why_it_was_refused(
+    migrated_engine: Engine,
+    seed: Seed,
+    caplog: pytest.LogCaptureFixture,
+    current: str,
+) -> None:
+    factory = create_session_factory(migrated_engine)
+    principal = _principal(migrated_engine)
+    old = register_worker(factory, principal, REGISTRATION).connection_id
+    if current == "another":
+        now_current = str(register_worker(factory, principal, REGISTRATION).connection_id)
+    else:
+        now_current = "None"
+        with Session(migrated_engine) as session, session.begin():
+            session.get_one(Worker, seed.worker_id).connection_id = None
+
+    with pytest.raises(WorkerConnectionError):
+        record_heartbeat(
+            factory, principal, old, HeartbeatPayload(status="ONLINE", free_concurrency=1)
+        )
+
+    [record] = [r for r in caplog.records if "refused a heartbeat" in r.message]
+    assert record.levelname == "WARNING"
+    assert str(seed.worker_id) in record.message
+    assert f"connection {old}" in record.message
+    assert f"current connection is {now_current}" in record.message
 
 
 def test_dispatch_still_waits_for_a_heartbeat_that_holds_the_worker(

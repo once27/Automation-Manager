@@ -1,6 +1,7 @@
 """Shared pytest configuration for the API test suite."""
 
 import os
+from typing import Any
 
 import pytest
 from sqlalchemy import create_engine, make_url, text
@@ -41,13 +42,33 @@ def _use_own_database(config: pytest.Config) -> None:
     worker = getattr(config, "workerinput", None)
     if worker is None or not url:
         return
-    base = make_url(url)
-    name = f"{base.database}_{worker['workerid']}_{worker['testrunuid'][:8]}"
+    name = _own_database_name(url, worker)
     _administer(url, f'CREATE DATABASE "{name}"')
-    config.add_cleanup(lambda: _administer(url, f'DROP DATABASE "{name}" WITH (FORCE)'))
-    os.environ["BROWSERFLEET_TEST_DATABASE_URL"] = base.set(
-        database=name
-    ).render_as_string(hide_password=False)
+    os.environ["BROWSERFLEET_TEST_DATABASE_URL"] = (
+        make_url(url).set(database=name).render_as_string(hide_password=False)
+    )
+
+
+@pytest.hookimpl(optionalhook=True)
+def pytest_configure_node(node: Any) -> None:
+    """Drop the worker's database from the main process, once the workers are gone.
+
+    Not from the worker: execnet interrupts one that is still busy 5 seconds after
+    it was told to end, and a drop waits for a running checkpoint, which can take
+    minutes on a busy server. The interrupted drop left the database behind.
+    """
+    url = os.environ.get("BROWSERFLEET_TEST_DATABASE_URL")
+    if not url:
+        return
+    name = _own_database_name(url, node.workerinput)
+    node.config.add_cleanup(
+        lambda: _administer(url, f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+    )
+
+
+def _own_database_name(url: str, worker: dict[str, Any]) -> str:
+    base = make_url(url).database
+    return f"{base}_{worker['workerid']}_{worker['testrunuid'][:8]}"
 
 
 def _administer(url: str, statement: str) -> None:
