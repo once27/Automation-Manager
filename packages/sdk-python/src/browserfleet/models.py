@@ -90,6 +90,9 @@ class JobAttempt(_Model):
     error_code: str | None
     error_message: str | None
     outcome_unknown: bool
+    #: Only for a success reported after the run was declared lost. The job itself
+    #: stays as it ended.
+    result: dict[str, Any] | None = None
 
 
 class Artifact(_Model):

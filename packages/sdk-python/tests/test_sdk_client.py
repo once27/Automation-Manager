@@ -243,6 +243,22 @@ def test_cancel_and_retry_send_a_strong_etag() -> None:
         '"7"',
         '"8"',
     ]
+    assert [dict(request.url.params) for request in script.requests] == [{}, {}]
+
+
+def test_a_retry_of_an_unknown_outcome_has_to_be_confirmed() -> None:
+    script = Script(failure(409, "OUTCOME_UNKNOWN"), ok(job("QUEUED", 9), 202))
+    client = make_client(script)
+
+    with pytest.raises(ConflictError) as caught:
+        client.jobs.retry(JOB_ID, version=8)
+    assert caught.value.code == "OUTCOME_UNKNOWN"
+    client.jobs.retry(JOB_ID, version=8, confirm_unknown_outcome=True)
+
+    assert [dict(request.url.params) for request in script.requests] == [
+        {},
+        {"confirm_unknown_outcome": "true"},
+    ]
 
 
 @pytest.mark.parametrize("version", [0, -1, True])

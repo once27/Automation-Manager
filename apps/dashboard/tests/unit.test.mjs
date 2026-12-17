@@ -538,6 +538,32 @@ test("a run that a cancel stopped is drawn as a run, not as a lost attempt", () 
   assert.equal(never.started, false);
 });
 
+test("a run whose worker was lost while a cancel was pending is drawn as a run", () => {
+  const closing = ev(90, "job.cancelled", "CANCELLED", "a1");
+  closing.payload.error_code = "WORKER_LOST";
+  const events = [
+    ev(0, "job.queued", "QUEUED"),
+    ev(10, "job.dispatched", "DISPATCHED", "a1"),
+    ev(20, "job.started", "RUNNING", "a1"),
+    ev(30, "job.cancel_requested", "CANCEL_REQUESTED", "a1"),
+    closing,
+  ];
+  const laneFor = (error_code, started = 20) =>
+    flightPath(events, [att("a1", 1, started, 90, error_code)], "CANCELLED", NOW + 100_000).lanes[0];
+  // A late report replaces the attempt's code: none after a success, the worker's own after a failure.
+  for (const code of ["WORKER_LOST", null, "JOB_TIMEOUT", "CANCELLED_DURING_RUN"]) {
+    const lane = laneFor(code);
+    assert.deepEqual(lane.segments.map((segment) => [segment.kind, segment.seconds]), [["handoff", 10], ["stopped", 70]], code);
+    assert.equal(lane.started, true, code);
+  }
+  // The worker came back and said that the workflow had never begun.
+  for (const code of ["CANCELLED_BEFORE_START", "DISPATCH_REJECTED"]) {
+    const lane = laneFor(code, null);
+    assert.deepEqual(lane.segments.map((segment) => segment.kind), ["lost"], code);
+    assert.equal(lane.started, false, code);
+  }
+});
+
 test("an unfinished job's timeline runs on to now and keeps the open segment", () => {
   const running = flightPath(
     [ev(0, "job.queued", "QUEUED"), ev(10, "job.dispatched", "DISPATCHED", "a1"), ev(20, "job.started", "RUNNING", "a1")],

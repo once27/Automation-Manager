@@ -64,7 +64,13 @@ def test_pages_of_jobs_events_and_attempts() -> None:
     script = Script(
         ok({"items": [job()], "limit": 2, "offset": 4}),
         ok({"items": [event], "limit": 100, "offset": 0}),
-        ok({"items": [attempt], "limit": 100, "offset": 0}),
+        ok(
+            {
+                "items": [attempt, {**attempt, "result": {"total": 3}}],
+                "limit": 100,
+                "offset": 0,
+            }
+        ),
     )
     client = make_client(script)
 
@@ -88,3 +94,5 @@ def test_pages_of_jobs_events_and_attempts() -> None:
     )
     assert events.items[0].event_type == "job.something_new"
     assert attempts.items[0].status == "SOMETHING_NEW"
+    # An older server does not send ``result``.
+    assert [item.result for item in attempts.items] == [None, {"total": 3}]
