@@ -10,6 +10,7 @@ Delivery is at-least-once, so everything here is safe to repeat (ADR-0004).
 
 import asyncio
 import logging
+import math
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -49,6 +50,7 @@ from browserfleet_api.jobs.dispatch_message import (
     encode,
     runs_with_leases,
 )
+from browserfleet_api.jobs.service import seconds_until_deadline
 from browserfleet_api.workers.connections import WorkerConnectionRegistry
 from browserfleet_api.workers.disabling import disconnect_disabled_worker
 from browserfleet_api.workers.protocol import (
@@ -150,6 +152,13 @@ def plan_dispatch(
         workflow, family_enabled = flags
         if not workflow.enabled or not family_enabled:
             return "the workflow is disabled"
+        timeout_seconds = job.timeout_seconds
+        left = seconds_until_deadline(session, job)
+        if left is not None:
+            if left <= 0:
+                return "the job's deadline has passed"
+            # Rounded up, so the worker never ends the run before the deadline.
+            timeout_seconds = min(timeout_seconds, math.ceil(left))
         return _Plan(
             message=message,
             attempt_id=attempt.id,
@@ -158,7 +167,7 @@ def plan_dispatch(
             workflow_name=workflow.name,
             workflow_version=workflow.version,
             execution_config=dict(job.execution_config),
-            timeout_seconds=job.timeout_seconds,
+            timeout_seconds=timeout_seconds,
             input_payload=dict(job.input_payload),
             artifact_policy=dict(job.artifact_policy),
         )

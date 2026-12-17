@@ -138,7 +138,7 @@ server counts as unfinished.
 ```python
 client.jobs.cancel(job_id)  # whatever it is doing
 client.jobs.cancel(job_id, version=job.version)  # only if unchanged
-client.jobs.retry(job_id, version=job.version)  # a FAILED job
+client.jobs.retry(job_id, version=job.version)  # a FAILED or TIMED_OUT job
 ```
 
 A queued job is cancelled at once. For a job already given to a worker the server
@@ -157,6 +157,30 @@ confirm:
 ```python
 client.jobs.retry(job_id, version=job.version, confirm_unknown_outcome=True)
 ```
+
+The server retries a failed job by itself only if its workflow version was
+registered with `retry_safe=True`, up to `retry_policy["max_attempts"]` runs
+(only runs the server granted count),
+waiting from `initial_backoff_seconds` (default 5) doubling to
+`max_backoff_seconds` (default 300). Such a job is `RETRY_PENDING` between runs,
+which `wait` treats as unfinished. Set the flag only for a workflow that is safe
+to repeat even when an earlier run did all or part of its work, or is still
+running.
+
+```python
+client.workflows.create("lookup", "1.0.0", retry_safe=True, **registration)
+client.jobs.create(
+    "lookup",
+    "1.0.0",
+    input={"record_id": "A-17"},
+    retry_policy={"max_attempts": 3},
+    deadline_at=datetime.now(UTC) + timedelta(hours=1),
+)
+```
+
+A job that is still waiting at `deadline_at` ends `TIMED_OUT`, and a run that
+starts near it is given only the time left. A job past its deadline cannot be
+retried (`ConflictError`, code `DEADLINE_PASSED`): submit a new one.
 
 A lost worker can come back and report. Its job stays as it ended, but the attempt
 (`client.jobs.attempts(job_id)`) then shows what happened, with the workflow's

@@ -35,9 +35,11 @@ from browserfleet_api.jobs.schemas import (
 from browserfleet_api.jobs.service import (
     cancel_job,
     create_queued_job,
+    database_clock,
     retry_failed_job,
 )
 from browserfleet_api.jobs.state_machine import (
+    DeadlinePassedError,
     InvalidJobTransitionError,
     JobDomainError,
     JobNotFoundError,
@@ -176,6 +178,7 @@ def _matches_idempotent_request(
         and job.input_payload == request.input
         and job.retry_policy == retry_policy
         and job.artifact_policy == request.artifacts
+        and job.deadline_at == request.deadline_at
     )
 
 
@@ -237,6 +240,7 @@ def _detail(job: Job, workflow: Workflow, family: WorkflowFamily) -> JobDetailRe
         input_payload=job.input_payload,
         retry_policy=job.retry_policy,
         artifacts=job.artifact_policy,
+        deadline_at=job.deadline_at,
         result_payload=job.result_payload,
     )
 
@@ -335,6 +339,12 @@ def _raise_job_error(error: JobDomainError) -> NoReturn:
                 "What the job's last run did is not known. To retry anyway, add "
                 "confirm_unknown_outcome=true."
             ),
+        ) from error
+    if isinstance(error, DeadlinePassedError):
+        raise APIError(
+            status_code=409,
+            code="DEADLINE_PASSED",
+            message="The job's deadline has passed. Submit a new job.",
         ) from error
     if isinstance(error, RetryLimitExceededError):
         raise APIError(
@@ -508,6 +518,15 @@ def _create_job(
             code="WORKFLOW_DISABLED",
             message="A disabled workflow cannot receive new jobs.",
         )
+    # Only a new job is asked: a replay after the deadline returns the stored one.
+    if request.deadline_at is not None and request.deadline_at <= database_clock(
+        session
+    ):
+        raise APIError(
+            status_code=422,
+            code="DEADLINE_PASSED",
+            message="deadline_at must be in the future.",
+        )
     # Refuse a job no worker could ever be sent, before it is stored. The message
     # says nothing about the submitted values. The attempt number is in the message,
     # so the longest one is used: a job accepted here still fits after any retry.
@@ -544,6 +563,7 @@ def _create_job(
         retry_policy=retry_policy,
         max_attempts=max_attempts,
         timeout_seconds=timeout_seconds,
+        deadline_at=request.deadline_at,
     )
     create_queued_job(session, job)
     session.refresh(job)
@@ -759,7 +779,7 @@ def retry_job_route(
         Query(description="Retry although what the last run did is not known."),
     ] = False,
 ) -> JobDetailResponse:
-    """Requeue one failed job after a current-version precondition."""
+    """Requeue one failed or timed-out job after a current-version precondition."""
     result = _mutate_job(
         partial(retry_failed_job, confirm_unknown_outcome=confirm_unknown_outcome),
         session=session,

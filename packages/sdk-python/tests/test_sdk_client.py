@@ -2,6 +2,7 @@
 
 import logging
 import traceback
+from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
@@ -191,6 +192,26 @@ def test_create_sends_the_given_settings_unchanged() -> None:
     assert body["retry_policy"] == {"max_attempts": 2}
     assert body["artifacts"] == {"screenshots": "always"}
     assert body["input"]["note"] == "é"
+
+
+@pytest.mark.parametrize(
+    "deadline",
+    [datetime(2030, 1, 2, 3, 4, 5, tzinfo=UTC), "2030-01-02T03:04:05+00:00"],
+)
+def test_create_sends_a_deadline(deadline: datetime | str) -> None:
+    script = Script(ok(accepted(), 202))
+
+    _create(make_client(script), deadline_at=deadline)
+
+    body = sent_body(script.requests[0])
+    assert body["deadline_at"] == "2030-01-02T03:04:05+00:00"
+
+
+def test_a_deadline_without_a_time_zone_is_refused_before_anything_is_sent() -> None:
+    script = Script()
+    with pytest.raises(ValueError, match="time zone"):
+        _create(make_client(script), deadline_at=datetime(2030, 1, 2))
+    assert script.requests == []
 
 
 def test_a_value_json_cannot_carry_is_refused_before_anything_is_sent() -> None:

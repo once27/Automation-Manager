@@ -1,11 +1,13 @@
 """Validated request and response contracts for the job API."""
 
+import re
 from datetime import UTC, datetime
 from typing import Annotated, Any, cast
 from uuid import UUID
 
 from pydantic import (
     AfterValidator,
+    AwareDatetime,
     BaseModel,
     ConfigDict,
     Field,
@@ -14,6 +16,11 @@ from pydantic import (
 )
 
 from browserfleet_api.jobs.requirements import parse_requirements
+from browserfleet_api.jobs.retry import (
+    BACKOFF_KEYS,
+    MAX_BACKOFF_SETTING_SECONDS,
+    is_backoff_setting,
+)
 from browserfleet_api.jobs.state_machine import JobState
 from browserfleet_api.workers.protocol import ArtifactPolicySpec, ExecutionSpec
 
@@ -27,6 +34,10 @@ def _required_text(value: str) -> str:
     if not normalized:
         raise ValueError("must not be empty")
     return normalized
+
+
+# A date and a time: Pydantic alone would also read a number as a Unix time.
+_DATE_TIME = re.compile(r"\d{4}-\d{2}-\d{2}[Tt ]\d{2}:")
 
 
 def execution_spec(config: dict[str, Any], timeout_seconds: Any) -> ExecutionSpec:
@@ -106,6 +117,27 @@ class JobSubmission(BaseModel):
     input: dict[str, Any]
     retry_policy: dict[str, Any]
     artifacts: dict[str, Any] = Field(default_factory=dict)
+    # The latest moment a run may still be going on; absent means no limit.
+    deadline_at: AwareDatetime | None = None
+
+    @field_validator("deadline_at", mode="before")
+    @classmethod
+    def require_date_time_text(cls, value: object) -> object:
+        if value is not None and not (
+            isinstance(value, str) and _DATE_TIME.match(value)
+        ):
+            raise ValueError("must be a date and time with a time zone (RFC 3339)")
+        return value
+
+    @field_validator("deadline_at")
+    @classmethod
+    def require_storable_date_time(cls, value: datetime | None) -> datetime | None:
+        if value is None:
+            return None
+        try:
+            return value.astimezone(UTC)
+        except OverflowError:
+            raise ValueError("is out of range") from None
 
     @field_validator("execution")
     @classmethod
@@ -144,6 +176,17 @@ class JobSubmission(BaseModel):
             or not 1 <= max_attempts <= 2_147_483_647
         ):
             raise ValueError("max_attempts must be a positive 32-bit integer")
+        # Neither message carries what was submitted.
+        if not value.keys() <= {"max_attempts", *BACKOFF_KEYS}:
+            raise ValueError(
+                "retry_policy may only contain max_attempts, "
+                "initial_backoff_seconds and max_backoff_seconds"
+            )
+        if not all(is_backoff_setting(value[key]) for key in BACKOFF_KEYS if key in value):
+            raise ValueError(
+                "backoff seconds must be whole numbers from 1 to "
+                f"{MAX_BACKOFF_SETTING_SECONDS}"
+            )
         return value
 
 
@@ -197,7 +240,12 @@ class JobDetailResponse(JobSummary):
     input_payload: dict[str, Any] = Field(serialization_alias="input")
     retry_policy: dict[str, Any]
     artifacts: dict[str, Any]
+    deadline_at: datetime | None
     result_payload: dict[str, Any] | None = Field(serialization_alias="result")
+
+    @field_serializer("deadline_at", when_used="json")
+    def serialize_deadline(self, value: datetime | None) -> str | None:
+        return None if value is None else _utc_string(value)
 
 
 class JobEventResponse(BaseModel):

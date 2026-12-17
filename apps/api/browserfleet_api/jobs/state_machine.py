@@ -67,6 +67,12 @@ class OutcomeUnknownError(JobDomainError):
     code = "OUTCOME_UNKNOWN"
 
 
+class DeadlinePassedError(JobDomainError):
+    """The job's deadline has passed, so no run of it can start."""
+
+    code = "DEADLINE_PASSED"
+
+
 class RetryLimitExceededError(JobDomainError):
     """The retry counter cannot be incremented within its database range."""
 
@@ -138,6 +144,52 @@ def expire_transition(state: str) -> StateTransition:
         )
     raise InvalidJobTransitionError(
         f"Cannot expire a dispatch of a job in state '{current.value}'."
+    )
+
+
+def schedule_retry_transition(state: str) -> StateTransition:
+    """Hold a job whose run failed, to run it again after a delay (ADR-0010).
+
+    Straight from ``RUNNING``, so no event says the job ended when it did not.
+    """
+    current = parse_storage_state(state)
+    if current is JobState.RUNNING:
+        return StateTransition(
+            from_state=current,
+            to_state=JobState.RETRY_PENDING,
+            event_type="job.retry_scheduled",
+        )
+    raise InvalidJobTransitionError(
+        f"Cannot schedule a retry of a job in state '{current.value}'."
+    )
+
+
+def promote_retry_transition(state: str) -> StateTransition:
+    """Queue a job whose retry delay has passed."""
+    current = parse_storage_state(state)
+    if current is JobState.RETRY_PENDING:
+        return StateTransition(
+            from_state=current,
+            to_state=JobState.QUEUED,
+            event_type="job.retry_ready",
+        )
+    raise InvalidJobTransitionError(
+        f"Cannot queue a retry of a job in state '{current.value}'."
+    )
+
+
+def deadline_transition(state: str) -> StateTransition:
+    """End a job whose deadline passed while no run of it had started."""
+    current = parse_storage_state(state)
+    if current in (JobState.QUEUED, JobState.RETRY_PENDING, JobState.DISPATCHED):
+        return StateTransition(
+            from_state=current,
+            to_state=JobState.TIMED_OUT,
+            event_type="job.timed_out",
+            finish_job=True,
+        )
+    raise InvalidJobTransitionError(
+        f"Cannot end a job in state '{current.value}' at its deadline."
     )
 
 
@@ -237,7 +289,8 @@ def timeout_transition(state: str) -> StateTransition:
 def cancellation_transition(state: str) -> StateTransition | None:
     """Return the API cancellation transition, or None for an idempotent repeat."""
     current = parse_storage_state(state)
-    if current is JobState.QUEUED:
+    # Nothing is running for a job that waits, so it is cancelled at once.
+    if current in (JobState.QUEUED, JobState.RETRY_PENDING):
         return StateTransition(
             from_state=current,
             to_state=JobState.CANCELLED,
@@ -258,17 +311,19 @@ def cancellation_transition(state: str) -> StateTransition | None:
 
 
 def manual_retry_transition(state: str) -> StateTransition:
-    """Return the sole API transition that manually retries a failed job."""
+    """Return the sole API transition that manually retries an ended job."""
     current = parse_storage_state(state)
-    if current is JobState.FAILED:
+    if current in (JobState.FAILED, JobState.TIMED_OUT):
         return StateTransition(
             from_state=current,
             to_state=JobState.QUEUED,
             event_type="job.retry_requested",
         )
-    if current in (JobState.SUCCEEDED, JobState.CANCELLED, JobState.TIMED_OUT):
-        raise TerminalJobError("Only failed jobs can be manually retried.")
-    raise InvalidJobTransitionError("Only failed jobs can be manually retried.")
+    if current in (JobState.SUCCEEDED, JobState.CANCELLED):
+        raise TerminalJobError("Only failed or timed-out jobs can be manually retried.")
+    raise InvalidJobTransitionError(
+        "Only failed or timed-out jobs can be manually retried."
+    )
 
 
 def parse_storage_state(value: str) -> JobState:

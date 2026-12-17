@@ -262,6 +262,11 @@ class Workflow(UUIDPrimaryKey, CreatedAt, Base):
     enabled: Mapped[bool] = mapped_column(
         Boolean, nullable=False, server_default=text("true")
     )
+    # The author's statement that a run may be repeated, even one whose outcome is
+    # not known (ADR-0010). Set when the version is registered and never changed.
+    retry_safe: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
 
 
 class Job(UUIDPrimaryKey, CreatedUpdatedAt, Base):
@@ -372,6 +377,18 @@ Index(
     Job.priority.desc(),
     Job.created_at,
     postgresql_where=Job.status == "QUEUED",
+)
+# What the scheduler's promotion and deadline passes read, every second.
+Index(
+    "ix_jobs_retry_due",
+    Job.available_at,
+    postgresql_where=Job.status == "RETRY_PENDING",
+)
+Index(
+    "ix_jobs_waiting_deadline",
+    Job.deadline_at,
+    postgresql_where=Job.status.in_(("QUEUED", "RETRY_PENDING", "DISPATCHED"))
+    & Job.deadline_at.is_not(None),
 )
 Index(
     "ix_jobs_nonterminal_created",
