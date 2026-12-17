@@ -8,12 +8,21 @@ import logging
 import os
 import signal
 import threading
+from collections.abc import Coroutine
 from contextlib import suppress
 from pathlib import Path
 from types import FrameType
+from typing import Any
 
+from browserfleet_worker.agent.execution_manager import ExecutionManager
 from browserfleet_worker.client import WorkerClient
-from browserfleet_worker.config import load_config
+from browserfleet_worker.config import WorkerConfig, load_config
+from browserfleet_worker.environments.headed_check import (
+    check_headed,
+    process_limit,
+    process_limit_warning,
+)
+from browserfleet_worker.environments.linux_headed import LinuxHeadedEnvironment
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -29,6 +38,9 @@ def _parser() -> argparse.ArgumentParser:
 
 # Docker sends SIGKILL 10 seconds after SIGTERM, so leave before that.
 _SHUTDOWN_DEADLINE_SECONDS = 8
+# For stopping the browser runtime of a startup check that is given up. The client
+# gives its own the same.
+_ENVIRONMENT_STOP_SECONDS = 1
 
 
 class _Shutdown:
@@ -42,6 +54,7 @@ class _Shutdown:
         self._requested = False
         self._loop: asyncio.AbstractEventLoop | None = None
         self._client: WorkerClient | None = None
+        self._task: asyncio.Task[Any] | None = None
         self._deadline: threading.Timer | None = None
         self._client_finished = False
         self._previous = {
@@ -56,14 +69,35 @@ class _Shutdown:
         self._deadline = threading.Timer(_SHUTDOWN_DEADLINE_SECONDS, self._force_exit)
         self._deadline.daemon = True
         self._deadline.start()
-        if self._loop is not None and self._client is not None:
+        if self._loop is not None:
             with suppress(RuntimeError):  # the loop has already closed
-                self._loop.call_soon_threadsafe(self._client.request_shutdown)
+                if self._client is not None:
+                    self._loop.call_soon_threadsafe(self._client.request_shutdown)
+                if self._task is not None:
+                    self._loop.call_soon_threadsafe(self._task.cancel)
 
     def _force_exit(self) -> None:
         # Something would not stop. Non-zero only if the client was still busy.
         logging.getLogger(__name__).error("shutdown deadline passed; exiting now")
         os._exit(0 if self._client_finished else 1)
+
+    async def until_stopped(self, work: Coroutine[Any, Any, None]) -> bool:
+        """Run ``work``. False if a stop was requested before it finished: it is then
+        cancelled, and nothing is left for the caller but to clean up."""
+        self._loop = asyncio.get_running_loop()
+        if self._requested:  # the signal arrived while starting up
+            work.close()
+            return False
+        self._task = asyncio.ensure_future(work)
+        try:
+            await self._task
+        except asyncio.CancelledError:
+            if not self._requested:
+                raise  # not ours
+            return False
+        finally:
+            self._task = None
+        return True
 
     async def run(self, client: WorkerClient) -> None:
         self._loop = asyncio.get_running_loop()
@@ -83,7 +117,44 @@ class _Shutdown:
 
 async def _run(config_path: Path, shutdown: _Shutdown) -> None:
     config = load_config(config_path)
-    await shutdown.run(WorkerClient(config))
+    if config.environment != "linux_headed":
+        await shutdown.run(WorkerClient(config))
+        return
+    environment = LinuxHeadedEnvironment()
+    # Before the client exists, so that nothing is registered, and no job is
+    # accepted, by a worker that cannot do what it offers.
+    offers_headed = "headed" in config.capabilities.execution_modes
+    if offers_headed and not await _check_headed(config, environment, shutdown):
+        return
+    await shutdown.run(
+        WorkerClient(config, execution_manager=ExecutionManager(environment))
+    )
+
+
+async def _check_headed(
+    config: WorkerConfig, environment: LinuxHeadedEnvironment, shutdown: _Shutdown
+) -> bool:
+    """False if the worker was told to stop meanwhile; raises if the check fails."""
+    log = logging.getLogger(__name__)
+    capabilities = config.capabilities
+    warning = process_limit_warning(capabilities.max_concurrency, process_limit())
+    if warning is not None:
+        log.warning(warning)
+    passed = False
+    try:
+        passed = await shutdown.until_stopped(
+            check_headed(environment, capabilities.browsers)
+        )
+    finally:
+        if not passed:
+            try:
+                async with asyncio.timeout(_ENVIRONMENT_STOP_SECONDS):
+                    await environment.stop()
+            except Exception as error:  # noqa: BLE001
+                log.warning("the browser runtime did not stop cleanly: %r", error)
+    if passed:
+        log.info("headed browsers can be opened on a display")
+    return passed
 
 
 def main(argv: list[str] | None = None) -> int:

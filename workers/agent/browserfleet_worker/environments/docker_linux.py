@@ -22,7 +22,10 @@ from playwright.async_api import (
     Error as PlaywrightError,
 )
 
-from browserfleet_worker.environments.base import BrowserEnvironment
+from browserfleet_worker.environments.base import (
+    BrowserEnvironment,
+    DisplayUnavailable,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -103,7 +106,15 @@ class DockerLinuxEnvironment(BrowserEnvironment):
         headless: bool = True,
         extra_args: list[str] | None = None,
     ) -> Browser:
-        """Launch a Chromium browser process inside container."""
+        """Launch a Chromium browser process inside container.
+
+        Headless only: a container has no display of its own.
+        """
+        if not headless:
+            raise DisplayUnavailable(
+                "this worker has no display for a headed browser: "
+                'provision it with environment "linux_headed"'
+            )
         if self._playwright is None:
             await self.start()
         return await self._launch(browser_name, headless, extra_args)

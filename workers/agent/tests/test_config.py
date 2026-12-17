@@ -40,3 +40,34 @@ def test_load_config_validates_json(tmp_path: Path) -> None:
 
     with pytest.raises(ValidationError):
         load_config(config_path)
+
+
+def test_docker_worker_cannot_claim_headed() -> None:
+    """Only a ``linux_headed`` worker has a display for headed jobs."""
+    payload = config_payload()
+    payload["credential"] = "SECRET-CREDENTIAL-VALUE-1234"
+    payload["capabilities"] = {
+        "browsers": ["chromium"],
+        "execution_modes": ["headless", "headed"],
+        "session_modes": ["ephemeral"],
+        "max_concurrency": 1,
+    }
+
+    with pytest.raises(ValidationError, match="linux_headed") as raised:
+        WorkerConfig.model_validate(payload)
+
+    assert "SECRET-CREDENTIAL-VALUE" not in str(raised.value)  # main() logs this
+
+
+@pytest.mark.parametrize("modes", [["headed"], ["headless", "headed"], ["headless"]])
+def test_linux_headed_worker_may_offer_either_mode_or_both(modes: list[str]) -> None:
+    payload = config_payload()
+    payload["environment"] = "linux_headed"
+    payload["capabilities"] = {
+        "browsers": ["chromium"],
+        "execution_modes": modes,
+        "session_modes": ["ephemeral"],
+        "max_concurrency": 1,
+    }
+
+    assert WorkerConfig.model_validate(payload).capabilities.execution_modes == modes

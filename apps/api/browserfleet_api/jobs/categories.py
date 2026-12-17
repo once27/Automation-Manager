@@ -32,6 +32,7 @@ _CATEGORIES: dict[str, ErrorCategory] = {
     "JOB_TIMEOUT": ErrorCategory.TIMEOUT,
     "DEADLINE_PASSED": ErrorCategory.TIMEOUT,  # never started in time
     "EXECUTION_ERROR": ErrorCategory.EXECUTION,
+    "DISPLAY_UNAVAILABLE": ErrorCategory.EXECUTION,  # no browser was started
     "WORKFLOW_ERROR": ErrorCategory.WORKFLOW,
     "JOB_NOT_DISPATCHABLE": ErrorCategory.UNSUPPORTED,
     "WORKFLOW_NOT_APPROVED": ErrorCategory.UNSUPPORTED,

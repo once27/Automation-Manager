@@ -6,8 +6,20 @@ from abc import ABC, abstractmethod
 from typing import Any
 
 
+class DisplayUnavailable(RuntimeError):
+    """A headed browser was asked for, and there is no display to show it on.
+
+    Raised before the job's workflow began, so running the job again is safe.
+    """
+
+
 class BrowserEnvironment(ABC):
     """Abstract interface isolating OS/container-specific browser execution."""
+
+    # Whether ``launch_browser(headless=False)`` draws on a display of its own. An
+    # environment without one raises DisplayUnavailable: it never goes headless, and
+    # never uses a display it merely inherits.
+    supports_headed = False
 
     @abstractmethod
     async def start(self) -> None:
