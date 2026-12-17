@@ -325,12 +325,11 @@ def record_job_accepted(
     ):
         return _refused(f"the job is {job.status} and the attempt {attempt.status}")
 
-    now = database_now(session)
     if job.status == JobState.CANCEL_REQUESTED.value:
-        _cancel_unstarted(session, job, attempt, now=now, source="worker")
+        _cancel_unstarted(
+            session, job, attempt, now=database_now(session), source="worker"
+        )
         return _refused("cancellation was requested", changed=True)
-    if attempt.lease_expires_at is not None and attempt.lease_expires_at <= now:
-        return _refused("the lease has run out")
     if not _tenant_is_active(session, tenant_id):
         return _refused("the tenant is not active")
     if _worker_is_disabled(session, tenant_id, worker_id):
@@ -340,6 +339,10 @@ def record_job_accepted(
     except WorkflowDisabledError:
         return _refused("the workflow is disabled")
 
+    # Every lock is held: no wait can be taken off the lease, or hide that it ran out.
+    now = database_clock(session)
+    if attempt.lease_expires_at is not None and attempt.lease_expires_at <= now:
+        return _refused("the lease has run out")
     expires = now + lease_length()
     attempt.status = "RUNNING"
     attempt.execution_id = execution_id
@@ -419,7 +422,8 @@ def record_job_rejected(
     if not never_ran:
         return False
 
-    now = database_now(session)
+    # Read with the rows held: a wait must not shorten the delay before another try.
+    now = database_clock(session)
     if job.status == JobState.CANCEL_REQUESTED.value:
         _cancel_unstarted(session, job, attempt, now=now, source="worker")
         return True
@@ -859,7 +863,8 @@ def expire_dispatch(
     )
     if attempt is None:
         return False
-    now = database_now(session)
+    # Not the time the lease was tested against: see record_job_rejected.
+    now = database_clock(session)
     current = job.current_lease_id == attempt.lease_id
     if current and job.status == JobState.CANCEL_REQUESTED.value:
         _cancel_unstarted(session, job, attempt, now=now, source="api")
@@ -1001,8 +1006,19 @@ def _event_time() -> datetime:
 
 
 def database_now(session: Session) -> datetime:
-    """The database clock (D36): several hosts must agree on when a lease ends."""
+    """The database clock (D36): several hosts must agree on when a lease ends.
+
+    This is when the transaction began, before any wait for a lock. A lease and a
+    requeue delay are counted from ``database_clock`` instead.
+    """
     now = session.scalar(select(func.now()))
+    assert isinstance(now, datetime)
+    return now
+
+
+def database_clock(session: Session) -> datetime:
+    """This moment on the database clock. Read it once the locks are held."""
+    now = session.scalar(select(func.clock_timestamp()))
     assert isinstance(now, datetime)
     return now
 

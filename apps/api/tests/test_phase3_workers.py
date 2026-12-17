@@ -31,7 +31,7 @@ from browserfleet_api.workers.service import expire_worker_leases
 from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
 from fastapi.testclient import TestClient
-from sqlalchemy import Engine, create_engine, select
+from sqlalchemy import Engine, create_engine, func, select
 from sqlalchemy.orm import Session
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.websockets import WebSocketDisconnect
@@ -396,11 +396,12 @@ def test_worker_operator_routes_are_tenant_scoped_and_expiry_is_server_owned(
         worker = session.scalar(select(Worker).where(Worker.id == worker_id))
         assert worker is not None
         worker.status = "ONLINE"
-        worker.lease_expires_at = datetime.now(UTC) - timedelta(seconds=1)
+        # The database's time, on which the sweep judges it.
+        worker.lease_expires_at = session.scalar(
+            select(func.now() - timedelta(seconds=1))
+        )
         session.commit()
-    assert expire_worker_leases(
-        create_session_factory(migrated_engine), now=datetime.now(UTC)
-    ) == 1
+    assert expire_worker_leases(create_session_factory(migrated_engine)) == 1
     with Session(migrated_engine) as session:
         worker = session.scalar(select(Worker).where(Worker.id == worker_id))
         assert worker is not None

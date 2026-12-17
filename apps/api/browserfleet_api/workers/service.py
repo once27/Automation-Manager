@@ -9,7 +9,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from uuid import UUID, uuid4
 
-from sqlalchemy import case, exists, or_, select, update
+from sqlalchemy import case, exists, func, or_, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.sql import ColumnElement
@@ -30,6 +30,7 @@ from browserfleet_api.jobs.leases import renew_running_leases
 from browserfleet_api.jobs.service import (
     LOST_STATUS,
     GrantDecision,
+    database_clock,
     record_job_accepted,
     record_job_cancelled,
     record_job_completed,
@@ -155,8 +156,9 @@ def register_worker(
             session, principal, lock=True, now=now, no_key_update=True
         )
         _verify_provisioned_identity(worker, payload)
-        # Taken once the row is held: the wait for it must not shorten the lease.
-        registered_at = datetime.now(UTC)
+        # The database clock, on which the scheduler and the sweep judge the lease.
+        # Read once the row is held: the wait for it must not shorten the lease.
+        registered_at = database_clock(session)
         worker.capabilities = {
             **payload.capabilities,
             "features": sorted(set(payload.features)),
@@ -223,8 +225,8 @@ def record_heartbeat(
                 worker.max_concurrency,
             )
             raise WorkerConnectionError
-        # Taken once the row is held: the wait for it must not shorten the lease.
-        received_at = datetime.now(UTC)
+        # As in register_worker: the database clock, read once the row is held.
+        received_at = database_clock(session)
         if worker.status != "DRAINING":
             worker.status = payload.status
         worker.resource_usage = payload.resource_usage
@@ -405,11 +407,12 @@ def disconnect_worker(
             worker.status = "OFFLINE"
 
 
-def expire_worker_leases(
-    session_factory: sessionmaker[Session], *, now: datetime | None = None
-) -> int:
-    """Mark workers with elapsed server-side leases offline and detach sockets."""
-    expiry_time = now or datetime.now(UTC)
+def expire_worker_leases(session_factory: sessionmaker[Session]) -> int:
+    """Mark workers with elapsed server-side leases offline and detach sockets.
+
+    Judged on the database clock, on which the lease was written: API hosts need not
+    agree on the time.
+    """
     with session_factory.begin() as session:
         result = cast(
             CursorResult[Any],
@@ -417,7 +420,7 @@ def expire_worker_leases(
             update(Worker)
             .where(
                 Worker.lease_expires_at.is_not(None),
-                Worker.lease_expires_at <= expiry_time,
+                Worker.lease_expires_at <= func.now(),
                 Worker.status.in_(("REGISTERING", "ONLINE", "BUSY", "DRAINING", "ERROR")),
             )
             .values(
