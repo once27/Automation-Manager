@@ -479,6 +479,9 @@ def record_job_progress(
             JobAttempt.worker_id == worker_id,
             JobAttempt.execution_id == execution_id,
         )
+        # The job before the attempt, as everywhere else: the insert checks its
+        # foreign keys in the other order and would deadlock with the loss pass.
+        .with_for_update(read=True, key_share=True, of=Job)
     )
     if attempt_id is None:
         return

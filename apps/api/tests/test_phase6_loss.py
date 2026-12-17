@@ -33,6 +33,7 @@ from browserfleet_api.jobs.leases import renew_running_leases
 from browserfleet_api.jobs.service import (
     fail_undispatchable,
     record_job_completed,
+    record_job_progress,
     record_run_lost,
 )
 from browserfleet_api.liveness import record_alive
@@ -59,6 +60,7 @@ from test_phase4_dispatch import (  # noqa: F401  (fixtures)
     _FakeStore,
     _lease,
     _lock_waiters,
+    _race_for_job_and_attempt,
     _register,
     _report,
     _wait_until,
@@ -1234,3 +1236,45 @@ def test_runs_to_stop_are_tenant_scoped(
     assert (
         len(find_runs_to_stop(factory, tenant_id=mine, worker_id=seed.worker_id)) == 1
     )
+
+
+def test_progress_does_not_deadlock_with_the_loss_of_its_run(
+    api_client: TestClient, seed: Seed, migrated_engine: Engine
+) -> None:
+    """The loss locks the job, then the attempt. The event's foreign keys are
+    checked in the other order, so the insert must hold the job beforehand."""
+    execution = _granted(api_client, migrated_engine, seed)
+    _silent(migrated_engine, seed.job_id)
+    factory = create_session_factory(migrated_engine)
+    tenant_id = _job(migrated_engine, seed.job_id).tenant_id
+    lose = _lost(migrated_engine, seed)
+
+    def declare_lost() -> None:
+        with factory.begin() as session:
+            assert lose(session) is True
+
+    def report_progress() -> None:
+        with factory.begin() as session:
+            record_job_progress(
+                session,
+                tenant_id=tenant_id,
+                worker_id=seed.worker_id,
+                job_id=seed.job_id,
+                execution_id=UUID(execution["execution_id"]),
+                percent=50,
+                message=None,
+            )
+
+    raised = _race_for_job_and_attempt(
+        migrated_engine, holder=declare_lost, inserter=report_progress
+    )
+
+    assert raised == {}
+    [attempt] = _attempts(migrated_engine, seed.job_id)
+    assert (_job(migrated_engine, seed.job_id).status, attempt.status) == (
+        "FAILED",
+        "LOST",
+    )
+    # It waited for the job, which was no longer running by then.
+    events = [event_type for event_type, _ in _error_codes(api_client, seed.job_id)]
+    assert "job.progress" not in events
