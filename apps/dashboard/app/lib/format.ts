@@ -179,6 +179,33 @@ export function formatDuration(seconds: number): string {
   return `${Math.floor(total / 86400)} d ${Math.floor((total % 86400) / 3600)} h`;
 }
 
+/**
+ * Seconds from one ISO timestamp to a later one, or null when either is missing or unparsable, or they are
+ * out of order.
+ */
+export function secondsBetween(from: unknown, to: unknown): number | null {
+  const [start, end] = [from, to].map((iso) =>
+    typeof iso === "string" && /^\d{4}-\d{2}-\d{2}/.test(iso) ? Date.parse(iso) : Number.NaN,
+  );
+  return end >= start ? (end - start) / 1000 : null;
+}
+
+const SIZE_UNITS = ["KiB", "MiB", "GiB", "TiB"];
+
+/** A file size in the largest binary unit that keeps the number at 1 or more, to one decimal. */
+export function formatBytes(bytes: number | null): string {
+  if (bytes === null || !Number.isFinite(bytes) || bytes < 0) return PLACEHOLDER;
+  if (bytes < 1024) return `${bytes} B`;
+  let value = bytes / 1024;
+  let unit = 0;
+  // From 1023.95 the text would round to "1024.0", so it moves to the next unit.
+  while (value >= 1023.95 && unit < SIZE_UNITS.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  return `${value.toFixed(1)} ${SIZE_UNITS[unit]}`;
+}
+
 /** The first 8 characters of an id, for places where the whole one does not fit. */
 export function shortId(id: string): string {
   return id.slice(0, 8);

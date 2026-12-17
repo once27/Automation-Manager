@@ -28,6 +28,8 @@ export const WORKER_STATUSES = [
 /** Every displayed field is a string, a number or null (shown as a placeholder), never an object. */
 export type JobSummary = {
   id: string;
+  /** The stable id of the workflow across versions; what the jobs list filters by. */
+  workflow_family_id: string | null;
   workflow_name: string | null;
   workflow_version: string | null;
   status: string | null;
@@ -59,6 +61,15 @@ export type JobEvent = {
   /** The attempt the event belongs to, when it belongs to one. */
   attempt_id: string | null;
   payload: Record<string, unknown>;
+  created_at: string | null;
+};
+
+/** What is known about a stored file. The dashboard never asks for a link to its content. */
+export type JobArtifact = {
+  id: string;
+  artifact_type: string | null;
+  size_bytes: number | null;
+  checksum: string | null;
   created_at: string | null;
 };
 

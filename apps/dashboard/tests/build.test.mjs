@@ -108,7 +108,8 @@ test("a production build makes no API calls, bundles no key and renders every ro
       const pages = ["/", "/jobs", "/workers", `/jobs/${JOB_ID}`, `/workers/${WORKER_ID}`];
       // Every class on a page has a rule. Tailwind says nothing about a class it cannot build, such as a
       // colour that is not one of the tokens, so this is where that shows.
-      for (const page of [...pages, "/no-such-page"]) {
+      const views = ["/jobs?workflow_id=33333333-3333-4333-8333-333333333333", `/jobs/${JOB_ID}?events=200`];
+      for (const page of [...pages, ...views, "/no-such-page"]) {
         const { body } = await server.get(page);
         assert.doesNotMatch(body, /<(link|script|img)[^>]*(href|src)="(https?:)?\/\//, `${page} loads from another host`);
         const markup = body.replace(/<script[\s\S]*?<\/script>/g, "");
