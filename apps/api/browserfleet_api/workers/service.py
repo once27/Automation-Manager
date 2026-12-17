@@ -745,6 +745,13 @@ def record_uploaded_screenshot(
     if stored is None or stopping():
         return
     with session_factory.begin() as session:
+        # The job before the attempt, as everywhere else: the insert checks its
+        # foreign keys in the other order and would deadlock with a report.
+        session.execute(
+            select(Job.id)
+            .where(Job.tenant_id == principal.tenant_id, Job.id == job_id)
+            .with_for_update(read=True, key_share=True)
+        )
         session.add(
             Artifact(
                 id=artifact_id,

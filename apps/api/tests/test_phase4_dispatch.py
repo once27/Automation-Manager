@@ -63,7 +63,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pydantic import BaseModel
 from scheduling_support import assign, full_capabilities, run_dispatch_pass
-from sqlalchemy import Engine, create_engine, func, select, text
+from sqlalchemy import Engine, create_engine, event, func, select, text
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import QueuePool
 
@@ -1717,4 +1717,96 @@ def test_no_database_connection_is_held_while_storage_is_read(
         assert pool.checkedout() == 0
     finally:
         own_engine.dispose()
+    assert _artifacts(migrated_engine) == 1
+
+
+def _race_for_job_and_attempt(
+    engine: Engine, *, holder: Callable[[], object], inserter: Callable[[], object]
+) -> dict[str, BaseException]:
+    """Start ``inserter`` while ``holder`` has the job row and not yet the attempt.
+
+    ``holder`` goes on to lock the attempt only once ``inserter`` is seen waiting
+    for it in PostgreSQL. Returns what each of them raised.
+    """
+    raised: dict[str, BaseException] = {}
+    job_is_held = threading.Event()
+
+    def run(name: str, work: Callable[[], object]) -> None:
+        try:
+            work()
+        except BaseException as error:  # noqa: BLE001
+            raised[name] = error
+
+    holding = threading.Thread(target=run, args=("holder", holder), daemon=True)
+    inserting = threading.Thread(target=run, args=("inserter", inserter), daemon=True)
+
+    def before_execute(
+        connection: Any, _cursor: Any, statement: str, *_rest: object
+    ) -> None:
+        if (
+            threading.current_thread() is not holding
+            or job_is_held.is_set()
+            or "FROM job_attempts" not in statement
+            or "FOR UPDATE" not in statement
+        ):
+            return
+        pid = connection.connection.dbapi_connection.info.backend_pid
+        job_is_held.set()
+        deadline = time.monotonic() + 10
+        while _lock_waiters(engine, pid) < 1:
+            assert time.monotonic() < deadline, "the insert never waited for the job"
+            time.sleep(0.02)
+
+    event.listen(engine, "before_cursor_execute", before_execute)
+    try:
+        holding.start()
+        assert job_is_held.wait(10), f"the job was never held: {raised}"
+        inserting.start()
+        holding.join(20)
+        inserting.join(20)
+        assert not holding.is_alive() and not inserting.is_alive()
+    finally:
+        event.remove(engine, "before_cursor_execute", before_execute)
+    return raised
+
+
+def test_recording_a_screenshot_does_not_deadlock_with_a_repeated_report(
+    api_client: TestClient, seed: Seed, migrated_engine: Engine
+) -> None:
+    """A report locks the job, then the attempt. The artifact's foreign keys are
+    checked in the other order, so the insert must hold the job beforehand."""
+    cast(Any, api_client.app).state.artifact_store = _FakeStore()  # offers an upload
+    with api_client.websocket_connect(
+        "/api/v1/workers/connect", headers=WORKER_AUTH
+    ) as websocket:
+        _register(websocket, seed.worker_id)
+        dispatch = _dispatch(api_client, websocket, seed.job_id)
+        execution = _start_job(websocket, seed, dispatch, migrated_engine)
+        websocket.close()
+    factory = create_session_factory(migrated_engine)
+    with factory() as session:
+        principal = WorkerPrincipal(
+            tenant_id=session.get_one(Job, seed.job_id).tenant_id,
+            worker_id=seed.worker_id,
+            credential_id=session.scalars(select(WorkerCredential.id)).one(),
+        )
+    report = JobCompletedPayload.model_validate(_report("job.completed", execution))
+    assert record_worker_job_completed(factory, principal, report) is True
+
+    raised = _race_for_job_and_attempt(
+        migrated_engine,
+        holder=partial(record_worker_job_completed, factory, principal, report),
+        inserter=partial(
+            record_uploaded_screenshot,
+            factory,
+            principal,
+            cast(Any, _FakeStore()),
+            job_id=seed.job_id,
+            dispatch_id=report.dispatch_id,
+            lease_id=report.lease_id,
+            artifact_ids=[UUID(dispatch["screenshot_upload"]["artifact_id"])],
+        ),
+    )
+
+    assert raised == {}
     assert _artifacts(migrated_engine) == 1
