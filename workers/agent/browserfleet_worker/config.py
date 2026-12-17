@@ -12,6 +12,7 @@ from pydantic import (
     ConfigDict,
     Field,
     SecretStr,
+    ValidationInfo,
     field_validator,
     model_validator,
 )
@@ -85,6 +86,21 @@ class WorkerConfig(BaseModel):
         if not normalized:
             raise ValueError("must not be blank")
         return normalized
+
+    @field_validator("capabilities")
+    @classmethod
+    def require_display_for_headed(
+        cls, value: WorkerCapabilities, info: ValidationInfo
+    ) -> WorkerCapabilities:
+        # A field validator, so that its error holds only the capabilities: main()
+        # logs it, and a whole-model error would carry the credential.
+        environment = info.data.get("environment")
+        if "headed" in value.execution_modes and environment == "docker":
+            raise ValueError(
+                'execution_modes "headed" needs a worker provisioned with '
+                'environment "linux_headed": a "docker" worker has no display'
+            )
+        return value
 
     @model_validator(mode="after")
     def require_concurrency_match(self) -> WorkerConfig:

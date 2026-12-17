@@ -617,7 +617,8 @@ class Client:
         # Left running, as a hung DNS lookup would be: asyncio.run waits for it.
         asyncio.get_running_loop().run_in_executor(None, time.sleep, 30)
 
-main_module.load_config = lambda path: None
+# Only what the command reads of it: a plain worker, with the client below.
+main_module.load_config = lambda path: type("Config", (), {"environment": "docker"})()
 main_module.WorkerClient = Client
 sys.exit(main_module.main(["--config", "worker.json"]))
 """

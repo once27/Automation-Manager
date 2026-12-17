@@ -12,6 +12,8 @@ import tempfile
 from contextlib import suppress
 from pathlib import Path
 
+from browserfleet_worker.environments.base import DisplayUnavailable
+
 logger = logging.getLogger(__name__)
 
 _START_SECONDS = 10  # normally well under a second
@@ -24,7 +26,7 @@ _ABANDONED_SECONDS = 10
 _SCREEN = "1920x1080x24"
 
 
-class DisplayError(RuntimeError):
+class DisplayError(DisplayUnavailable):
     """The display could not be started, so no browser was."""
 
 

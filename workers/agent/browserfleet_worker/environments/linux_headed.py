@@ -22,6 +22,8 @@ class LinuxHeadedEnvironment(DockerLinuxEnvironment):
     A headless launch is the Linux container's, unchanged, and starts no display.
     """
 
+    supports_headed = True
+
     def __init__(self, *, framebuffer_in_file: bool = False) -> None:
         """``framebuffer_in_file`` is for tests: it writes every screen to disk."""
         super().__init__()

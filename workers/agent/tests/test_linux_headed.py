@@ -16,6 +16,7 @@ import socket
 import struct
 import sys
 import tempfile
+import time
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager, nullcontext, suppress
 from pathlib import Path
@@ -33,6 +34,10 @@ from browserfleet_worker.environments import display as display_module
 from browserfleet_worker.environments import docker_linux, linux_headed
 from browserfleet_worker.environments.display import DisplayError, VirtualDisplay
 from browserfleet_worker.environments.docker_linux import DockerLinuxEnvironment
+from browserfleet_worker.environments.headed_check import (
+    HeadedCheckError,
+    check_headed,
+)
 from browserfleet_worker.environments.linux_headed import LinuxHeadedEnvironment
 from browserfleet_worker.protocol import JobDispatchPayload
 from browserfleet_worker.workflows.registry import WorkflowRegistry
@@ -42,6 +47,7 @@ from playwright.async_api import async_playwright
 from test_browser_processes import suspended
 from test_concurrent_jobs import Immediate, until
 from test_execution import dispatch_payload_for
+from test_headed_startup import _command, _config  # pyright: ignore[reportPrivateUsage]
 
 
 def _unavailable(what: str) -> None:
@@ -884,3 +890,98 @@ def test_shutdown_with_two_headed_jobs(
         await displays.all_gone()
 
     asyncio.run(main())
+
+
+# ---------------------------------------------------------------- the startup check
+
+
+def test_the_startup_check_opens_a_real_headed_browser_and_leaves_nothing(
+    chromium: None, displays: Displays
+) -> None:
+    async def main() -> None:
+        environment = LinuxHeadedEnvironment()
+        try:
+            await check_headed(environment, ["chromium"])
+            assert len(displays.all) == 1  # it did use a display
+            displays.note()
+            await displays.all_gone(environment)
+        finally:
+            await environment.stop()
+        await displays.all_gone()
+
+    asyncio.run(main())
+
+
+def test_the_startup_check_without_xvfb_says_so(
+    linux: None, displays: Displays, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("PATH", str(tmp_path))  # nothing to find
+
+    async def main() -> None:
+        environment = LinuxHeadedEnvironment()
+        try:
+            with pytest.raises(HeadedCheckError, match="chromium.*Xvfb"):
+                await check_headed(environment, ["chromium"])
+        finally:
+            await environment.stop()
+        await displays.all_gone()
+
+    asyncio.run(main())
+
+
+def _descendants() -> dict[int, str]:
+    """The live processes below this one, by id and start time."""
+    processes = _processes()
+    found: dict[int, str] = {}
+    for pid, (_, parent, started) in processes.items():
+        while parent in processes and parent != os.getpid():
+            parent = processes[parent][1]
+        if parent == os.getpid():
+            found[pid] = started
+    return found
+
+
+@pytest.mark.parametrize("moment", ["launching", "opening a page"])
+def test_stop_during_the_startup_check_of_a_real_browser(
+    chromium: None,
+    displays: Displays,
+    monkeypatch: pytest.MonkeyPatch,
+    moment: str,
+) -> None:
+    """SIGTERM while the browser starts, or just after: exit 0, nothing left.
+
+    Not only the display: the driver and every browser process must be gone.
+    """
+
+    class Signalled(LinuxHeadedEnvironment):
+        async def _launch(self, *args: Any, **options: Any) -> Any:
+            if moment == "launching":
+                displays.note()  # the display is up
+                signal.raise_signal(signal.SIGTERM)
+            return await super()._launch(*args, **options)
+
+        async def create_context(self, browser: Any, options: Any = None) -> Any:
+            if moment == "opening a page":
+                displays.note()  # the browser is up
+                signal.raise_signal(signal.SIGTERM)
+            return await super().create_context(browser, options)
+
+    before = _descendants()
+    started = time.monotonic()
+    code, recorder = _command(monkeypatch, _config(), Signalled())
+    stopped_in = time.monotonic() - started
+
+    assert code == 0
+    assert recorder.order == []  # no client, so nothing registered
+    assert stopped_in < 8  # inside the worker's own hard exit
+    asyncio.run(displays.all_gone())
+
+    async def nothing_new() -> None:
+        async with asyncio.timeout(5):
+            await until(lambda: set(_descendants().items()) <= set(before.items()))
+
+    try:
+        asyncio.run(nothing_new())
+    except TimeoutError:
+        left = set(_descendants().items()) - set(before.items())
+        raise AssertionError(f"processes left behind: {sorted(left)}") from None

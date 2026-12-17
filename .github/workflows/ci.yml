@@ -150,7 +150,9 @@ jobs:
           --entrypoint /app/.venv/bin/python browserfleet-worker - headed
           < workers/docker/smoke.py
 
-      # Through the image's own entrypoint, which the steps above replace.
+      # Through the image's own entrypoint, which the steps above replace. Also runs
+      # a worker provisioned as linux_headed: its startup check must pass and it
+      # must stop with exit 0, and without Xvfb it must exit 1 before it connects.
       - name: Check that the image cleans up after its jobs and stops cleanly
         run: python3 workers/docker/check_init.py browserfleet-worker
 
