@@ -47,10 +47,10 @@ function time(iso: string | null): number | null {
 const toStatus = (event: EventTimes): string | null =>
   typeof event.payload.to_status === "string" ? event.payload.to_status : null;
 
-/** True for an event after which the job is queued again or over, which closes an attempt. */
+/** True for an event after which the job is queued again, held for a retry or over, which closes an attempt. */
 function closes(event: EventTimes): boolean {
   const status = toStatus(event);
-  return status !== null && (status === "QUEUED" || TERMINAL.includes(status));
+  return status !== null && (status === "QUEUED" || status === "RETRY_PENDING" || TERMINAL.includes(status));
 }
 
 /** Null when the events do not hold enough times to draw anything. */
@@ -117,7 +117,7 @@ export function flightPath(
     if (begun) {
       const status = closing ? toStatus(closing) : null;
       const kind: SegmentKind =
-        status === "SUCCEEDED" ? "done" : status === "FAILED" || status === "TIMED_OUT" ? "fail" : closing ? "stopped" : "run";
+        status === "SUCCEEDED" ? "done" : status === "FAILED" || status === "TIMED_OUT" || status === "RETRY_PENDING" ? "fail" : closing ? "stopped" : "run";
       const began = time(begun.created_at);
       segments = [segment("handoff", dispatched, began), segment(kind, began, closedAt)];
     } else {

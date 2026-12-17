@@ -503,6 +503,21 @@ test("the flight path draws queue time, a lost attempt and a failed run on event
   assert.equal(finishedAfter(events, "SUCCEEDED", at(1)), null, "the terminal event is missing");
 });
 
+test("a run held for a retry closes its lane as a failed run", () => {
+  const events = [
+    ev(0, "job.queued", "QUEUED"),
+    ev(10, "job.dispatched", "DISPATCHED", "a1"),
+    ev(20, "job.started", "RUNNING", "a1"),
+    ev(30, "job.retry_scheduled", "RETRY_PENDING", "a1"),
+    ev(60, "job.retry_ready", "QUEUED"),
+    ev(70, "job.dispatched", "DISPATCHED", "a2"),
+    ev(80, "job.started", "RUNNING", "a2"),
+  ];
+  const path = flightPath(events, [att("a1", 1), att("a2", 2)], "RUNNING", NOW + 100_000);
+  assert.deepEqual(path.lanes[0].segments.map((s) => [s.kind, s.seconds]), [["handoff", 10], ["fail", 10]]);
+  assert.deepEqual(path.queue.map((s) => [s.kind, s.seconds]), [["wait", 10], ["wait", 10]]);
+});
+
 test("an attempt handed back or cancelled after the grant never ran", () => {
   // job.started is written when the server grants the run, before the worker has begun.
   const granted = [
