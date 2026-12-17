@@ -145,9 +145,22 @@ A queued job is cancelled at once. For a job already given to a worker the serve
 records `CANCEL_REQUESTED` and the worker is told to stop it. The job then ends as
 what really happened: `CANCELLED` if it was stopped or never ran, but
 `SUCCEEDED`, `FAILED` or `TIMED_OUT` if it ended first, so read the status `wait`
-returns. A worker too old to be interrupted runs the job to its end, and a job
-whose worker has died stays `CANCEL_REQUESTED`. A retry runs the workflow again,
-including its side effects.
+returns. A worker too old to be interrupted runs the job to its end. A job whose
+worker has died ends `CANCELLED` once its lease runs out. A retry runs the
+workflow again, including its side effects.
+
+If what the last run did is not known (its worker was lost, or a timeout, a
+shutdown or an error cut it short), the server refuses the retry with a
+`ConflictError` whose `code` is `OUTCOME_UNKNOWN`. Check what the run did, then
+confirm:
+
+```python
+client.jobs.retry(job_id, version=job.version, confirm_unknown_outcome=True)
+```
+
+A lost worker can come back and report. Its job stays as it ended, but the attempt
+(`client.jobs.attempts(job_id)`) then shows what happened, with the workflow's
+`result` if it succeeded.
 
 ## Errors
 

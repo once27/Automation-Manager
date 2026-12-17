@@ -277,8 +277,18 @@ class Jobs:
             raise
         return parse_body(response, Job)
 
-    def retry(self, job_id: UUID | str, *, version: int) -> Job:
+    def retry(
+        self,
+        job_id: UUID | str,
+        *,
+        version: int,
+        confirm_unknown_outcome: bool = False,
+    ) -> Job:
         """Queue a failed job again. It runs the workflow's side effects again.
+
+        If what the last run did is not known, the API refuses with a
+        ``ConflictError`` whose code is ``OUTCOME_UNKNOWN``. Check what the run did,
+        then pass ``confirm_unknown_outcome=True`` to run it again anyway.
 
         It is not repeated after an unclear outcome: if the error says
         ``outcome_unknown``, read the job before calling this again.
@@ -286,6 +296,9 @@ class Jobs:
         response = self._transport.request(
             "POST",
             f"api/v1/jobs/{resource_id(job_id)}/retry",
+            params={"confirm_unknown_outcome": "true"}
+            if confirm_unknown_outcome
+            else None,
             headers=_if_match(version),
             retry=Retry.NOT_APPLIED,
         )
