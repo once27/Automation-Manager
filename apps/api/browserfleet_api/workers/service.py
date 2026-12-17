@@ -25,8 +25,10 @@ from browserfleet_api.db.models import (
     Worker,
     WorkerCredential,
 )
+from browserfleet_api.jobs.dispatch_message import declares_feature
 from browserfleet_api.jobs.leases import renew_running_leases
 from browserfleet_api.jobs.service import (
+    LOST_STATUS,
     GrantDecision,
     record_job_accepted,
     record_job_cancelled,
@@ -43,6 +45,9 @@ from browserfleet_api.jobs.state_machine import (
 )
 from browserfleet_api.workers.protocol import (
     CANCEL_REQUESTED_REASON,
+    FEATURE_JOB_CANCEL,
+    LEASE_LOST_REASON,
+    WORKER_DISABLED_REASON,
     HeartbeatPayload,
     JobAcceptedPayload,
     JobCancelledPayload,
@@ -259,6 +264,83 @@ def find_cancel_requests(
             dispatch_id=dispatch_id,
             lease_id=lease_id,
             reason=CANCEL_REQUESTED_REASON,
+        )
+        for job_id, dispatch_id, lease_id in rows
+    ]
+
+
+def find_lost_runs_held(
+    session_factory: sessionmaker[Session],
+    principal: WorkerPrincipal,
+    *,
+    lease_ids: Sequence[UUID] = (),
+    execution_ids: Sequence[UUID] = (),
+) -> list[JobCancelPayload]:
+    """Which of the runs the worker says it holds were declared lost: stop them.
+
+    Their jobs have ended, so what the worker does with them now is wasted, and may
+    run beside a retry. Read like ``find_cancel_requests``, without locks.
+    """
+    if not lease_ids and not execution_ids:
+        return []
+    listed: list[ColumnElement[bool]] = []
+    if lease_ids:
+        listed.append(JobAttempt.lease_id.in_(lease_ids))
+    if execution_ids:
+        listed.append(JobAttempt.execution_id.in_(execution_ids))
+    with session_factory() as session:
+        rows = session.execute(
+            select(
+                JobAttempt.job_id, JobAttempt.dispatch_id, JobAttempt.lease_id
+            ).where(
+                JobAttempt.tenant_id == principal.tenant_id,
+                JobAttempt.worker_id == principal.worker_id,
+                JobAttempt.status == LOST_STATUS,
+                or_(*listed),
+            )
+        ).all()
+    return [
+        JobCancelPayload(
+            job_id=job_id,
+            dispatch_id=dispatch_id,
+            lease_id=lease_id,
+            reason=LEASE_LOST_REASON,
+        )
+        for job_id, dispatch_id, lease_id in rows
+    ]
+
+
+def find_runs_to_stop(
+    session_factory: sessionmaker[Session], *, tenant_id: UUID, worker_id: UUID
+) -> list[JobCancelPayload]:
+    """The granted runs a worker being disabled should stop, if it knows how."""
+    with session_factory() as session:
+        worker = session.scalar(
+            select(Worker).where(Worker.tenant_id == tenant_id, Worker.id == worker_id)
+        )
+        # A worker that does not know the message would stop for good on it.
+        if worker is None or not declares_feature(worker, FEATURE_JOB_CANCEL):
+            return []
+        rows = session.execute(
+            select(JobAttempt.job_id, JobAttempt.dispatch_id, JobAttempt.lease_id)
+            .join(
+                Job,
+                (Job.tenant_id == JobAttempt.tenant_id)
+                & (Job.id == JobAttempt.job_id)
+                & (Job.current_lease_id == JobAttempt.lease_id),
+            )
+            .where(
+                JobAttempt.tenant_id == tenant_id,
+                JobAttempt.worker_id == worker_id,
+                JobAttempt.status == "RUNNING",
+            )
+        ).all()
+    return [
+        JobCancelPayload(
+            job_id=job_id,
+            dispatch_id=dispatch_id,
+            lease_id=lease_id,
+            reason=WORKER_DISABLED_REASON,
         )
         for job_id, dispatch_id, lease_id in rows
     ]
@@ -560,6 +642,7 @@ def record_worker_job_failed(
             finished_at=payload.finished_at,
             error_code=payload.error_code,
             error_message=payload.error_message,
+            workflow_started=payload.workflow_started,
         )
         return True
     return False

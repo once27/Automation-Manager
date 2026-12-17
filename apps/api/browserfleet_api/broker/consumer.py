@@ -50,6 +50,7 @@ from browserfleet_api.jobs.dispatch_message import (
     runs_with_leases,
 )
 from browserfleet_api.workers.connections import WorkerConnectionRegistry
+from browserfleet_api.workers.disabling import disconnect_disabled_worker
 from browserfleet_api.workers.protocol import (
     CANCEL_REQUESTED_REASON,
     FEATURE_JOB_CANCEL,
@@ -406,7 +407,12 @@ class DeliveryHandler:
             )
             return
         if message.kind == "disable":
-            await self._registry.disconnect(message.worker_id)
+            await disconnect_disabled_worker(
+                self._registry,
+                self._session_factory,
+                tenant_id=message.tenant_id,
+                worker_id=message.worker_id,
+            )
             return
         text = server_envelope(
             message_type="worker.drain", worker_id=message.worker_id, payload={}

@@ -61,6 +61,12 @@ class WorkflowDisabledError(JobDomainError):
     code = "WORKFLOW_DISABLED"
 
 
+class OutcomeUnknownError(JobDomainError):
+    """A manual retry might repeat what the last run did, and nobody said to."""
+
+    code = "OUTCOME_UNKNOWN"
+
+
 class RetryLimitExceededError(JobDomainError):
     """The retry counter cannot be incremented within its database range."""
 

@@ -16,6 +16,9 @@ FEATURE_JOB_LEASE = "job.lease"  # waits for ``job.lease.renew`` before running
 FEATURE_REPORT_ACK = "job.report.ack"  # holds reports until ``job.report.ack``
 FEATURE_JOB_CANCEL = "job.cancel"  # stops a job on ``job.cancel``
 CANCEL_REQUESTED_REASON = "cancel_requested"
+# The run was declared lost while the worker was away.
+LEASE_LOST_REASON = "lease_lost"
+WORKER_DISABLED_REASON = "worker_disabled"
 SUPPORTED_WORKER_MESSAGE_TYPES = frozenset(
     {
         "worker.register",
@@ -312,7 +315,12 @@ class JobCompletedPayload(BaseModel):
 
 
 class JobFailedPayload(BaseModel):
-    """Worker report of failed workflow execution or unrecoverable error."""
+    """Worker report of failed workflow execution or unrecoverable error.
+
+    ``workflow_started`` says whether the workflow had begun, and so whether a run
+    that was cut short may have done something. Absent (an older worker, or a
+    failure of the job's task) is read as "it may have begun".
+    """
 
     model_config = ConfigDict(extra="forbid")
 
@@ -325,6 +333,7 @@ class JobFailedPayload(BaseModel):
     error_code: str = Field(min_length=1, max_length=80)
     error_message: str = Field(min_length=1, max_length=2000)
     artifact_ids: list[UUID] = Field(default_factory=lambda: list[UUID](), max_length=10)
+    workflow_started: bool | None = None
 
     @field_validator("started_at", "finished_at")
     @classmethod

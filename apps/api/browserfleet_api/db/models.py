@@ -425,12 +425,22 @@ class JobAttempt(UUIDPrimaryKey, CreatedAt, Base):
     metrics: Mapped[dict[str, Any]] = mapped_column(
         JsonObject, nullable=False, default=dict, server_default=text("'{}'::jsonb")
     )
+    # Only for a result reported after the run was declared lost: the job does not
+    # take it. A result reported in time is on the job.
+    result_payload: Mapped[dict[str, Any] | None] = mapped_column(JsonObject)
 
 
 Index(
     "ix_job_attempts_active_lease",
     JobAttempt.lease_expires_at,
     postgresql_where=JobAttempt.status.in_(("DISPATCHED", "RUNNING")),
+)
+# Read after each busy heartbeat: was a run the worker still holds declared lost?
+Index(
+    "ix_job_attempts_lost",
+    JobAttempt.tenant_id,
+    JobAttempt.worker_id,
+    postgresql_where=JobAttempt.status == "LOST",
 )
 
 
@@ -647,3 +657,19 @@ class OutboxEvent(UUIDPrimaryKey, CreatedAt, Base):
 
 
 Index("ix_outbox_events_status_created", OutboxEvent.status, OutboxEvent.created_at)
+
+
+class ApiInstance(Base):
+    """One API process, for the scheduler's guard against declaring healthy runs lost.
+
+    Not tenant data. Times are on the database clock.
+    """
+
+    __tablename__ = "api_instances"
+
+    instance_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True)
+    # Since when the process has written without a gap; a gap starts it again.
+    alive_since: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    last_seen_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )

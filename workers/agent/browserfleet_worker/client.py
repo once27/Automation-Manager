@@ -878,6 +878,7 @@ class WorkerClient:
                 error_code=_encodable(failure[0]),
                 error_message=_encodable(failure[1]),
                 artifact_ids=artifact_ids,
+                workflow_started=result.workflow_started,
             ),
             correlation_id=dispatch.job_id,
         )

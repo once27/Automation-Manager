@@ -229,6 +229,8 @@ class JobAttemptResponse(BaseModel):
     error_code: str | None
     error_message: str | None
     outcome_unknown: bool
+    # Only for a result reported after the run was declared lost.
+    result_payload: dict[str, Any] | None = Field(serialization_alias="result")
 
     @field_serializer("started_at", "finished_at", when_used="json")
     def serialize_timestamps(self, value: datetime | None) -> str | None:

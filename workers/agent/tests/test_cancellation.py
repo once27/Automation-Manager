@@ -734,3 +734,33 @@ def test_cancel_is_a_server_message_with_exactly_these_fields() -> None:
         "lease_id",
         "reason",
     }
+
+
+@pytest.mark.parametrize(
+    ("launch_fails", "began"), [(True, False), (False, True)], ids=["before", "after"]
+)
+def test_failed_report_says_whether_the_workflow_began(
+    launch_fails: bool, began: bool
+) -> None:
+    """What a failed run did is unknown only if its workflow had begun."""
+
+    class Failing(Immediate):
+        async def run(self, page: Any, input_payload: Any) -> Any:
+            raise WorkflowExecutionError("the page changed")
+
+    class NoBrowser(FakeEnvironment):
+        async def launch_browser(self, *args: Any, **kwargs: Any) -> Any:
+            raise RuntimeError("no browser")
+
+    worker = config()
+    socket = Socket(registered(worker.worker_id), dispatch(worker))
+    environment = NoBrowser() if launch_fails else FakeEnvironment()
+    client = client_with(worker, socket, Failing(), environment)
+
+    async def steps(running: asyncio.Task[None]) -> None:
+        outcome = await reported(client, socket)
+        assert outcome.message_type is MessageType.JOB_FAILED
+        assert outcome.payload["workflow_started"] is began
+        await stop(client, running)
+
+    drive(client, steps)
