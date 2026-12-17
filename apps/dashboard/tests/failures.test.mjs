@@ -10,6 +10,7 @@ import {
   SECRET_INPUT,
   SECRET_RESULT,
   WORKER_ID,
+  artifact,
   defaultHandler,
   envelope,
   jobDetail,
@@ -204,7 +205,9 @@ test("the API key is absent from every page's HTML and RSC payload", { timeout: 
     BROWSERFLEET_DASHBOARD_API_KEY: API_KEY,
   });
   try {
-    for (const page of [...PAGES, "/jobs/11111111-1111-4111-8111-111111111111", "/workers/22222222-2222-4222-8222-222222222222"]) {
+    const detail = "/jobs/11111111-1111-4111-8111-111111111111";
+    const filtered = "/jobs?workflow_id=33333333-3333-4333-8333-333333333333";
+    for (const page of [...PAGES, filtered, detail, `${detail}?events=200`, "/workers/22222222-2222-4222-8222-222222222222"]) {
       for (const rsc of [false, true]) {
         const { body } = await dashboard.get(page, { rsc });
         assert.equal(body.includes(API_KEY), false, `${page} rsc=${rsc}`);
@@ -245,18 +248,30 @@ test("client components never import the API module and no NEXT_PUBLIC variable 
 
 test("hidden job fields are absent from every page's HTML and RSC payload", { timeout: 90_000 }, async () => {
   // Every job response here carries the fields the dashboard must not show, list rows included.
-  const handler = makeHandler({ jobs: [jobDetail(), jobDetail({ id: "99999999-0000-4000-8000-000000000001", status: "QUEUED" })] });
+  const handler = makeHandler({
+    jobs: [jobDetail(), jobDetail({ id: "99999999-0000-4000-8000-000000000001", status: "QUEUED" })],
+    artifacts: [
+      artifact({
+        object_key: "OBJECT-KEY-HIDDEN",
+        url: "https://storage.invalid/URL-HIDDEN",
+        content_type: "CONTENT-TYPE-HIDDEN",
+        attempt_id: "ATTEMPT-ID-HIDDEN",
+      }),
+    ],
+  });
   const api = await startFakeApi(handler);
   const dashboard = await startDashboard({
     BROWSERFLEET_DASHBOARD_API_URL: api.url,
     BROWSERFLEET_DASHBOARD_API_KEY: API_KEY,
   });
   try {
-    for (const page of [...PAGES, `/jobs/${JOB_ID}`, `/workers/${WORKER_ID}`]) {
+    const filtered = "/jobs?workflow_id=33333333-3333-4333-8333-333333333333";
+    for (const page of [...PAGES, filtered, `/jobs/${JOB_ID}`, `/jobs/${JOB_ID}?events=200`, `/workers/${WORKER_ID}`]) {
       for (const rsc of [false, true]) {
         const { status, body } = await dashboard.get(page, { rsc });
         assert.equal(status, 200, `${page} rsc=${rsc}`);
-        for (const hidden of [SECRET_INPUT, SECRET_RESULT, "EXECUTION-HIDDEN", "REQUIREMENTS-HIDDEN"]) {
+        const unshown = ["OBJECT-KEY-HIDDEN", "URL-HIDDEN", "CONTENT-TYPE-HIDDEN", "ATTEMPT-ID-HIDDEN"];
+        for (const hidden of [SECRET_INPUT, SECRET_RESULT, "EXECUTION-HIDDEN", "REQUIREMENTS-HIDDEN", ...unshown]) {
           assert.equal(body.includes(hidden), false, `${page} rsc=${rsc} contains ${hidden}`);
         }
       }

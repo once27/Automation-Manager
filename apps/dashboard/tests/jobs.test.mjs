@@ -7,6 +7,7 @@ import {
   SECRET_INPUT,
   SECRET_RESULT,
   WORKER_ID,
+  artifact,
   attempt,
   envelope,
   event,
@@ -20,7 +21,7 @@ import { startDashboard } from "./support/dashboard.mjs";
 import { h1Count, testid, testids, titleOf, visibleText } from "./support/html.mjs";
 
 const handler = makeHandler();
-let failing = null; // "list" answers 422; "events" | "attempts" | "job" answer 500
+let failing = null; // "list" answers 422; "events" | "attempts" | "artifacts" | "job" answer 500
 let api;
 let dashboard;
 
@@ -50,6 +51,7 @@ test.beforeEach(() => {
   handler.data.jobs = [job()];
   handler.data.attempts = [attempt()];
   handler.data.events = [event()];
+  handler.data.artifacts = [];
   handler.data.jobDetail = jobDetail();
 });
 
@@ -203,10 +205,11 @@ test("a job whose fields are objects or null renders with placeholders, not a cr
 test("events and attempts ask for one extra row and say when more exist", async () => {
   handler.data.events = many(201, ({ id }) => event({ id }));
   handler.data.attempts = many(201, ({ id, index }) => attempt({ id, attempt_number: index + 1 }));
+  const before = api.state.requests.length;
   let { body } = await dashboard.get(`/jobs/${JOB_ID}`);
-  const searches = api.state.requests.slice(-3).map((request) => request.search);
+  const searches = api.state.requests.slice(before).filter((request) => request.path.endsWith("/events")).map((request) => request.search);
   assert(searches.includes("?limit=201"), `expected limit=201, saw ${searches}`);
-  assert.match(testid(body, "events-truncated") ?? "", /first 200 events/);
+  assert.match(testid(body, "events-truncated") ?? "", /^Showing events 1 to 200; more exist/);
   assert.match(testid(body, "attempts-truncated") ?? "", /first 200 attempts/);
   assert.equal((body.match(/<pre>/g) ?? []).length, 200, "only the first 200 events are rendered");
 
@@ -430,4 +433,186 @@ test("the tab title of a missing job says so, and a detail view reads the job on
   const broken = await dashboard.get(`/jobs/${JOB_ID}`);
   assert.equal(titleOf(broken.body), `Job ${JOB_ID} | BrowserFleet`, "another error keeps the id");
   assert.equal(count() - before, 1);
+});
+
+const FAMILY = "33333333-3333-4333-8333-333333333333";
+const OTHER_FAMILY = "12121212-1212-4212-8212-121212121212";
+const listSearch = () => api.state.requests.filter((request) => request.path === "/api/v1/jobs").at(-1).search;
+
+test("a queued job says why it waits, on the list and on its page, under fixed labels", async () => {
+  handler.data.jobs = [
+    job({ id: "q1", status: "QUEUED", scheduling_reason: "NO_FREE_CAPACITY" }),
+    job({ id: "q2", status: "QUEUED", scheduling_reason: "<b>SOMETHING_NEW</b>" }),
+    job({ id: "q3", status: "QUEUED", scheduling_reason: null }),
+    job({ id: "r1", status: "RUNNING", scheduling_reason: "NO_WORKER_ONLINE" }),
+  ];
+  const { body } = await dashboard.get("/jobs");
+  assert.deepEqual(testids(body, "waiting-reason"), ["No free capacity", "Other reason", "Not checked yet"]);
+  assert.equal(visibleText(body).includes("SOMETHING_NEW"), false);
+
+  handler.data.jobDetail = jobDetail({ status: "QUEUED", scheduling_reason: "WORKFLOW_DISABLED" });
+  assert.deepEqual(testids((await dashboard.get(`/jobs/${JOB_ID}`)).body, "waiting-reason"), ["Workflow disabled"]);
+  handler.data.jobDetail = jobDetail({ status: "RUNNING", scheduling_reason: "WORKFLOW_DISABLED" });
+  assert.equal(testid((await dashboard.get(`/jobs/${JOB_ID}`)).body, "waiting-reason"), undefined);
+});
+
+test("the workflow name filters the list by family, and the filter is kept with status and paging", async () => {
+  let { body } = await dashboard.get("/jobs");
+  assert.equal(link(body, "example.page_title"), `/jobs?workflow_id=${FAMILY}`);
+  assert.equal(testid(body, "workflow-filter"), undefined);
+  ({ body } = await dashboard.get("/jobs?status=RUNNING"));
+  assert.equal(link(body, "example.page_title"), `/jobs?status=RUNNING&workflow_id=${FAMILY}`);
+
+  handler.data.jobs = [
+    ...jobs(120, () => ({ status: "FAILED" })),
+    job({ id: "other", status: "FAILED", workflow_family_id: OTHER_FAMILY, workflow_name: "other.flow" }),
+  ];
+  ({ body } = await dashboard.get(`/jobs?status=FAILED&workflow_id=${FAMILY}&offset=50`));
+  assert.equal(listSearch(), `?status=FAILED&workflow_id=${FAMILY}&limit=51&offset=50`);
+  assert.equal(body.includes("other.flow"), false);
+  assert.equal(testid(body, "workflow-filter"), "Workflow: example.page_title");
+  assert.equal(link(body, "Clear"), "/jobs?status=FAILED");
+  assert.equal(link(body, "All"), `/jobs?workflow_id=${FAMILY}`);
+  assert.equal(link(body, "QUEUED"), `/jobs?status=QUEUED&workflow_id=${FAMILY}`);
+  assert.equal(link(body, "Previous"), `/jobs?status=FAILED&workflow_id=${FAMILY}`);
+  assert.equal(link(body, "Next"), `/jobs?status=FAILED&workflow_id=${FAMILY}&offset=100`);
+});
+
+test("an uppercase workflow id is sent and matched in lowercase", async () => {
+  const family = "abcdefab-cdef-4abc-8def-abcdefabcdef";
+  handler.data.jobs = [job({ workflow_family_id: family })];
+  const { body } = await dashboard.get(`/jobs?workflow_id=${family.toUpperCase()}`);
+  assert.equal(listSearch(), `?workflow_id=${family}&limit=51&offset=0`);
+  assert.equal(testid(body, "workflow-filter"), "Workflow: example.page_title");
+});
+
+test("a workflow with no jobs here, such as another tenant's, is an empty filtered list", async () => {
+  const { body } = await dashboard.get(`/jobs?workflow_id=${OTHER_FAMILY}`);
+  assert.match(body, /No jobs match/);
+  assert.equal(testid(body, "workflow-filter"), "Workflow: 12121212");
+  assert.equal(link(body, "Clear"), "/jobs");
+});
+
+test("a malformed workflow id is not sent, and the notice does not echo it", async () => {
+  for (const query of ["workflow_id=%3Cb%3EWEIRD%3C%2Fb%3E", `workflow_id=${FAMILY}x`, `workflow_id=${FAMILY}&workflow_id=${FAMILY}`]) {
+    const { status, body } = await dashboard.get(`/jobs?${query}`);
+    assert.equal(status, 200);
+    assert.equal(listSearch(), "?limit=51&offset=0", query);
+    assert.match(testid(body, "workflow-ignored") ?? "", /not recognised/, query);
+    assert.equal(testid(body, "workflow-filter"), undefined);
+    assert.equal(visibleText(body).includes("WEIRD"), false);
+  }
+  assert.equal(testid((await dashboard.get("/jobs")).body, "workflow-ignored"), undefined);
+});
+
+test("a family id that is not a UUID never becomes a link, and the detail page links the workflow", async () => {
+  handler.data.jobs = [job({ workflow_family_id: '"><script>' })];
+  assert.equal(link((await dashboard.get("/jobs")).body, "example.page_title"), undefined);
+  assert.equal(link((await dashboard.get(`/jobs/${JOB_ID}`)).body, "example.page_title"), `/jobs?workflow_id=${FAMILY}`);
+});
+
+test("the attempts table shows how long each attempt ran, and a placeholder when it cannot", async () => {
+  handler.data.attempts = [
+    attempt({ id: "d-1", started_at: "2026-12-15T10:00:00Z", finished_at: "2026-12-15T10:04:12Z" }),
+    attempt({ id: "d-2", attempt_number: 2, started_at: "2026-12-15T10:05:00Z", finished_at: null }),
+    attempt({ id: "d-3", attempt_number: 3, started_at: null, finished_at: "2026-12-15T10:06:00Z" }),
+    attempt({ id: "d-4", attempt_number: 4, started_at: "2026-12-15T10:07:00Z", finished_at: "2026-12-15T10:06:00Z" }),
+  ];
+  const { body } = await dashboard.get(`/jobs/${JOB_ID}`);
+  assert.match(body, /<th scope="col">Duration<\/th>/);
+  const cells = [...body.matchAll(/<td data-testid="attempt-duration">([\s\S]*?)<\/td>/g)].map((match) => visibleText(match[1]).trim());
+  assert.deepEqual(cells, ["4m 12s", "—", "—", "—"]);
+  assert.doesNotMatch(visibleText(body), /NaN/);
+});
+
+const eventRows = (count) => many(count, ({ id, index }) => event({ id, event_type: `job.step_${index}` }));
+const eventSearch = () => api.state.requests.filter((request) => request.path.endsWith("/events")).at(-1).search;
+
+test("events past 200 are paged, and only the first page can draw a timeline", async () => {
+  handler.data.events = eventRows(250);
+  let { body } = await dashboard.get(`/jobs/${JOB_ID}`);
+  assert.equal(eventSearch(), "?limit=201");
+  assert.equal(link(body, "Next"), `/jobs/${JOB_ID}?events=200`);
+  assert.equal(link(body, "Previous"), undefined);
+
+  ({ body } = await dashboard.get(`/jobs/${JOB_ID}?events=200`));
+  assert.equal(eventSearch(), "?limit=201&offset=200");
+  assert.equal((body.match(/<pre>/g) ?? []).length, 50);
+  assert.match(body, /job\.step_200</);
+  assert.equal(testid(body, "events-truncated"), "Showing events 201 to 250.");
+  assert.equal(link(body, "Previous"), `/jobs/${JOB_ID}`);
+  assert.equal(link(body, "Next"), undefined);
+  assert.equal(chart(body), undefined);
+  assert.match(testid(body, "no-timeline") ?? "", /first page of events/);
+});
+
+test("a later event page draws no timeline even when the job has few events", async () => {
+  failedJob();
+  const { body } = await dashboard.get(`/jobs/${JOB_ID}?events=2`);
+  assert.equal(chart(body), undefined);
+  assert.equal(testid(body, "timeline-summary"), undefined);
+  assert.match(testid(body, "no-timeline") ?? "", /first page of events/);
+});
+
+test("an event offset past the end is an empty page with a way back, and junk is the first page", async () => {
+  handler.data.events = eventRows(3);
+  let { body } = await dashboard.get(`/jobs/${JOB_ID}?events=400`);
+  assert.match(body, /No events on this page\./);
+  assert.doesNotMatch(body, /No events yet/);
+  assert.equal(link(body, "Previous"), `/jobs/${JOB_ID}?events=200`);
+  assert.equal(testid(body, "events-truncated"), undefined);
+
+  for (const junk of ["-1", "1e3", "200%26limit%3D5", "abc"]) {
+    ({ body } = await dashboard.get(`/jobs/${JOB_ID}?events=${junk}`));
+    assert.equal(eventSearch(), "?limit=201", junk);
+    assert.equal(link(body, "Previous"), undefined);
+  }
+});
+
+const artifactTable = (body) => /<caption>Artifacts<\/caption>[\s\S]*?<\/table>/.exec(body)?.[0];
+
+test("the job page lists each artifact's type, size, checksum and time, with no link to its content", async () => {
+  handler.data.artifacts = [
+    artifact({ object_key: "OBJECT-KEY-HIDDEN", url: "https://storage.invalid/URL-HIDDEN" }),
+    artifact({ id: "a-2", artifact_type: '"><img src=x>', size_bytes: 12, checksum: null, created_at: null }),
+  ];
+  const before = api.state.requests.length;
+  const { body } = await dashboard.get(`/jobs/${JOB_ID}`);
+  const table = artifactTable(body);
+  assert(table, "an artifacts table is drawn");
+  const text = visibleText(table);
+  for (const shown of ["screenshot", "47.1 KiB", "9f2c".repeat(16), "2026-12-15 10:00:04 UTC", "12 B"]) {
+    assert(text.includes(shown), shown);
+  }
+  assert.doesNotMatch(table, /<a[\s>]|<img/);
+  assert.doesNotMatch(text, /\bnull\b/);
+  for (const hidden of ["OBJECT-KEY-HIDDEN", "URL-HIDDEN", "image/png"]) assert.equal(body.includes(hidden), false, hidden);
+  const paths = api.state.requests.slice(before).map((request) => request.path);
+  assert(paths.includes(`/api/v1/jobs/${JOB_ID}/artifacts`));
+  assert.equal(paths.filter((path) => /download-url|^\/api\/v1\/artifacts/.test(path)).length, 0);
+});
+
+test("artifacts: none says so, more than 200 are cut with a note", async () => {
+  let { body } = await dashboard.get(`/jobs/${JOB_ID}`);
+  assert.match(body, /No artifacts\./);
+  assert.equal(testid(body, "artifacts-truncated"), undefined);
+  handler.data.artifacts = many(201, ({ id }) => artifact({ id }));
+  ({ body } = await dashboard.get(`/jobs/${JOB_ID}`));
+  assert.equal((artifactTable(body).match(/<tr/g) ?? []).length, 201, "a heading row and 200 artifacts");
+  assert.match(testid(body, "artifacts-truncated") ?? "", /first 200 artifacts/);
+});
+
+test("when artifacts fail, only that section says so", async () => {
+  failing = "artifacts";
+  const { status, body } = await dashboard.get(`/jobs/${JOB_ID}`);
+  assert.equal(status, 200);
+  assert.deepEqual(testids(body, "problem-kind"), ["server"]);
+  assert.match(body, /<h2[^>]*>Artifacts<\/h2>/);
+  assert.match(body, /<caption>Attempts<\/caption>/);
+  assert.match(body, /job\.status_changed/);
+  assert.equal(testid(body, "job-status"), "RUNNING");
+});
+
+test("the new views also sent only authenticated GET requests", () => {
+  assert.deepEqual(api.state.violations, []);
 });

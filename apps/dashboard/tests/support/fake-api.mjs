@@ -113,6 +113,19 @@ export function event(overrides = {}) {
   };
 }
 
+export function artifact(overrides = {}) {
+  return {
+    id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    attempt_id: "55555555-5555-4555-8555-555555555555",
+    artifact_type: "screenshot",
+    content_type: "image/png",
+    size_bytes: 48_213,
+    checksum: "9f2c".repeat(16),
+    created_at: "2026-12-15T10:00:04Z",
+    ...overrides,
+  };
+}
+
 /** `count` distinct rows built by `make(index)`. Ids are unique UUID-shaped strings. */
 export function many(count, make) {
   return Array.from({ length: count }, (_, index) => {
@@ -165,6 +178,8 @@ export async function startFakeApi(handler) {
   };
 }
 
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 /** Parse limit/offset the way the real API does (limit 1-1000, offset >= 0); null means "422". */
 function pagingOf(url) {
   const limitText = url.searchParams.get("limit");
@@ -189,9 +204,9 @@ function listResponse(url, items) {
 }
 
 /**
- * Routes backed by a mutable dataset: `handler.data.jobs`, `.workers`, `.attempts`, `.events`, `.jobDetail`.
- * Like the real API it honours `limit` and `offset`, filters jobs by `status`, and answers 422 for an
- * invalid `limit`, `offset` or `status`. Timestamps written with `secondsAgo(n)` are resolved per request.
+ * Routes backed by a mutable dataset: `handler.data.jobs`, `.workers`, `.attempts`, `.events`, `.artifacts`,
+ * `.jobDetail`. Like the real API it honours `limit` and `offset` (not on artifacts, which are not paged),
+ * filters jobs by `status` and by `workflow_id` (the family id), and answers 422 for an invalid value of any. Timestamps written with `secondsAgo(n)` are resolved per request.
  */
 export function makeHandler(initial = {}) {
   const data = {
@@ -199,6 +214,7 @@ export function makeHandler(initial = {}) {
     workers: [worker()],
     attempts: [attempt()],
     events: [event()],
+    artifacts: [],
     jobDetail: jobDetail(),
     ...initial,
   };
@@ -219,13 +235,22 @@ export function makeHandler(initial = {}) {
     if (path === "/api/v1/jobs") {
       const status = url.searchParams.get("status");
       if (status !== null && !JOB_STATES.includes(status)) return envelope(422, "VALIDATION_ERROR");
-      return listResponse(url, status === null ? data.jobs : data.jobs.filter((item) => item.status === status));
+      const family = url.searchParams.get("workflow_id");
+      if (family !== null && !UUID.test(family)) return envelope(422, "VALIDATION_ERROR");
+      return listResponse(
+        url,
+        data.jobs.filter(
+          (item) =>
+            (status === null || item.status === status) && (family === null || item.workflow_family_id === family),
+        ),
+      );
     }
-    const jobMatch = /^\/api\/v1\/jobs\/([^/]+)(\/attempts|\/events)?$/.exec(path);
+    const jobMatch = /^\/api\/v1\/jobs\/([^/]+)(\/attempts|\/events|\/artifacts)?$/.exec(path);
     if (jobMatch) {
       if (jobMatch[1] !== data.jobDetail.id) return envelope(404, "JOB_NOT_FOUND");
       if (jobMatch[2] === "/attempts") return listResponse(url, data.attempts);
       if (jobMatch[2] === "/events") return listResponse(url, data.events);
+      if (jobMatch[2] === "/artifacts") return { body: { items: data.artifacts } };
       return { body: data.jobDetail };
     }
     return undefined;

@@ -7,7 +7,7 @@
 // undefined, an object or an array becomes null, which the pages show as a placeholder.
 // No runtime imports, so tests can load this file directly.
 
-import type { JobAttempt, JobEvent, JobSummary, Page, Worker } from "./types";
+import type { JobArtifact, JobAttempt, JobEvent, JobSummary, Page, Worker } from "./types";
 
 type Raw = Record<string, unknown>;
 
@@ -52,6 +52,7 @@ function page<T>(parseItem: (value: unknown) => T | undefined): (value: unknown)
 
 export const parseJob = entity<JobSummary>((raw, id) => ({
   id,
+  workflow_family_id: text(raw.workflow_family_id),
   workflow_name: text(raw.workflow_name),
   workflow_version: text(raw.workflow_version),
   status: text(raw.status),
@@ -84,6 +85,14 @@ export const parseEvent = entity<JobEvent>((raw, id) => ({
   created_at: text(raw.created_at),
 }));
 
+export const parseArtifact = entity<JobArtifact>((raw, id) => ({
+  id,
+  artifact_type: text(raw.artifact_type),
+  size_bytes: num(raw.size_bytes),
+  checksum: text(raw.checksum),
+  created_at: text(raw.created_at),
+}));
+
 export const parseWorker = entity<Worker>((raw, id) => ({
   id,
   name: text(raw.name),
@@ -104,4 +113,5 @@ export const parseWorker = entity<Worker>((raw, id) => ({
 export const parseJobPage = page(parseJob);
 export const parseAttemptPage = page(parseAttempt);
 export const parseEventPage = page(parseEvent);
+export const parseArtifactPage = page(parseArtifact);
 export const parseWorkerPage = page(parseWorker);
