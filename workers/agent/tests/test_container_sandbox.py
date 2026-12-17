@@ -34,6 +34,7 @@ def test_profile_is_docker_default_plus_user_namespace_calls() -> None:
     [
         ".github/workflows/ci.yml",
         "scripts/phase4_demo.py",
+        "scripts/phase7_demo.py",
         "workers/docker/check_init.py",
         "workers/docker/smoke.py",
     ],

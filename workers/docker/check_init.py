@@ -4,7 +4,9 @@ python3 workers/docker/check_init.py [image]
 
 It starts the image with its own entrypoint, with and without Docker's --init, and
 removes the containers afterwards. The worker is given an address where nothing
-listens, so no API is needed. Standard library only: CI runs it with system Python.
+listens, so no API is needed. A worker provisioned as ``linux_headed`` is also run:
+it must pass its startup check and stop with exit 0, and without Xvfb it must exit 1
+before it connects. Standard library only: CI runs it with system Python.
 """
 
 import json
@@ -34,6 +36,14 @@ CONFIG = {
     },
     "resources": {"cpu_cores": 2, "memory_mb": 2048},
 }
+
+
+HEADED_CONFIG = {
+    **CONFIG,
+    "worker_name": "init-check-headed",
+    "environment": "linux_headed",
+    "capabilities": {**CONFIG["capabilities"], "execution_modes": ["headless", "headed"]},
+}  # type: ignore[dict-item]
 
 
 def _docker(*args: str, stdin: str | None = None) -> str:
@@ -75,9 +85,11 @@ def _leftovers(name: str) -> str:
     return _docker("exec", name, "sh", "-c", script).strip()
 
 
-def _check(image: str, config: Path, *flags: str) -> None:
+def _check(image: str, config: Path, *flags: str, headed: bool = False) -> None:
     name = f"browserfleet-init-check-{uuid4().hex[:8]}"
     label = " ".join(flags) or "no --init"
+    if headed:
+        label = f"headed worker, {label}"
     try:
         _docker(
             "run", "-d", "--name", name, *flags,
@@ -90,6 +102,10 @@ def _check(image: str, config: Path, *flags: str) -> None:
         _wait(
             lambda: "reconnecting" in _docker("logs", name), "the worker did not start"
         )
+        if headed:  # it was logged before the worker first tried to connect
+            logs = _docker("logs", name)
+            if "headed browsers can be opened" not in logs:
+                raise SystemExit(f"FAILED: {label}: no startup check\n{logs}")
 
         # The shell exits at once, which leaves sleep to the container's init.
         orphan = _docker(
@@ -133,6 +149,37 @@ def _check(image: str, config: Path, *flags: str) -> None:
         subprocess.run(["docker", "rm", "-f", name], capture_output=True, check=False)
 
 
+def _check_without_display(image: str, config: Path) -> None:
+    """A headed worker that cannot start a display must say why and exit 1."""
+    name = f"browserfleet-init-check-{uuid4().hex[:8]}"
+    try:
+        _docker(
+            "run", "-d", "--name", name,
+            "--cpus", "2", "--memory", "2g", "--pids-limit", "512",
+            "--security-opt", f"seccomp={DOCKER / 'seccomp_profile.json'}",
+            "-v", f"{config}:/run/browserfleet/worker.json:ro",
+            "-e", "PATH=/app/.venv/bin",  # so that Xvfb is not found
+            image,
+        )  # fmt: skip
+        _wait(
+            lambda: _docker("inspect", "-f", "{{.State.Running}}", name).strip()
+            == "false",
+            "the worker did not exit",
+        )
+        code = _docker("inspect", "-f", "{{.State.ExitCode}}", name).strip()
+        logs = _docker("logs", name)
+        if code != "1" or "cannot open a headed chromium" not in logs:
+            raise SystemExit(f"FAILED: no display: exit {code}\n{logs}")
+        if "reconnecting" in logs:
+            raise SystemExit(f"FAILED: no display: the worker went on to connect\n{logs}")
+        print("ok: no display: exit 1, reason logged, never connected")
+    except SystemExit:
+        subprocess.run(["docker", "logs", name], check=False)
+        raise
+    finally:
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True, check=False)
+
+
 def main() -> None:
     image = sys.argv[1] if len(sys.argv) > 1 else "browserfleet-worker"
     with tempfile.TemporaryDirectory() as folder:
@@ -143,6 +190,12 @@ def main() -> None:
         config.chmod(0o644)
         _check(image, config)
         _check(image, config, "--init")
+        headed = Path(folder) / "headed.json"
+        headed.write_text(json.dumps(HEADED_CONFIG), encoding="utf-8")
+        headed.chmod(0o644)
+        _check(image, headed, headed=True)
+        _check(image, headed, "--init", headed=True)
+        _check_without_display(image, headed)
 
 
 if __name__ == "__main__":

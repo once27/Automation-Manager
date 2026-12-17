@@ -12,7 +12,10 @@ from typing import Any
 
 from playwright.async_api import Browser, BrowserContext, Page
 
-from browserfleet_worker.environments.base import BrowserEnvironment
+from browserfleet_worker.environments.base import (
+    BrowserEnvironment,
+    DisplayUnavailable,
+)
 from browserfleet_worker.protocol import JobDispatchPayload
 from browserfleet_worker.workflows.base import WorkflowError, WorkflowNotFoundError
 from browserfleet_worker.workflows.registry import WorkflowRegistry, default_registry
@@ -33,6 +36,10 @@ _KILL_SECONDS = 5
 # close it before it frees its slot. After that it is closed whenever it comes.
 _LATE_LAUNCH_SECONDS = 5
 
+_NO_DISPLAY_HERE = (
+    "this worker cannot run a headed job: it has no display. "
+    'Headed jobs need a worker provisioned as "linux_headed"'
+)
 _CANCELLED = ("JOB_CANCELLED", "the job was stopped on request")
 
 ProgressReporter = Callable[[int, str], Awaitable[None]]
@@ -194,6 +201,10 @@ class ExecutionManager:
                 error=("SESSION_MODE_UNSUPPORTED", "only ephemeral sessions are supported")
             )
 
+        if dispatch.execution.mode == "headed" and not self._environment.supports_headed:
+            # Never run headless, and never on a display this process only inherits.
+            return outcome(error=("DISPLAY_UNAVAILABLE", _NO_DISPLAY_HERE))
+
         if cancel is not None and cancel.is_set():
             return outcome(error=_CANCELLED, cancelled=True)
 
@@ -257,6 +268,10 @@ class ExecutionManager:
                     "WORKER_SHUTDOWN",
                     "the worker was shut down while the job was running",
                 )
+            elif isinstance(error, DisplayUnavailable):
+                # Before the workflow began; the operator has to fix the display.
+                logger.error("job %s: %s", dispatch.job_id, error)
+                failure = ("DISPLAY_UNAVAILABLE", str(error))
             elif isinstance(error, WorkflowError):
                 failure = ("WORKFLOW_ERROR", str(error))
             else:
