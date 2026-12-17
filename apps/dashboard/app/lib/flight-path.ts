@@ -102,9 +102,14 @@ export function flightPath(
     const attempt = attempts.find((item) => item.id === id);
     // job.started is written at the grant, before the worker begins. A rejection is only written for an attempt
     // that never ran; so is a cancellation that names one, unless the worker stopped its workflow part-way.
+    // A lost worker's run was granted. The event keeps saying so; the attempt's code changes if the worker
+    // reports late, and only the codes of a run that never began turn it back into one.
+    const code = attempt?.error_code ?? null;
     const neverRan =
-      closing?.event_type === "job.rejected" ||
-      (closing?.event_type === "job.cancelled" && attempt?.error_code !== "CANCELLED_DURING_RUN");
+      closing?.payload.error_code === "WORKER_LOST"
+        ? code === "CANCELLED_BEFORE_START" || code === "DISPATCH_REJECTED"
+        : closing?.event_type === "job.rejected" ||
+          (closing?.event_type === "job.cancelled" && code !== "CANCELLED_DURING_RUN");
     const begun = neverRan ? undefined : later.find((other) => other.event_type === "job.started");
     const dispatched = time(event.created_at);
     const closedAt = closing ? time(closing.created_at) : end;
