@@ -1,11 +1,12 @@
 """The dispatch pass: place queued jobs on workers (ADR-0008).
 
-One pass reads every schedulable worker once, scans the queue in order, and takes
-locks only for a job that has a plausible worker. Each placement is its own
-transaction, holding the locks in the order family advisory lock, job, workflow,
-worker, and one worker only (a transaction that tried two could deadlock with another
+One pass reads every schedulable worker once, scans the queue with tenants taking
+turns, and takes locks only for a job that has a plausible worker and whose tenant is
+below its limit. Each placement is its own transaction, holding the locks in the order
+family advisory lock, job, workflow, tenant advisory lock (only for a tenant with a
+limit), worker, and one worker only (a transaction that tried two could deadlock with another
 scheduler trying them in the other order). Everything read before the locks is only
-a filter: the job and the worker are read again under their locks.
+a filter: the job, the tenant's count and the worker are read again under their locks.
 
 Placing a job writes the attempt, the lease, the job event and the outbox row in
 one transaction, through ``dispatch_queued_job``. Nothing is published here: the
@@ -21,12 +22,13 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import psycopg.errors
-from sqlalchemy import func, or_, select, text, tuple_, update
-from sqlalchemy.exc import OperationalError
+from sqlalchemy import Row, Select, func, or_, select, text, true, tuple_, update
+from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 
 from browserfleet_api.db.models import (
     Job,
+    JobAttempt,
     OutboxEvent,
     Tenant,
     Worker,
@@ -44,23 +46,33 @@ from browserfleet_api.jobs.service import (
     require_workflow_enabled,
 )
 from browserfleet_api.jobs.state_machine import WorkflowDisabledError
-from browserfleet_api.scheduler.capacity import active_counts, count_active
+from browserfleet_api.scheduler.capacity import (
+    active_counts,
+    count_active,
+    count_tenant_active,
+    counts_as_active,
+)
 from browserfleet_api.scheduler.eligibility import (
     NO_FREE_CAPACITY,
     REQUIREMENTS_UNSUPPORTED,
+    TENANT_LIMIT_REACHED,
     WORKFLOW_DISABLED,
     JobNeeds,
     WorkerView,
     match_workers,
     view_of,
 )
-from browserfleet_api.workflow_locks import lock_family_shared
+from browserfleet_api.workflow_locks import lock_family_shared, lock_tenant
 
 logger = logging.getLogger(__name__)
 
-# Examined per pass. More than this many jobs that cannot be placed, at the head of
-# the queue, delay the jobs behind them until fairness work (Phase 6).
+# Examined per pass, of one tenant and in all. A tenant's jobs that cannot be placed
+# can use up its own share of them, not another tenant's.
 CANDIDATE_LIMIT = 1000
+# Read of each tenant's queue at first; more only if that did not fill the limit.
+FIRST_CUT = 100
+# Jobs whose inputs are held in memory at once while checking that they can be sent.
+SEND_CHECK_CHUNK = 50
 # Placed per pass; a pass that placed this many is followed at once by another.
 PLACE_LIMIT = 100
 # The scheduler stops placing while a dispatch has waited this long to be published.
@@ -77,6 +89,8 @@ class Outcome(Enum):
     SKIPPED = "skipped"  # someone else has the job, or it changed: not this pass
     WORKER_FULL = "worker full"
     WORKER_UNFIT = "worker unfit"
+    TENANT_FULL = "tenant full"
+    TENANT_LOCKED = "tenant locked"  # held too long by another scheduler
     WORKFLOW_DISABLED = "workflow disabled"
     FAILED = "failed"  # the job could never be sent and was failed
 
@@ -92,6 +106,25 @@ class Candidate:
     execution_config: dict[str, Any]
     timeout_seconds: int
     reason: str | None
+    tenant_limit: int | None
+    tenant_active: int
+
+
+@dataclass(slots=True)
+class TenantSlots:
+    """How many more jobs of one tenant this pass may place, as far as it knows."""
+
+    limit: int | None
+    active: int
+    locked: bool = False  # its lock timed out: not tried again in this pass
+
+    @property
+    def full(self) -> bool:
+        return self.limit is not None and self.active >= self.limit
+
+
+class _TenantLockTimeout(Exception):
+    pass
 
 
 @dataclass(slots=True)
@@ -100,8 +133,9 @@ class DispatchState:
 
     paused: bool = False
     unsupported_logged: set[UUID] = field(default_factory=lambda: set[UUID]())
-    # Jobs already found sendable while no worker could take them, pruned each pass
-    # to the current candidates. A queued job's input and settings never change.
+    # Jobs already found sendable while they waited, pruned each pass to the current
+    # candidates, so one that left the scan and came back is checked again. A queued
+    # job's input and settings never change.
     sendable_checked: set[UUID] = field(default_factory=lambda: set[UUID]())
 
 
@@ -133,10 +167,46 @@ def _load_workers(session: Session) -> dict[UUID, list[WorkerView]]:
 
 
 def _load_candidates(session: Session) -> list[Candidate]:
-    rows = session.execute(
+    """The jobs to look at, in the order to try them, tenants taking turns (ADR-0008).
+
+    Two decisions, kept apart. Which jobs are looked at goes by their place in their
+    own tenant's queue (priority, then age), so every tenant gets an equal part of the
+    scan. The order adds the jobs the tenant already has on workers, so no tenant's
+    backlog, priority or age puts it ahead of another tenant that has less. If that
+    sum also chose the jobs, tenants whose jobs cannot be placed, and so never have
+    more running, would push a tenant with many running out of the scan for good.
+
+    Each tenant's queue is read through its index and cut short, because numbering
+    every queued job is slow with a large backlog. The first cut is small, for the
+    case of many tenants with a backlog each. Only if it left jobs out and did not
+    fill the limit is it read again with the full cut: a full result already holds
+    nothing deeper than the cut.
+    """
+    # Compiling this query can cost more than running it, and it runs every second.
+    session.execute(text("SET LOCAL jit = off"))
+    cut = min(FIRST_CUT, CANDIDATE_LIMIT)
+    rows = session.execute(_candidate_query(cut)).all()
+    if len(rows) < CANDIDATE_LIMIT and any(row.place == cut for row in rows):
+        rows = session.execute(_candidate_query(CANDIDATE_LIMIT)).all()
+    # Not the priority: a tie between tenants goes to the older job.
+    rows = sorted(rows, key=lambda row: (row.running + row.place, row.created_at, row.id))
+    return [Candidate(*row[:-2]) for row in rows]
+
+
+def _candidate_query(cut: int) -> Select[Any]:
+    """The first jobs of every tenant that could be placed now, at most ``cut`` each.
+
+    What cannot be placed now is left out before the cut, so it uses up no turn.
+    """
+    active = (
+        select(JobAttempt.tenant_id, func.count().label("active"))
+        .where(counts_as_active())
+        .group_by(JobAttempt.tenant_id)
+        .subquery()
+    )
+    own_queue = (
         select(
             Job.id,
-            Job.tenant_id,
             Workflow.workflow_family_id,
             Workflow.name,
             Workflow.version,
@@ -144,6 +214,8 @@ def _load_candidates(session: Session) -> list[Candidate]:
             Job.execution_config,
             Job.timeout_seconds,
             Job.scheduling_reason,
+            Job.priority,
+            Job.created_at,
         )
         .join(
             Workflow,
@@ -154,19 +226,46 @@ def _load_candidates(session: Session) -> list[Candidate]:
             (WorkflowFamily.tenant_id == Workflow.tenant_id)
             & (WorkflowFamily.id == Workflow.workflow_family_id),
         )
-        .join(Tenant, Tenant.id == Job.tenant_id)
         .where(
+            Job.tenant_id == Tenant.id,
             Job.status == "QUEUED",
             or_(Job.available_at.is_(None), Job.available_at <= func.now()),
             or_(Job.deadline_at.is_(None), Job.deadline_at > func.now()),
-            Tenant.status == "active",
             Workflow.enabled.is_(True),
             WorkflowFamily.enabled.is_(True),
         )
         .order_by(Job.priority.desc(), Job.created_at, Job.id)
+        .limit(cut)
+        .correlate(Tenant)
+        .subquery()
+    )
+    place = func.row_number().over(
+        order_by=(own_queue.c.priority.desc(), own_queue.c.created_at, own_queue.c.id)
+    )
+    queue = select(own_queue, place.label("place")).lateral()
+    return (
+        select(
+            queue.c.id,
+            Tenant.id,
+            queue.c.workflow_family_id,
+            queue.c.name,
+            queue.c.version,
+            queue.c.requirements,
+            queue.c.execution_config,
+            queue.c.timeout_seconds,
+            queue.c.scheduling_reason,
+            Tenant.max_concurrent_jobs,
+            func.coalesce(active.c.active, 0).label("running"),
+            queue.c.place,
+            queue.c.created_at,
+        )
+        .select_from(Tenant)
+        .outerjoin(active, active.c.tenant_id == Tenant.id)
+        .join(queue, true())
+        .where(Tenant.status == "active")
+        .order_by(queue.c.place, queue.c.created_at, queue.c.id)
         .limit(CANDIDATE_LIMIT)
-    ).all()
-    return [Candidate(*row) for row in rows]
+    )
 
 
 def _needs_of(candidate: Candidate) -> JobNeeds | str:
@@ -213,12 +312,21 @@ def attempt_placement(
     candidate: Candidate,
     needs: JobNeeds,
     worker_id: UUID,
+    views: list[WorkerView] | None = None,
 ) -> Outcome:
-    """Try to place one job on one worker, in one transaction."""
+    """Try to place one job on one worker, in one transaction.
+
+    ``views`` is what the pass knows of the tenant's workers. If the worker is refused
+    once it is locked, its view is corrected there, so that the pass does not offer it
+    again to a job it cannot take. A lock held by someone else corrects nothing.
+    """
     try:
         with session_factory.begin() as session:
             session.execute(text(f"SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'"))
-            return _place_locked(session, candidate, needs, worker_id)
+            return _place_locked(session, candidate, needs, worker_id, views)
+    except _TenantLockTimeout:
+        logger.info("tenant %s is locked by someone else; left for later", candidate.tenant_id)
+        return Outcome.TENANT_LOCKED
     except OperationalError as error:
         if _is_lock_timeout(error):
             logger.info("job %s is locked by someone else; left for later", candidate.job_id)
@@ -259,9 +367,8 @@ def fail_if_unsendable(
 ) -> Outcome | None:
     """Claim the job to fail it if it could never be sent; ``None`` if it can be.
 
-    Used for a job with no plausible worker, which is not claimed otherwise, so that
-    an unsendable job fails instead of waiting for a worker (and for a job whose
-    settings cannot be read at all).
+    For a job that failed the same check without locks, or whose settings cannot be
+    read at all: the claim checks it again under its locks.
     """
     try:
         with session_factory.begin() as session:
@@ -274,12 +381,53 @@ def fail_if_unsendable(
         raise
 
 
+def _tenant_limit(session: Session, tenant_id: UUID) -> int | None:
+    # The column, not the row: an entity already loaded would hide a newer value.
+    return session.scalar(
+        select(Tenant.max_concurrent_jobs).where(Tenant.id == tenant_id)
+    )
+
+
+def _tenant_is_full(session: Session, tenant_id: UUID) -> bool:
+    """Hold the tenant's lock if it has a limit, and count its jobs under it.
+
+    Three statements on purpose: each sees what was committed before it began, so the
+    limit and the count read after the lock include what its last holder did.
+    """
+    if _tenant_limit(session, tenant_id) is None:
+        return False
+    try:
+        lock_tenant(session, tenant_id)
+    except OperationalError as error:
+        if _is_lock_timeout(error):
+            raise _TenantLockTimeout from error
+        raise
+    limit = _tenant_limit(session, tenant_id)
+    return limit is not None and count_tenant_active(session, tenant_id=tenant_id) >= limit
+
+
+def _correct_view(
+    views: list[WorkerView] | None, worker_id: UUID, seen: WorkerView | None
+) -> None:
+    """Replace a worker's view with the one seen under its lock; ``None``: it is gone."""
+    if views is not None:
+        others = [view for view in views if view.id != worker_id]
+        views[:] = others if seen is None else [*others, seen]
+
+
 def _place_locked(
-    session: Session, candidate: Candidate, needs: JobNeeds, worker_id: UUID
+    session: Session,
+    candidate: Candidate,
+    needs: JobNeeds,
+    worker_id: UUID,
+    views: list[WorkerView] | None,
 ) -> Outcome:
     claimed = _claim(session, candidate)
     if isinstance(claimed, Outcome):
         return claimed
+    # Before the worker: waiting here with its row held would stop its heartbeats.
+    if _tenant_is_full(session, candidate.tenant_id):
+        return Outcome.TENANT_FULL
 
     # NO KEY UPDATE (SQLAlchemy spells it key_share): it conflicts with itself, so a
     # second scheduler waits here and counts again once this one has committed. It
@@ -290,19 +438,19 @@ def _place_locked(
         .with_for_update(key_share=True)
     )
     if worker is None:
+        _correct_view(views, worker_id, None)
         return Outcome.WORKER_UNFIT
     # Every lock is held: no wait can be taken off the lease, or hide that the
     # worker's own lease ran out.
     now = database_clock(session)
     lease_valid = worker.lease_expires_at is not None and worker.lease_expires_at > now
     active = count_active(session, tenant_id=candidate.tenant_id, worker_id=worker_id)
-    verdict = match_workers(
-        needs, [view_of(worker, active=active, lease_valid=lease_valid)]
-    )
-    if verdict.reason == NO_FREE_CAPACITY:
-        return Outcome.WORKER_FULL
+    seen = view_of(worker, active=active, lease_valid=lease_valid)
+    verdict = match_workers(needs, [seen])
     if verdict.reason is not None:
-        return Outcome.WORKER_UNFIT
+        _correct_view(views, worker_id, seen)
+        full = verdict.reason == NO_FREE_CAPACITY
+        return Outcome.WORKER_FULL if full else Outcome.WORKER_UNFIT
 
     worker.last_assigned_at = now
     dispatch_queued_job(
@@ -424,14 +572,23 @@ def run_dispatch_pass(
     # Forget jobs that are no longer candidates, so the set stays within the limit.
     state.sendable_checked &= {candidate.job_id for candidate in candidates}
 
+    tenants = {
+        candidate.tenant_id: TenantSlots(candidate.tenant_limit, candidate.tenant_active)
+        for candidate in candidates
+    }
     reasons: dict[JobKey, str | None] = {}
+    waiting: list[Candidate] = []
     placed = errors = 0
     for candidate in candidates:
         if placed >= PLACE_LIMIT:
             break
         try:
-            outcome, reason, used = _handle(session_factory, state, candidate, workers)
+            outcome, reason, used = _handle(
+                session_factory, state, candidate, workers, tenants[candidate.tenant_id]
+            )
             errors = 0
+            if outcome is None:
+                waiting.append(candidate)
         except Exception:
             logger.exception("could not place job %s", candidate.job_id)
             errors += 1
@@ -440,6 +597,7 @@ def run_dispatch_pass(
             continue
         if outcome is Outcome.PLACED and used is not None:
             placed += 1
+            tenants[candidate.tenant_id].active += 1
             reasons.pop((candidate.tenant_id, candidate.job_id), None)
             tenant_workers = workers[candidate.tenant_id]
             tenant_workers[:] = [
@@ -458,24 +616,107 @@ def run_dispatch_pass(
     if reasons:
         write_reasons(session_factory, reasons)
     _mark_disabled_workflows(session_factory)
+    _fail_unsendable(session_factory, state, waiting)
     return placed
 
 
-def _fail_if_never_sendable(
-    session_factory: sessionmaker[Session], state: DispatchState, candidate: Candidate
-) -> Outcome | None:
-    """Fail a job no worker could ever be sent, even when no worker could take it now.
+def _fail_unsendable(
+    session_factory: sessionmaker[Session],
+    state: DispatchState,
+    waiting: list[Candidate],
+) -> None:
+    """Fail the jobs that could never be sent, among those nobody tried to place.
 
-    Returns ``FAILED`` if it did. A job that waits for a disabled workflow or a lock
-    is not marked checked, so it is looked at again.
+    Without this such a job would wait for a worker or for its tenant's limit instead
+    of failing. The check needs no lock, as a queued job's input and settings never
+    change, so only a job that does not pass is claimed, and checked again there.
+    A few inputs are in memory at a time. Each is usually no more than about one
+    message, but can be far larger: stored jsonb writes a large float out as an
+    integer, so an input that passed the check at submission can grow past the limit.
+
+    A stored value that cannot be loaded raises while it is read, not while it is
+    checked, and takes its whole chunk with it. That chunk is then read job by job,
+    so only the job concerned is left unchecked. Such a row does not count towards
+    giving the check up, as the good jobs between broken ones are not read again and
+    any number of them can end up in a row. Only database errors in a row do. (This is
+    about jobs nobody tried to place: placing one loads its input too, and there the
+    placement loop's own guard applies.)
     """
-    if candidate.job_id in state.sendable_checked:
-        return None
-    outcome = fail_if_unsendable(session_factory, candidate)
-    if outcome is None:
-        state.sendable_checked.add(candidate.job_id)
-        return None
-    return outcome if outcome is Outcome.FAILED else None
+    unchecked = {
+        (candidate.tenant_id, candidate.job_id): candidate
+        for candidate in waiting
+        if candidate.job_id not in state.sendable_checked
+    }
+    keys = list(unchecked)
+    errors = 0
+    for start in range(0, len(keys), SEND_CHECK_CHUNK):
+        chunk = keys[start : start + SEND_CHECK_CHUNK]
+        try:
+            rows = _read_inputs(session_factory, chunk)
+        except Exception:
+            logger.warning(
+                "could not read %d jobs at once; reading them one by one",
+                len(chunk),
+                exc_info=True,
+            )
+            rows = None
+        for key in chunk:
+            candidate = unchecked[key]
+            try:
+                found = _read_inputs(session_factory, [key]) if rows is None else rows
+                row = found.get(key)
+                if row is None:  # no longer queued
+                    continue
+                if _sendable(candidate, row):
+                    state.sendable_checked.add(candidate.job_id)
+                else:
+                    fail_if_unsendable(session_factory, candidate)
+                errors = 0
+            except DBAPIError:
+                logger.exception("could not check job %s", candidate.job_id)
+                errors += 1
+                if errors >= MAX_CONSECUTIVE_ERRORS:
+                    raise
+            except Exception:
+                errors = 0  # the database answered; the stored value is at fault
+                logger.exception("could not check job %s", candidate.job_id)
+
+
+def _read_inputs(
+    session_factory: sessionmaker[Session], keys: list[JobKey]
+) -> dict[JobKey, Row[Any]]:
+    """What the check needs and the scan did not read, of those still queued."""
+    with session_factory() as session:
+        rows = session.execute(
+            select(
+                Job.tenant_id,
+                Job.id,
+                Job.attempt_count,
+                Job.input_payload,
+                Job.artifact_policy,
+            ).where(
+                tuple_(Job.tenant_id, Job.id).in_(keys),
+                Job.status == "QUEUED",
+            )
+        ).all()
+    return {(row.tenant_id, row.id): row for row in rows}
+
+
+def _sendable(candidate: Candidate, row: Row[Any]) -> bool:
+    try:
+        check_sendable(
+            job_id=candidate.job_id,
+            attempt_number=row.attempt_count + 1,
+            workflow_name=candidate.workflow_name,
+            workflow_version=candidate.workflow_version,
+            execution_config=candidate.execution_config,
+            timeout_seconds=candidate.timeout_seconds,
+            input_payload=row.input_payload,
+            artifact_policy=row.artifact_policy,
+        )
+    except NotDispatchable:
+        return False
+    return True
 
 
 def _handle(
@@ -483,17 +724,18 @@ def _handle(
     state: DispatchState,
     candidate: Candidate,
     workers: dict[UUID, list[WorkerView]],
+    tenant: TenantSlots,
 ) -> tuple[Outcome | None, str | None, UUID | None]:
-    """One candidate: ``(outcome, reason to show, worker used)``."""
+    """One candidate: ``(outcome, reason to show, worker used)``.
+
+    The outcome is ``None`` for a job that waits and was not claimed.
+    """
     try:
         needs = _needs_of(candidate)
     except ValueError:
         # Settings no worker could ever be sent: the claim step fails the job.
         return fail_if_unsendable(session_factory, candidate) or Outcome.SKIPPED, None, None
     if isinstance(needs, str):
-        failed = _fail_if_never_sendable(session_factory, state, candidate)
-        if failed is not None:
-            return failed, None, None
         if candidate.job_id not in state.unsupported_logged:
             if len(state.unsupported_logged) < _SEEN_LIMIT:
                 state.unsupported_logged.add(candidate.job_id)
@@ -503,20 +745,30 @@ def _handle(
             )
         return None, needs, None
 
-    match = match_workers(needs, workers.get(candidate.tenant_id, []))
-    if match.reason is not None:
-        failed = _fail_if_never_sendable(session_factory, state, candidate)
-        if failed is not None:
-            return failed, None, None
-        return None, match.reason, None
+    views = workers.get(candidate.tenant_id, [])
+    match = match_workers(needs, views)
+    # The worker's reason first: raising the tenant's limit would not help that job.
+    reason = match.reason or (TENANT_LIMIT_REACHED if tenant.full else None)
+    if reason is not None:
+        return None, reason, None
+    if tenant.locked:
+        return Outcome.SKIPPED, None, None
+    outcome = Outcome.SKIPPED
     for worker in match.ranked:
-        outcome = attempt_placement(session_factory, candidate, needs, worker.id)
+        outcome = attempt_placement(session_factory, candidate, needs, worker.id, views)
         if outcome is Outcome.PLACED:
             return outcome, None, worker.id
         if outcome is Outcome.WORKFLOW_DISABLED:
             return outcome, WORKFLOW_DISABLED, None
+        if outcome is Outcome.TENANT_FULL:
+            # Another scheduler took the last slot, or the limit was just lowered.
+            tenant.limit = tenant.active
+            return outcome, TENANT_LIMIT_REACHED, None
+        if outcome is Outcome.TENANT_LOCKED:
+            tenant.locked = True
+            return outcome, None, None
         if outcome in (Outcome.SKIPPED, Outcome.FAILED):
             return outcome, None, None
-        # The worker was full or unfit once locked: the next one.
-    return Outcome.WORKER_FULL, NO_FREE_CAPACITY, None
+        # The worker was full or unfit once locked, and its view says so: the next one.
+    return outcome, match_workers(needs, views).reason, None
 
