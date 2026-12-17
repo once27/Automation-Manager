@@ -57,7 +57,7 @@ from browserfleet_worker.reconnect import ExponentialBackoff
 logger = logging.getLogger(__name__)
 
 # Shutdown bounds. The command line exits hard after 8 seconds (Docker sends
-# SIGKILL after 10). With jobs running, the worst case is about 7.5 seconds:
+# SIGKILL after 10). With jobs running, the worst case is about 7.8 seconds:
 # screenshot 1.5, context 1 and browser 1 (execution_manager), then the four
 # below: upload 1.5, pending dispatches 0.5, socket 1, browser driver 1. Jobs
 # wind down side by side, so more of them do not add up. Sending a report has no
