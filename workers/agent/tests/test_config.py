@@ -1,7 +1,11 @@
+import json
+import signal
+import traceback
 from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from browserfleet_worker import main as main_module
 from browserfleet_worker.config import WorkerConfig, load_config
 from pydantic import ValidationError
 
@@ -38,7 +42,7 @@ def test_load_config_validates_json(tmp_path: Path) -> None:
     config_path = tmp_path / "worker.json"
     config_path.write_text("{}", encoding="utf-8")
 
-    with pytest.raises(ValidationError):
+    with pytest.raises(ValueError, match=r"endpoint \(missing\)"):
         load_config(config_path)
 
 
@@ -71,3 +75,85 @@ def test_linux_headed_worker_may_offer_either_mode_or_both(modes: list[str]) -> 
     }
 
     assert WorkerConfig.model_validate(payload).capabilities.execution_modes == modes
+
+
+MARKER = "MARKER-CREDENTIAL-must-not-be-logged-0123456789"
+
+
+def _invalid_configs(environment: str) -> dict[str, tuple[object, str]]:
+    """Each as the file's content, and the field and error type it must be named by."""
+    good = config_payload()
+    good["environment"] = environment
+    good["credential"] = MARKER
+    missing = {key: value for key, value in good.items() if key != "endpoint"}
+    capabilities = {
+        "browsers": ["chromium"],
+        "execution_modes": ["headless"],
+        "session_modes": ["ephemeral"],
+        "max_concurrency": 1,
+    }
+    return {
+        "missing field": (missing, "endpoint (missing)"),
+        "only the credential": ({"credential": MARKER}, "worker_id (missing)"),
+        "short credential": (
+            {**good, "credential": MARKER[:12]},
+            "credential (too_short)",
+        ),
+        "credential in another field": (
+            {**good, "worker_id": MARKER},
+            "worker_id (uuid_parsing)",
+        ),
+        "unknown field": ({**good, "api_key": MARKER}, "api_key (extra_forbidden)"),
+        "not an object": ([MARKER], "the file (model_type)"),
+        "plain ws": (
+            {**good, "endpoint": f"ws://{MARKER}"},
+            "endpoint (endpoint_needs_wss)",
+        ),
+        "blank name": (
+            {**good, "worker_name": "  "},
+            "worker_name (blank)",
+        ),
+        "repeated browser": (
+            {
+                **good,
+                "capabilities": {**capabilities, "browsers": [MARKER, MARKER]},
+            },
+            "capabilities.browsers (empty_or_repeated)",
+        ),
+    }
+
+
+@pytest.mark.parametrize("environment", ["docker", "linux_headed"])
+@pytest.mark.parametrize("case", list(_invalid_configs("docker")))
+def test_a_bad_config_is_logged_without_its_values(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+    environment: str,
+    case: str,
+) -> None:
+    content, named = _invalid_configs(environment)[case]
+    path = tmp_path / "worker.json"
+    path.write_text(json.dumps(content), encoding="utf-8")
+    previous = {n: signal.getsignal(n) for n in (signal.SIGTERM, signal.SIGINT)}
+    try:
+        code = main_module.main(["--config", str(path)])
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler)
+    output = caplog.text + "".join(capsys.readouterr())
+
+    assert code == 1
+    assert "worker stopped:" in output
+    assert named in output
+    assert "MARKER" not in output
+
+
+def test_a_bad_config_error_carries_no_values_in_its_traceback(tmp_path: Path) -> None:
+    path = tmp_path / "worker.json"
+    path.write_text(json.dumps({"credential": MARKER}), encoding="utf-8")
+
+    with pytest.raises(ValueError) as raised:
+        load_config(path)
+
+    assert "MARKER" not in "".join(traceback.format_exception(raised.value))

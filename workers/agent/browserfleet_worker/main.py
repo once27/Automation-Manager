@@ -7,6 +7,8 @@ import asyncio
 import logging
 import os
 import signal
+import socket
+import sys
 import threading
 from collections.abc import Coroutine
 from contextlib import suppress
@@ -21,6 +23,7 @@ from browserfleet_worker.environments.headed_check import (
     check_headed,
     process_limit,
     process_limit_warning,
+    require_sandbox,
 )
 from browserfleet_worker.environments.linux_headed import LinuxHeadedEnvironment
 
@@ -115,17 +118,34 @@ class _Shutdown:
             signal.signal(number, signal.SIG_DFL if handler is None else handler)
 
 
+def _tell_systemd_started() -> None:
+    """For a unit of Type=notify: the worker has started, its startup check passed.
+
+    Does nothing where systemd did not ask, as in a container.
+    """
+    address = os.environ.get("NOTIFY_SOCKET")
+    if sys.platform == "win32" or not address:
+        return
+    if address.startswith("@"):  # a name in Linux's abstract namespace
+        address = "\0" + address[1:]
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as systemd:
+        systemd.sendto(b"READY=1", address)
+
+
 async def _run(config_path: Path, shutdown: _Shutdown) -> None:
     config = load_config(config_path)
     if config.environment != "linux_headed":
+        _tell_systemd_started()
         await shutdown.run(WorkerClient(config))
         return
+    require_sandbox()  # also for one that offers only headless
     environment = LinuxHeadedEnvironment()
     # Before the client exists, so that nothing is registered, and no job is
     # accepted, by a worker that cannot do what it offers.
     offers_headed = "headed" in config.capabilities.execution_modes
     if offers_headed and not await _check_headed(config, environment, shutdown):
         return
+    _tell_systemd_started()
     await shutdown.run(
         WorkerClient(config, execution_manager=ExecutionManager(environment))
     )
@@ -164,6 +184,11 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(
         level=getattr(logging, args.log_level),
         format="%(levelname)s %(name)s: %(message)s",
+    )
+    # At DEBUG, websockets logs the handshake headers, which carry the worker's
+    # credential, and both ends of each message, which can carry a signed upload URL.
+    logging.getLogger("websockets").setLevel(
+        max(logging.INFO, logging.getLogger().getEffectiveLevel())
     )
     shutdown = _Shutdown()
     try:

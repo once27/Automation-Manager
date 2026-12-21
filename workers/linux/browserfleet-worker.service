@@ -1,0 +1,72 @@
+# A BrowserFleet worker installed directly on Ubuntu 24.04, without a container.
+# workers/linux/install.sh installs this file and replaces it on every update, so
+# put local changes in a drop-in: systemctl edit browserfleet-worker
+
+[Unit]
+Description=BrowserFleet worker
+Wants=network-online.target
+After=network-online.target
+# A startup check that keeps failing must not be retried for ever.
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+# "Started" means the worker has passed its startup check and says so.
+Type=notify
+# The check opens one browser: 10 s for its display, and Playwright's own 30 s limit
+# on a launch. 120 s is well above both.
+TimeoutStartSec=120
+User=browserfleet
+Group=browserfleet
+# The worker is not an installed package: Python finds it from here.
+WorkingDirectory=/opt/browserfleet/current/workers/agent
+# Where headed displays put their sockets. PrivateTmp starts empty.
+ExecStartPre=!/usr/bin/install -d -m 1777 /tmp/.X11-unix
+ExecStart=/opt/browserfleet/current/.venv/bin/python -m browserfleet_worker --config %d/worker.json
+# A copy that only this service can read. The original stays root's.
+LoadCredential=worker.json:/etc/browserfleet/worker.json
+Environment=BROWSERFLEET_CHROMIUM_SANDBOX=1
+Environment=PLAYWRIGHT_BROWSERS_PATH=/opt/browserfleet/browsers
+# The user has no home folder. This one is private to the service and not kept.
+Environment=HOME=/tmp
+
+# A stop reaches the worker alone, which then reports its jobs. It exits within 8 s.
+KillMode=mixed
+TimeoutStopSec=15
+Restart=on-failure
+RestartSec=10
+
+# Limits for one job at a time. For two, set TasksMax=1024 in a drop-in.
+TasksMax=512
+MemoryMax=2G
+MemorySwapMax=0
+CPUQuota=200%
+# A browser process killed for memory fails its job, not the whole worker.
+OOMPolicy=continue
+
+# Job pages run on this machine: keep them off its own services and off cloud
+# metadata addresses. 127.0.0.53 is Ubuntu's DNS resolver. The installer checks
+# that the block is enforced, because systemd only logs it when it is not.
+# The machine's LAN and public addresses are NOT blocked.
+IPAddressDeny=localhost link-local
+IPAddressAllow=127.0.0.53/32
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+# What Chromium's own sandbox creates.
+RestrictNamespaces=user pid net
+# @sandbox, @pkey, chroot and mincore are what Chromium needs beyond a service's
+# usual calls. A refused call fails with "not permitted" and does not kill.
+SystemCallFilter=@system-service @chown @sandbox @pkey chroot mincore
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

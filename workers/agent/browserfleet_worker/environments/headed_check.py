@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from contextlib import suppress
 from pathlib import Path
 
@@ -22,6 +23,19 @@ class HeadedCheckError(RuntimeError):
         reason = " ".join(str(error).split())[:_REASON_CHARACTERS] or type(error).__name__
         super().__init__(
             f"cannot open a headed {browser} browser on a display: {reason}"
+        )
+
+
+def require_sandbox() -> None:
+    """RuntimeError unless Chromium's sandbox is turned on.
+
+    A headed worker may run directly on a machine, with no container around its
+    browsers. The adapter turns the sandbox on only for the value "1".
+    """
+    if os.environ.get("BROWSERFLEET_CHROMIUM_SANDBOX") != "1":
+        raise RuntimeError(
+            "a linux_headed worker needs Chromium's sandbox: set "
+            "BROWSERFLEET_CHROMIUM_SANDBOX=1"
         )
 
 
@@ -103,5 +117,6 @@ def process_limit_warning(max_concurrency: int, limit: int | None) -> str | None
         f"the process limit here is {limit}, below the {required} that "
         f"{max_concurrency} concurrent headed job(s) are documented to need: a job "
         "can fail when Chromium cannot start a thread. Raise `docker run "
-        "--pids-limit` or lower max_concurrency"
+        "--pids-limit` (in a container) or the service's `TasksMax`, or lower "
+        "max_concurrency"
     )
