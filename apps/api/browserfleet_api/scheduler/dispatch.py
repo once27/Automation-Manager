@@ -4,9 +4,11 @@ One pass reads every schedulable worker once, scans the queue with tenants takin
 turns, and takes locks only for a job that has a plausible worker and whose tenant is
 below its limit. Each placement is its own transaction, holding the locks in the order
 family advisory lock, job, workflow, tenant advisory lock (only for a tenant with a
-limit), worker, and one worker only (a transaction that tried two could deadlock with another
-scheduler trying them in the other order). Everything read before the locks is only
-a filter: the job, the tenant's count and the worker are read again under their locks.
+limit), pool advisory lock (only for a worker in a pool), worker, and one worker only
+(a transaction that tried two could deadlock with another scheduler trying them in
+the other order). Everything read before the locks is only
+a filter: the job, the tenant's count, the pool and the worker are read again under
+their locks.
 
 Placing a job writes the attempt, the lease, the job event and the outbox row in
 one transaction, through ``dispatch_queued_job``. Nothing is published here: the
@@ -32,6 +34,7 @@ from browserfleet_api.db.models import (
     OutboxEvent,
     Tenant,
     Worker,
+    WorkerPool,
     Workflow,
     WorkflowFamily,
 )
@@ -51,18 +54,26 @@ from browserfleet_api.scheduler.capacity import (
     count_active,
     count_tenant_active,
     counts_as_active,
+    pool_active_counts,
 )
 from browserfleet_api.scheduler.eligibility import (
     NO_FREE_CAPACITY,
+    POOL_LIMIT_REACHED,
     REQUIREMENTS_UNSUPPORTED,
     TENANT_LIMIT_REACHED,
     WORKFLOW_DISABLED,
     JobNeeds,
+    PoolState,
     WorkerView,
     match_workers,
+    pool_labels_of,
     view_of,
 )
-from browserfleet_api.workflow_locks import lock_family_shared, lock_tenant
+from browserfleet_api.workflow_locks import (
+    lock_family_shared,
+    lock_pool,
+    lock_tenant,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -91,6 +102,8 @@ class Outcome(Enum):
     WORKER_UNFIT = "worker unfit"
     TENANT_FULL = "tenant full"
     TENANT_LOCKED = "tenant locked"  # held too long by another scheduler
+    POOL_FULL = "pool full"
+    POOL_LOCKED = "pool locked"  # held too long by another scheduler
     WORKFLOW_DISABLED = "workflow disabled"
     FAILED = "failed"  # the job could never be sent and was failed
 
@@ -127,6 +140,10 @@ class _TenantLockTimeout(Exception):
     pass
 
 
+class _PoolLockTimeout(Exception):
+    pass
+
+
 @dataclass(slots=True)
 class DispatchState:
     """What one scheduler process remembers between passes, to log things once."""
@@ -150,6 +167,36 @@ def _oldest_unsent_dispatch_seconds(session: Session) -> float | None:
     return None if age is None else float(age)
 
 
+def _load_pools(
+    session: Session, pool_ids: set[UUID], tenant_id: UUID | None = None
+) -> dict[UUID, PoolState]:
+    """The pools and how full they are. With no tenant: the pass's snapshot only.
+
+    Two statements, each seeing what was committed before it, so that under the pool
+    lock both include what its last holder did.
+    """
+    if not pool_ids:
+        return {}
+    # Columns, not rows: an entity already loaded would hide a newer value.
+    statement = select(
+        WorkerPool.id, WorkerPool.name, WorkerPool.labels, WorkerPool.max_concurrency
+    ).where(WorkerPool.id.in_(pool_ids))
+    if tenant_id is not None:
+        statement = statement.where(WorkerPool.tenant_id == tenant_id)
+    rows = session.execute(statement).all()
+    counts = pool_active_counts(session, pool_ids, tenant_id=tenant_id)
+    return {
+        row.id: PoolState(
+            id=row.id,
+            name=row.name,
+            labels=pool_labels_of(row.labels),
+            limit=row.max_concurrency,
+            active=counts.get(row.id, 0),
+        )
+        for row in rows
+    }
+
+
 def _load_workers(session: Session) -> dict[UUID, list[WorkerView]]:
     rows = session.execute(
         select(Worker, Worker.lease_expires_at > func.now()).where(
@@ -157,10 +204,16 @@ def _load_workers(session: Session) -> dict[UUID, list[WorkerView]]:
         )
     ).all()
     counts = active_counts(session, worker_ids=[row[0].id for row in rows])
+    pools = _load_pools(
+        session, {row[0].pool_id for row in rows if row[0].pool_id is not None}
+    )
     by_tenant: dict[UUID, list[WorkerView]] = {}
     for worker, lease_valid in rows:
         view = view_of(
-            worker, active=counts.get(worker.id, 0), lease_valid=bool(lease_valid)
+            worker,
+            active=counts.get(worker.id, 0),
+            lease_valid=bool(lease_valid),
+            pool=None if worker.pool_id is None else pools.get(worker.pool_id),
         )
         by_tenant.setdefault(worker.tenant_id, []).append(view)
     return by_tenant
@@ -316,8 +369,9 @@ def attempt_placement(
 ) -> Outcome:
     """Try to place one job on one worker, in one transaction.
 
-    ``views`` is what the pass knows of the tenant's workers. If the worker is refused
-    once it is locked, its view is corrected there, so that the pass does not offer it
+    ``views`` is what the pass knows of the tenant's workers; the worker's pool there
+    is the one whose lock is taken (read now if there are none). If the worker is
+    refused once it is locked, its view is corrected there, so that the pass does not offer it
     again to a job it cannot take. A lock held by someone else corrects nothing.
     """
     try:
@@ -327,6 +381,11 @@ def attempt_placement(
     except _TenantLockTimeout:
         logger.info("tenant %s is locked by someone else; left for later", candidate.tenant_id)
         return Outcome.TENANT_LOCKED
+    except _PoolLockTimeout:
+        logger.info(
+            "the pool of worker %s is locked by someone else; left for later", worker_id
+        )
+        return Outcome.POOL_LOCKED
     except OperationalError as error:
         if _is_lock_timeout(error):
             logger.info("job %s is locked by someone else; left for later", candidate.job_id)
@@ -410,9 +469,48 @@ def _correct_view(
     views: list[WorkerView] | None, worker_id: UUID, seen: WorkerView | None
 ) -> None:
     """Replace a worker's view with the one seen under its lock; ``None``: it is gone."""
+    if views is None:
+        return
+    if seen is not None and seen.pool is not None:
+        # The pass's own object for the pool is brought up to date and kept, so that
+        # the other workers of the pool see it too.
+        fresh = seen.pool
+        for view in views:
+            shared = view.pool
+            if shared is not None and shared.id == fresh.id:
+                shared.name, shared.labels = fresh.name, fresh.labels
+                shared.limit, shared.active = fresh.limit, fresh.active
+                seen = replace(seen, pool=shared)
+                break
+    others = [view for view in views if view.id != worker_id]
+    views[:] = others if seen is None else [*others, seen]
+
+
+def _seen_pool_id(
+    session: Session,
+    tenant_id: UUID,
+    worker_id: UUID,
+    views: list[WorkerView] | None,
+) -> UUID | None:
+    """The pool to lock: the one the pass saw the worker in."""
     if views is not None:
-        others = [view for view in views if view.id != worker_id]
-        views[:] = others if seen is None else [*others, seen]
+        for view in views:
+            if view.id == worker_id:
+                return None if view.pool is None else view.pool.id
+    return session.scalar(
+        select(Worker.pool_id).where(
+            Worker.tenant_id == tenant_id, Worker.id == worker_id
+        )
+    )
+
+
+def _lock_seen_pool(session: Session, pool_id: UUID) -> None:
+    try:
+        lock_pool(session, pool_id)
+    except OperationalError as error:
+        if _is_lock_timeout(error):
+            raise _PoolLockTimeout from error
+        raise
 
 
 def _place_locked(
@@ -428,6 +526,11 @@ def _place_locked(
     # Before the worker: waiting here with its row held would stop its heartbeats.
     if _tenant_is_full(session, candidate.tenant_id):
         return Outcome.TENANT_FULL
+    # Also before the worker, for the same reason. Whatever the job asked for: its
+    # run counts against the pool.
+    pool_id = _seen_pool_id(session, candidate.tenant_id, worker_id, views)
+    if pool_id is not None:
+        _lock_seen_pool(session, pool_id)
 
     # NO KEY UPDATE (SQLAlchemy spells it key_share): it conflicts with itself, so a
     # second scheduler waits here and counts again once this one has committed. It
@@ -445,10 +548,22 @@ def _place_locked(
     now = database_clock(session)
     lease_valid = worker.lease_expires_at is not None and worker.lease_expires_at > now
     active = count_active(session, tenant_id=candidate.tenant_id, worker_id=worker_id)
-    seen = view_of(worker, active=active, lease_valid=lease_valid)
+    # A move takes the worker's row lock, so its pool cannot change from here on.
+    moved = worker.pool_id != pool_id
+    pool = None
+    if worker.pool_id is not None:
+        pools = _load_pools(session, {worker.pool_id}, candidate.tenant_id)
+        pool = pools[worker.pool_id]
+    seen = view_of(worker, active=active, lease_valid=lease_valid, pool=pool)
+    if moved:
+        # The lock held is not this pool's. The next job takes the right one.
+        _correct_view(views, worker_id, seen)
+        return Outcome.WORKER_UNFIT
     verdict = match_workers(needs, [seen])
     if verdict.reason is not None:
         _correct_view(views, worker_id, seen)
+        if verdict.reason == POOL_LIMIT_REACHED:
+            return Outcome.POOL_FULL
         full = verdict.reason == NO_FREE_CAPACITY
         return Outcome.WORKER_FULL if full else Outcome.WORKER_UNFIT
 
@@ -600,6 +715,9 @@ def run_dispatch_pass(
             tenants[candidate.tenant_id].active += 1
             reasons.pop((candidate.tenant_id, candidate.job_id), None)
             tenant_workers = workers[candidate.tenant_id]
+            for view in tenant_workers:
+                if view.id == used and view.pool is not None:
+                    view.pool.active += 1  # shared by the pool's workers: once
             tenant_workers[:] = [
                 replace(
                     view,
@@ -755,6 +873,9 @@ def _handle(
         return Outcome.SKIPPED, None, None
     outcome = Outcome.SKIPPED
     for worker in match.ranked:
+        # Filled or locked since the ranking: no use asking its other workers.
+        if worker.pool is not None and (worker.pool.locked or worker.pool.full):
+            continue
         outcome = attempt_placement(session_factory, candidate, needs, worker.id, views)
         if outcome is Outcome.PLACED:
             return outcome, None, worker.id
@@ -767,8 +888,12 @@ def _handle(
         if outcome is Outcome.TENANT_LOCKED:
             tenant.locked = True
             return outcome, None, None
+        if outcome is Outcome.POOL_LOCKED and worker.pool is not None:
+            worker.pool.locked = True
+            continue  # a worker of another pool, or of none
         if outcome in (Outcome.SKIPPED, Outcome.FAILED):
             return outcome, None, None
-        # The worker was full or unfit once locked, and its view says so: the next one.
+        # The worker or its pool was full or unfit once locked, and the views say so:
+        # the next one.
     return outcome, match_workers(needs, views).reason, None
 

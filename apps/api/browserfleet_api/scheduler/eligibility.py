@@ -26,11 +26,33 @@ WORKFLOW_NOT_ADVERTISED = "WORKFLOW_NOT_ADVERTISED"
 NO_FREE_CAPACITY = "NO_FREE_CAPACITY"
 REQUIREMENTS_UNSUPPORTED = "REQUIREMENTS_UNSUPPORTED"
 WORKFLOW_DISABLED = "WORKFLOW_DISABLED"
+# A worker could take the job, but its pool already runs as many as it may.
+POOL_LIMIT_REACHED = "POOL_LIMIT_REACHED"
 # A worker could take the job, but its tenant already runs as many as it may.
 TENANT_LIMIT_REACHED = "TENANT_LIMIT_REACHED"
 
 _SCHEDULABLE_STATUSES = ("ONLINE", "BUSY")
 _NEVER = datetime.min.replace(tzinfo=None)
+
+
+@dataclass(slots=True, eq=False)
+class PoolState:
+    """A pool as a pass knows it.
+
+    The views of the workers in a pool share one, so that a placement, or what was
+    seen under a lock, counts for all of them at once.
+    """
+
+    id: UUID
+    name: str
+    labels: frozenset[tuple[str, str]]
+    limit: int
+    active: int
+    locked: bool = False  # its lock timed out: not tried again in this pass
+
+    @property
+    def full(self) -> bool:
+        return self.active >= self.limit
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,6 +74,8 @@ class WorkerView:
     limit: int
     active: int
     last_assigned_at: datetime | None
+    region: str | None
+    pool: PoolState | None
 
     @property
     def free(self) -> int:
@@ -105,7 +129,17 @@ def _memory(resources: dict[str, Any]) -> int | None:
     return None
 
 
-def view_of(worker: Worker, *, active: int, lease_valid: bool) -> WorkerView:
+def pool_labels_of(value: Any) -> frozenset[tuple[str, str]]:
+    """Read a pool's stored labels, leaving out what is not a pair of strings."""
+    if not isinstance(value, dict):
+        return frozenset()
+    labels: dict[str, Any] = value  # pyright: ignore[reportUnknownVariableType]
+    return frozenset((key, item) for key, item in labels.items() if isinstance(item, str))
+
+
+def view_of(
+    worker: Worker, *, active: int, lease_valid: bool, pool: PoolState | None
+) -> WorkerView:
     """Read a worker row. ``lease_valid`` is judged by the caller, in the database."""
     capabilities: dict[str, Any] = (
         worker.capabilities if isinstance(worker.capabilities, dict) else {}  # pyright: ignore[reportUnnecessaryIsInstance]
@@ -131,6 +165,8 @@ def view_of(worker: Worker, *, active: int, lease_valid: bool) -> WorkerView:
         limit=capacity_limit(worker.max_concurrency, capabilities),
         active=active,
         last_assigned_at=worker.last_assigned_at,
+        region=worker.region,
+        pool=pool,
     )
 
 
@@ -153,6 +189,17 @@ def _compatible(worker: WorkerView, needs: JobNeeds) -> bool:
         worker.memory_mb is None or worker.memory_mb < required.min_memory_mb
     ):
         return False
+    if required.regions is not None and worker.region not in required.regions:
+        return False
+    pool = worker.pool
+    if required.worker_pool is not None and (
+        pool is None or pool.name != required.worker_pool
+    ):
+        return False
+    if required.pool_labels and (
+        pool is None or not required.pool_labels <= pool.labels
+    ):
+        return False
     return required.workflow_tags <= worker.tags
 
 
@@ -165,8 +212,8 @@ def _rank_key(worker: WorkerView) -> tuple[float, datetime, str]:
 
 
 def match_workers(needs: JobNeeds, workers: Sequence[WorkerView]) -> Match:
-    """Filter in four stages; the reason is the first one that left nothing."""
-    pool = [
+    """Filter in five stages; the reason is the first one that left nothing."""
+    left = [
         worker
         for worker in workers
         if worker.tenant_id == needs.tenant_id
@@ -175,15 +222,18 @@ def match_workers(needs: JobNeeds, workers: Sequence[WorkerView]) -> Match:
         and worker.lease_valid
         and worker.leases
     ]
-    if not pool:
+    if not left:
         return Match((), NO_WORKER_ONLINE)
-    pool = [worker for worker in pool if _compatible(worker, needs)]
-    if not pool:
+    left = [worker for worker in left if _compatible(worker, needs)]
+    if not left:
         return Match((), NO_COMPATIBLE_WORKER)
-    pool = [worker for worker in pool if needs.workflow in worker.workflows]
-    if not pool:
+    left = [worker for worker in left if needs.workflow in worker.workflows]
+    if not left:
         return Match((), WORKFLOW_NOT_ADVERTISED)
-    pool = [worker for worker in pool if worker.free > 0]
-    if not pool:
+    left = [worker for worker in left if worker.free > 0]
+    if not left:
         return Match((), NO_FREE_CAPACITY)
-    return Match(tuple(sorted(pool, key=_rank_key)), None)
+    left = [worker for worker in left if worker.pool is None or not worker.pool.full]
+    if not left:
+        return Match((), POOL_LIMIT_REACHED)
+    return Match(tuple(sorted(left, key=_rank_key)), None)

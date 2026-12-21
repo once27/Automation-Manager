@@ -16,6 +16,7 @@ from browserfleet import (
     NotFoundError,
     PermissionDeniedError,
     PreconditionFailedError,
+    Requirements,
     ResponseError,
     ServerError,
     TransportError,
@@ -181,14 +182,24 @@ def test_create_sends_the_given_settings_unchanged() -> None:
         "1.0.0",
         input={"url": "https://example.com", "note": "é"},
         execution={"mode": "headless", "session": {"mode": "ephemeral"}},
-        requirements={"platforms": ["linux"]},
+        requirements=Requirements(
+            platforms=["linux"],
+            worker_pool="blue",
+            pool_labels={"tier": "gold"},
+            regions=["eu-west"],
+        ),
         retry_policy={"max_attempts": 2},
         artifacts={"screenshots": "always"},
     )
 
     body = sent_body(script.requests[0])
     assert body["execution"] == {"mode": "headless", "session": {"mode": "ephemeral"}}
-    assert body["requirements"] == {"platforms": ["linux"]}
+    assert body["requirements"] == {
+        "platforms": ["linux"],
+        "worker_pool": "blue",
+        "pool_labels": {"tier": "gold"},
+        "regions": ["eu-west"],
+    }
     assert body["retry_policy"] == {"max_attempts": 2}
     assert body["artifacts"] == {"screenshots": "always"}
     assert body["input"]["note"] == "é"

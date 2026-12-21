@@ -110,6 +110,8 @@ class WorkerResponse(BaseModel):
     name: str
     platform: str
     environment: str
+    pool_id: UUID | None
+    region: str | None
     status: str
     capabilities: dict[str, Any]
     resource_capacity: dict[str, Any]
@@ -660,7 +662,7 @@ def list_workers(
         worker_ids=[worker.id for worker in page],
     )
     return WorkerListResponse(
-        items=[_response(worker, counts.get(worker.id, 0)) for worker in page],
+        items=[worker_response(worker, counts.get(worker.id, 0)) for worker in page],
         limit=limit,
         offset=offset,
     )
@@ -680,13 +682,13 @@ def get_worker(
             code="WORKER_NOT_FOUND",
             message="The worker was not found.",
         )
-    return _response(
+    return worker_response(
         worker,
         count_active(session, tenant_id=principal.tenant_id, worker_id=worker.id),
     )
 
 
-def _response(worker: Worker, active_jobs: int) -> WorkerResponse:
+def worker_response(worker: Worker, active_jobs: int) -> WorkerResponse:
     """The stored ``active_jobs`` is never updated; the real count comes from attempts."""
     response = WorkerResponse.model_validate(worker)
     response.active_jobs = active_jobs
@@ -776,4 +778,4 @@ async def drain_worker(
         principal.tenant_id,
         worker_id,
     )
-    return _response(worker, active)
+    return worker_response(worker, active)

@@ -158,7 +158,8 @@ class JobSubmission(BaseModel):
         if parse_requirements(value) is None:
             raise ValueError(
                 "requirements may only contain platforms, environments, "
-                "min_memory_mb and workflow_tags, with the right types"
+                "min_memory_mb, workflow_tags, worker_pool, pool_labels and "
+                "regions, with the right types"
             )
         return value
 

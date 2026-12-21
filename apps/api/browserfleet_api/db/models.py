@@ -28,6 +28,9 @@ from browserfleet_api.db.base import Base, CreatedAt, CreatedUpdatedAt, UUIDPrim
 JsonObject = JSONB
 StringArray = ARRAY(String())
 
+# Also the longest string a job's requirements can hold (jobs/requirements.py).
+MAX_REGION_LENGTH = 100
+
 
 class Tenant(UUIDPrimaryKey, CreatedUpdatedAt, Base):
     __tablename__ = "tenants"
@@ -132,6 +135,10 @@ class Worker(UUIDPrimaryKey, CreatedUpdatedAt, Base):
             "'OFFLINE', 'DISABLED', 'ERROR')",
             name="ck_workers_status",
         ),
+        CheckConstraint(
+            f"length(region) BETWEEN 1 AND {MAX_REGION_LENGTH}",
+            name="ck_workers_region_length",
+        ),
     )
 
     tenant_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
@@ -140,6 +147,8 @@ class Worker(UUIDPrimaryKey, CreatedUpdatedAt, Base):
     hostname: Mapped[str | None] = mapped_column(String(255))
     platform: Mapped[str] = mapped_column(String(30), nullable=False)
     environment: Mapped[str] = mapped_column(String(40), nullable=False)
+    # Set by an operator, never reported by the worker; null means not known.
+    region: Mapped[str | None] = mapped_column(Text)
     status: Mapped[str] = mapped_column(
         String(30), nullable=False, server_default="OFFLINE"
     )

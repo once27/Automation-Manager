@@ -61,6 +61,9 @@ class Requirements(TypedDict, total=False):
     environments: list[str]
     min_memory_mb: int
     workflow_tags: list[str]
+    worker_pool: str
+    pool_labels: dict[str, str]
+    regions: list[str]
 
 
 class RetryPolicy(TypedDict, total=False):

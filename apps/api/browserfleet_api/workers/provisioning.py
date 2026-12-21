@@ -27,6 +27,8 @@ def create_worker(
     environment: str,
     hostname: str | None,
     max_concurrency: int,
+    pool_id: UUID | None = None,
+    region: str | None = None,
 ) -> tuple[Worker, str]:
     """Add an offline worker and return it with its one-time credential.
 
@@ -43,6 +45,8 @@ def create_worker(
         environment=environment,
         status="OFFLINE",
         max_concurrency=max_concurrency,
+        pool_id=pool_id,
+        region=region,
     )
     session.add(worker)
     session.flush()
