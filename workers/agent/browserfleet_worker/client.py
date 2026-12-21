@@ -53,6 +53,7 @@ from browserfleet_worker.protocol import (
     parse_payload,
 )
 from browserfleet_worker.reconnect import ExponentialBackoff
+from browserfleet_worker.usage import UsageReader
 
 logger = logging.getLogger(__name__)
 
@@ -211,6 +212,7 @@ class WorkerClient:
         )
         self._backoff = backoff or ExponentialBackoff()
         self._sleep = sleep
+        self._usage = UsageReader()
         self._stop_requested = False
         # An invalid message on a connection that jobs still have to report on.
         self._invalid_message: ProtocolError | None = None
@@ -271,6 +273,7 @@ class WorkerClient:
 
     async def run(self) -> None:
         """Reconnect until shutdown and process jobs/heartbeats."""
+        self._usage.read()  # starts the CPU interval that the first heartbeat reports
         try:
             try:
                 with suppress(_ShutdownRequested):
@@ -928,7 +931,7 @@ class WorkerClient:
             HeartbeatPayload(
                 status=status,
                 active_lease_ids=list(self._active_leases.keys()),
-                resource_usage={},
+                resource_usage=self._usage.read(),
                 free_concurrency=free,
             ),
         )

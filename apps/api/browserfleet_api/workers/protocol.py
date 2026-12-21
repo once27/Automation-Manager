@@ -121,7 +121,10 @@ class HeartbeatPayload(BaseModel):
     active_lease_ids: list[UUID] = Field(
         default_factory=lambda: list[UUID](), max_length=100
     )
-    resource_usage: dict[str, Any] = Field(default_factory=dict)
+    # ``cpu`` and ``memory``, the share in use from 0 to 1, or empty if not known.
+    # Any value in a valid message is let through, and ``read_usage`` drops a bad one: refusing the
+    # message would close the socket of a healthy worker.
+    resource_usage: Any = Field(default_factory=dict)
     free_concurrency: int = Field(ge=0)
 
 

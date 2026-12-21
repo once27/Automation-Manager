@@ -60,6 +60,7 @@ from browserfleet_api.workers.protocol import (
     JobStartedPayload,
     RegistrationPayload,
 )
+from browserfleet_api.workers.usage import read_usage
 
 logger = logging.getLogger(__name__)
 
@@ -167,6 +168,8 @@ def register_worker(
             ],
         }
         worker.resource_capacity = payload.resources
+        # From an earlier connection, perhaps long ago. The next heartbeat has a new one.
+        worker.resource_usage = {}
         worker.worker_version = payload.worker_version
         worker.protocol_version = "v1"
         if worker.status != "DRAINING":
@@ -196,9 +199,14 @@ def record_heartbeat(
     principal: WorkerPrincipal,
     connection_id: UUID,
     payload: HeartbeatPayload,
-) -> None:
-    """Extend the server-issued worker lease only for the current connection."""
+) -> bool:
+    """Extend the server-issued worker lease only for the current connection.
+
+    Returns whether the usage readings were all usable. A bad one is dropped, and the
+    heartbeat counts all the same.
+    """
     now = datetime.now(UTC)
+    usage, usage_readable = read_usage(payload.resource_usage)
     with session_factory.begin() as session:
         # NO KEY UPDATE, not UPDATE: see register_worker. Dispatch takes the same
         # lock, so it still waits for a heartbeat, and for a drain, which does not
@@ -229,7 +237,7 @@ def record_heartbeat(
         received_at = database_clock(session)
         if worker.status != "DRAINING":
             worker.status = payload.status
-        worker.resource_usage = payload.resource_usage
+        worker.resource_usage = usage
         worker.last_heartbeat_at = received_at
         worker.lease_expires_at = received_at + timedelta(
             seconds=WORKER_LEASE_DURATION_SECONDS
@@ -240,6 +248,7 @@ def record_heartbeat(
             worker_id=principal.worker_id,
             lease_ids=payload.active_lease_ids,
         )
+    return usage_readable
 
 
 def find_cancel_requests(

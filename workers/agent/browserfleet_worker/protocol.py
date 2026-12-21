@@ -142,6 +142,7 @@ class HeartbeatPayload(BaseModel):
 
     status: WorkerStatus
     active_lease_ids: list[UUID] = Field(default_factory=list[UUID], max_length=100)
+    # ``cpu`` and ``memory``, the share in use from 0 to 1, or empty if not known.
     resource_usage: dict[str, Any] = Field(default_factory=dict)
     free_concurrency: int = Field(ge=0)
 

@@ -455,6 +455,7 @@ async def connect_worker(websocket: WebSocket) -> None:
                 execution_ids=first_payload.active_execution_ids,
             )
 
+        bad_usage_logged = False
         while True:
             message = await _next_message(
                 websocket, closing, heartbeat_due - time.monotonic()
@@ -468,13 +469,20 @@ async def connect_worker(websocket: WebSocket) -> None:
             if envelope.message_type == "worker.heartbeat" and isinstance(
                 payload, HeartbeatPayload
             ):
-                await run_in_threadpool(
+                usage_readable = await run_in_threadpool(
                     record_heartbeat,
                     session_factory,
                     principal,
                     connection_id,
                     payload,
                 )
+                if not usage_readable and not bad_usage_logged:
+                    bad_usage_logged = True  # once for a connection
+                    logger.warning(
+                        "ignoring a CPU or memory reading from worker %s that is not "
+                        "a number from 0 to 1",
+                        principal.worker_id,
+                    )
                 heartbeat_due = time.monotonic() + WORKER_HEARTBEAT_LIMIT_SECONDS
                 if FEATURE_JOB_CANCEL in features:
                     await _send_cancels(
