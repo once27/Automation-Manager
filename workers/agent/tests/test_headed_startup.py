@@ -202,6 +202,7 @@ def _command(
     limit: int | None = None,
     load: Callable[[Path], WorkerConfig] | None = None,
     real_sandbox_check: bool = False,
+    built: list[dict[str, Any]] | None = None,
 ) -> tuple[int, _Recorder]:
     """Run the command with these stand-ins: its exit code, and what built the client."""
     recorder = _Recorder([])
@@ -213,7 +214,12 @@ def _command(
 
     monkeypatch.setattr(main_module, "load_config", load or load_config)
     monkeypatch.setattr(main_module, "WorkerClient", recorder)
-    monkeypatch.setattr(main_module, "LinuxHeadedEnvironment", lambda: environment)
+    def build_environment(**options: Any) -> BrowserEnvironment:
+        if built is not None:
+            built.append(options)
+        return environment
+
+    monkeypatch.setattr(main_module, "LinuxHeadedEnvironment", build_environment)
     monkeypatch.setattr(main_module, "process_limit", lambda: limit)
     previous = {n: signal.getsignal(n) for n in (signal.SIGTERM, signal.SIGINT)}
     try:

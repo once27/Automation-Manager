@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import secrets
 import shutil
 import struct
 import tempfile
+import time
 from contextlib import suppress
 from pathlib import Path
+from uuid import UUID
 
 from browserfleet_worker.environments.base import DisplayUnavailable
 
@@ -24,6 +27,8 @@ _STOP_SECONDS = 0.3  # before a kill; adds to the second a worker allows its dri
 _ABANDONED_SECONDS = 10
 # Larger than the window a browser opens by default.
 _SCREEN = "1920x1080x24"
+# What the live viewer reads; workers/docker/viewer/viewer.py knows it too.
+_ENTRY = "job.json"
 
 
 class DisplayError(DisplayUnavailable):
@@ -37,10 +42,17 @@ class VirtualDisplay:
     watch the other windows and type into them.
     """
 
-    def __init__(self, *, framebuffer_in_file: bool = False) -> None:
-        """``framebuffer_in_file`` is for tests: it writes the screen to disk."""
+    def __init__(
+        self, *, framebuffer_in_file: bool = False, parent: Path | None = None
+    ) -> None:
+        """``framebuffer_in_file`` is for tests: it writes the screen to disk.
+
+        A display whose folder is under ``parent``, the viewer folder, can be
+        shown by the live viewer once it is labelled. Any other is private.
+        """
         self.name = ""  # such as ":0", once started
         self._framebuffer_in_file = framebuffer_in_file
+        self._parent = parent
         self._folder: Path | None = None
         self._process: asyncio.subprocess.Process | None = None
         self._stopping = False
@@ -80,7 +92,9 @@ class VirtualDisplay:
             raise DisplayError(f"the display could not start: {error}") from error
 
     async def _start(self) -> None:
-        self._folder = Path(tempfile.mkdtemp(prefix="browserfleet-display-"))  # 0700
+        self._folder = Path(  # 0700
+            tempfile.mkdtemp(prefix="browserfleet-display-", dir=self._parent)
+        )
         cookie = self._folder / "cookie"
         _write_cookie(cookie)
         options: list[str] = []
@@ -112,6 +126,23 @@ class VirtualDisplay:
             reason = errors.read_text(errors="replace").strip()[-500:]
             raise DisplayError(f"Xvfb ended without starting a display: {reason}")
         self.name = f":{number}"
+
+    def label(self, job_id: UUID) -> None:
+        """Offer this display to the live viewer, as the screen of ``job_id``.
+
+        Does nothing for a private display. Raises OSError.
+        """
+        if self._parent is None or self._folder is None or not self.name:
+            return
+        entry = {
+            "job_id": str(job_id),
+            "display": int(self.name.removeprefix(":")),
+            "started": time.time(),
+        }
+        # Whole or not at all: the viewer reads it at any moment.
+        unfinished = self._folder / f"{_ENTRY}.new"
+        unfinished.write_text(json.dumps(entry), encoding="utf-8")
+        unfinished.replace(self._folder / _ENTRY)
 
     async def stop(self) -> None:
         """End Xvfb and remove its folder. Safe to call again, or at the same time."""

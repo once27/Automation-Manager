@@ -234,6 +234,15 @@ class ExecutionManager:
                     )
                 )
                 browser = await asyncio.shield(launching)
+                try:
+                    self._environment.label_browser(browser, dispatch.job_id)
+                except Exception as error:  # noqa: BLE001
+                    # The live viewer cannot show it; the job does not need that.
+                    logger.warning(
+                        "job %s cannot be shown in the viewer: %s",
+                        dispatch.job_id,
+                        error,
+                    )
                 context = await self._environment.create_context(browser)
                 assert context is not None
                 page = await context.new_page()

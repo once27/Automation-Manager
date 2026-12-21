@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from typing import Any
+from uuid import UUID
 
 
 class DisplayUnavailable(RuntimeError):
@@ -70,6 +71,13 @@ class BrowserEnvironment(ABC):
         Optional: without it, a browser that hangs is left running.
         """
         raise NotImplementedError("this environment cannot kill a browser")
+
+    def label_browser(self, browser: Any, job_id: UUID) -> None:
+        """Note which job a launched browser runs, for whoever may watch it.
+
+        Optional: by default nothing is noted.
+        """
+        return
 
     @abstractmethod
     async def capture_screenshot(self, page: Any) -> bytes | None:

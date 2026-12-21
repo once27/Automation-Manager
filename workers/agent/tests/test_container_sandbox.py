@@ -37,6 +37,8 @@ def test_profile_is_docker_default_plus_user_namespace_calls() -> None:
         "scripts/phase7_demo.py",
         "workers/docker/check_init.py",
         "workers/docker/smoke.py",
+        "workers/docker/viewer/check_viewer.py",
+        "workers/docker/viewer/run.py",
     ],
 )
 def test_launcher_uses_the_profile_without_weakening_the_container(

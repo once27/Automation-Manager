@@ -7,7 +7,9 @@ from __future__ import annotations
 import asyncio
 import signal
 from contextlib import suppress
+from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 from playwright._impl.out_of_process import PlaywrightClient
 from playwright.async_api import Browser
@@ -24,10 +26,19 @@ class LinuxHeadedEnvironment(DockerLinuxEnvironment):
 
     supports_headed = True
 
-    def __init__(self, *, framebuffer_in_file: bool = False) -> None:
-        """``framebuffer_in_file`` is for tests: it writes every screen to disk."""
+    def __init__(
+        self,
+        *,
+        framebuffer_in_file: bool = False,
+        display_parent: Path | None = None,
+    ) -> None:
+        """``framebuffer_in_file`` is for tests: it writes every screen to disk.
+
+        ``display_parent`` is the viewer folder, when the live viewer is on.
+        """
         super().__init__()
         self._framebuffer_in_file = framebuffer_in_file
+        self._display_parent = display_parent
         self._displays: set[VirtualDisplay] = set()  # from before they start
         self._display_of: dict[Any, VirtualDisplay] = {}  # by browser
 
@@ -41,7 +52,10 @@ class LinuxHeadedEnvironment(DockerLinuxEnvironment):
         if headless:
             return await super().launch_browser(browser_name, True, extra_args)
         await self.start()
-        display = VirtualDisplay(framebuffer_in_file=self._framebuffer_in_file)
+        display = VirtualDisplay(
+            framebuffer_in_file=self._framebuffer_in_file,
+            parent=self._display_parent,
+        )
         self._displays.add(display)
         try:
             await display.start()
@@ -53,6 +67,11 @@ class LinuxHeadedEnvironment(DockerLinuxEnvironment):
             raise
         self._display_of[browser] = display
         return browser
+
+    def label_browser(self, browser: Any, job_id: UUID) -> None:
+        display = self._display_of.get(browser)
+        if display is not None:  # a headless browser has none
+            display.label(job_id)
 
     async def close_browser(self, browser: Any) -> None:
         """Close the browser, then its display; the display also if this is given up."""

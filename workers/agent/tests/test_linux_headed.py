@@ -128,7 +128,8 @@ class Displays:
             for display in self.all
             if display._process is not None and display._process.returncode is None
         ]
-        folders = Path(tempfile.gettempdir()).glob("browserfleet-display-*")
+        temporary = Path(tempfile.gettempdir())  # and a viewer folder under it
+        folders = temporary.glob("**/browserfleet-display-*")
         return displays + [str(folder) for folder in folders]
 
     async def all_gone(self, worker: LinuxHeadedEnvironment | None = None) -> None:

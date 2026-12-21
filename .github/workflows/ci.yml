@@ -156,6 +156,22 @@ jobs:
       - name: Check that the image cleans up after its jobs and stops cleanly
         run: python3 workers/docker/check_init.py browserfleet-worker
 
+      # The live viewer is an image of its own, beside an unchanged worker.
+      - name: Build the viewer image
+        run: docker build -t browserfleet-viewer workers/docker/viewer
+
+      # A worker's headed jobs watched through noVNC: view-only, password, loopback
+      # only, and a frozen or killed viewer costs no job.
+      - name: Check the viewer beside a worker
+        run: >-
+          python3 workers/docker/viewer/check_viewer.py
+          browserfleet-worker browserfleet-viewer
+
+      # Ubuntu keeps old versions installable, so the pins go on building after a
+      # security update. Fails when apt offers another version, or cannot be asked.
+      - name: Check that Ubuntu offers nothing newer than the viewer's pins
+        run: python3 workers/docker/viewer/check_pins.py
+
   # A worker installed directly on Linux, under systemd and Ubuntu's AppArmor
   # restriction, neither of which a container shows. 24.04 is the supported version.
   native-worker:
