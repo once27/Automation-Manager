@@ -663,7 +663,7 @@ def test_stored_job_with_unsupported_requirements_stays_queued(
         make_worker(session, tenant)
         _, workflow = make_workflow(session, tenant)
         job_id = make_job(
-            session, tenant, workflow, requirements={"worker_pool": "linux-general"}
+            session, tenant, workflow, requirements={"gpu": "yes"}
         ).id
     state = DispatchState()
 
@@ -759,11 +759,11 @@ def test_unsendable_job_with_unsupported_requirements_fails(
             session,
             tenant,
             workflow,
-            requirements={"worker_pool": "x"},
+            requirements={"gpu": "yes"},
             input_payload={"blob": "x" * 70_000},
         ).id
         kept_id = make_job(
-            session, tenant, workflow, requirements={"worker_pool": "x"}
+            session, tenant, workflow, requirements={"gpu": "yes"}
         ).id
 
     assert run_dispatch_pass(factory) == 0
@@ -1437,7 +1437,7 @@ def _api_with_workflow(factory: sessionmaker[Session]) -> None:
 @pytest.mark.parametrize(
     "requirements",
     [
-        {"worker_pool": "linux-general"},
+        {"gpu": "yes"},
         {"region": "eu"},
         {"platforms": "linux"},
         {"platforms": [1]},
@@ -1488,7 +1488,7 @@ def test_validation_error_does_not_echo_requirements(
     secret = "very-secret-pool-name"
 
     response = client.post(
-        "/api/v1/jobs", json=_submission(worker_pool=secret), headers=AUTH
+        "/api/v1/jobs", json=_submission(worker_pool=[secret]), headers=AUTH
     )
 
     assert response.status_code == 422

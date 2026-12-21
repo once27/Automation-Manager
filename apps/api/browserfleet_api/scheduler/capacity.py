@@ -1,4 +1,4 @@
-"""How many jobs a worker or a tenant holds, counted from attempts (plan D14).
+"""How many jobs a worker, a pool or a tenant holds, counted from attempts (plan D14).
 
 A job counts against a worker while its attempt is ``DISPATCHED`` or ``RUNNING``
 and its lease has not run out, on the database clock. An attempt with no lease
@@ -6,8 +6,8 @@ and its lease has not run out, on the database clock. An attempt with no lease
 either (ADR-0007): counting it would take a slot from the worker for good.
 
 The worker's own report of what it is doing is not used here. The scheduler counts
-under the worker's row lock, and for a tenant with a limit under the tenant's lock,
-so two schedulers cannot both take the last slot.
+under the worker's row lock, for a pool under the pool's lock, and for a tenant with
+a limit under the tenant's lock, so two schedulers cannot both take the last slot.
 """
 
 from collections.abc import Collection
@@ -16,7 +16,7 @@ from uuid import UUID
 from sqlalchemy import ColumnElement, func, select
 from sqlalchemy.orm import Session
 
-from browserfleet_api.db.models import JobAttempt
+from browserfleet_api.db.models import JobAttempt, Worker
 
 # The most jobs one worker is given at once, whatever it is provisioned for.
 MAX_WORKER_CONCURRENCY = 100
@@ -74,6 +74,32 @@ def count_tenant_active(session: Session, *, tenant_id: UUID) -> int:
         )
         or 0
     )
+
+
+def pool_active_counts(
+    session: Session, pool_ids: Collection[UUID], *, tenant_id: UUID | None = None
+) -> dict[UUID, int]:
+    """Active attempts per pool, on every worker now in it, whatever its status.
+
+    With no tenant, across tenants: the scheduler's snapshot only. A pool belongs to
+    one tenant, and so do the workers in it.
+    """
+    if not pool_ids:
+        return {}
+    statement = (
+        select(Worker.pool_id, func.count())
+        .select_from(JobAttempt)
+        .join(
+            Worker,
+            (Worker.tenant_id == JobAttempt.tenant_id)
+            & (Worker.id == JobAttempt.worker_id),
+        )
+        .where(counts_as_active(), Worker.pool_id.in_(pool_ids))
+        .group_by(Worker.pool_id)
+    )
+    if tenant_id is not None:
+        statement = statement.where(JobAttempt.tenant_id == tenant_id)
+    return {row[0]: row[1] for row in session.execute(statement) if row[0] is not None}
 
 
 def active_counts(

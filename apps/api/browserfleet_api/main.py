@@ -31,6 +31,7 @@ from browserfleet_api.jobs.router import router as jobs_router
 from browserfleet_api.liveness import record_alive, run_liveness
 from browserfleet_api.request_id import RequestIdMiddleware, configure_request_logging
 from browserfleet_api.workers.connections import WorkerConnectionRegistry
+from browserfleet_api.workers.pools_router import router as worker_pools_router
 from browserfleet_api.workers.router import router as workers_router
 from browserfleet_api.workers.screenshots import ScreenshotChecks
 from browserfleet_api.workers.service import expire_worker_leases
@@ -130,6 +131,7 @@ app.include_router(workflows_router)
 app.include_router(jobs_router)
 app.include_router(artifacts_router)
 app.include_router(workers_router)
+app.include_router(worker_pools_router)
 
 
 @app.get("/health", tags=["health"])

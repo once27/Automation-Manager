@@ -20,6 +20,8 @@ def test_provision_worker_command_delegates_and_prints_secret(
             "environment": "docker",
             "hostname": "worker-host",
             "max_concurrency": 2,
+            "pool": None,
+            "region": None,
         }
         return tenant_id, worker_id, "bfw_test_machine_credential"
 

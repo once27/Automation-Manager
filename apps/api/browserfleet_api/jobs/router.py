@@ -51,6 +51,7 @@ from browserfleet_api.jobs.state_machine import (
     WorkflowDisabledError,
     parse_storage_state,
 )
+from browserfleet_api.workers.pools import PoolNotFoundError, find_pool
 from browserfleet_api.workflow_locks import lock_family_shared
 
 router = APIRouter(prefix="/api/v1/jobs", tags=["jobs"])
@@ -529,6 +530,18 @@ def _create_job(
             code="DEADLINE_PASSED",
             message="deadline_at must be in the future.",
         )
+    # Only a new job is asked, so a replay never starts to fail. The message does
+    # not repeat the name.
+    pool_name = request.requirements.get("worker_pool")
+    if pool_name is not None:
+        try:
+            find_pool(session, tenant_id=tenant_id, name=pool_name)
+        except PoolNotFoundError:
+            raise APIError(
+                status_code=422,
+                code="UNKNOWN_WORKER_POOL",
+                message="requirements.worker_pool names no worker pool of this tenant.",
+            ) from None
     # Refuse a job no worker could ever be sent, before it is stored. The message
     # says nothing about the submitted values. The attempt number is in the message,
     # so the longest one is used: a job accepted here still fits after any retry.

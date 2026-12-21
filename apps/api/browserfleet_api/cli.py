@@ -13,6 +13,8 @@ from sqlalchemy import select
 from browserfleet_api.db.config import get_database_url
 from browserfleet_api.db.models import ApiKey, Tenant
 from browserfleet_api.db.session import create_engine, create_session_factory
+from browserfleet_api.workers.pools import MAX_CONCURRENCY, find_pool
+from browserfleet_api.workers.pools_cli import add_pool_commands, pool_name, region
 from browserfleet_api.workers.provisioning import (
     WORKER_ENVIRONMENTS,
     WORKER_PLATFORMS,
@@ -29,6 +31,7 @@ _AVAILABLE_SCOPES = (
     "worker:read",
     "worker:write",
     "worker:provision",
+    "pool:write",
 )
 _SLUG_PATTERN = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\Z")
 
@@ -94,6 +97,13 @@ def _parser() -> argparse.ArgumentParser:
     provision_worker.add_argument("--hostname", type=_text_argument(255))
     provision_worker.add_argument(
         "--max-concurrency", required=True, type=_positive_int
+    )
+    provision_worker.add_argument(
+        "--pool", type=pool_name, help="name of an existing worker pool"
+    )
+    provision_worker.add_argument("--region", type=region)
+    add_pool_commands(
+        commands, tenant_slug=_tenant_slug, positive_int=_positive_int
     )
     tenant_limit = commands.add_parser(
         "set-tenant-limit",
@@ -170,6 +180,8 @@ def _positive_int(value: str) -> int:
         raise argparse.ArgumentTypeError("must be an integer") from error
     if number <= 0:
         raise argparse.ArgumentTypeError("must be greater than zero")
+    if number > MAX_CONCURRENCY:
+        raise argparse.ArgumentTypeError(f"must be at most {MAX_CONCURRENCY}")
     return number
 
 
@@ -215,6 +227,8 @@ def _provision_worker(
     environment: str,
     hostname: str | None,
     max_concurrency: int,
+    pool: str | None = None,
+    region: str | None = None,
 ) -> tuple[UUID, UUID, str]:
     """Create an offline worker and return its one-time machine credential."""
     check_compatible(platform, environment)
@@ -240,6 +254,12 @@ def _provision_worker(
                 environment=environment,
                 hostname=hostname,
                 max_concurrency=max_concurrency,
+                pool_id=(
+                    None
+                    if pool is None
+                    else find_pool(session, tenant_id=tenant.id, name=pool).id
+                ),
+                region=region,
             )
             tenant_id = tenant.id
             worker_id = worker.id
@@ -278,6 +298,8 @@ def main(argv: list[str] | None = None) -> int:
                 environment=args.environment,
                 hostname=args.hostname,
                 max_concurrency=args.max_concurrency,
+                pool=args.pool,
+                region=args.region,
             )
         except ValueError as error:
             print(f"error: {error}", file=sys.stderr)
@@ -287,6 +309,14 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Worker ID: {worker_id}")
         print("Worker credential (shown once; store it securely):")
         print(raw_credential)
+        return 0
+
+    if hasattr(args, "run"):
+        try:
+            print(args.run(args))
+        except ValueError as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 1
         return 0
 
     if args.command == "set-tenant-limit":
