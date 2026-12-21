@@ -119,6 +119,8 @@ class JobSubmission(BaseModel):
     artifacts: dict[str, Any] = Field(default_factory=dict)
     # The latest moment a run may still be going on; absent means no limit.
     deadline_at: AwareDatetime | None = None
+    # Orders the tenant's own waiting jobs, highest first; never against another's.
+    priority: Annotated[int, Field(strict=True, ge=-100, le=100)] = 0
 
     @field_validator("deadline_at", mode="before")
     @classmethod
@@ -241,6 +243,7 @@ class JobDetailResponse(JobSummary):
     retry_policy: dict[str, Any]
     artifacts: dict[str, Any]
     deadline_at: datetime | None
+    priority: int
     result_payload: dict[str, Any] | None = Field(serialization_alias="result")
 
     @field_serializer("deadline_at", when_used="json")

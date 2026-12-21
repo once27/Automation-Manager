@@ -129,6 +129,7 @@ class Jobs:
         retry_policy: RetryPolicy | Mapping[str, Any] | None = None,
         artifacts: ArtifactPolicy | Mapping[str, Any] | None = None,
         deadline_at: datetime | str | None = None,
+        priority: int | None = None,
         idempotency_key: str | None = None,
     ) -> JobAccepted:
         """Submit a job for one registered workflow version.
@@ -143,6 +144,9 @@ class Jobs:
         that is still waiting then ends ``TIMED_OUT``. A ``datetime`` must carry
         a time zone, and one in the past is refused. A replay names the same
         moment, so compute it from your record, not from the current time.
+
+        ``priority`` orders your tenant's own waiting jobs, highest first: -100 to
+        100, 0 if not given. It never puts a job ahead of another tenant's.
         """
         key = _idempotency_key(idempotency_key)
         body: dict[str, Any] = {
@@ -156,6 +160,8 @@ class Jobs:
             body["artifacts"] = dict(artifacts)
         if deadline_at is not None:
             body["deadline_at"] = _date_time(deadline_at)
+        if priority is not None:
+            body["priority"] = priority
         content = encode_body(body)
         try:
             response = self._transport.request(

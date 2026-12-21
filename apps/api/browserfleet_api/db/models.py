@@ -31,6 +31,11 @@ StringArray = ARRAY(String())
 
 class Tenant(UUIDPrimaryKey, CreatedUpdatedAt, Base):
     __tablename__ = "tenants"
+    __table_args__ = (
+        CheckConstraint(
+            "max_concurrent_jobs > 0", name="ck_tenants_max_concurrent_jobs"
+        ),
+    )
 
     name: Mapped[str] = mapped_column(String(160), nullable=False)
     slug: Mapped[str] = mapped_column(String(100), nullable=False, unique=True)
@@ -40,6 +45,9 @@ class Tenant(UUIDPrimaryKey, CreatedUpdatedAt, Base):
     settings: Mapped[dict[str, Any]] = mapped_column(
         JsonObject, nullable=False, default=dict, server_default=text("'{}'::jsonb")
     )
+    # The most jobs of this tenant on workers at once; null means no limit. Set by an
+    # operator (the CLI), enforced by the scheduler when it places a job.
+    max_concurrent_jobs: Mapped[int | None] = mapped_column(Integer)
 
 
 class User(UUIDPrimaryKey, CreatedAt, Base):

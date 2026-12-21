@@ -179,6 +179,7 @@ def _matches_idempotent_request(
         and job.retry_policy == retry_policy
         and job.artifact_policy == request.artifacts
         and job.deadline_at == request.deadline_at
+        and job.priority == request.priority
     )
 
 
@@ -241,6 +242,7 @@ def _detail(job: Job, workflow: Workflow, family: WorkflowFamily) -> JobDetailRe
         retry_policy=job.retry_policy,
         artifacts=job.artifact_policy,
         deadline_at=job.deadline_at,
+        priority=job.priority,
         result_payload=job.result_payload,
     )
 
@@ -564,6 +566,7 @@ def _create_job(
         max_attempts=max_attempts,
         timeout_seconds=timeout_seconds,
         deadline_at=request.deadline_at,
+        priority=request.priority,
     )
     create_queued_job(session, job)
     session.refresh(job)
