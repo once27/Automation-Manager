@@ -26,6 +26,10 @@ from browserfleet_worker.environments.headed_check import (
     require_sandbox,
 )
 from browserfleet_worker.environments.linux_headed import LinuxHeadedEnvironment
+from browserfleet_worker.environments.viewer_folder import (
+    VIEWER_FOLDER,
+    take_viewer_folder,
+)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -132,23 +136,43 @@ def _tell_systemd_started() -> None:
         systemd.sendto(b"READY=1", address)
 
 
+_NO_DISPLAYS_TO_SHOW = (
+    "BROWSERFLEET_VIEWER=1 has no effect: only a linux_headed worker that offers "
+    '"headed" has displays to show'
+)
+
+
 async def _run(config_path: Path, shutdown: _Shutdown) -> None:
     config = load_config(config_path)
+    log = logging.getLogger(__name__)
+    viewer = os.environ.get("BROWSERFLEET_VIEWER") == "1"
     if config.environment != "linux_headed":
+        if viewer:
+            log.warning(_NO_DISPLAYS_TO_SHOW)
         _tell_systemd_started()
         await shutdown.run(WorkerClient(config))
         return
     require_sandbox()  # also for one that offers only headless
-    environment = LinuxHeadedEnvironment()
-    # Before the client exists, so that nothing is registered, and no job is
-    # accepted, by a worker that cannot do what it offers.
     offers_headed = "headed" in config.capabilities.execution_modes
-    if offers_headed and not await _check_headed(config, environment, shutdown):
-        return
-    _tell_systemd_started()
-    await shutdown.run(
-        WorkerClient(config, execution_manager=ExecutionManager(environment))
-    )
+    if viewer and not offers_headed:
+        log.warning(_NO_DISPLAYS_TO_SHOW)
+    # Held until the worker ends, and taken before any display is made.
+    lock = take_viewer_folder(VIEWER_FOLDER) if viewer and offers_headed else None
+    try:
+        environment = LinuxHeadedEnvironment(
+            display_parent=None if lock is None else VIEWER_FOLDER
+        )
+        # Before the client exists, so that nothing is registered, and no job is
+        # accepted, by a worker that cannot do what it offers.
+        if offers_headed and not await _check_headed(config, environment, shutdown):
+            return
+        _tell_systemd_started()
+        await shutdown.run(
+            WorkerClient(config, execution_manager=ExecutionManager(environment))
+        )
+    finally:
+        if lock is not None:
+            os.close(lock)
 
 
 async def _check_headed(

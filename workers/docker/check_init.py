@@ -80,7 +80,8 @@ def _leftovers(name: str) -> str:
     """What a headed job started: processes, and the files of its display."""
     script = (
         "grep -lE '^Name:.(Xvfb|chrom)' /proc/[0-9]*/status 2>/dev/null; "
-        "ls -d /tmp/browserfleet-display-* /tmp/.X11-unix/X* 2>/dev/null; true"
+        "ls -d /tmp/browserfleet-display-* /tmp/.X11-unix/X* "
+        "/tmp/.X11-unix/browserfleet/browserfleet-display-* 2>/dev/null; true"
     )
     return _docker("exec", name, "sh", "-c", script).strip()
 

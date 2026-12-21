@@ -79,7 +79,8 @@ def manager_for(environment: DockerLinuxEnvironment) -> ExecutionManager:
 def test_a_hung_first_driver_start_does_not_stop_later_jobs(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, ended_by: str
 ) -> None:
-    monkeypatch.setattr(docker_linux, "_DRIVER_START_SECONDS", 2, raising=False)
+    usual_limit = docker_linux._DRIVER_START_SECONDS
+    monkeypatch.setattr(docker_linux, "_DRIVER_START_SECONDS", 2)
 
     async def main() -> None:
         drivers = Drivers(monkeypatch, hung=1)
@@ -98,6 +99,9 @@ def test_a_hung_first_driver_start_does_not_stop_later_jobs(
         )
         async with asyncio.timeout(5):
             await until(lambda: len(drivers.processes) == 1 and not drivers.running())
+        # The short limit is for the hung start. A healthy one can take longer than
+        # that on a loaded machine.
+        monkeypatch.setattr(docker_linux, "_DRIVER_START_SECONDS", usual_limit)
         later = await manager.execute_job(dispatch_payload_for(timeout_seconds=10))
         assert (later.success, later.error_code) == (True, None)
         assert len(drivers.processes) == 2
