@@ -12,10 +12,25 @@ from pydantic import (
     ConfigDict,
     Field,
     SecretStr,
+    ValidationError,
     ValidationInfo,
     field_validator,
     model_validator,
 )
+from pydantic_core import PydanticCustomError
+
+
+class ConfigError(ValueError):
+    """An invalid worker.json, told by field name and error type only.
+
+    One of the values is the credential, and pydantic's own error text quotes what it
+    was given. So that error is never passed on, not even as this one's cause.
+    """
+
+    def __init__(self, path: Path, problems: list[tuple[str, str]]) -> None:
+        self.problems = problems
+        listed = ", ".join(f"{field} ({kind})" for field, kind in problems)
+        super().__init__(f"invalid config file {path}: {listed}")
 
 
 class WorkerCapabilities(BaseModel):
@@ -40,7 +55,9 @@ class WorkerCapabilities(BaseModel):
         if any(not value for value in normalized) or len(normalized) != len(
             set(normalized)
         ):
-            raise ValueError("values must be non-empty and unique")
+            raise PydanticCustomError(
+                "empty_or_repeated", "values must be non-empty and unique"
+            )
         return normalized
 
 
@@ -74,7 +91,7 @@ class WorkerConfig(BaseModel):
     @classmethod
     def require_secure_websocket(cls, value: str) -> str:
         if not value.startswith("wss://"):
-            raise ValueError("endpoint must use wss://")
+            raise PydanticCustomError("endpoint_needs_wss", "endpoint must use wss://")
         return value.rstrip("/")
 
     @field_validator("worker_name", "hostname", "worker_version")
@@ -84,7 +101,7 @@ class WorkerConfig(BaseModel):
             return None
         normalized = value.strip()
         if not normalized:
-            raise ValueError("must not be blank")
+            raise PydanticCustomError("blank", "must not be blank")
         return normalized
 
     @field_validator("capabilities")
@@ -92,13 +109,13 @@ class WorkerConfig(BaseModel):
     def require_display_for_headed(
         cls, value: WorkerCapabilities, info: ValidationInfo
     ) -> WorkerCapabilities:
-        # A field validator, so that its error holds only the capabilities: main()
-        # logs it, and a whole-model error would carry the credential.
+        # A field validator, so that the error is named for the capabilities.
         environment = info.data.get("environment")
         if "headed" in value.execution_modes and environment == "docker":
-            raise ValueError(
+            raise PydanticCustomError(
+                "headed_needs_linux_headed",
                 'execution_modes "headed" needs a worker provisioned with '
-                'environment "linux_headed": a "docker" worker has no display'
+                'environment "linux_headed": a "docker" worker has no display',
             )
         return value
 
@@ -110,7 +127,10 @@ class WorkerConfig(BaseModel):
 
 
 def load_config(path: Path) -> WorkerConfig:
-    """Load a local JSON provisioned-worker configuration without logging it."""
+    """Load a local JSON provisioned-worker configuration without logging it.
+
+    Raises ConfigError, or ValueError for a file that cannot be read as JSON.
+    """
 
     try:
         raw = path.read_text(encoding="utf-8")
@@ -119,4 +139,16 @@ def load_config(path: Path) -> WorkerConfig:
         raise ValueError(f"unable to read config file: {path}") from error
     except json.JSONDecodeError as error:
         raise ValueError(f"config file is not valid JSON: {path}") from error
-    return WorkerConfig.model_validate(payload)
+    try:
+        return WorkerConfig.model_validate(payload)
+    except ValidationError as error:
+        problems = [
+            (
+                ".".join(str(part) for part in problem["loc"]) or "the file",
+                problem["type"],
+            )
+            for problem in error.errors(
+                include_url=False, include_input=False, include_context=False
+            )
+        ]
+        raise ConfigError(path, problems) from None

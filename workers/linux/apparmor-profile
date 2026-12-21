@@ -1,0 +1,10 @@
+# Ubuntu 24.04 stops programs without a profile from using user namespaces, which
+# Chromium's sandbox needs. This lifts that for BrowserFleet's own two browsers
+# and for nothing else, the way Ubuntu's own profile for Google Chrome does.
+# The browser folder is closed to other users, so they cannot borrow it.
+abi <abi/4.0>,
+include <tunables/global>
+
+profile browserfleet-chromium /opt/browserfleet/browsers/{chromium-*/chrome-linux64/chrome,chromium_headless_shell-*/chrome-headless-shell-linux64/chrome-headless-shell} flags=(unconfined) {
+  userns,
+}

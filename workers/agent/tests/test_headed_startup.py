@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import signal
+import socket
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -144,6 +146,7 @@ def test_low_process_limit_is_reported() -> None:
     assert warning is not None
     assert "512" in warning and "1224" in warning and "3" in warning
     assert "--pids-limit" in warning
+    assert "TasksMax" in warning  # a worker installed directly on Linux
 
 
 @pytest.mark.parametrize(
@@ -198,9 +201,12 @@ def _command(
     *,
     limit: int | None = None,
     load: Callable[[Path], WorkerConfig] | None = None,
+    real_sandbox_check: bool = False,
 ) -> tuple[int, _Recorder]:
     """Run the command with these stand-ins: its exit code, and what built the client."""
     recorder = _Recorder([])
+    if not real_sandbox_check:
+        monkeypatch.setattr(main_module, "require_sandbox", lambda: None)
 
     def load_config(path: Path) -> WorkerConfig:
         return config
@@ -330,3 +336,83 @@ def test_a_low_process_limit_is_warned_about_at_startup(
     assert code == 0
     assert "--pids-limit" in caplog.text
     assert recorder.order == ["client built", "client run"]  # a warning, not a refusal
+
+
+@pytest.mark.parametrize("sandbox", [None, "0", "true", "1"])
+@pytest.mark.parametrize("modes", [["headless"], ["headless", "headed"]])
+def test_headed_worker_needs_the_sandbox(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    sandbox: str | None,
+    modes: list[str],
+) -> None:
+    if sandbox is None:
+        monkeypatch.delenv("BROWSERFLEET_CHROMIUM_SANDBOX", raising=False)
+    else:
+        monkeypatch.setenv("BROWSERFLEET_CHROMIUM_SANDBOX", sandbox)
+    environment = _Probe()
+    with caplog.at_level(logging.ERROR):
+        code, recorder = _command(
+            monkeypatch,
+            _config("linux_headed", modes),
+            environment,
+            real_sandbox_check=True,
+        )
+
+    if sandbox == "1":
+        assert code == 0
+        assert recorder.order == ["client built", "client run"]
+        return
+    assert code == 1
+    assert recorder.order == []  # nothing was built, so nothing connected
+    assert environment.calls == []  # and nothing was launched
+    assert "BROWSERFLEET_CHROMIUM_SANDBOX=1" in caplog.text
+    assert "SECRET" not in caplog.text
+
+
+def test_a_docker_worker_does_not_need_the_sandbox_variable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("BROWSERFLEET_CHROMIUM_SANDBOX", raising=False)
+    code, recorder = _command(
+        monkeypatch,
+        _config("docker", ["headless"]),
+        _Probe(),
+        real_sandbox_check=True,
+    )
+
+    assert code == 0
+    assert recorder.order == ["client built", "client run"]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="systemd's socket is Linux's")
+@pytest.mark.parametrize(
+    ("environment", "modes", "fail"),
+    [
+        ("linux_headed", ["headless", "headed"], False),
+        ("linux_headed", ["headless"], False),
+        ("docker", ["headless"], False),
+        ("linux_headed", ["headless", "headed"], True),
+    ],
+)
+def test_systemd_is_told_the_worker_started_only_once_its_check_passed(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    environment: str,
+    modes: list[str],
+    fail: bool,
+) -> None:
+    assert sys.platform != "win32"  # for the type checker
+    probe = _Probe(fail=RuntimeError("no display") if fail else None)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as systemd:
+        systemd.bind(str(tmp_path / "notify"))
+        systemd.setblocking(False)
+        monkeypatch.setenv("NOTIFY_SOCKET", str(tmp_path / "notify"))
+
+        _command(monkeypatch, _config(environment, modes), probe)
+
+        if fail:
+            with pytest.raises(BlockingIOError):
+                systemd.recv(64)
+        else:
+            assert systemd.recv(64) == b"READY=1"

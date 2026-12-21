@@ -156,6 +156,24 @@ jobs:
       - name: Check that the image cleans up after its jobs and stops cleanly
         run: python3 workers/docker/check_init.py browserfleet-worker
 
+  # A worker installed directly on Linux, under systemd and Ubuntu's AppArmor
+  # restriction, neither of which a container shows. 24.04 is the supported version.
+  native-worker:
+    name: Worker installed directly on Ubuntu 24.04
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: astral-sh/setup-uv@v10.3.3
+        with:
+          version: "0.13.7"
+          enable-cache: false
+
+      # sudo resets PATH, which would lose uv.
+      - name: Install, check, update, roll back and remove the worker
+        run: sudo env "PATH=$PATH" CI=true bash workers/linux/check_native.sh
+
   dashboard:
     name: Dashboard quality and build
     runs-on: ubuntu-latest

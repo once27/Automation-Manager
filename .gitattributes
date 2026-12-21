@@ -1,2 +1,4 @@
 # Linux containers execute these; keep LF endings even with core.autocrlf.
 *.sh text eol=lf
+# systemd, AppArmor and bash read these on Linux.
+workers/linux/* text eol=lf

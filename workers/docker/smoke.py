@@ -5,6 +5,11 @@ docker run --rm -i --security-opt seccomp=workers/docker/seccomp_profile.json \\
 
 With ``- headed`` in place of ``-``, the job runs headed. It is checked first that the
 browser really draws on its virtual display, and that Playwright can record a trace.
+
+Further arguments, for a worker installed directly on Linux:
+``smoke.py <headless|headed> [<address> [<hold seconds>]]``. The test page is served
+on ``address`` (default 127.0.0.1, which that service may not reach). With a hold,
+"holding" is printed and the first page stays open that long, to be inspected.
 """
 
 import asyncio
@@ -47,15 +52,28 @@ def _command_lines() -> bytes:
     return found
 
 
-async def _assert_sandboxed(environment: DockerLinuxEnvironment) -> None:
+async def _hold(seconds: float) -> None:
+    if seconds:
+        print("holding", flush=True)
+        await asyncio.sleep(seconds)
+
+
+async def _assert_sandboxed(
+    environment: DockerLinuxEnvironment, url: str, hold: float
+) -> None:
     browser = await environment.launch_browser()
+    context = await environment.create_context(browser)
+    await (await context.new_page()).goto(url)
+    await _hold(hold)
     command_lines = _command_lines()
     await environment.close_browser(browser)
     assert b"--type=renderer" in command_lines or b"chrom" in command_lines
     assert b"--no-sandbox" not in command_lines, "Chromium is running unsandboxed"
 
 
-async def _assert_headed(environment: LinuxHeadedEnvironment, url: str) -> None:
+async def _assert_headed(
+    environment: LinuxHeadedEnvironment, url: str, hold: float
+) -> None:
     """Look for the page in the display's own memory.
 
     A screenshot would not do: a headless browser takes the same one.
@@ -64,6 +82,7 @@ async def _assert_headed(environment: LinuxHeadedEnvironment, url: str) -> None:
     context = await environment.create_context(browser)
     await context.tracing.start(screenshots=True, snapshots=True)
     await (await context.new_page()).goto(url)
+    await _hold(hold)
     command_lines = _command_lines()
     assert b"--type=renderer" in command_lines, "no Chromium process was found"
     assert b"--no-sandbox" not in command_lines, "Chromium is running unsandboxed"
@@ -84,13 +103,13 @@ async def _assert_headed(environment: LinuxHeadedEnvironment, url: str) -> None:
     print(f"headed: drawn on display {display.name}; trace recorded")
 
 
-async def main(url: str, mode: str) -> None:
+async def main(url: str, mode: str, hold: float = 0) -> None:
     if mode == "headed":
         environment = LinuxHeadedEnvironment(framebuffer_in_file=True)
-        await _assert_headed(environment, url)
+        await _assert_headed(environment, url, hold)
     else:
         environment = DockerLinuxEnvironment()
-        await _assert_sandboxed(environment)
+        await _assert_sandboxed(environment, url, hold)
     dispatch = JobDispatchPayload(
         job_id=uuid4(),
         attempt_number=1,
@@ -113,6 +132,8 @@ async def main(url: str, mode: str) -> None:
 
 if __name__ == "__main__":
     mode = sys.argv[1] if len(sys.argv) > 1 else "headless"
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _Page)
+    address = sys.argv[2] if len(sys.argv) > 2 else "127.0.0.1"
+    hold = float(sys.argv[3]) if len(sys.argv) > 3 else 0
+    server = ThreadingHTTPServer((address, 0), _Page)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    asyncio.run(main(f"http://127.0.0.1:{server.server_address[1]}/", mode))
+    asyncio.run(main(f"http://{address}:{server.server_address[1]}/", mode, hold))
