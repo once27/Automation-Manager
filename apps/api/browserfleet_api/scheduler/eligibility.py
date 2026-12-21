@@ -19,6 +19,7 @@ from browserfleet_api.db.models import Worker
 from browserfleet_api.jobs.requirements import Requirements
 from browserfleet_api.scheduler.capacity import capacity_limit
 from browserfleet_api.workers.protocol import FEATURE_JOB_LEASE
+from browserfleet_api.workers.usage import read_usage
 
 NO_WORKER_ONLINE = "NO_WORKER_ONLINE"
 NO_COMPATIBLE_WORKER = "NO_COMPATIBLE_WORKER"
@@ -33,6 +34,11 @@ TENANT_LIMIT_REACHED = "TENANT_LIMIT_REACHED"
 
 _SCHEDULABLE_STATUSES = ("ONLINE", "BUSY")
 _NEVER = datetime.min.replace(tzinfo=None)
+
+# Architecture 9.3, rescaled to add up to 1 without the two affinity terms, which have
+# no data yet (ADR-0008).
+_SLOTS_WEIGHT, _MEMORY_WEIGHT, _CPU_WEIGHT = 0.4375, 0.3125, 0.25
+_UNKNOWN_USAGE = 0.5  # a worker without a reading counts as half loaded
 
 
 @dataclass(slots=True, eq=False)
@@ -76,6 +82,8 @@ class WorkerView:
     last_assigned_at: datetime | None
     region: str | None
     pool: PoolState | None
+    memory_headroom: float = 1 - _UNKNOWN_USAGE
+    cpu_headroom: float = 1 - _UNKNOWN_USAGE
 
     @property
     def free(self) -> int:
@@ -137,6 +145,11 @@ def pool_labels_of(value: Any) -> frozenset[tuple[str, str]]:
     return frozenset((key, item) for key, item in labels.items() if isinstance(item, str))
 
 
+def _headroom(usage: dict[str, float], field: str) -> float:
+    """In tenths, so that similar loads usually tie; a pair astride an edge does not."""
+    return round(1 - usage.get(field, _UNKNOWN_USAGE), 1)
+
+
 def view_of(
     worker: Worker, *, active: int, lease_valid: bool, pool: PoolState | None
 ) -> WorkerView:
@@ -147,6 +160,7 @@ def view_of(
     resources: dict[str, Any] = (
         worker.resource_capacity if isinstance(worker.resource_capacity, dict) else {}  # pyright: ignore[reportUnnecessaryIsInstance]
     )
+    usage, _ = read_usage(worker.resource_usage)
     return WorkerView(
         id=worker.id,
         tenant_id=worker.tenant_id,
@@ -167,6 +181,8 @@ def view_of(
         last_assigned_at=worker.last_assigned_at,
         region=worker.region,
         pool=pool,
+        memory_headroom=_headroom(usage, "memory"),
+        cpu_headroom=_headroom(usage, "cpu"),
     )
 
 
@@ -205,10 +221,16 @@ def _compatible(worker: WorkerView, needs: JobNeeds) -> bool:
 
 def _rank_key(worker: WorkerView) -> tuple[float, datetime, str]:
     free_fraction = worker.free / worker.limit if worker.limit else 0.0
+    score = (
+        _SLOTS_WEIGHT * free_fraction
+        + _MEMORY_WEIGHT * worker.memory_headroom
+        + _CPU_WEIGHT * worker.cpu_headroom
+    )
     assigned = worker.last_assigned_at
     # Compare as naive UTC; never-assigned workers go first.
     when = _NEVER if assigned is None else assigned.replace(tzinfo=None)
-    return (-free_fraction, when, str(worker.id))
+    # Rounded, so that equal scores reached by different sums compare as equal.
+    return (-round(score, 6), when, str(worker.id))
 
 
 def match_workers(needs: JobNeeds, workers: Sequence[WorkerView]) -> Match:
