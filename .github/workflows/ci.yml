@@ -365,7 +365,15 @@ jobs:
   # which a skipped run would leave waiting forever.
   ci-ok:
     name: All needed checks passed
-    needs: [changes, python, worker-image, native-worker, windows-worker, dashboard]
+    needs:
+      - changes
+      - python
+      - worker-image
+      - native-worker
+      - windows-worker
+      - windows-firewall
+      - windows-native-worker
+      - dashboard
     if: always()
     runs-on: ubuntu-latest
     steps:
