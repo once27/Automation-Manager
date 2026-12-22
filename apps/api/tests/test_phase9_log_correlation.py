@@ -410,7 +410,9 @@ def test_one_job_can_be_followed_through_every_process(
         queue.deliver(queue.deliveries[-1].body)
         worker.complete(run)
         _wait(lambda: "dropping dispatch" in lines.text, "the second delivery")
-    _wait(lambda: "worker.disconnected" in lines.text, "the socket to end")
+        # Inside the block: leaving it cancels the handler, even while it cleans up.
+        socket.close()
+        _wait(lambda: "worker.disconnected" in lines.text, "the socket to end")
 
     with factory() as session:
         attempt = session.scalars(select(JobAttempt)).one()
