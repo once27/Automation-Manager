@@ -84,7 +84,8 @@ groups:
           summary: BrowserFleet jobs wait and no worker is connected
           description: >-
             Do: start the workers; read a worker's log for a refused credential or a TLS
-            error. Old queued jobs of a suspended tenant can keep this alert on: cancel them.
+            error. Old queued jobs of a suspended tenant can keep this alert on; they can be
+            cancelled only while the tenant is active.
 
       - alert: BrowserFleetJobCountersMissing
         expr: |
@@ -167,7 +168,7 @@ groups:
           summary: BrowserFleet runs were lost with their worker
           description: >-
             At least 3 runs were lost in the last hour. That counts runs: one worker that
-            stops or is disabled with 3 jobs is enough. Do: look for workers that are
+            crashes or is disabled with 3 jobs is enough. Do: look for workers that are
             offline, and at the memory, network and log of their hosts.
 
       - alert: BrowserFleetDispatchesExhausted
