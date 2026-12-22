@@ -1,0 +1,16 @@
+# Local Prometheus for an exporter that serves TLS, which it must on any address but
+# loopback, so always on plain Linux. Used in place of prometheus.yml by
+# compose.metrics-tls.yaml. The token is mounted by compose.yaml.
+# The certificate must list host.docker.internal.
+global:
+  scrape_interval: 15s
+
+scrape_configs:
+  - job_name: browserfleet
+    scheme: https
+    authorization:
+      credentials_file: /etc/prometheus/metrics-token
+    tls_config:
+      ca_file: /etc/prometheus/metrics-cert.pem
+    static_configs:
+      - targets: ["host.docker.internal:9464"]

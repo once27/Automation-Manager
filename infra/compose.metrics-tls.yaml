@@ -1,0 +1,15 @@
+# Added to compose.yaml when the exporter serves TLS:
+#   docker compose -f compose.yaml -f infra/compose.metrics-tls.yaml \
+#     --profile metrics up -d prometheus
+# compose.yaml sets up the token and the password. Both variables here are the ones the exporter
+# reads, as absolute paths.
+services:
+  prometheus:
+    volumes:
+      - ./infra/prometheus-tls.yml:/etc/prometheus/prometheus.yml:ro
+      - type: bind
+        source: ${BROWSERFLEET_METRICS_TLS_CERT_FILE:?set it to the certificate}
+        target: /etc/prometheus/metrics-cert.pem
+        read_only: true
+        bind:
+          create_host_path: false

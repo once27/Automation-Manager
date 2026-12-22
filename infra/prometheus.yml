@@ -1,0 +1,13 @@
+# Local Prometheus for the metrics exporter (compose profile "metrics").
+# It reaches an exporter on this machine's loopback through Docker Desktop. On plain
+# Linux the exporter must listen on an address the container can reach, which also
+# needs TLS: see prometheus-tls.yml.
+global:
+  scrape_interval: 15s
+
+scrape_configs:
+  - job_name: browserfleet
+    authorization:
+      credentials_file: /etc/prometheus/metrics-token
+    static_configs:
+      - targets: ["host.docker.internal:9464"]
