@@ -275,19 +275,33 @@ fi
 before="$(property MainPID)"
 from="$(cursor)"
 kill -9 "$before"
-restarted() { state_is active && [ "$(property MainPID)" != "$before" ]; }
+# One systemctl call, so that the state and the process id come from the same moment.
+# Two calls could read "active" just before systemd noticed the kill and then read
+# MainPID 0, which is not the old id: the check then looked for the log lines of
+# process 0 for 60 seconds, though the new worker's lines were in the journal. The
+# id must also be a real one. `after` is set here, from that same reading.
+after=0
+restarted() {
+    local snapshot state pid
+    snapshot="$(systemctl show -p ActiveState -p MainPID "$SERVICE")" || return 1
+    state="$(sed -n 's/^ActiveState=//p' <<<"$snapshot")"
+    pid="$(sed -n 's/^MainPID=//p' <<<"$snapshot")"
+    [ "$state" = active ] && [ -n "$pid" ] && [ "$pid" != 0 ] && [ "$pid" != "$before" ] ||
+        return 1
+    after="$pid"
+}
 # systemd waits RestartSec (10 s), and the start may then take TimeoutStartSec (120 s).
 wait_for 140 "the restart after a kill" restarted
 
 # "active" comes before the worker handles SIGTERM; its own log line comes after. By
 # process id, since the killed one may have logged the same after the cursor.
-after="$(property MainPID)"
 connecting() {
     journalctl --sync
     journalctl _SYSTEMD_UNIT="$SERVICE" _PID="$after" --after-cursor="$from" -o cat \
         --no-pager >"$WORK/journal" || fail "cannot read the journal"
     grep -q reconnecting "$WORK/journal"
 }
+echo "waiting for the log lines of process $after" >&2
 wait_for 60 "the restarted worker trying to connect" connecting
 systemctl stop "$SERVICE"
 expect "stop: ExecMainStatus" "$(property ExecMainStatus)" 0
