@@ -3,13 +3,14 @@
 Everything that goes through the service manager is checked by
 ``workers/windows/check_native.ps1`` on a throwaway machine. These dot-source the
 installer, which runs nothing, point it at folders of their own and replace what
-needs elevation.
+needs elevation. The firewall is one in memory (``windows_scripts.py``).
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -18,47 +19,29 @@ from typing import Any
 from xml.etree import ElementTree
 
 import pytest
+from windows_scripts import FIREWALL, GUARDED, quoted, run_functions
 
 ROOT = Path(__file__).resolve().parents[3]
 WINDOWS = ROOT / "workers" / "windows"
 INSTALLER = WINDOWS / "install.ps1"
+SCRIPTS = ("install.ps1", "check_native.ps1", "check_firewall.ps1")
 
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="needs Windows")
 
 
-def _quoted(value: object) -> str:
-    return "'" + str(value).replace("'", "''") + "'"
+_quoted = quoted
 
 
 def _run(tmp_path: Path, body: str, env: dict[str, str] | None = None) -> str:
     """What ``body`` prints, with the installer's functions defined and its two roots
     under ``tmp_path``. The space and the ampersand are deliberate."""
-    script = tmp_path / "probe.ps1"
-    script.write_text(
-        f". {_quoted(INSTALLER)}\n"
+    return run_functions(
+        tmp_path,
+        [INSTALLER],
         f"$InstallRoot = {_quoted(tmp_path / 'Program Files & co')}\n"
-        f"$DataRoot = {_quoted(tmp_path / 'data')}\n"
-        f"{body}\n",
-        encoding="utf-8-sig",
+        f"$DataRoot = {_quoted(tmp_path / 'data')}\n{body}",
+        env,
     )
-    done = subprocess.run(
-        [
-            "powershell.exe",
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            str(script),
-        ],
-        capture_output=True,
-        text=True,
-        timeout=90,
-        check=False,
-        env=env,
-    )
-    assert done.returncode == 0, f"{done.stdout}\n{done.stderr}"
-    return done.stdout
 
 
 def _json(tmp_path: Path, body: str) -> Any:
@@ -79,6 +62,35 @@ def test_dot_sourcing_runs_nothing(tmp_path: Path) -> None:
     assert _run(tmp_path, "").strip() == ""
     assert not (tmp_path / "data").exists()
     assert not (tmp_path / "Program Files & co").exists()
+
+
+def test_no_test_can_reach_the_real_firewall(tmp_path: Path) -> None:
+    # Every command of the scripts that could must have a stand-in that ends the run.
+    found = _json(
+        tmp_path,
+        f"""
+$scripts = @({", ".join(_quoted(WINDOWS / name) for name in SCRIPTS)})
+$names = foreach ($script in $scripts) {{
+    $tree = [Management.Automation.Language.Parser]::ParseFile($script, [ref]$null, [ref]$null)
+    $tree.FindAll({{ $args[0] -is [Management.Automation.Language.CommandAst] }}, $true) |
+        ForEach-Object {{ $_.GetCommandName() }}
+}}
+"""
+        + _result("@($names | Select-Object -Unique)"),
+    )
+    risky = [
+        name
+        for name in found
+        if "netfirewall" in name.lower()
+        or "netadapter" in name.lower()
+        or name.lower().startswith("netsh")
+    ]
+    assert {"New-NetFirewallRule", "Get-NetFirewallProfile"} <= set(risky)
+    assert set(risky) <= set(GUARDED)
+
+    # Also through a clean-up that goes on after any error.
+    with pytest.raises(AssertionError, match="UNEXPECTED CALL: Get-NetFirewallRule"):
+        _run(tmp_path, "Invoke-Cleanup @({ Remove-OrphanFirewallRules }); 'went on'")
 
 
 # --- the PowerShell it was started from
@@ -279,9 +291,10 @@ $definition = New-Definition 'C:\\py.exe' $SourceRoot $DataRoot @{}
     assert service.findtext("logpath") == "C:\\chk"
     assert not list(service.iter("onfailure"))
     assert "worker.json" not in xml and "BROWSERFLEET_" not in xml
-    assert [e.text for e in service.iter("argument")][-1] == (
-        "C:\\rel\\workers\\windows\\check.py"
-    )
+    assert [e.text for e in service.iter("argument")][-2:] == [
+        "C:\\rel\\workers\\windows\\check.py",
+        "--all",
+    ]
 
 
 def test_registration_settings_come_from_the_definition(tmp_path: Path) -> None:
@@ -523,11 +536,15 @@ $script:failures = FAILURES
 $script:loaded = $false
 $script:mounted = @()
 $script:refuse = $false
+$script:release = $false
 function Get-ServiceState($Name) { 'Absent' }
 function Get-MountedHives { $script:mounted }
 function Dismount-Hive($Key) {
     Write-Host "unload $Key"
-    if ($script:refuse) { throw "reg unload HKU\\$Key exited 1: Access is denied." }
+    if ($script:refuse) {
+        if ($script:release) { $script:mounted = @() }
+        throw (New-Object UnauthorizedAccessException "reg unload HKU\\$Key exited 1: Access is denied.")
+    }
     $script:mounted = @($script:mounted | Where-Object { $_ -ne $Key })
 }
 function Show-ProfileHolders($Sid) { Write-Host "holders of $Sid" }
@@ -601,6 +618,62 @@ $left = @(Remove-ServiceProfile 'browserfleet-worker' -Tries 3 -DelaySeconds 0)
     assert "folder=True" in said  # not pulled from under a loaded profile
     assert "Access is denied" in said
     assert "holders of S-1-5-80-1" in said
+
+
+def test_a_refused_unload_is_tried_once_and_warns(tmp_path: Path) -> None:
+    said = _profile(
+        tmp_path,
+        0,
+        "$null",
+        """
+function Start-Sleep { 'slept' }
+$script:mounted = @('S-1-5-80-1', 'S-1-5-80-1_Classes')
+$script:refuse = $true
+$left = @(Remove-ServiceProfile 'browserfleet-worker')
+"left=$($left -join ';') warnings=$($Warnings -join ';')"
+"same=$($Warnings[0] -ceq (Get-LoadedProfileWarning 'browserfleet-worker' 'S-1-5-80-1'))"
+""",
+    )
+
+    assert said.count("unload S-1-5-80-1") == 1
+    assert "left= warnings=the profile of browserfleet-worker is still loaded" in said
+    assert "same=True" in said
+
+
+def test_a_refused_unload_that_windows_then_does_itself_goes_on(
+    tmp_path: Path,
+) -> None:
+    said = _profile(
+        tmp_path,
+        0,
+        "$null",
+        """
+$script:mounted = @('S-1-5-80-1')
+$script:refuse = $true
+$script:release = $true
+$left = @(Remove-ServiceProfile 'browserfleet-worker' -DelaySeconds 0)
+"left=$($left.Count) warnings=$($Warnings.Count) removed=$($script:removed)"
+""",
+    )
+
+    assert "left=0 warnings=0 removed=1" in said
+
+
+def test_another_unload_error_keeps_its_tries(tmp_path: Path) -> None:
+    said = _profile(
+        tmp_path,
+        0,
+        "$null",
+        """
+$script:mounted = @('S-1-5-80-1')
+function Dismount-Hive($Key) { Write-Host "unload $Key"; throw 'reg.exe was not found' }
+$left = @(Remove-ServiceProfile 'browserfleet-worker' -Tries 4 -DelaySeconds 0)
+"left=$($left.Count) warnings=$($Warnings.Count)"
+""",
+    )
+
+    assert said.count("unload S-1-5-80-1") == 4
+    assert "left=0 warnings=1" in said
 
 
 def test_a_loaded_profile_does_not_hide_a_record_of_another_folder(
@@ -739,7 +812,7 @@ $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 @(Get-LoadedHives $me) -contains $me
 @(Get-LoadedHives 'S-1-5-80-1-2-3').Count
 # A key that is not there: reg.exe's refusal is an error that can be read.
-try { Dismount-Hive 'S-1-5-80-1-2-3' } catch { $_.Exception.Message }
+try { Dismount-Hive 'S-1-5-80-1-2-3' } catch [UnauthorizedAccessException] { $_.Exception.Message }
 Show-ProfileHolders 'S-1-5-80-1-2-3'
 'done'
 """,
@@ -900,18 +973,31 @@ def _switch(
     throws: dict[str, int] | None = None,
     stop_does: str = "",
     unsettled: bool = False,
+    guarded: tuple[str, ...] | None = None,
+    old_check: tuple[str, ...] = (),
+    then: str = "Set-Release $new",
 ) -> Any:
-    """``throws`` is how many times the stand-in for "stop", "register", "grant" or
-    "start" throws before it works. ``stop_does`` is run by the stand-in for the stop,
+    """``throws`` is how many times the stand-in for "rules", "stop", "register",
+    "grant" or "start" throws before it works. ``stop_does`` is run by the stand-in for the stop,
     as something the service does before it goes. With ``unsettled`` a service that does
-    not stay up is still Running when that is said."""
+    not stay up is still Running when that is said.
+
+    ``guarded`` are the releases that have their firewall rules before; by default the
+    new and the old one, as after a check. ``old_check`` are releases from before
+    check.py had --all. ``then`` is the action.
+
+    Whatever the test is about: when the service is stopped, the release that its
+    definition names has all its rules, and so has each release that is started."""
 
     def array(values: tuple[str, ...]) -> str:
         return "@(" + ", ".join(_quoted(value) for value in values) + ")"
 
-    return _json(
+    if guarded is None:
+        guarded = tuple(dict.fromkeys(name for name in (new, old) if name))
+    found = _json(
         tmp_path,
-        f"""
+        FIREWALL
+        + f"""
 $new = '{new}'; $old = '{old}'; $previous = '{previous}'
 $proven = {array(proven)}; $failing = {array(failing)}
 $mode = '{mode}'; $script:state = '{state}'; $script:registered = $mode -ne 'Absent'
@@ -924,6 +1010,13 @@ foreach ($id in @($new, $old, $previous) | Where-Object {{ $_ }} | Sort-Object -
     New-Item -ItemType Directory -Force (Join-Path $release 'workers\\windows') | Out-Null
     Copy-Item (Join-Path $SourceRoot 'workers\\windows\\browserfleet-worker.xml') (Join-Path $release 'workers\\windows')
     Write-Utf8 (Join-Path $release '.complete') '3.12.16'
+    $source = if ({array(old_check)} -contains $id) {{ '["--blocked"]' }} else {{ '["--all"]' }}
+    Write-Utf8 (Join-Path $release 'workers\\windows\\check.py') $source
+    foreach ($program in @((Get-ReleasePython $id), (Join-Path $release '.venv\\Lib\\site-packages\\playwright\\driver\\node.exe'),
+            (Join-Path $release 'browsers\\shell\\chrome-headless-shell.exe'))) {{
+        New-Item -ItemType Directory -Force (Split-Path $program) | Out-Null
+        Write-Utf8 $program ''
+    }}
     if ($proven -contains $id) {{ Write-Utf8 (Join-Path $release '.proven') '' }}
 }}
 New-Item -ItemType Directory -Force (Join-Path $InstallRoot 'service'), (Join-Path $DataRoot 'config'), (Join-Path $DataRoot 'logs'), (Join-Path $DataRoot 'temp') | Out-Null
@@ -933,13 +1026,32 @@ if ($previous) {{ Set-PreviousRelease $previous }}
 Write-Utf8 (Join-Path $DataRoot 'logs\\browserfleet-worker.wrapper.log') 'old'
 Write-Utf8 (Join-Path $DataRoot 'temp\\worker.ready') '1'
 
-$script:calls = New-Object Collections.ArrayList
-function Note($What) {{ [void]$script:calls.Add($What) }}
+function Test-Guarded($Id) {{
+    $good = @($script:rules | Where-Object {{ Test-BlockingRule $_ }} | ForEach-Object {{ $_.Name }})
+    $names = @(Get-ExpectedRule $Id -Present | ForEach-Object {{ $_.Name }})
+    $names.Count -gt 0 -and @($names | Where-Object {{ $good -notcontains $_ }}).Count -eq 0
+}}
+foreach ($id in {array(guarded)}) {{ Add-BrowserFleetFirewallRules $id | Out-Null }}
+$script:steps = New-Object Collections.ArrayList
+$script:unguarded = New-Object Collections.ArrayList
+function Note($What) {{ [void]$script:steps.Add($What) }}
+$add = ${{function:Add-BrowserFleetFirewallRules}}
+function Add-BrowserFleetFirewallRules($Id, [switch]$Present) {{
+    Note "rules $Id"
+    Fail 'rules'
+    & $add $Id -Present:$Present
+}}
 function Get-FolderOwner($Path) {{ 'S-1-5-32-544' }}
 function Get-ServiceMode($Name) {{ $mode }}
 function Get-ServiceState($Name) {{ if ($script:registered) {{ $script:state }} else {{ 'Absent' }} }}
 function Set-RunningReleaseProven {{}}
-function Stop-WorkerService {{ Note 'stop'; Fail 'stop'; $script:state = 'Stopped'; {stop_does} }}
+function Stop-WorkerService {{
+    Note 'stop'
+    $current = Get-CurrentRelease
+    # Windows cannot start it from here on if there is no service.
+    if ($script:registered -and $current -and -not (Test-Guarded $current)) {{ [void]$script:unguarded.Add("stopping $current") }}
+    Fail 'stop'
+    $script:state = 'Stopped'; {stop_does} }}
 function Register-WorkerService($Definition) {{
     Note "register wrapperlog=$(Test-Path (Join-Path $DataRoot 'logs\\browserfleet-worker.wrapper.log'))"
     Fail 'register'
@@ -950,16 +1062,19 @@ function Set-StartMode($Name, $Mode) {{ Note "mode $Mode" }}
 function Test-StaysRunning {{
     $current = Get-CurrentRelease
     Note "start $current ready=$(Test-Path (Join-Path $DataRoot 'temp\\worker.ready'))"
+    if (-not (Test-Guarded $current)) {{ [void]$script:unguarded.Add("starting $current") }}
     Fail 'start'
     $script:state = if (${str(unsettled).lower()} -or $failing -notcontains $current) {{ 'Running' }} else {{ 'Stopped' }}
     return $failing -notcontains $current
 }}
 function Show-WorkerLog {{}}
 $message = ''
-try {{ Set-Release $new }} catch {{ $message = $_.Exception.Message }}
+try {{ {then} }} catch {{ $message = $_.Exception.Message }}
 """
         + _result(
-            "@{ calls = @($script:calls); error = $message; current = (Get-CurrentRelease); "
+            "@{ calls = @($script:steps); error = $message; current = (Get-CurrentRelease); "
+            "warnings = ($Warnings -join ';'); unguarded = @($script:unguarded); "
+            "rules = @($script:rules | ForEach-Object { Split-Path -Leaf $_.Group } | Sort-Object -Unique); "
             "previous = (Get-PreviousRelease); "
             "releases = @(Get-ChildItem (Join-Path $InstallRoot 'releases') | ForEach-Object { $_.Name }); "
             "proven = @(Get-ProvenReleases); "
@@ -968,6 +1083,8 @@ try {{ Set-Release $new }} catch {{ $message = $_.Exception.Message }}
             "owed = (Test-Path (Join-Path $InstallRoot 'restart-owed.txt')) }"
         ),
     )
+    assert found.get("unguarded", []) == []
+    return found
 
 
 def test_an_update_stops_clears_registers_grants_then_starts(tmp_path: Path) -> None:
@@ -975,6 +1092,8 @@ def test_an_update_stops_clears_registers_grants_then_starts(tmp_path: Path) -> 
 
     assert found["error"] == ""
     assert found["calls"] == [
+        "rules b",  # before anything is touched
+        "rules b",  # with the definition, as at every switch
         "stop",
         "register wrapperlog=False",
         "grant",
@@ -1049,6 +1168,559 @@ def test_old_releases_go_only_after_the_new_one_stays_up(tmp_path: Path) -> None
 
     passed = _switch(tmp_path, new="c", old="b", previous="a", proven=("a", "b"))
     assert sorted(passed["releases"]) == ["b", "c"]
+
+
+# --- the firewall rules at a switch
+
+
+def _steps(found: Any) -> list[str]:
+    return [call.split(" ready=")[0] for call in found["calls"]]
+
+
+def test_a_release_gone_back_to_has_its_rules_before_the_stop(tmp_path: Path) -> None:
+    # As one that an installer with no rules had put there.
+    found = _switch(
+        tmp_path,
+        new="b",
+        old="a",
+        proven=("a",),
+        failing=("b",),
+        guarded=("b",),
+        # Not what this is about: the release that is replaced had none either.
+        stop_does="$script:unguarded.Clear()",
+    )
+
+    assert "Went back" in found["error"]
+    steps = _steps(found)
+    back = steps[steps.index("start b") :]
+    assert back[:3] == ["start b", "rules a", "stop"] and back[-1] == "start a"
+    assert found["rules"] == ["a", "b"]
+
+
+def test_a_release_whose_rules_cannot_be_made_is_not_gone_back_to(
+    tmp_path: Path,
+) -> None:
+    found = _switch(
+        tmp_path,
+        new="b",
+        old="a",
+        proven=("a",),
+        failing=("b",),
+        stop_does="$script:throws['rules'] = 1",
+    )
+
+    assert "release b did not stay running" in found["error"]
+    assert "Going back to release a failed too: rules refused" in found["error"]
+    assert "No worker is running" in found["error"]
+    assert "start a" not in _steps(found)
+    assert found["current"] == "b"
+
+
+def test_going_back_to_a_release_without_the_block_check_warns(tmp_path: Path) -> None:
+    found = _switch(
+        tmp_path, new="b", old="a", proven=("a",), failing=("b",), old_check=("a",)
+    )
+
+    assert "Went back: release a is running again" in found["error"]
+    assert (
+        "release a is from before the check of the firewall rules"
+        in (found["warnings"])
+    )
+    assert "PLAYWRIGHT_NODEJS_PATH" in found["warnings"]
+
+    later = _switch(tmp_path, new="b", old="a", proven=("a",), failing=("b",))
+    assert later["warnings"] == ""
+
+
+def test_rules_go_with_their_folder_once_the_new_release_stays_up(
+    tmp_path: Path,
+) -> None:
+    three: dict[str, Any] = {
+        "new": "c",
+        "old": "b",
+        "previous": "a",
+        "proven": ("a", "b"),
+    }
+    failed = _switch(tmp_path, **three, failing=("c",), guarded=("a", "b", "c"))
+    assert failed["rules"] == ["a", "b", "c"]
+
+    passed = _switch(tmp_path, **three, guarded=("a", "b", "c"))
+    assert passed["rules"] == ["b", "c"]
+
+
+def test_a_release_that_cannot_be_deleted_keeps_its_rules(tmp_path: Path) -> None:
+    found = _switch(
+        tmp_path,
+        new="c",
+        old="b",
+        previous="a",
+        proven=("a", "b"),
+        guarded=("a", "b", "c"),
+        stop_does="function global:Remove-OldReleases { throw 'a file is in use' }",
+    )
+
+    assert "a file is in use" in found["leftovers"]
+    assert found["rules"] == ["a", "b", "c"]
+
+
+def test_the_ci_scripts_go_back_step_takes_the_rules_away_in_time(
+    tmp_path: Path,
+) -> None:
+    # Its own lines, around the real switch: it runs only in CI, and a name that a
+    # function in between also uses would make it take nothing away.
+    script = (WINDOWS / "check_native.ps1").read_text(encoding="utf-8")
+    start = script.index("    $showLogAsBefore =")
+    lines = script[start : script.index("    Assert-Worker", start)]
+    assert "Step-Installer 'Install' 1 'Went back'" in lines
+
+    found = _switch(
+        tmp_path,
+        new="b",
+        old="a",
+        proven=("a",),
+        failing=("b",),
+        then=f"""
+function Step-Installer {{ Set-Release $new 6>&1 | ForEach-Object {{ [void]$steps.Add("said $_") }} }}
+function Invoke-Step($first) {{
+{lines}
+}}
+Invoke-Step 'a'""",
+    )
+
+    assert "Went back: release a is running again" in found["error"]
+    said = [call for call in found["calls"] if call.startswith("said ")]
+    assert "said took away the rules of a" in said
+    assert len(
+        [s for s in said if s.startswith("said firewall rule of release a made")]
+    )
+    assert found["rules"] == ["a", "b"]
+
+
+@pytest.mark.parametrize(
+    ("change", "complaint"),
+    [
+        ("", ""),
+        ("$script:rules[0].Enabled = 'False'", "release r1 lacks 1 of its 8"),
+        ("$script:rules = @($script:rules | Select-Object -SkipLast 1)", "r2 lacks 1"),
+        (
+            "Add-Other 'x' \"$RuleGroup $InstallRoot\\releases\\r3\"",
+            "rules are left of",
+        ),
+        ("Add-Other 'x' 'Another'", ""),
+    ],
+)
+def test_the_ci_script_notices_a_missing_or_a_left_rule(
+    tmp_path: Path, change: str, complaint: str
+) -> None:
+    _built(tmp_path, "r1")
+    _built(tmp_path, "r2")
+
+    said = run_functions(
+        tmp_path,
+        [WINDOWS / "check_native.ps1"],
+        f"""{FIREWALL}
+$InstallRoot = {_quoted(tmp_path / "Program Files & co")}
+function Get-CurrentRelease {{ 'r1' }}
+function Get-PreviousRelease {{ 'r2' }}
+{_OTHERS}
+Add-BrowserFleetFirewallRules 'r1' | Out-Null
+Add-BrowserFleetFirewallRules 'r2' | Out-Null
+$script:rules = @($script:rules | Where-Object {{ $_.Name -like 'browserfleet-*' }})
+{change}
+try {{ Assert-Rules; 'accepted' }} catch {{ $_.Exception.Message }}
+""",
+    )
+
+    assert (complaint in said) if complaint else said.strip() == "accepted"
+    assert ("accepted" in said) == (not complaint)
+
+
+# What is around the switch, with the slow and the elevated parts replaced.
+_ACTIONS = """
+function Get-Uv { 'uv' }
+function Initialize-DataFolders { Note 'folders' }
+function Protect-ConfigFile {}
+function Invoke-Native($Program, $Arguments) {}
+function New-Release($Uv) { Note 'build'; $new }
+function Invoke-CheckService($Id) {
+    Note "check $Id guarded=$(Test-Guarded $Id)"
+    Fail 'check'
+}
+"""
+
+
+def test_rules_are_ensured_before_the_check(tmp_path: Path) -> None:
+    found = _switch(
+        tmp_path,
+        new="b",
+        old="a",
+        proven=("a",),
+        guarded=(),
+        then=_ACTIONS + "Install-Worker",
+    )
+
+    assert found["error"] == ""
+    # The current release's too, before anything stops it.
+    assert _steps(found)[:8] == [
+        "folders",
+        "build",
+        "rules b",
+        "rules a",
+        "check b guarded=True",
+        "rules b",
+        "rules b",
+        "stop",
+    ]
+    assert found["rules"] == ["a", "b"]
+
+
+def test_a_rollback_ensures_both_releases_rules(tmp_path: Path) -> None:
+    found = _switch(
+        tmp_path,
+        new="",
+        old="b",
+        previous="a",
+        proven=("a", "b"),
+        guarded=(),
+        then=_ACTIONS + "Restore-Worker",
+    )
+
+    assert found["error"] == ""
+    assert _steps(found)[:4] == [
+        "folders",
+        "rules a",
+        "rules b",
+        "check a guarded=True",
+    ]
+    assert found["current"] == "a"
+
+
+def test_an_update_killed_after_the_stop_leaves_the_old_release_its_rules(
+    tmp_path: Path,
+) -> None:
+    # The old one had none, and its definition is what Windows starts at the next boot.
+    found = _json_of_a_killed_run(
+        tmp_path, then=_ACTIONS + "Install-Worker", new="b", old="a"
+    )
+    assert found == {"current": "a", "guarded": True, "owed": True}
+
+
+def test_a_rollback_killed_after_the_stop_leaves_the_current_one_its_rules(
+    tmp_path: Path,
+) -> None:
+    found = _json_of_a_killed_run(
+        tmp_path, then=_ACTIONS + "Restore-Worker", new="", old="b", previous="a"
+    )
+    assert found == {"current": "b", "guarded": True, "owed": True}
+
+
+def _json_of_a_killed_run(tmp_path: Path, **options: Any) -> Any:
+    """What holds when the run ends in the middle, just after the worker stopped."""
+    return _switch(
+        tmp_path,
+        proven=("a", "b"),
+        guarded=(),
+        stop_does="""
+$current = Get-CurrentRelease
+$state = @{ current = $current; guarded = (Test-Guarded $current)
+    owed = (Test-Path (Join-Path $InstallRoot 'restart-owed.txt')) }
+[Console]::Out.WriteLine("RESULT $(ConvertTo-Json -Compress $state)"); [Console]::Out.Flush()
+[Environment]::Exit(0)""",
+        **options,
+    )
+
+
+@pytest.mark.parametrize(
+    ("lost", "rules"),
+    [
+        # An antivirus took its browser: what is left of it still gets its rules.
+        ("\\browsers", ["a", "b"]),
+        ("", ["b"]),
+    ],
+)
+def test_a_damaged_current_release_can_be_replaced(
+    tmp_path: Path, lost: str, rules: list[str]
+) -> None:
+    found = _switch(
+        tmp_path,
+        new="b",
+        old="a",
+        proven=("a",),
+        guarded=(),
+        then=_ACTIONS
+        + f"""
+Remove-Tree "$(Get-ReleasePath 'a'){lost}"
+function Test-Guarded($Id) {{ $true }}  # there may be nothing to guard
+Install-Worker""",
+    )
+
+    assert found["error"] == ""
+    assert found["current"] == "b" and found["rules"] == rules
+
+
+_UNFINISHED = """
+Remove-Item (Join-Path (Get-ReleasePath $old) '.complete')
+"""
+
+
+@pytest.mark.parametrize("state", ["Running", "Stopped"])
+@pytest.mark.parametrize("action", ["Install-Worker", "Restore-Worker"])
+def test_a_registered_release_that_does_not_name_its_python_stops_the_run(
+    tmp_path: Path, action: str, state: str
+) -> None:
+    # Its definition does, so it can still be started, by a program no rule names.
+    found = _switch(
+        tmp_path,
+        new="c" if action == "Install-Worker" else "",
+        old="b",
+        previous="a",
+        proven=("a", "b"),
+        state=state,
+        guarded=(),
+        then=f"{_ACTIONS}{_UNFINISHED}{action}",
+    )
+
+    assert "no .complete file" in found["error"]
+    assert "nothing was switched" in found["error"]
+    assert "install.ps1 -Uninstall" in found["error"]  # the way out
+    assert "stop" not in found["calls"]
+    assert found["current"] == "b"
+
+
+def test_rules_that_windows_refuses_are_not_answered_with_an_uninstall(
+    tmp_path: Path,
+) -> None:
+    found = _switch(
+        tmp_path,
+        new="b",
+        old="a",
+        proven=("a",),
+        guarded=("b",),
+        then=_ACTIONS
+        + "$script:refuseNew = { param($Program) $Program -like '*\\a\\*' }\n"
+        + "Install-Worker",
+    )
+
+    assert "refused" in found["error"] and "nothing was switched" in found["error"]
+    assert "-Uninstall" not in found["error"]
+
+
+def test_an_install_after_a_half_finished_uninstall_replaces_what_is_left(
+    tmp_path: Path,
+) -> None:
+    # The service is gone; its definition and a part of its release are not.
+    found = _switch(
+        tmp_path,
+        new="b",
+        old="a",
+        proven=("a",),
+        mode="Absent",
+        guarded=(),
+        then=f"{_ACTIONS}{_UNFINISHED}Install-Worker",
+    )
+
+    assert found["error"] == ""
+    assert "start b" in _steps(found) and "start a" not in _steps(found)
+    assert (found["current"], found["releases"]) == ("b", ["b"])
+    assert found["rules"] == ["b"]
+
+
+def test_what_an_uninstall_left_is_not_started_without_its_rules(
+    tmp_path: Path,
+) -> None:
+    left: dict[str, Any] = {
+        "new": "b",
+        "old": "a",
+        "proven": ("a",),
+        "failing": ("b",),
+        "mode": "Absent",
+        "guarded": (),
+    }
+    for run in ("1", "2"):
+        (tmp_path / run).mkdir()
+    # No rules can be made for it, so it is not gone back to, also if a restart is owed.
+    owed = "Write-Utf8 (Join-Path $InstallRoot 'restart-owed.txt') ''\n"
+    partly = _switch(
+        tmp_path / "1", **left, then=f"{_ACTIONS}{_UNFINISHED}{owed}Install-Worker"
+    )
+    assert "Going back to release a failed too" in partly["error"]
+    assert "start b" in _steps(partly) and "start a" not in _steps(partly)
+    assert partly["current"] == "b"
+    assert partly["owed"] is True and partly["marker"] is True
+
+    # A whole one gets them first. The harness looks at the rules of each start.
+    whole = _switch(tmp_path / "2", **left, then=_ACTIONS + "Install-Worker")
+    assert "Went back: release a is running again" in whole["error"]
+    steps = _steps(whole)
+    assert steps.index("start b") < steps.index("rules a") < steps.index("start a")
+    assert whole["rules"] == ["a", "b"]
+
+
+@pytest.mark.parametrize("failing", ["check", "rules"])
+def test_a_failure_before_the_switch_leaves_the_worker_alone(
+    tmp_path: Path, failing: str
+) -> None:
+    found = _switch(
+        tmp_path,
+        new="b",
+        old="a",
+        proven=("a",),
+        guarded=("a",),
+        throws={failing: 1},
+        then=_ACTIONS + "Install-Worker",
+    )
+
+    assert "nothing was switched" in found["error"]
+    assert f"{failing} refused" in found["error"]
+    assert "stop" not in found["calls"]
+    assert found["current"] == "a" and "a" in found["rules"]
+
+
+# Refused after the check passed: the switch's own first look at the rules.
+_RULES_FAIL_AT_THE_SWITCH = (
+    _ACTIONS
+    + """
+function Invoke-CheckService($Id) { Note "check $Id"; $script:throws['rules'] = 1 }
+"""
+)
+
+
+def test_rules_that_fail_at_the_switch_leave_the_worker_alone(tmp_path: Path) -> None:
+    found = _switch(
+        tmp_path,
+        new="b",
+        old="a",
+        proven=("a",),
+        then=_RULES_FAIL_AT_THE_SWITCH
+        + """
+$env:PROCESSOR_ARCHITECTURE = 'AMD64'
+function Test-Elevated { $true }
+$InstallerLock = "Local\\browserfleet-test-$([guid]::NewGuid())"
+$said = @(Invoke-Installer 'Install' 6>&1 | ForEach-Object { "$_" })
+Note "exit $($said[-1])"
+throw ($said -like 'ERROR: *' -join ';')""",
+    )
+
+    assert found["calls"][-1] == "exit 1"
+    assert "rules refused" in found["error"]
+    assert "othing was switched" in found["error"]
+    assert "A worker is running" in found["error"]
+    assert "back" not in found["error"]
+    assert not {"stop", "register", "grant", "start"} & {
+        call.split()[0] for call in found["calls"]
+    }
+    assert (found["current"], found["owed"], found["marker"]) == ("a", False, False)
+
+
+def test_rules_that_fail_at_the_switch_keep_an_owed_restart(tmp_path: Path) -> None:
+    cut_off: dict[str, Any] = {
+        "new": "b",
+        "old": "a",
+        "proven": ("a",),
+        "mode": "Manual",
+        "state": "Stopped",
+    }
+    found = _switch(
+        tmp_path,
+        **cut_off,
+        then=_RULES_FAIL_AT_THE_SWITCH
+        + "Write-Utf8 (Join-Path $InstallRoot 'restart-owed.txt') ''\nInstall-Worker",
+    )
+    assert "rules refused" in found["error"]
+    assert "No worker is running" in found["error"]
+    assert "stop" not in found["calls"]
+    assert found["owed"] is True
+
+    again = _switch(tmp_path, **cut_off, then=_ACTIONS + "Install-Worker")
+    assert again["error"] == ""
+    assert "start b" in _steps(again)
+    assert again["owed"] is False
+
+
+def test_rollback_to_a_release_without_the_block_check_is_refused_untouched(
+    tmp_path: Path,
+) -> None:
+    found = _switch(
+        tmp_path,
+        new="",
+        old="b",
+        previous="a",
+        proven=("a", "b"),
+        old_check=("a",),
+        then=_ACTIONS + "Restore-Worker",
+    )
+
+    assert "Install a newer release" in found["error"]
+    assert found["calls"] == []
+    assert found["current"] == "b"
+
+
+def test_checking_a_release_without_the_block_check_gives_it_rules_and_fails(
+    tmp_path: Path,
+) -> None:
+    found = _switch(
+        tmp_path,
+        new="",
+        old="a",
+        proven=("a",),
+        guarded=(),
+        old_check=("a",),
+        then=_ACTIONS + "Test-Worker",
+    )
+
+    assert "Update: run install.ps1" in found["error"]
+    assert found["calls"] == ["folders", "rules a"]
+    assert found["rules"] == ["a"]
+
+
+@pytest.mark.parametrize("action", ["Install-Worker", "Test-Worker", "Restore-Worker"])
+def test_an_unusable_firewall_is_refused_before_the_build(
+    tmp_path: Path, action: str
+) -> None:
+    found = _switch(
+        tmp_path,
+        new="c" if action == "Install-Worker" else "",
+        old="b",
+        previous="a",
+        proven=("a", "b"),
+        then=f"{_ACTIONS}\n$script:profiles[2].Enabled = 'False'\n{action}",
+    )
+
+    assert "it is off for Public networks" in found["error"]
+    assert not {"build", "stop", "check"} & {c.split()[0] for c in found["calls"]}
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ("$script:profiles[0].Enabled = 'False'", "it is off for Domain networks"),
+        ("$script:profiles[1].Enabled = 'NotConfigured'", "off for Private networks"),
+        (
+            "$script:profiles[2].AllowLocalFirewallRules = 'False'",
+            "a policy ignores local rules for Public networks",
+        ),
+        ("$script:profiles = @()", "its settings for Domain networks cannot be read"),
+        (
+            "function Get-NetFirewallProfile { throw 'the service is not running' }",
+            (
+                "does not answer, so nothing would keep job pages off cloud metadata "
+                "services: the service is not running"
+            ),
+        ),
+        ("$script:profiles[0].AllowLocalFirewallRules = 'True'", ""),
+    ],
+)
+def test_what_makes_a_firewall_unusable(
+    tmp_path: Path, change: str, reason: str
+) -> None:
+    said = _run(
+        tmp_path,
+        f"{FIREWALL}\n{change}\n"
+        "try { Assert-FirewallUsable; 'usable' } catch { $_.Exception.Message }",
+    )
+
+    assert (reason in said) if reason else said.strip() == "usable"
+    assert ("usable" in said.split()) == (not reason)
 
 
 # --- a switch that throws
@@ -1438,15 +2110,33 @@ def test_the_ci_script_run_directly_refuses_outside_ci() -> None:
 # --- the check service, with the service manager replaced
 
 
-@pytest.mark.parametrize("passes", [True, False])
+_SANDBOX_OK = "ok: headless Chromium opens, sandboxed (renderer 0x0)"
+_BLOCK_OK = "ok: link-local IPv4 (169.254.169.254) is blocked: net::ERR"
+_ALL_OK = "ok: every check passed"
+
+
+@pytest.mark.parametrize(
+    ("lines", "passes"),
+    [
+        ([_SANDBOX_OK, _BLOCK_OK, _ALL_OK, ""], True),
+        (["FAILED: headless Chromium: no sandbox", _BLOCK_OK], False),
+        ([_SANDBOX_OK, "FAILED: link-local IPv4 is not blocked"], False),
+        # What a release from before --all printed, or one that was cut off.
+        ([_SANDBOX_OK], False),
+        ([_SANDBOX_OK, _BLOCK_OK], False),
+        ([], False),
+        # Neither may hide a failure.
+        (["FAILED: link-local IPv6", _ALL_OK], False),
+        ([_ALL_OK, "Traceback"], False),
+    ],
+)
 def test_the_check_service_is_judged_and_always_removed(
-    tmp_path: Path, passes: bool
+    tmp_path: Path, lines: list[str], passes: bool
 ) -> None:
-    line = "ok: headless Chromium opens, sandboxed (renderer 0x0)"
     said = _run(
         tmp_path,
         f"""
-$line = '{line if passes else "FAILED: headless Chromium: no sandbox"}'
+$line = @({", ".join(_quoted(line) for line in lines)}) -join "`r`n"
 function Get-FolderOwner($Path) {{ 'S-1-5-32-544' }}
 function Get-ServiceSid($Name) {{ 'S-1-5-80-9-9-9' }}
 function Remove-CheckService {{ 'removed the service' }}
@@ -1467,7 +2157,7 @@ New-Item -ItemType Directory -Force $InstallRoot, $DataRoot | Out-Null
 $release = Get-ReleasePath 'a'
 New-Item -ItemType Directory -Force (Join-Path $release 'workers\\windows') | Out-Null
 Copy-Item (Join-Path $SourceRoot 'workers\\windows\\browserfleet-worker.xml') (Join-Path $release 'workers\\windows')
-try {{ Invoke-CheckService 'a'; 'passed' }} catch {{ "error: $($_.Exception.Message)" }}
+try {{ Invoke-CheckService 'a'; 'accepted' }} catch {{ "error: $($_.Exception.Message)" }}
 "temp=$(Test-Path (Join-Path $DataRoot 'check-temp'))"
 "folder=$(Test-Path (Join-Path $InstallRoot 'check-service'))"
 """,
@@ -1476,7 +2166,442 @@ try {{ Invoke-CheckService 'a'; 'passed' }} catch {{ "error: $($_.Exception.Mess
     assert "temp=False" in said and "folder=False" in said
     assert "profile of browserfleet-check" in said
     assert "event source of browserfleet-check" in said
-    assert ("passed" in said.split()) == passes
+    assert ("accepted" in said.split()) == passes
     assert ("the browser check failed" in said) != passes
     # What the wrapper logged is shown before it goes, on a failure only.
     assert ("the wrapper said why" in said) != passes
+
+
+# --- the firewall rules of a release
+
+
+# Single addresses of metadata services outside link-local, each from its vendor's
+# documentation (the sources are beside the list in install.ps1).
+BLOCKED = [
+    "169.254.0.0/16",
+    "fe80::/10",
+    "fd00:ec2::254",
+    "fd00:ec2::23",
+    "fd20:ce::254",
+    "fd00:c1::a9fe:a9fe",
+    "100.100.100.200",
+]
+
+
+def _built(tmp_path: Path, name: str = "r1") -> list[Path]:
+    """The programs of a release that is there, as empty files."""
+    root = tmp_path / "Program Files & co"
+    release = root / "releases" / name
+    programs = [
+        root / "python" / "cpython-3.12.16-windows-x86_64-none" / "python.exe",
+        release / ".venv/Lib/site-packages/playwright/driver/node.exe",
+        release / "browsers" / "chromium-1" / "chrome-win64" / "chrome.exe",
+        release / "browsers" / "chromium_headless_shell-1" / "x" / "headless.exe",
+    ]
+    for program in programs:
+        program.parent.mkdir(parents=True, exist_ok=True)
+        program.touch()
+    (release / ".complete").write_text("3.12.16")
+    return programs
+
+
+def _firewall(tmp_path: Path, body: str) -> Any:
+    """The rules, the calls and what ``body`` put in $said, after it."""
+    return _json(
+        tmp_path,
+        f"{FIREWALL}\n$said = @()\n{body}\n"
+        + _result(
+            "@{ rules = @($script:rules); calls = @($script:calls); said = $said }"
+        ),
+    )
+
+
+def test_rules_block_metadata_addresses_for_every_program_of_a_release(
+    tmp_path: Path,
+) -> None:
+    programs = sorted(map(str, _built(tmp_path)))
+
+    found = _firewall(tmp_path, "$said = @(Add-BrowserFleetFirewallRules 'r1')")
+
+    rules = found["rules"]
+    for rule in rules:
+        assert (rule["Direction"], rule["Action"]) == ("Outbound", "Block")
+        assert (rule["Profile"], rule["Enabled"]) == ("Any", "True")
+        # By program: the worker's and the check service's accounts alike.
+        assert rule["Identity"] == ""
+        assert rule["Group"].endswith("Program Files & co\\releases\\r1")
+    everything = [rule for rule in rules if not rule["RemotePort"]]
+    azure = [rule for rule in rules if rule["RemotePort"]]
+    for group in (everything, azure):
+        assert sorted(rule["Program"] for rule in group) == programs
+    for rule in everything:
+        assert rule["Protocol"] == "Any"
+        assert rule["RemoteAddress"] == BLOCKED
+    # Azure's address also answers DNS and DHCP: only the agent's ports are blocked.
+    for rule in azure:
+        assert rule["Protocol"] == "TCP"
+        assert rule["RemotePort"] == ["80", "32526"]
+        assert rule["RemoteAddress"] == ["168.63.129.16"]
+    assert len({rule["Name"] for rule in rules}) == len(rules) == len(found["said"])
+
+
+def test_ensure_adds_only_what_is_missing(tmp_path: Path) -> None:
+    _built(tmp_path)
+
+    found = _firewall(
+        tmp_path,
+        """
+Add-BrowserFleetFirewallRules 'r1' | Out-Null
+$gone = $script:rules[3].Name
+$script:rules = @($script:rules | Where-Object { $_.Name -ne $gone })
+$script:calls.Clear()
+$said = @($gone) + @(Add-BrowserFleetFirewallRules 'r1') + 'again' + @(Add-BrowserFleetFirewallRules 'r1')
+""",
+    )
+
+    gone, change, again = found["said"]
+    assert found["calls"] == [f"new {gone}"]
+    assert change.startswith("made: ") and again == "again"
+    assert len(found["rules"]) == 8
+
+
+@pytest.mark.parametrize(
+    ("setting", "value"),
+    [
+        ("Enabled", "False"),
+        ("Action", "Allow"),
+        ("Direction", "Inbound"),
+        ("Profile", "Public"),
+    ],
+)
+def test_ensure_repairs_a_disabled_rule_in_place(
+    tmp_path: Path, setting: str, value: str
+) -> None:
+    _built(tmp_path)
+
+    found = _firewall(
+        tmp_path,
+        f"""
+Add-BrowserFleetFirewallRules 'r1' | Out-Null
+$script:rules[2].{setting} = '{value}'
+$script:calls.Clear()
+$said = @($script:rules[2].Name) + @(Add-BrowserFleetFirewallRules 'r1')
+""",
+    )
+
+    name, change = found["said"]
+    assert found["calls"] == [f"set {name}"]  # never taken away for it
+    assert change.startswith("repaired: ")
+    assert {rule[setting] for rule in found["rules"]} == {
+        {"Enabled": "True", "Action": "Block", "Direction": "Outbound"}.get(
+            setting, "Any"
+        )
+    }
+
+
+def test_ensure_adds_new_rules_before_it_removes_old_ones(tmp_path: Path) -> None:
+    _built(tmp_path)
+
+    found = _firewall(
+        tmp_path,
+        """
+Add-BrowserFleetFirewallRules 'r1' | Out-Null
+$script:calls.Clear()
+$BlockedAddresses = $BlockedAddresses + '192.0.2.1'
+Add-BrowserFleetFirewallRules 'r1' | Out-Null
+""",
+    )
+
+    assert [call.split()[0] for call in found["calls"]] == ["new"] * 4 + ["remove"] * 4
+    assert len(found["rules"]) == 8
+    wide = [rule for rule in found["rules"] if not rule["RemotePort"]]
+    assert all("192.0.2.1" in rule["RemoteAddress"] for rule in wide)
+
+
+@pytest.mark.parametrize("ports", ["$true", "$RemotePort"])
+def test_a_rule_that_cannot_be_made_takes_back_only_this_calls_rules(
+    tmp_path: Path, ports: str
+) -> None:
+    _built(tmp_path)
+
+    found = _firewall(
+        tmp_path,
+        f"""
+$script:refuseNew = {{ param($Program, $RemotePort) $Program -like '*node.exe' -and {ports} }}
+try {{ Add-BrowserFleetFirewallRules 'r1' }} catch {{ $said += "$_" }}
+$said += $script:rules.Count
+$script:refuseNew = {{ $false }}
+Add-BrowserFleetFirewallRules 'r1' | Out-Null
+# One of the release's rules is gone, and one more is wanted that Windows refuses.
+$script:rules = @($script:rules | Select-Object -Skip 1)
+$BlockedAddresses = $BlockedAddresses + '192.0.2.1'
+$script:refuseNew = {{ param($Program) $Program -like '*headless.exe' }}
+$before = @($script:rules | ForEach-Object {{ $_.Name }})
+try {{ Add-BrowserFleetFirewallRules 'r1' }} catch {{ $said += "$_" }}
+$said += (@($script:rules | ForEach-Object {{ $_.Name }}) -join ',') -eq ($before -join ',')
+""",
+    )
+
+    assert found["said"] == ["refused", 0, "refused", True]
+    assert len(found["rules"]) == 7
+
+
+def test_a_repair_that_is_refused_ends_the_run_and_takes_nothing_away(
+    tmp_path: Path,
+) -> None:
+    _built(tmp_path)
+
+    found = _firewall(
+        tmp_path,
+        """
+Add-BrowserFleetFirewallRules 'r1' | Out-Null
+$script:rules[2].Enabled = 'False'
+$script:refuseSet = { $true }
+try { Add-BrowserFleetFirewallRules 'r1' } catch { $said += "$_" }
+""",
+    )
+
+    assert found["said"] == ["refused"]
+    assert len(found["rules"]) == 8
+
+
+def test_ensure_fails_when_a_rule_is_not_there_afterwards(tmp_path: Path) -> None:
+    _built(tmp_path)
+
+    found = _firewall(
+        tmp_path,
+        """
+$script:keep = { param($Program) $Program -notlike '*node.exe' }
+try { Add-BrowserFleetFirewallRules 'r1' } catch { $said += "$_" }
+""",
+    )
+
+    assert "Windows did not keep the firewall rules for: " in found["said"][0]
+    assert "node.exe" in found["said"][0]
+    assert found["rules"] == []
+
+
+@pytest.mark.parametrize("missing", ["chrome.exe", "node.exe", "python.exe"])
+def test_rules_are_refused_for_an_incomplete_release(
+    tmp_path: Path, missing: str
+) -> None:
+    for program in _built(tmp_path):
+        if program.name == missing:
+            program.unlink()
+
+    found = _firewall(
+        tmp_path,
+        """
+try { Add-BrowserFleetFirewallRules 'r1' } catch { $said += "$_" }
+$said += $script:rules.Count
+# The release that is being replaced: what is left of it gets its rules.
+Add-BrowserFleetFirewallRules 'r1' -Present | Out-Null
+""",
+    )
+
+    assert "incomplete release, no rules made: " in found["said"][0]
+    assert missing.split(".")[0] in found["said"][0]
+    assert found["said"][1] == 0
+    assert len(found["rules"]) == 6
+    assert missing not in {Path(rule["Program"]).name for rule in found["rules"]}
+
+
+def test_a_damaged_release_that_is_replaced_loses_no_rule(tmp_path: Path) -> None:
+    programs = _built(tmp_path)
+
+    found = _firewall(
+        tmp_path,
+        f"""
+Add-BrowserFleetFirewallRules 'r1' | Out-Null
+Remove-Item -LiteralPath {_quoted(programs[1])}
+$said = @(Add-BrowserFleetFirewallRules 'r1' -Present)
+""",
+    )
+
+    assert found["said"] == []
+    assert len(found["rules"]) == 8
+
+
+def test_a_short_or_unfinished_release_path_is_refused(tmp_path: Path) -> None:
+    _built(tmp_path)
+    unfinished = tmp_path / "Program Files & co" / "releases" / "r2"
+    unfinished.mkdir()
+
+    found = _firewall(
+        tmp_path,
+        """
+foreach ($id in @('r2', '', '.staging', 'r1\\', '..\\releases\\r1', 'r1.')) {
+    try { Add-BrowserFleetFirewallRules $id; $said += 'made' } catch { $said += "$_" }
+}
+$InstallRoot = 'C:\\PROGRA~1\\BrowserFleet'
+try { Remove-BrowserFleetFirewallRules 'r1'; $said += 'removed' } catch { $said += "$_" }
+""",
+    )
+
+    first, *others, short = found["said"]
+    assert "no .complete file" in first
+    assert all("is not a" in said or "is not the full path" in said for said in others)
+    assert "is not the full path of a release" in short
+    assert found["rules"] == [] and found["calls"] == []
+
+
+_OTHERS = """
+function Add-Other($Name, $Group) {
+    $script:rules += New-Object PSObject -Property @{ Name = $Name; Group = $Group }
+}
+Add-Other 'none' $null
+Add-Other 'product' 'Another'
+Add-Other 'proof' "$RuleGroup C:\\Program Files\\BrowserFleetFirewallCheck\\releases\\r1"
+Add-Other 'elsewhere' "$RuleGroup $InstallRoot 2\\releases\\r1"
+Add-Other 'folder' "$RuleGroup $InstallRoot"
+"""
+_OTHER_NAMES = ["elsewhere", "folder", "none", "product", "proof"]
+
+
+def test_removing_a_releases_rules_leaves_all_others(tmp_path: Path) -> None:
+    _built(tmp_path, "r1")
+    _built(tmp_path, "r10")
+
+    found = _firewall(
+        tmp_path,
+        _OTHERS
+        + """
+Add-BrowserFleetFirewallRules 'r1' | Out-Null
+Add-BrowserFleetFirewallRules 'r10' | Out-Null
+Remove-BrowserFleetFirewallRules 'r1'
+# Again, with nothing left of it to remove.
+Remove-BrowserFleetFirewallRules 'r1'
+""",
+    )
+
+    left = [rule for rule in found["rules"] if rule["Name"] not in _OTHER_NAMES]
+    assert len(found["rules"]) == 5 + 8
+    assert all(rule["Group"].endswith("\\r10") for rule in left)
+
+
+def test_orphan_rules_go_and_other_products_and_roots_stay(tmp_path: Path) -> None:
+    _built(tmp_path, "r1")
+
+    found = _firewall(
+        tmp_path,
+        _OTHERS
+        + """
+Add-BrowserFleetFirewallRules 'r1' | Out-Null
+Add-Other 'gone' "$RuleGroup $InstallRoot\\releases\\r2"
+Add-Other 'shouted' ("$RuleGroup " + "$InstallRoot\\releases\\r3".ToUpper())
+Add-Other 'pattern' "$RuleGroup $InstallRoot\\releases\\r[1]"
+Remove-OrphanFirewallRules
+$said = @($script:calls | Where-Object { $_ -like 'remove *' })
+""",
+    )
+
+    assert found["said"] == ["remove gone", "remove shouted", "remove pattern"]
+    names = {rule["Name"] for rule in found["rules"]}
+    assert len(names) == 5 + 8 and set(_OTHER_NAMES) <= names
+
+
+# --- uninstalling, with what needs elevation replaced
+
+_UNINSTALL = """
+function Remove-CheckService {}
+function Stop-WorkerService { $script:order += 'stopped' }
+function Remove-ServiceByName($Name) {}
+function Get-ProcessesUnder($Folder) {}
+function Assert-SafeFolders {}
+function Add-ProfileLeftovers($Name) {}
+function Remove-EventSource($Name) {}
+function Get-ServiceSid($Name) { 'S-1-5-80-9-9-9' }
+function Remove-Access($Folder, $Sid) {}
+$script:order = @()
+$remove = ${function:Remove-OrphanFirewallRules}
+function Remove-OrphanFirewallRules { $script:order += "rules folder=$(Test-Path -LiteralPath $InstallRoot)"; & $remove }
+"""
+
+
+def test_uninstall_removes_rules_when_the_folders_are_gone(tmp_path: Path) -> None:
+    _built(tmp_path)
+
+    found = _firewall(
+        tmp_path,
+        _UNINSTALL
+        + _OTHERS
+        + """
+Add-BrowserFleetFirewallRules 'r1' | Out-Null
+$kept = @($script:rules)
+Uninstall-Worker | Out-Null
+$said += $script:order
+$said += $script:rules.Count
+# Cut off after the folders were removed: their rules go the next time.
+$script:rules = $kept
+Uninstall-Worker | Out-Null
+$said += $Leftovers.Count
+""",
+    )
+
+    assert found["said"] == ["stopped", "rules folder=False", 5, 0]
+    assert sorted(rule["Name"] for rule in found["rules"]) == _OTHER_NAMES
+
+
+def test_uninstall_reports_rules_it_cannot_remove(tmp_path: Path) -> None:
+    said = _run(
+        tmp_path,
+        FIREWALL
+        + _UNINSTALL
+        + """
+function Test-Elevated { $true }
+function Lock-Installer { 'a lock' }
+function Unlock-Installer($Mutex) {}
+function Get-NetFirewallRule { throw 'the firewall service is not running' }
+"code=$(Invoke-Installer 'Uninstall')"
+""",
+    )
+
+    assert "ERROR: left behind: the firewall service is not running." in said
+    assert "code=1" in said
+
+
+# --- what the build of a release sees
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_the_browser_download_ignores_variables_that_name_another_node_or_system(
+    tmp_path: Path, fails: bool
+) -> None:
+    launcher = (WINDOWS / "launch.py").read_text(encoding="utf-8")
+    [listed] = re.findall(r"(?s)_REMOVED_VARIABLES = \((.*?)\n\)", launcher)
+    removed = re.findall(r'(?m)^\s+"(\w+)"', listed)
+    assert "PLAYWRIGHT_NODEJS_PATH" in removed
+
+    found = _json(
+        tmp_path,
+        f"""
+$removed = @({", ".join(map(_quoted, removed))})
+foreach ($name in $removed) {{ [Environment]::SetEnvironmentVariable($name, 'machine') }}
+$env:PLAYWRIGHT_DOWNLOAD_HOST = 'https://mirror.example'
+$env:UV_LINK_MODE = 'before'
+$script:seen = @()
+function Invoke-Native($Program, $Arguments) {{
+    $set = @($removed | Where-Object {{ [Environment]::GetEnvironmentVariable($_) }})
+    $script:seen += "$($Arguments[0]) $($Arguments[1]): $($set -join ',') $env:PLAYWRIGHT_DOWNLOAD_HOST"
+    if (${str(fails).lower()} -and $Arguments -contains 'playwright') {{ throw 'no download' }}
+}}
+try {{ Install-Dependencies 'uv' 'python' 'C:\\rel' }} catch {{ $script:seen += "$_" }}
+$after = @($removed | Where-Object {{ [Environment]::GetEnvironmentVariable($_) -eq 'machine' }})
+"""
+        + _result(
+            "@{ list = @($RemovedVariables); seen = @($script:seen); after = $after; "
+            "mode = $env:UV_LINK_MODE; browsers = [string]$env:PLAYWRIGHT_BROWSERS_PATH }"
+        ),
+    )
+
+    assert sorted(found["list"]) == sorted(removed)
+    mirror = "https://mirror.example"
+    assert found["seen"] == [
+        f"sync --directory:  {mirror}",
+        f"-m playwright:  {mirror}",
+        *(["no download"] if fails else []),
+    ]
+    # All as they were, also after a failure.
+    assert sorted(found["after"]) == sorted(removed)
+    assert found["mode"] == "before"
+    assert "rel" not in found["browsers"]

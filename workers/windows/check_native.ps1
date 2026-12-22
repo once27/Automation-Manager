@@ -8,6 +8,9 @@
 # It needs CI=true, an elevated PowerShell 5.1, uv 0.13.7 on PATH, Git's openssl and
 # the workspace (uv sync --locked --all-packages), which runs fake_api.py.
 #
+# Whether the firewall rules block is check_firewall.ps1's to show; this one shows that
+# they are there whenever the worker can start.
+#
 # It does not check window close, sign-out, shutdown, reboot, log rotation, a
 # connection through a proxy, or Windows 11 (the runner is Windows Server).
 #
@@ -20,6 +23,8 @@ $Checkout = $SourceRoot
 $Credential = 'not-a-real-windows-check-credential'
 $WrongCredential = 'not-the-credential-the-server-knows'
 $OtherPythonVersion = '3.12.15'  # another patch, to see that a rollback goes back to it
+
+$OtherRuleGroup = 'BrowserFleet CI'
 
 # ---- what must be true before anything is touched
 
@@ -388,6 +393,31 @@ function Assert-Access {
     }
 }
 
+# The firewall rules of every release of this install.
+function Get-InstallRules {
+    Get-NetFirewallRule -PolicyStore PersistentStore -ErrorAction Stop |
+        Where-Object { "$($_.Group)".StartsWith("$RuleGroup $InstallRoot\", 'OrdinalIgnoreCase') }
+}
+
+# The current release and the one before it have all their rules, in force. No other
+# has any, unless one that failed is still there.
+function Assert-Rules([switch]$FailedOneLeft) {
+    $all = @(Get-InstallRules)
+    $groups = @()
+    foreach ($id in @((Get-CurrentRelease), (Get-PreviousRelease)) | Where-Object { $_ }) {
+        $group = Get-RuleGroup $id
+        $groups += $group
+        $good = @($all | Where-Object { $_.Group -eq $group -and (Test-BlockingRule $_) } | ForEach-Object { $_.Name })
+        $expected = @(Get-ExpectedRule $id | ForEach-Object { $_.Name })
+        # Two each for Python, Node and the browser at least.
+        Assert-That ($expected.Count -ge 6) "release $id should have more than $($expected.Count) rules"
+        $missing = @($expected | Where-Object { $good -notcontains $_ })
+        Assert-That ($missing.Count -eq 0) "release $id lacks $($missing.Count) of its $($expected.Count) firewall rules"
+    }
+    $others = @($all | Where-Object { $groups -notcontains $_.Group } | ForEach-Object { $_.Group } | Select-Object -Unique)
+    Assert-That ($FailedOneLeft -or $others.Count -eq 0) "rules are left of: $($others -join ', ')"
+}
+
 function Test-ServiceProfile([string]$Name) {
     return (Test-ProfileKey (Get-ServiceSid $Name)) -or
         @(Get-ChildItem -LiteralPath $ServiceProfiles -Directory -Force |
@@ -427,11 +457,15 @@ function Invoke-Checks([string]$Work, [hashtable]$Api) {
     # The service trusts the test certificate through SSL_CERT_FILE, so the
     # machine's trusted roots are not changed.
     $script:ExtraEnvironment = @{ SSL_CERT_FILE = $certificate }
+    # Of no release: it must be there to the end.
+    New-NetFirewallRule -Name 'browserfleet-ci-other' -DisplayName 'BrowserFleet: CI' -Group $OtherRuleGroup `
+        -Direction Outbound -Action Block -Program 'C:\no-such-program.exe' -RemoteAddress '192.0.2.1' -ErrorAction Stop | Out-Null
 
     Write-Host '== install without a worker.json: installed, not started'
     # The check service's profile and event log source are said when they are there
     # to remove, or their absence afterwards would show nothing.
-    Step-Installer 'Install' 0 "removing the event log source $CheckName"
+    Step-Installer 'Install' 0 "removing the event log source $CheckName", 'ok: link-local IPv4 (169.254.169.254) is blocked', 'ok: link-local IPv6 (fe80::a9fe:a9fe) is blocked', $AllChecksPassed
+    Assert-Rules
     Assert-ProfileWasThere $CheckName
     Assert-That ((Get-ServiceMode $ServiceName) -eq 'Manual') 'a service with no config starts at boot'
     Assert-That ((Get-ServiceState $ServiceName) -eq 'Stopped') 'a service with no config was started'
@@ -526,6 +560,14 @@ function Invoke-Checks([string]$Work, [hashtable]$Api) {
     Assert-That ((Get-ReadyPid $ready) -eq $worker) '-Check restarted the worker'
     Assert-Access
 
+    Write-Host '== -Check, beside the running worker, puts firewall rules back'
+    $rules = @(Get-RulesOfGroup (Get-RuleGroup $first))
+    Remove-NetFirewallRule -Name $rules[0].Name -ErrorAction Stop
+    Set-NetFirewallRule -Name $rules[1].Name -Enabled False -ErrorAction Stop
+    Step-Installer 'Check' 0 "firewall rule of release $first made:", "firewall rule of release $first repaired:"
+    Assert-That ((Get-ReadyPid $ready) -eq $worker) '-Check restarted the worker'
+    Assert-Rules
+
     Write-Host '== a junction where a service folder belongs is refused'
     Stop-WorkerService
     $temp = Join-Path $DataRoot 'temp'
@@ -548,6 +590,20 @@ function Invoke-Checks([string]$Work, [hashtable]$Api) {
     $worker = Get-ReadyPid $ready
     New-Source (Join-Path $Work 'unbuildable') 'workers\agent\pyproject.toml' 'psutil==7.2.2' 'psutil==7.2.1'
     $script:SourceRoot = Join-Path $Work 'unbuildable'
+
+    Write-Host '== a firewall that is off is refused before that build is tried'
+    $releases = @(Get-ChildItem -LiteralPath (Join-Path $InstallRoot 'releases') -Force | ForEach-Object { $_.Name }) -join ' '
+    Set-NetFirewallProfile -Name Domain -Enabled False -ErrorAction Stop
+    try {
+        Step-Installer 'Install' 1 'it is off for Domain networks'
+        Step-Installer 'Check' 1 'it is off for Domain networks'
+    } finally {
+        Set-NetFirewallProfile -Name Domain -Enabled True -ErrorAction Stop
+    }
+    Assert-That ((@(Get-ChildItem -LiteralPath (Join-Path $InstallRoot 'releases') -Force | ForEach-Object { $_.Name }) -join ' ') -eq $releases) 'something was built'
+    Assert-That ((Get-ReadyPid $ready) -eq $worker) 'the worker was restarted'
+
+    Write-Host '== the build fails'
     Step-Installer 'Install' 1 'sync --directory'
     Assert-That ([IO.File]::ReadAllText((Get-DefinitionPath)) -eq $definition) 'the definition changed'
     Assert-That ((Get-ReadyPid $ready) -eq $worker) 'the worker was restarted'
@@ -565,6 +621,7 @@ function Invoke-Checks([string]$Work, [hashtable]$Api) {
     Assert-Worker $newer $OtherPythonVersion
     Assert-Registration $newerRegistration
     Assert-Access
+    Assert-Rules
 
     Write-Host '== rollback, to the previous Python and browser'
     $script:SourceRoot = Join-Path $Work 'no-such-checkout'  # a rollback builds nothing
@@ -574,14 +631,41 @@ function Invoke-Checks([string]$Work, [hashtable]$Api) {
     $browsers = Join-Path (Get-ReleasePath $first) 'browsers'
     Assert-That ([IO.File]::ReadAllText((Get-DefinitionPath)).Contains($browsers)) 'the browsers are not the old release''s'
     Assert-Registration $registration
+    Assert-Rules
 
     Write-Host '== a release that does not stay up is switched back'
     New-Source (Join-Path $Work 'broken') 'workers\windows\launch.py' 'raise SystemExit(main(sys.argv[1:]))' 'raise SystemExit(1)'
     $script:SourceRoot = Join-Path $Work 'broken'
-    Step-Installer 'Install' 1 'Went back'
+    # The release to go back to loses its rules after everything before the switch has
+    # seen to them, so only the going back itself can put them there again. The log is
+    # shown just before that. Defined in this function's scope, and only here; what it
+    # reads must have a name that no function between here and there uses ($first is
+    # also Set-Release's).
+    $showLogAsBefore = ${function:Show-WorkerLog}
+    $releaseToStrip = $first
+    function Show-WorkerLog {
+        & $showLogAsBefore
+        Assert-That (@(Get-RulesOfGroup (Get-RuleGroup $releaseToStrip)).Count -gt 0) "release $releaseToStrip had no rules to take away"
+        Remove-BrowserFleetFirewallRules $releaseToStrip
+        Assert-That (@(Get-RulesOfGroup (Get-RuleGroup $releaseToStrip)).Count -eq 0) "the rules of $releaseToStrip are still there"
+        Write-Host "took away the rules of $releaseToStrip"
+    }
+    Step-Installer 'Install' 1 'Went back', "took away the rules of $first", "firewall rule of release $first made:"
+    Remove-Item -LiteralPath function:Show-WorkerLog
     Assert-Worker $first $PythonVersion
+    Assert-Rules -FailedOneLeft
     Assert-That ((Get-PreviousRelease) -eq $newer) 'the previous release was lost'
     Assert-Registration $registration
+
+    Write-Host '== a rollback to a release from before the firewall check is refused'
+    $checker = Join-Path (Get-ReleasePath $newer) 'workers\windows\check.py'
+    $text = [IO.File]::ReadAllText($checker)
+    Write-Utf8 $checker $text.Replace('"--all"', '"--no-such-mode"')
+    $worker = Get-ReadyPid $ready
+    Step-Installer 'Rollback' 1 'from before the check of the firewall rules'
+    Assert-That ((Get-ReadyPid $ready) -eq $worker) 'a refused rollback restarted the worker'
+    Assert-Worker $first $PythonVersion
+    Write-Utf8 $checker $text
 
     Write-Host '== a rollback to a release that will not start goes back'
     $launcher = Join-Path (Get-ReleasePath $newer) 'workers\windows\launch.py'
@@ -625,6 +709,7 @@ function Invoke-Checks([string]$Work, [hashtable]$Api) {
     Invoke-Native 'sc.exe' @('config', $ServiceName, 'start=', 'auto')
     Step-Installer 'Install'
     Assert-Worker $first $PythonVersion
+    Assert-Rules  # and none of the releases that were pruned
 
     Write-Host '== uninstall keeps the config, and leaves no service or process, and no profile that can be removed'
     $kept = (Get-FileHash -LiteralPath $config).Hash
@@ -639,12 +724,21 @@ function Invoke-Checks([string]$Work, [hashtable]$Api) {
     Assert-That ((Get-FileHash -LiteralPath $config).Hash -eq $kept) 'the config changed'
     Assert-That (Test-Path -LiteralPath $logs) 'the logs are gone'
     Assert-That (@(Get-AccessRules $config | Where-Object { $_.IdentityReference.Value -eq $sid }).Count -eq 0) 'the removed service can still read the config'
-    Step-Installer 'Uninstall'  # again: nothing left to do, and no error
+    Assert-That (@(Get-InstallRules).Count -eq 0) 'firewall rules are left'
+
+    # Again, as after one that was cut off once the folders were gone.
+    New-NetFirewallRule -Name 'browserfleet-ci-gone' -DisplayName 'BrowserFleet: CI' -Group (Get-RuleGroup $first) `
+        -Direction Outbound -Action Block -Program 'C:\no-such-program.exe' -RemoteAddress '192.0.2.1' -ErrorAction Stop | Out-Null
+    Step-Installer 'Uninstall' 0 'removed 1 firewall rules'
+    Assert-That (@(Get-InstallRules).Count -eq 0) 'the firewall rule of a release that is gone is left'
+    Assert-That (@(Get-RulesOfGroup $OtherRuleGroup).Count -eq 1) 'a firewall rule that is not of the install is gone'
+    Step-Installer 'Uninstall'  # and once more: nothing left to do, and no error
 
     Write-Host '== install again, straight after'
     Step-Installer 'Install'
     Assert-Worker $first $PythonVersion
     Assert-Access
+    Assert-Rules
 
     Write-Host '== exit 1 is restarted five times, then given up'
     # The service is new again, so no earlier failure is counted.
@@ -716,6 +810,12 @@ function Invoke-Main {
             } catch {
                 Write-Host "cleanup: $folder could not be removed: $_"
             }
+        }
+        try {
+            Remove-OrphanFirewallRules
+            Remove-RulesByName @(Get-RulesOfGroup $OtherRuleGroup | ForEach-Object { $_.Name })
+        } catch {
+            Write-Host "cleanup: firewall rules could not be removed: $_"
         }
     }
     return $status

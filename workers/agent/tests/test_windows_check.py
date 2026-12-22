@@ -10,14 +10,20 @@ import re
 import socket
 import subprocess
 import sys
+import urllib.request
+from collections.abc import Generator
+from contextlib import contextmanager
 from pathlib import Path
 from types import ModuleType
 from typing import Any
 
 import playwright
 import pytest
+from browserfleet_worker.agent.execution_manager import ExecutionManager
 from browserfleet_worker.environments.windows_native import WindowsNativeEnvironment
 from playwright.async_api import Error as PlaywrightError
+from test_execution import dispatch_payload_for
+from windows_scripts import GUARD, run_functions
 
 ROOT = Path(__file__).resolve().parents[3]
 CHECK = ROOT / "workers" / "windows" / "check.py"
@@ -43,6 +49,9 @@ def _load() -> ModuleType:
 
 class _Anything:
     """A browser, context and page that do nothing."""
+
+    async def anything(self, *args: object, **kwargs: object) -> None:
+        pass
 
     def __getattr__(self, name: str) -> Any:
         async def nothing(*args: object, **kwargs: object) -> _Anything:
@@ -151,7 +160,13 @@ def _run(*arguments: str, cwd: Path) -> subprocess.CompletedProcess[str]:
 
 
 @windows_only
-def test_real_check_opens_a_sandboxed_chromium(tmp_path: Path) -> None:
+def test_real_check_opens_a_sandboxed_chromium(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The installer runs this file itself, not launch.py: it too must start the
+    # release's own Node, whatever the machine's variables say.
+    monkeypatch.setenv("PLAYWRIGHT_NODEJS_PATH", str(tmp_path / "node.exe"))
+
     result = _run(cwd=tmp_path)
 
     assert result.returncode == 0, result.stdout + result.stderr
@@ -232,7 +247,13 @@ def test_unreadable_config_is_refused_without_quoting_it(
 
 
 @pytest.mark.parametrize(
-    "arguments", [("--config",), ("--blocked", "1"), ("--confg", "worker.json")]
+    "arguments",
+    [
+        ("--config",),
+        ("--blocked", "1"),
+        ("--all", "--blocked"),
+        ("--confg", "worker.json"),
+    ],
 )
 def test_arguments_it_does_not_know_never_report_success(
     tmp_path: Path, arguments: tuple[str, ...]
@@ -374,13 +395,57 @@ def test_unroutable_ipv4_is_no_proof_without_an_ipv6_refusal(
     assert not any(line.startswith("ok:") for line in lines), lines
 
 
-def test_unroutable_ipv6_is_never_accepted(
+def test_blocked_accepts_unroutable_ipv6_only_beside_an_ipv4_refusal(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    # IPv6 is switched off on this machine (owner, 2026-12-22).
     passed, lines = _blocked(DENIED, UNREACHABLE, capsys)
 
+    assert passed
+    ipv6 = lines[1]
+    assert ipv6.startswith("ok: link-local IPv6 (fe80::a9fe:a9fe) has no route")
+    assert "only IPv4 proved the rule" in ipv6
+    assert "is blocked" not in ipv6
+
+
+@pytest.mark.parametrize("ipv4", [200, UNREACHABLE, "net::ERR_CONNECTION_TIMED_OUT"])
+def test_unroutable_ipv6_is_no_proof_without_an_ipv4_refusal(
+    capsys: pytest.CaptureFixture[str], ipv4: int | str
+) -> None:
+    passed, lines = _blocked(ipv4, UNREACHABLE, capsys)
+
     assert not passed
-    assert any(line.startswith("FAILED: link-local IPv6") for line in lines)
+    assert not any(line.startswith("ok:") for line in lines), lines
+
+
+@pytest.mark.parametrize(
+    "ipv6",
+    [
+        "net::ERR_ADDRESS_INVALID",
+        "net::ERR_INTERNET_DISCONNECTED",
+        "net::ERR_NETWORK_UNREACHABLE",
+        "net::ERR_FAILED",
+        "silent",
+    ],
+)
+def test_no_other_ipv6_error_is_taken_for_no_route(
+    capsys: pytest.CaptureFixture[str], ipv6: str
+) -> None:
+    passed, lines = _blocked(DENIED, ipv6, capsys)
+
+    assert not passed
+    # What was measured is said: it is what CI and an operator have to go by.
+    assert ipv6 == "silent" or lines[1].endswith(f"not shown to be blocked: {ipv6}")
+
+
+def test_a_machine_with_neither_route_is_told_why_it_cannot_pass(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    passed, lines = _blocked(UNREACHABLE, UNREACHABLE, capsys)
+
+    assert not passed
+    assert lines[-1].startswith("FAILED: link-local block: ")
+    assert "Switch IPv6 on" in lines[-1]
 
 
 def test_blocked_fails_when_chromium_cannot_be_started(
@@ -407,7 +472,93 @@ def test_real_blocked_check_fails_where_there_is_no_rule(tmp_path: Path) -> None
     assert "ok:" not in result.stdout
 
 
-@pytest.mark.parametrize("arguments", [(), ("--blocked",)])
+# ---- --all, which the check service runs
+
+ALL_PASSED = "ok: every check passed"
+
+
+@pytest.mark.parametrize("sandbox", [True, False])
+@pytest.mark.parametrize("blocked", [True, False])
+def test_all_passes_only_if_both_checks_do(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    sandbox: bool,
+    blocked: bool,
+) -> None:
+    check = _load()
+    environments: list[_PageEnvironment] = []
+
+    def build() -> _PageEnvironment:
+        outcome = DENIED if blocked else 200
+        environments.append(_PageEnvironment({"IPv4": outcome, "IPv6": outcome}))
+        return environments[-1]
+
+    monkeypatch.setattr(check, "WindowsNativeEnvironment", build)
+    monkeypatch.setattr(check, "renderer_levels", lambda: [0 if sandbox else 0x2000])
+    monkeypatch.setattr(_Page, "set_content", _Anything().anything, raising=False)
+
+    code = check.main(["--all"])
+
+    lines = capsys.readouterr().out.splitlines()
+    assert code == (0 if sandbox and blocked else 1)
+    assert (lines[-1] == ALL_PASSED) == (sandbox and blocked)
+    assert (ALL_PASSED in lines) == (sandbox and blocked)
+    # Both run whatever the first says, each with an adapter of its own.
+    assert any("headless Chromium" in line for line in lines)
+    assert any("link-local IPv4" in line for line in lines)
+    assert len(environments) == 2
+    assert all(environment.stopped for environment in environments)
+
+
+def test_the_installer_knows_the_last_line_and_the_mode() -> None:
+    installer = (ROOT / "workers/windows/install.ps1").read_text(encoding="utf-8")
+
+    assert f"$AllChecksPassed = '{ALL_PASSED}'" in installer
+    # How Test-BlockCheck tells a release that has the mode from one that has not.
+    assert '"--all"' in CHECK.read_text(encoding="utf-8")
+
+
+class _Refuses:
+    """Stands in for Playwright: records what a browser was launched with."""
+
+    def __init__(self) -> None:
+        self.options: list[dict[str, Any]] = []
+        self.chromium = self
+
+    async def launch(self, **options: Any) -> object:
+        self.options.append(options)
+        raise PlaywrightError("recorded")
+
+
+@pytest.mark.parametrize("proxy", [None, "http://proxy.corp.example:3128"])
+def test_the_check_and_the_worker_launch_chromium_the_same_way(
+    monkeypatch: pytest.MonkeyPatch, proxy: str | None
+) -> None:
+    """What the check shows of a proxy or a direct connection holds for job pages."""
+    monkeypatch.delenv("BROWSERFLEET_BROWSER_PROXY_URL", raising=False)
+    monkeypatch.setenv("BROWSERFLEET_BROWSER_PROXY_BYPASS", "intranet.example")
+    if proxy:
+        monkeypatch.setenv("BROWSERFLEET_BROWSER_PROXY_URL", proxy)
+    launches = _Refuses()
+
+    async def start(self: Any) -> None:
+        self._playwright = launches
+
+    monkeypatch.setattr(WindowsNativeEnvironment, "start", start)
+
+    assert _load().main(["--all"]) == 1
+    checks = len(launches.options)
+    manager = ExecutionManager(environment=WindowsNativeEnvironment())
+    asyncio.run(manager.execute_job(dispatch_payload_for()))
+
+    assert checks == 2 and len(launches.options) == 3
+    sandbox, blocked, worker = launches.options
+    assert sandbox == blocked == worker
+    assert ("proxy" in worker) == bool(proxy)
+    assert ("--proxy-server=direct://" in worker["args"]) == (not proxy)
+
+
+@pytest.mark.parametrize("arguments", [(), ("--blocked",), ("--all",)])
 @pytest.mark.parametrize(
     "setting", ["BROWSERFLEET_BROWSER_PROXY_URL", "BROWSERFLEET_BROWSER_PROXY_BYPASS"]
 )
@@ -436,6 +587,8 @@ def _powershell(
 ) -> subprocess.CompletedProcess[str]:
     # Without CI, whatever the tests themselves run under.
     values = {name: value for name, value in os.environ.items() if name != "CI"}
+    if arguments[0] == "-Command":  # nothing dot-sourced may reach this machine
+        arguments = ("-Command", GUARD + arguments[1])
     return subprocess.run(
         ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", *arguments],
         capture_output=True,
@@ -455,7 +608,10 @@ def test_firewall_script_refuses_to_run_outside_ci() -> None:
 
 
 @windows_only
-def test_the_proof_finds_every_function_it_takes_from_the_installer() -> None:
+@pytest.mark.parametrize("script", ["check_firewall.ps1", "check_native.ps1"])
+def test_the_proof_finds_every_function_it_takes_from_the_installer(
+    script: str,
+) -> None:
     # Only CI runs the proof, on a machine of its own. PowerShell looks a function
     # up when it is called, so nothing here would notice one that was renamed.
     result = _powershell(
@@ -466,171 +622,16 @@ def test_the_proof_finds_every_function_it_takes_from_the_installer() -> None:
 $tree = [Management.Automation.Language.Parser]::ParseFile($env:BF_SCRIPT, [ref]$null, [ref]$null)
 $calls = $tree.FindAll({ $args[0] -is [Management.Automation.Language.CommandAst] }, $true)
 $names = @($calls | ForEach-Object { $_.GetCommandName() } | Where-Object { $_ } | Select-Object -Unique)
-"calls New-Release: $($names -contains 'New-Release')"
+"calls the installer: $(@($names | Where-Object { @('New-Release', 'Invoke-Installer') -contains $_ }).Count)"
 $names | Where-Object { -not (Get-Command $_ -ErrorAction SilentlyContinue) } | ForEach-Object { "missing: $_" }
 """,
-        BF_SCRIPT=str(FIREWALL),
+        BF_SCRIPT=str(FIREWALL.with_name(script)),
         BF_INSTALLER=str(FIREWALL.with_name("install.ps1")),
     )
 
     assert result.returncode == 0, result.stdout + result.stderr
-    assert result.stdout.split("\n")[0].strip() == "calls New-Release: True"
+    assert result.stdout.split("\n")[0].strip() == "calls the installer: 1"
     assert "missing" not in result.stdout
-
-
-_STUBS = """
-$ErrorActionPreference = 'Stop'
-. $env:BF_SCRIPT
-$global:made = @()
-function New-NetFirewallRule {
-    param($Name, $DisplayName, $Group, $Direction, $Action, $Program,
-        $RemoteAddress, $RemotePort, $Profile, $Protocol, $Enabled, $LocalUser,
-        $Service, $ErrorAction)
-    if ($env:BF_FAIL -and $Program -like '*node.exe' -and
-        ($env:BF_FAIL -ne 'ports' -or $RemotePort)) { throw 'refused' }
-    $global:made += @{ Name = $Name; Group = $Group; Direction = $Direction
-        Action = $Action; Program = $Program; RemoteAddress = $RemoteAddress
-        Profile = $Profile; Protocol = $Protocol; Identity = "$LocalUser$Service"
-        RemotePort = @($RemotePort | Where-Object { $_ }) }
-}
-function Get-NetFirewallRule { param($PolicyStore, $ErrorAction) $global:made }
-# By name only: the real one, given no selection, is not limited to these rules.
-function Remove-NetFirewallRule {
-    param([Parameter(Mandatory)][string]$Name)
-    $global:made = @($global:made | Where-Object { $_.Name -ne $Name })
-}
-"""
-
-
-def _release(folder: Path) -> tuple[Path, Path, list[Path]]:
-    release = folder / "release"
-    programs = [
-        folder / "python" / "python.exe",
-        release / "browsers" / "chromium-1" / "chrome-win64" / "chrome.exe",
-        release / "browsers" / "chromium_headless_shell-1" / "x" / "headless.exe",
-        release / ".venv/Lib/site-packages/playwright/driver/node.exe",
-    ]
-    for program in programs:
-        program.parent.mkdir(parents=True, exist_ok=True)
-        program.touch()
-    return release, programs[0], programs
-
-
-def _rules(commands: str, release: Path, python: Path, **extra: str) -> Any:
-    result = _powershell(
-        "-Command",
-        _STUBS + commands + "\nConvertTo-Json -Depth 4 @($global:made)",
-        BF_SCRIPT=str(FIREWALL),
-        BF_RELEASE=str(release),
-        BF_PYTHON=str(python),
-        **extra,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-    return json.loads(result.stdout or "[]")
-
-
-ADD = "Add-BrowserFleetFirewallRules $env:BF_RELEASE $env:BF_PYTHON"
-
-
-# Single addresses of metadata services outside link-local, each from its vendor's
-# documentation (the sources are beside the list in check_firewall.ps1).
-BLOCKED = [
-    "169.254.0.0/16",
-    "fe80::/10",
-    "fd00:ec2::254",
-    "fd00:ec2::23",
-    "fd20:ce::254",
-    "fd00:c1::a9fe:a9fe",
-    "100.100.100.200",
-]
-
-
-@windows_only
-def test_rules_block_metadata_addresses_for_every_program_of_a_release(
-    tmp_path: Path,
-) -> None:
-    release, python, programs = _release(tmp_path.resolve())
-
-    rules = _rules(f"{ADD}\n{ADD}", release, python)  # twice: no rule is doubled
-
-    for rule in rules:
-        assert (rule["Direction"], rule["Action"]) == ("Outbound", "Block")
-        assert rule["Profile"] == "Any"
-        # By program: the worker's and the check service's accounts alike.
-        assert rule["Identity"] == ""
-    everything = [rule for rule in rules if not rule["RemotePort"]]
-    azure = [rule for rule in rules if rule["RemotePort"]]
-    for group in (everything, azure):
-        assert sorted(rule["Program"] for rule in group) == sorted(map(str, programs))
-    for rule in everything:
-        assert rule["Protocol"] == "Any"
-        assert rule["RemoteAddress"] == BLOCKED
-    # Azure's address also answers DNS and DHCP: only the agent's ports are blocked.
-    for rule in azure:
-        assert rule["Protocol"] == "TCP"
-        assert rule["RemotePort"] == ["80", "32526"]
-        assert rule["RemoteAddress"] in ("168.63.129.16", ["168.63.129.16"])
-    assert len({rule["Name"] for rule in rules}) == len(rules)
-
-
-@windows_only
-def test_removing_a_releases_rules_leaves_all_others(tmp_path: Path) -> None:
-    release, python, _ = _release(tmp_path.resolve() / "old")
-    other, other_python, programs = _release(tmp_path.resolve() / "new")
-
-    rules = _rules(
-        "$global:made = @(@{ Name = 'another-product'; Group = 'Another'; "
-        "Program = 'other.exe' })\n"
-        f"{ADD}\n"
-        "Add-BrowserFleetFirewallRules $env:BF_OTHER $env:BF_OTHER_PYTHON\n"
-        "Remove-BrowserFleetFirewallRules $env:BF_RELEASE\n"
-        # Again, with nothing left of it to remove.
-        "Remove-BrowserFleetFirewallRules $env:BF_RELEASE",
-        release,
-        python,
-        BF_OTHER=str(other),
-        BF_OTHER_PYTHON=str(other_python),
-    )
-
-    assert sorted(rule["Program"] for rule in rules) == sorted(
-        ["other.exe", *map(str, programs), *map(str, programs)]
-    )
-
-
-@windows_only
-@pytest.mark.parametrize("failing", ["any", "ports"])
-def test_a_rule_that_cannot_be_made_leaves_none(tmp_path: Path, failing: str) -> None:
-    release, python, _ = _release(tmp_path.resolve())
-
-    rules = _rules(
-        f"try {{ {ADD}; throw 'no error' }} catch "
-        "{ if (\"$_\" -notlike '*refused*') { throw } }",
-        release,
-        python,
-        BF_FAIL=failing,
-    )
-
-    assert rules == []
-
-
-@windows_only
-@pytest.mark.parametrize("missing", ["chrome.exe", "node.exe"])
-def test_rules_are_refused_for_an_incomplete_release(
-    tmp_path: Path, missing: str
-) -> None:
-    release, python, programs = _release(tmp_path.resolve())
-    for program in programs:
-        if program.name in (missing, "headless.exe" if missing == "chrome.exe" else ""):
-            program.unlink()
-
-    rules = _rules(
-        f"try {{ {ADD}; throw 'no error' }} catch "
-        "{ if (\"$_\" -notlike '*incomplete release*') { throw } }",
-        release,
-        python,
-    )
-
-    assert rules == []
 
 
 # ---- check_firewall.ps1: how the CI proof judges what it sees
@@ -725,6 +726,292 @@ def test_the_proofs_probes_reach_an_ipv4_mapped_address(
                 check=False,
             )
             assert result.stdout.strip() == "connected", result.stderr
+
+
+@windows_only
+@pytest.mark.parametrize("how", ["plain", "worker"])
+def test_the_proofs_chromium_says_what_each_address_gave(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    monkeypatch.delenv("BROWSERFLEET_BROWSER_PROXY_URL", raising=False)
+    script = _probe_script("ChromiumProbe", tmp_path, ".py")
+
+    with _fake_proxy() as (port, heard):
+        page = f"http://127.0.0.1:{port}/page"
+        result = subprocess.run(
+            [
+                sys.executable,
+                *("-I", "-B", "-X", "utf8"),
+                *(str(script), str(ROOT), how, page, "http://no-such.invalid/"),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+
+    assert result.returncode == 0, result.stderr
+    # The second is what the proof requires of a browser that connects directly.
+    assert result.stdout.splitlines() == [
+        f"{page} 200",
+        "http://no-such.invalid/ net::ERR_NAME_NOT_RESOLVED",
+    ]
+    assert heard[0].startswith("page /page ")
+
+
+# ---- check_firewall.ps1: that job pages ignore Windows' own proxy settings
+
+
+@contextmanager
+def _fake_proxy() -> Generator[tuple[int, list[str]]]:
+    """The stand-in proxy as CI runs it, and what it heard, once it has ended."""
+    process = subprocess.Popen(
+        [sys.executable, "-I", "-S", "-B", str(FIREWALL.with_name("fake_proxy.py"))],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    assert process.stdout is not None
+    heard: list[str] = []
+    try:
+        first = process.stdout.readline()
+        assert first.startswith("listening port="), first
+        yield int(first.split("=")[1]), heard
+    finally:
+        process.kill()
+        heard += process.stdout.read().splitlines()
+        process.wait()
+
+
+def test_the_stand_in_proxy_says_what_it_is_asked_for() -> None:
+    with _fake_proxy() as (port, heard):
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": f"http://127.0.0.1:{port}"})
+        )
+        opener.addheaders = [("User-Agent", "the test")]
+        page = opener.open("http://asked.invalid/", timeout=20).read()
+        direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        script = direct.open(f"http://127.0.0.1:{port}/proxy.pac", timeout=20)
+        kind, body = script.headers["Content-Type"], script.read().decode()
+        with socket.create_connection(("127.0.0.1", port), timeout=20) as tunnel:
+            tunnel.sendall(b"CONNECT secure.invalid:443 HTTP/1.1\r\n\r\n")
+            refused = tunnel.recv(100)
+
+    assert b"proxied" in page
+    assert kind == "application/x-ns-proxy-autoconfig"
+    assert f'"PROXY 127.0.0.1:{port}"' in body and '"DIRECT"' in body
+    assert b" 502 " in refused
+    assert heard[0] == "page http://asked.invalid/ the test"
+    assert heard[1].startswith("script /proxy.pac ")
+    assert heard[2] == "connect secure.invalid:443 -"
+
+
+@windows_only
+def test_the_direct_connection_proofs_verdicts() -> None:
+    plain = "page http://static-plain.invalid/ Agent"
+    cases: list[tuple[list[str], str]] = [
+        ([plain], "ok"),
+        ([plain, "script /proxy.pac Agent", "page http://elsewhere.invalid/ x"], "ok"),
+        # The control was not heard: whatever else was, nothing is shown.
+        ([], "NO"),
+        (["script /proxy.pac Agent"], "NO"),
+        (["page http://script-plain.invalid/ Agent"], "NO"),
+        (["page http://static-worker.invalid/ Agent"], "NO"),
+        ([plain, "page http://static-worker.invalid/ Agent"], "a"),
+        ([plain, "page http://static-worker.invalid/"], "a"),
+    ]
+    commands = "\n".join(
+        "Get-ProxyVerdict 'static' @(" + ", ".join(f"'{line}'" for line in heard) + ")"
+        for heard, _ in cases
+    )
+
+    result = _powershell(
+        "-Command", f". $env:BF_SCRIPT\n{commands}", BF_SCRIPT=str(FIREWALL)
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    found = [line.split()[0] for line in result.stdout.splitlines()]
+    assert found == [verdict for _, verdict in cases]
+
+
+# The account's settings, in memory. Nothing here reads or writes the registry.
+_SETTINGS = """
+$InstallRoot = 'none'
+function Assert-ThrowawayMachine {}
+$script:store = @{
+    ProxyEnable = @{ Value = 0; Kind = 'DWord' }
+    ProxyOverride = @{ Value = 'before'; Kind = 'String' }
+    'Connections\\DefaultConnectionSettings' = @{ Value = [byte[]](1, 2, 3); Kind = 'Binary' }
+}
+$script:stuck = ''
+function Read-ProxyValue($Name) { $script:store[$Name] }
+function Write-ProxyValue($Name, $Entry) {
+    if ($Name -eq $script:stuck) { throw 'denied' }
+    if ($Entry) { $script:store[$Name] = $Entry } else { $script:store.Remove($Name) }
+}
+$script:sent = 0
+function Send-ProxyChange {
+    $script:sent++
+    # As Windows may: its own record of the settings follows them.
+    $script:store['Connections\\DefaultConnectionSettings'] = @{ Value = [byte[]](9); Kind = 'Binary' }
+}
+function Show($When) {
+    $all = $script:store.Keys | Sort-Object | ForEach-Object { "$_=$($script:store[$_].Value)" }
+    Write-Output "$When $($all -join ' ') sent=$($script:sent) failures=$($Failures.Count)"
+}
+"""
+
+
+@windows_only
+@pytest.mark.parametrize("fails", [False, True])
+def test_the_proof_puts_windows_proxy_settings_back(
+    tmp_path: Path, fails: bool
+) -> None:
+    said = run_functions(
+        tmp_path,
+        [FIREWALL.with_name("install.ps1"), FIREWALL],
+        _SETTINGS
+        + f"""
+try {{
+    Use-WindowsProxy @{{ ProxyEnable = @{{ Value = 1; Kind = 'DWord' }}; ProxyServer = @{{ Value = 'p:1'; Kind = 'String' }} }} {{
+        Show 'during'
+        if (${str(fails).lower()}) {{ throw 'the browser died' }}
+    }}
+}} catch {{ "caught $_" }}
+Show 'after'
+$script:stuck = 'ProxyOverride'
+try {{ Use-WindowsProxy @{{}} {{ 'never' }} }} catch {{ "caught $_" }}
+"$Failures"
+""",
+    ).splitlines()
+
+    record = "Connections\\DefaultConnectionSettings"
+    # Only what was asked for: the exceptions of the account must not hide the control.
+    assert (
+        said[0] == f"during {record}=9 ProxyEnable=1 ProxyServer=p:1 sent=1 failures=0"
+    )
+    assert ("caught the browser died" in said) == fails
+    after = next(line for line in said if line.startswith("after"))
+    assert (
+        after
+        == f"after {record}=9 ProxyEnable=0 ProxyOverride=before sent=2 failures=0"
+    )
+    assert "never" not in said and "caught denied" in said
+    assert "ProxyOverride was not put back" in said[-1]
+
+
+# Four adapters, in memory: the last has no IPv6 from the start. $stuck throws when it
+# is switched on, $silent stays off and says nothing, $gone is away afterwards.
+_ADAPTERS = """
+$InstallRoot = 'none'
+function Assert-ThrowawayMachine {}
+$script:on = [ordered]@{ first = $true; second = $true; third = $true; never = $false }
+$script:stuck = ''; $script:silent = ''; $script:gone = ''; $script:unread = $false
+$script:changed = $false
+function Get-NetAdapterBinding {
+    [CmdletBinding()] param($ComponentID)
+    if ($ComponentID -ne 'ms_tcpip6') { throw "asked for $ComponentID" }
+    if ($script:changed -and $script:unread) { throw 'cannot be read' }
+    foreach ($name in $script:on.Keys) {
+        if ($script:changed -and $name -eq $script:gone) { continue }
+        New-Object PSObject -Property @{ Name = $name; Enabled = $script:on[$name] }
+    }
+}
+function Disable-NetAdapterBinding {
+    [CmdletBinding()] param([Parameter(ValueFromPipeline)]$InputObject)
+    process { $script:changed = $true; $script:on[$InputObject.Name] = $false }
+}
+function Enable-NetAdapterBinding {
+    [CmdletBinding()] param([Parameter(ValueFromPipeline)]$InputObject)
+    process {
+        if ($InputObject.Name -eq $script:stuck) { Write-Error 'denied'; return }
+        if ($InputObject.Name -ne $script:silent) { $script:on[$InputObject.Name] = $true }
+    }
+}
+function Wait-MetadataAnswer {}
+# One look, not a minute of them.
+function Wait-Until($Seconds, $What, $Condition) {
+    if (-not (& $Condition)) { throw "$What did not happen in $Seconds seconds" }
+}
+$script:dies = $false
+function Invoke-BlockedCheck {
+    if (@($script:on.Values | Where-Object { $_ }).Count) { throw 'IPv6 is still on' }
+    if ($script:dies) { throw 'the browser died' }
+    @{ Status = 0; Said = "ok: link-local IPv4 (169.254.169.254) is blocked: net::ERR_NETWORK_ACCESS_DENIED`n" +
+        'ok: link-local IPv6 (fe80::a9fe:a9fe) has no route from this machine (net::ERR_ADDRESS_UNREACHABLE): only IPv4 proved the rule' }
+}
+"""
+
+
+@windows_only
+@pytest.mark.parametrize(
+    ("change", "complaint", "left_off"),
+    [
+        ("", "", []),
+        ("$script:dies = $true", "", []),
+        ("$script:stuck = 'first'", "first was not switched on again", ["first"]),
+        ("$script:silent = 'second'", "IPv6 of second", ["second"]),
+        ("$script:gone = 'third'", "IPv6 of third", []),
+        ("$script:unread = $true", "cannot be read", []),
+        (
+            "$script:dies = $true; $script:stuck = 'first'",
+            "first was not switched on again",
+            ["first"],
+        ),
+    ],
+)
+def test_the_proof_notices_ipv6_that_is_not_on_again(
+    tmp_path: Path, change: str, complaint: str, left_off: list[str]
+) -> None:
+    said = run_functions(
+        tmp_path,
+        [FIREWALL.with_name("install.ps1"), FIREWALL],
+        f"""{_ADAPTERS}
+{change}
+try {{ Assert-WithoutIPv6 'r' 'p'; 'passed' }} catch {{ "caught $_" }}
+"off: $(@($script:on.Keys | Where-Object {{ -not $script:on[$_] }}) -join ' ')"
+"failures: $($Failures -join ' | ')"
+""",
+    ).splitlines()
+
+    # What the check itself found is not hidden by what could not be put back.
+    assert ("caught the browser died" in said) == ("dies" in change)
+    assert ("passed" in said) == ("dies" not in change)
+    # One adapter that fails keeps no other off, and none is switched on that was off.
+    assert f"off: {' '.join([*left_off, 'never'])}" in said
+    failures = said[-1].removeprefix("failures: ")
+    assert (complaint in failures) if complaint else failures == ""
+
+
+@windows_only
+@pytest.mark.parametrize(
+    "call",
+    [
+        "Use-WindowsProxy @{} { 'ran' }",
+        "Write-ProxyValue 'ProxyEnable' $null",
+        "Assert-WithoutIPv6 'r' 'p'",
+    ],
+)
+@pytest.mark.parametrize(("ci", "elevated"), [("true", False), ("false", True)])
+def test_the_proof_changes_settings_only_on_a_throwaway_machine(
+    tmp_path: Path, call: str, ci: str, elevated: bool
+) -> None:
+    # Not through run_functions: that replaces the functions this is about.
+    script = tmp_path / "probe.ps1"
+    script.write_text(
+        "".join(
+            f". '{FIREWALL.with_name(n)}'\n" for n in ("install.ps1", FIREWALL.name)
+        )
+        + f"function Test-Elevated {{ ${str(elevated).lower()} }}\n"
+        f"$env:CI = '{ci}'\n"
+        "$ProxyKey = 'Software\\BrowserFleet-no-such-key'\n"
+        "function Get-NetAdapterBinding { 'reached' }\n"
+        f"try {{ {call}; 'went on' }} catch {{ $_.Exception.Message }}\n",
+        encoding="utf-8-sig",
+    )
+    result = _powershell("-File", str(script))
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.startswith("for CI only, elevated"), result.stdout
 
 
 def test_ci_runs_the_firewall_proof_in_a_job_of_its_own() -> None:
