@@ -277,11 +277,13 @@ jobs:
         run: uv run --directory workers/agent python ../windows/smoke.py
 
   # The same worker as a Windows service under its own account, which the job above
-  # does not show. The script installs and removes it, so only on a throwaway machine.
+  # does not show. The script installs, updates, rolls back and removes it with
+  # install.ps1, so only on a throwaway machine.
   windows-native-worker:
     name: Worker as a Windows service
     runs-on: windows-latest
-    timeout-minutes: 30
+    # Each release the script installs downloads its own Python packages and browser.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7.0.1
 
@@ -294,7 +296,7 @@ jobs:
           version: "0.13.7"
           enable-cache: true
 
-      # For the stand-in server only: the script builds the release it installs.
+      # For the stand-in server only: install.ps1 builds the releases it installs.
       - name: Install locked Python dependencies
         run: uv sync --locked --all-packages
 
@@ -303,7 +305,7 @@ jobs:
         run: uv run --all-packages pyright workers/windows
 
       # Windows PowerShell 5.1, which a server has without installing anything.
-      - name: Run the worker as a service, stop it, crash it and remove it
+      - name: Install, check, update, roll back, crash and remove the Windows service
         shell: powershell
         run: powershell -NoProfile -ExecutionPolicy Bypass -File workers/windows/check_native.ps1
 

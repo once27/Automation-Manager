@@ -68,10 +68,16 @@ class Lines:
 
 @pytest.fixture
 def clean_logging() -> Iterator[None]:
-    """Undo what ``configure_logging`` changes for the whole process."""
+    """Loggers as in a new process, put back afterwards.
+
+    A uvicorn server that an earlier test started in this process leaves its
+    ``log_level`` on ``uvicorn.error``, which would drop the lines a test expects.
+    """
     loggers = [logging.getLogger(name) for name in _NAMES]
     before = [(x, list(x.handlers), x.level, x.propagate) for x in loggers]
     hooks = sys.excepthook, threading.excepthook
+    for logger in loggers[1:]:  # the root's level is pytest's
+        logger.setLevel(logging.NOTSET)
     yield
     for logger, handlers, level, propagate in before:
         logger.handlers[:] = handlers

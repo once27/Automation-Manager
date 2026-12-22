@@ -14,7 +14,7 @@ import socket
 import sys
 import threading
 import time
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from uuid import UUID, uuid4
@@ -144,6 +144,23 @@ def test_configuring_twice_changes_nothing_else(lines: Lines) -> None:
     logging.getLogger("sqlalchemy.engine").info("SELECT")
     assert [line["message"] for line in lines.all()] == ["once", "served"]
     assert {line["service"] for line in lines.all()} == {"scheduler"}
+
+
+@pytest.fixture
+def quiet_server_before() -> Iterator[None]:
+    """What an in-process uvicorn with ``log_level="warning"`` leaves behind."""
+    logger = logging.getLogger("uvicorn.error")
+    level = logger.level
+    logger.setLevel(logging.WARNING)
+    yield
+    logger.setLevel(level)
+
+
+def test_a_server_of_an_earlier_test_does_not_silence_uvicorn(
+    quiet_server_before: None, lines: Lines
+) -> None:
+    logging.getLogger("uvicorn.error").info("served")
+    assert lines.one()["message"] == "served"
 
 
 def test_an_unknown_format_is_refused_without_repeating_it(
