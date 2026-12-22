@@ -1,0 +1,440 @@
+"""The files that install the Windows worker, and the stand-in server that CI uses.
+
+Whether an install works is checked on Windows by ``workers/windows/check_native.ps1``.
+These keep the service definition's settings that must not be lost, and run on every
+system.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import csv
+import importlib.util
+import json
+import re
+import subprocess
+import sys
+from collections.abc import Callable
+from pathlib import Path
+from types import ModuleType
+from typing import Any, cast
+from uuid import uuid4
+from xml.etree import ElementTree
+
+import pytest
+from browserfleet_worker.client import (
+    ConnectionRejectedError,
+    WorkerClient,
+    WorkerTransport,
+)
+from browserfleet_worker.config import WorkerConfig
+
+ROOT = Path(__file__).resolve().parents[3]
+WINDOWS = ROOT / "workers" / "windows"
+DEFINITION = WINDOWS / "browserfleet-worker.xml"
+
+
+def _definition() -> ElementTree.Element:
+    return ElementTree.fromstring(DEFINITION.read_bytes())
+
+
+def _text(tag: str) -> list[str]:
+    return [element.text or "" for element in _definition().iter(tag)]
+
+
+@pytest.mark.parametrize(
+    ("tag", "values"),
+    [
+        ("id", ["browserfleet-worker"]),
+        ("executable", ["@PYTHON@"]),
+        ("domain", ["NT SERVICE"]),
+        ("user", ["browserfleet-worker"]),
+        ("privilege", ["SeChangeNotifyPrivilege"]),
+        ("startmode", ["Automatic"]),
+        ("depend", ["Tcpip", "Dnscache"]),
+        ("stopparentprocessfirst", ["true"]),
+        ("stoptimeout", ["15 sec"]),
+        ("resetfailure", ["5 min"]),
+        ("logpath", ["@DATA@\\logs"]),
+        # Never given, so that the definition cannot hold a password, nor ask for a
+        # logon right for a service that does not exist yet.
+        ("password", []),
+        ("allowservicelogon", []),
+        # Each would run something, or fetch something, beside the worker.
+        ("download", []),
+        ("extensions", []),
+        ("stopexecutable", []),
+        ("stoparguments", []),
+    ],
+)
+def test_service_definition_setting(tag: str, values: list[str]) -> None:
+    assert _text(tag) == values
+
+
+def test_service_starts_the_launcher_in_isolation() -> None:
+    assert _text("argument") == [
+        "-I",
+        "-S",
+        "-B",
+        "-X",
+        "utf8",
+        "@RELEASE@\\workers\\windows\\launch.py",
+        "--config",
+        "@DATA@\\config\\worker.json",
+        "--log-timestamps",
+    ]
+
+
+def test_service_environment_is_the_agreed_one() -> None:
+    environment = {
+        element.attrib["name"]: element.attrib["value"]
+        for element in _definition().iter("env")
+    }
+
+    assert environment == {
+        "PLAYWRIGHT_BROWSERS_PATH": "@RELEASE@\\browsers",
+        "TEMP": "@DATA@\\temp",
+        "TMP": "@DATA@\\temp",
+        "BROWSERFLEET_READY_FILE": "@DATA@\\temp\\worker.ready",
+        "BROWSERFLEET_STOP_WITH_PARENT": "1",
+    }
+
+
+def test_service_restarts_five_times_and_then_gives_up() -> None:
+    actions = [element.attrib for element in _definition().iter("onfailure")]
+
+    assert actions == [{"action": "restart", "delay": "10 sec"}] * 5 + [
+        {"action": "none"}
+    ]
+
+
+def test_service_definition_rotates_logs() -> None:
+    [log] = _definition().iter("log")
+
+    assert log.attrib == {"mode": "roll-by-size"}
+    # The threshold is in KB. Nothing disables a stream.
+    assert {child.tag: child.text for child in log} == {
+        "sizeThreshold": "10240",
+        "keepFiles": "8",
+    }
+
+
+def test_placeholders_are_the_three_the_installer_fills() -> None:
+    text = DEFINITION.read_text(encoding="utf-8")
+
+    assert set(re.findall(r"@[A-Z_]+@", text)) == {"@PYTHON@", "@RELEASE@", "@DATA@"}
+    # WinSW expands %NAME% in every value.
+    assert "%" not in text
+    assert "--no-sandbox" not in text
+
+
+def test_definition_holds_no_credential() -> None:
+    names = [element.tag.lower() for element in _definition().iter()]
+    names += [element.attrib["name"].lower() for element in _definition().iter("env")]
+
+    assert not [
+        name
+        for name in names
+        if any(word in name for word in ("credential", "password", "token", "secret"))
+    ]
+
+
+# --- fake_api.py, the server that check_native.ps1 runs the installed worker against
+
+
+def _fake_api() -> ModuleType:
+    specification = importlib.util.spec_from_file_location(
+        "windows_fake_api", WINDOWS / "fake_api.py"
+    )
+    assert specification and specification.loader
+    module = importlib.util.module_from_spec(specification)
+    path = list(sys.path)
+    try:
+        specification.loader.exec_module(module)
+    finally:
+        sys.path[:] = path
+    return module
+
+
+CREDENTIAL = "not-a-real-windows-check-credential"
+
+
+def _config(credential: str = CREDENTIAL) -> WorkerConfig:
+    return WorkerConfig.model_validate(
+        {
+            "endpoint": "wss://localhost/api/v1/workers/connect",
+            "credential": credential,
+            "worker_id": str(uuid4()),
+            "worker_name": "windows-check",
+            "platform": "windows",
+            "environment": "windows_native",
+            "worker_version": "0.1.0",
+            "capabilities": {
+                "browsers": ["chromium"],
+                "execution_modes": ["headless"],
+                "session_modes": ["ephemeral"],
+                "max_concurrency": 1,
+            },
+            "resources": {"cpu_cores": 2, "memory_mb": 2048},
+        }
+    )
+
+
+class _Executions:
+    """Stands for the execution manager: a job runs until the worker is stopped."""
+
+    def __init__(self) -> None:
+        self.urls: list[str] = []
+
+    def approved_workflows(self) -> list[tuple[str, str]]:
+        return [("side_effect_demo", "1.0.0")]
+
+    async def execute_job(
+        self,
+        dispatch: Any,
+        report: Any,
+        shutdown: asyncio.Event,
+        cancel: asyncio.Event,
+    ) -> Any:
+        from datetime import UTC, datetime
+
+        from browserfleet_worker.agent.execution_manager import ExecutionResult
+
+        self.urls.append(dispatch.input["url"])
+        await shutdown.wait()
+        now = datetime.now(UTC)
+        return ExecutionResult(
+            success=False,
+            result={},
+            error_code="WORKER_SHUTDOWN",
+            error_message="the worker is shutting down",
+            screenshot=None,
+            started_at=now,
+            finished_at=now,
+            duration_ms=0,
+        )
+
+    async def close(self) -> None:
+        pass
+
+
+async def _until(condition: Callable[[], bool]) -> None:
+    async with asyncio.timeout(20):
+        while not condition():
+            await asyncio.sleep(0.05)
+
+
+def _client(url: str, config: WorkerConfig, executions: _Executions) -> WorkerClient:
+    """The real client, over plain ws: TLS is the script's --cert, not the protocol."""
+    from websockets.asyncio.client import connect
+
+    async def connector(config: WorkerConfig) -> WorkerTransport:
+        connection = await connect(
+            url,
+            additional_headers={
+                "Authorization": f"Worker {config.credential.get_secret_value()}"
+            },
+        )
+        return cast(WorkerTransport, connection)
+
+    return WorkerClient(
+        config, connector=connector, execution_manager=cast(Any, executions)
+    )
+
+
+def test_fake_api_holds_a_job_and_hears_how_it_ended(tmp_path: Path) -> None:
+    events: list[str] = []
+    commands = tmp_path / "commands.txt"
+
+    async def scenario() -> None:
+        api = _fake_api().FakeApi(CREDENTIAL, commands, events.append)
+        async with api.serving("127.0.0.1", 0, None) as port:
+            executions = _Executions()
+            client = _client(f"ws://127.0.0.1:{port}/", _config(), executions)
+            running = asyncio.create_task(client.run())
+            # A BOM and CRLF, as PowerShell 5.1 writes them.
+            commands.write_bytes(b"\xef\xbb\xbfjob\r\n")
+            await _until(lambda: bool(executions.urls))
+            assert "holding" not in events  # accepted is not yet at its page
+            reader, writer = await asyncio.open_connection(
+                "127.0.0.1", int(executions.urls[0].split(":")[2].split("/")[0])
+            )
+            writer.write(b"GET /hold HTTP/1.1\r\nHost: x\r\n\r\n")
+            await _until(lambda: "holding" in events)
+            with pytest.raises(TimeoutError):  # the page is never answered
+                await asyncio.wait_for(reader.read(1), 0.5)
+            client.request_shutdown()
+            await running
+            await _until(lambda: "disconnected" in events)
+            writer.close()
+
+    asyncio.run(scenario())
+
+    assert [event.split()[0] for event in events] == [
+        "registered",
+        "dispatched",
+        "accepted",
+        "started",
+        "holding",
+        "failed",
+        "disconnected",
+    ]
+    assert "failed error_code=WORKER_SHUTDOWN" in events
+    assert CREDENTIAL not in json.dumps(events)
+
+
+def test_fake_api_tells_the_worker_to_shut_down(tmp_path: Path) -> None:
+    events: list[str] = []
+    commands = tmp_path / "commands.txt"
+    commands.write_text("shutdown\n", encoding="utf-8")  # before anyone is connected
+
+    async def scenario() -> None:
+        api = _fake_api().FakeApi(CREDENTIAL, commands, events.append)
+        async with api.serving("127.0.0.1", 0, None) as port:
+            client = _client(f"ws://127.0.0.1:{port}/", _config(), _Executions())
+            async with asyncio.timeout(20):
+                await client.run()  # returns by itself: the worker exits 0
+
+    asyncio.run(scenario())
+
+    assert "draining" in events
+
+
+def test_fake_api_rejects_another_credential(tmp_path: Path) -> None:
+    events: list[str] = []
+    wrong = "another-credential-that-is-long-enough"
+
+    async def scenario() -> None:
+        api = _fake_api().FakeApi(CREDENTIAL, tmp_path / "none.txt", events.append)
+        async with api.serving("127.0.0.1", 0, None) as port:
+            client = _client(f"ws://127.0.0.1:{port}/", _config(wrong), _Executions())
+            with pytest.raises(ConnectionRejectedError, match="HTTP 401"):
+                async with asyncio.timeout(20):
+                    await client.run()
+
+    asyncio.run(scenario())
+
+    assert events == ["rejected"]
+
+
+def test_fake_api_ignores_a_command_until_its_line_is_complete(tmp_path: Path) -> None:
+    fake = _fake_api()
+    commands = tmp_path / "commands.txt"
+    commands.write_text("job\nshut", encoding="utf-8")
+
+    assert fake.complete_lines(commands) == ["job"]
+    assert fake.complete_lines(tmp_path / "none.txt") == []
+
+
+# --- check_native.ps1's look at the running worker's token
+
+CHECK_SCRIPT = WINDOWS / "check_native.ps1"
+windows_only = pytest.mark.skipif(sys.platform != "win32", reason="needs Windows")
+_SERVICE = "S-1-5-80-1-2-3-4-5"
+_ADMINISTRATORS = "S-1-5-32-544"
+
+
+def _powershell(tmp_path: Path, body: str) -> str:
+    """What ``body`` prints, with the check's functions defined; dot-sourcing the
+    script runs nothing else of it."""
+    script = tmp_path / "probe.ps1"
+    path = str(CHECK_SCRIPT).replace("'", "''")
+    script.write_text(f". '{path}'\n{body}\n", encoding="utf-8-sig")
+    done = subprocess.run(
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(script),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert done.returncode == 0, f"{done.stdout}\n{done.stderr}"
+    return done.stdout
+
+
+@windows_only
+def test_check_native_reads_the_token_of_a_process(tmp_path: Path) -> None:
+    # Its own, which whoami, started by the same process, also reports.
+    found = json.loads(
+        _powershell(
+            tmp_path,
+            """
+$token = Get-ProcessToken $PID
+# By its path: Git's whoami can come first on PATH.
+$whoami = Join-Path $env:SystemRoot 'System32\\whoami.exe'
+@{
+    User       = $token.User
+    Groups     = @($token.Groups)
+    Privileges = @($token.Privileges)
+    WhoUser    = @(& $whoami /user /fo csv /nh)
+    WhoGroups  = @(& $whoami /groups /fo csv /nh)
+    WhoPriv    = @(& $whoami /priv /fo csv /nh)
+} | ConvertTo-Json
+""",
+        )
+    )
+
+    def column(lines: list[str], number: int) -> list[str]:
+        return [row[number] for row in csv.reader(lines) if row]
+
+    assert [found["User"]] == column(found["WhoUser"], 1)
+    assert sorted(found["Privileges"]) == sorted(column(found["WhoPriv"], 0))
+    # The integrity label is not one of the token's groups.
+    groups = {
+        sid for sid in column(found["WhoGroups"], 2) if not sid.startswith("S-1-16-")
+    }
+    assert groups and groups <= set(found["Groups"])
+
+
+@windows_only
+@pytest.mark.parametrize(
+    ("user", "groups", "privileges", "complaint"),
+    [
+        (_SERVICE, ["S-1-1-0"], ["SeChangeNotifyPrivilege"], ""),
+        ("S-1-5-18", ["S-1-1-0"], ["SeChangeNotifyPrivilege"], "runs as S-1-5-18"),
+        (
+            _SERVICE,
+            ["S-1-1-0", _ADMINISTRATORS],
+            ["SeChangeNotifyPrivilege"],
+            "Administrators",
+        ),
+        (
+            _SERVICE,
+            ["S-1-1-0"],
+            ["SeChangeNotifyPrivilege", "SeImpersonatePrivilege"],
+            "SeImpersonatePrivilege",
+        ),
+        (_SERVICE, ["S-1-1-0"], [], "privileges are"),
+    ],
+)
+def test_check_native_judges_the_token_of_the_worker(
+    tmp_path: Path,
+    user: str,
+    groups: list[str],
+    privileges: list[str],
+    complaint: str,
+) -> None:
+    def array(values: list[str]) -> str:
+        return "@(" + ", ".join(f"'{value}'" for value in values) + ")"
+
+    said = _powershell(
+        tmp_path,
+        f"""
+function Get-ProcessToken([int]$Id) {{
+    @{{ User = '{user}'; Groups = {array(groups)}; Privileges = {array(privileges)} }}
+}}
+try {{ Assert-WorkerToken 1 '{_SERVICE}'; 'passed' }} catch {{ $_.Exception.Message }}
+""",
+    ).strip()
+
+    if complaint:
+        assert complaint in said
+    else:
+        assert said == "passed"

@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  The Windows service "browserfleet-worker", for WinSW 2.15.0 (NET462).
+
+  install.ps1 puts this file in "service", beside the wrapper renamed to
+  browserfleet-worker.exe, and fills, XML-escaped, the three names that are
+  wrapped in "@" below:
+    PYTHON   full path of python.exe of the pinned base interpreter under
+             "python"; never the one in a release's .venv
+    RELEASE  the release folder; this file is the only record of which is current
+    DATA     C:\ProgramData\BrowserFleet
+  WinSW applies the account, privileges, dependencies and failure actions only when
+  the service is registered, so install.ps1 reapplies them on every switch.
+  A proxy, if one is given, is added as env elements.
+-->
+<service>
+  <id>browserfleet-worker</id>
+  <name>BrowserFleet worker</name>
+  <description>Runs approved BrowserFleet browser workflows.</description>
+
+  <executable>@PYTHON@</executable>
+  <!-- One element each: WinSW puts quotes round those that hold a space. -->
+  <argument>-I</argument>
+  <argument>-S</argument>
+  <argument>-B</argument>
+  <argument>-X</argument>
+  <argument>utf8</argument>
+  <argument>@RELEASE@\workers\windows\launch.py</argument>
+  <argument>--config</argument>
+  <argument>@DATA@\config\worker.json</argument>
+  <argument>--log-timestamps</argument>
+
+  <env name="PLAYWRIGHT_BROWSERS_PATH" value="@RELEASE@\browsers"/>
+  <env name="TEMP" value="@DATA@\temp"/>
+  <env name="TMP" value="@DATA@\temp"/>
+  <env name="BROWSERFLEET_READY_FILE" value="@DATA@\temp\worker.ready"/>
+  <env name="BROWSERFLEET_STOP_WITH_PARENT" value="1"/>
+
+  <!-- A virtual account: it has no password, and no other service shares it. -->
+  <serviceaccount>
+    <domain>NT SERVICE</domain>
+    <user>browserfleet-worker</user>
+  </serviceaccount>
+  <requiredPrivileges>
+    <privilege>SeChangeNotifyPrivilege</privilege>
+  </requiredPrivileges>
+
+  <startmode>Automatic</startmode>
+  <depend>Tcpip</depend>
+  <depend>Dnscache</depend>
+
+  <!-- The worker gets Ctrl+C and leaves within 8 s; then the rest is killed. -->
+  <stopparentprocessfirst>true</stopparentprocessfirst>
+  <stoptimeout>15 sec</stoptimeout>
+
+  <!-- A worker that exits 0 was asked to stop, and is not restarted. -->
+  <onfailure action="restart" delay="10 sec"/>
+  <onfailure action="restart" delay="10 sec"/>
+  <onfailure action="restart" delay="10 sec"/>
+  <onfailure action="restart" delay="10 sec"/>
+  <onfailure action="restart" delay="10 sec"/>
+  <onfailure action="none"/>
+  <resetfailure>5 min</resetfailure>
+
+  <!-- stderr holds the worker's log. The threshold is in KB, per file. -->
+  <logpath>@DATA@\logs</logpath>
+  <log mode="roll-by-size">
+    <sizeThreshold>10240</sizeThreshold>
+    <keepFiles>8</keepFiles>
+  </log>
+</service>
