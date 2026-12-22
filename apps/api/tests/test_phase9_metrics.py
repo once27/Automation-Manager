@@ -31,6 +31,7 @@ from browserfleet_api.metrics.history import (
     JobHistory,
 )
 from browserfleet_api.metrics.main import create_exporter_engine, read_metrics
+from browserfleet_api.metrics.outbox import OutboxAge
 from prometheus_client.core import Metric
 from scheduling_support import make_tenant, make_worker, make_workflow
 from sqlalchemy import Engine, event, func, select, text, update
@@ -986,7 +987,16 @@ def test_slow_gauges_leave_the_history_less_time(
             given.append(seconds)
             return []
 
-    ticks = iter([0.0, 0.5, 10.0, 15.5, 20.0, 29.0])
+    class _RecordedAge(OutboxAge):
+        def read(
+            self, session_factory: sessionmaker[Session], seconds: float
+        ) -> list[Metric]:
+            left.append(seconds)
+            return []
+
+    left: list[float] = []
+    # Of each reading: its start, after the gauges, after the history.
+    ticks = iter([0.0, 0.5, 2.0, 10.0, 15.5, 16.5, 20.0, 29.0, 29.0])
     monkeypatch.setattr(
         "browserfleet_api.metrics.main.time.monotonic", lambda: next(ticks)
     )
@@ -998,10 +1008,12 @@ def test_slow_gauges_leave_the_history_less_time(
     monkeypatch.setattr("browserfleet_api.metrics.main.collect", collect)
     factory = create_session_factory(exporter_engine)
     for _ in range(3):
-        read_metrics(factory, _Recorded())
+        read_metrics(factory, _Recorded(), _RecordedAge())
     assert given == [3.0, 1.5, -2.0]
+    assert left == [5.0, 0.5, -2.0]
     # With no time left nothing is asked of the database.
     monkeypatch.undo()
+    assert OutboxAge().read(factory, -2.0) == []
     assert _samples(JobHistory().read(factory, -2.0)) == {
         ("browserfleet_metrics_history_ready", ()): 0
     }
