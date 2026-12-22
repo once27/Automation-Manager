@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 from browserfleet_api.auth import APIKeyPrincipal, require_api_key
 from browserfleet_api.db.models import Workflow, WorkflowFamily
 from browserfleet_api.errors import APIError
+from browserfleet_api.request_body import RequestBody
 from browserfleet_api.workflow_locks import lock_family_exclusive
 
 router = APIRouter(prefix="/api/v1/workflows", tags=["workflows"])
@@ -33,7 +34,7 @@ WorkflowWriter = Annotated[
 ]
 
 
-class WorkflowVersionInput(BaseModel):
+class WorkflowVersionInput(RequestBody):
     """Validated immutable version metadata accepted from a client."""
 
     model_config = ConfigDict(extra="forbid")

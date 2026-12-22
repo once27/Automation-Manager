@@ -23,6 +23,7 @@ from sqlalchemy.orm import Session
 from browserfleet_api.auth import APIKeyPrincipal, require_api_key
 from browserfleet_api.db.models import WorkerPool
 from browserfleet_api.errors import APIError
+from browserfleet_api.request_body import RequestBody
 from browserfleet_api.scheduler.capacity import count_active
 from browserfleet_api.workers.pools import (
     MAX_CONCURRENCY,
@@ -86,7 +87,7 @@ Labels = Annotated[
 Concurrency = Annotated[int, Field(strict=True, ge=1, le=MAX_CONCURRENCY)]
 
 
-class WorkerPoolCreate(BaseModel):
+class WorkerPoolCreate(RequestBody):
     """A new pool. The tenant always comes from the API key."""
 
     model_config = ConfigDict(extra="forbid")
@@ -97,7 +98,7 @@ class WorkerPoolCreate(BaseModel):
     max_concurrency: Concurrency
 
 
-class WorkerPoolEdit(BaseModel):
+class WorkerPoolEdit(RequestBody):
     """The fields to change; one that is left out keeps its value.
 
     ``labels`` replaces the whole object. Only ``description`` can be null.
@@ -144,7 +145,7 @@ class WorkerPoolListResponse(BaseModel):
     offset: int
 
 
-class WorkerPoolAssignment(BaseModel):
+class WorkerPoolAssignment(RequestBody):
     """The worker's pool, or null for none. It has to be said which."""
 
     model_config = ConfigDict(extra="forbid")
