@@ -253,12 +253,17 @@ function listResponse(url, items) {
  * `.activeJobs` maps a job id to the id of the worker holding it now. It is separate from the jobs because the
  * real API's job rows do not say which worker has them. `.ignoresActiveWorker` makes the fake an older API, which
  * ignores `active_worker_id` and returns every job.
+ *
+ * `.jobs` is written oldest first, the order the real API lists by default. `order=newest` reverses the
+ * filtered list before it is paged, and any value but `oldest` and `newest` is a 422. `.ignoresOrder` makes the
+ * fake an older API, which ignores `order` and always lists the oldest first.
  */
 export function makeHandler(initial = {}) {
   const data = {
     jobs: [job()],
     activeJobs: { [JOB_ID]: WORKER_ID },
     ignoresActiveWorker: false,
+    ignoresOrder: false,
     workers: [worker()],
     attempts: [attempt()],
     events: [event()],
@@ -302,15 +307,15 @@ export function makeHandler(initial = {}) {
       if (family !== null && !UUID.test(family)) return envelope(422, "VALIDATION_ERROR");
       const holder = data.ignoresActiveWorker ? null : url.searchParams.get("active_worker_id");
       if (holder !== null && !UUID.test(holder)) return envelope(422, "VALIDATION_ERROR");
-      return listResponse(
-        url,
-        data.jobs.filter(
-          (item) =>
-            (status === null || item.status === status) &&
-            (family === null || item.workflow_family_id === family) &&
-            (holder === null || data.activeJobs[item.id] === holder.toLowerCase()),
-        ),
+      const order = data.ignoresOrder ? null : url.searchParams.get("order");
+      if (order !== null && order !== "oldest" && order !== "newest") return envelope(422, "VALIDATION_ERROR");
+      const found = data.jobs.filter(
+        (item) =>
+          (status === null || item.status === status) &&
+          (family === null || item.workflow_family_id === family) &&
+          (holder === null || data.activeJobs[item.id] === holder.toLowerCase()),
       );
+      return listResponse(url, order === "newest" ? found.reverse() : found);
     }
     const jobMatch = /^\/api\/v1\/jobs\/([^/]+)(\/attempts|\/events|\/artifacts)?$/.exec(path);
     if (jobMatch) {

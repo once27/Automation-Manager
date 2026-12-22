@@ -18,9 +18,9 @@ const LIMIT = 1000;
 export default async function OverviewPage() {
   // The API has no counts endpoint yet, so each state is counted from one list call. A full page (1000, the
   // API maximum) is shown as "1000+", meaning "at least". A job in a state this list does not know cannot be
-  // asked for by name, so one more unfiltered call (the oldest 1000 jobs; the API lists oldest first and has
-  // no sort option) is scanned for statuses outside the known nine. See overviewJobTotals. The fleet, the
-  // oldest queued job and the waiting reasons come from these same calls.
+  // asked for by name, so one more unfiltered call (the oldest 1000 jobs) is scanned for statuses outside the
+  // known nine. See overviewJobTotals. The fleet, the oldest queued job and the waiting reasons come from these
+  // same calls. No `order` is sent: the API's default, oldest first, is what the oldest queued job needs.
   const [workers, unfiltered, ...jobs] = await Promise.all([
     apiGet("/api/v1/workers", { limit: LIMIT }, parseWorkerPage),
     apiGet("/api/v1/jobs", { limit: LIMIT, offset: 0 }, parseJobPage),

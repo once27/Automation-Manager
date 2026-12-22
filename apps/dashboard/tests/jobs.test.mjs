@@ -48,6 +48,7 @@ test.after(async () => {
 
 test.beforeEach(() => {
   failing = null;
+  handler.data.ignoresOrder = false;
   handler.data.jobs = [job()];
   handler.data.attempts = [attempt()];
   handler.data.events = [event()];
@@ -57,14 +58,14 @@ test.beforeEach(() => {
 
 const link = (html, text) => new RegExp(`<a[^>]*href="([^"]*)"[^>]*>${text}</a>`).exec(html)?.[1]?.replaceAll("&amp;", "&");
 
-test("the jobs list shows jobs, the oldest-first note and the accessible structure", { timeout: 90_000 }, async () => {
+test("the jobs list shows jobs, the newest-first note and the accessible structure", { timeout: 90_000 }, async () => {
   const { status, body } = await dashboard.get("/jobs");
   assert.equal(status, 200);
   assert.deepEqual(testids(body, "job-status"), ["RUNNING"]);
   assert.match(body, /example\.page_title/);
   assert.match(body, new RegExp(`href="/jobs/${JOB_ID}"`));
-  assert.match(body, /oldest first/i);
-  assert.equal(api.state.requests.at(-1).search, "?limit=51&offset=0", "one extra row detects a real next page");
+  assert.match(visibleText(body), /Newest first\./);
+  assert.equal(api.state.requests.at(-1).search, "?limit=51&offset=0&order=newest", "one extra row detects a real next page");
   assert.equal(h1Count(body), 1);
   assert.equal(titleOf(body), "Jobs | BrowserFleet");
   assert.match(body, /<caption>Jobs<\/caption>/);
@@ -77,16 +78,16 @@ test("the jobs list shows jobs, the oldest-first note and the accessible structu
 
 test("the status filter marks the active filter and is passed to the API, invalid values are not", async () => {
   const { body } = await dashboard.get("/jobs?status=FAILED&offset=50");
-  assert.equal(api.state.requests.at(-1).search, "?status=FAILED&limit=51&offset=50");
+  assert.equal(api.state.requests.at(-1).search, "?status=FAILED&limit=51&offset=50&order=newest");
   assert.match(body, /<a(?=[^>]*aria-current="page")[^>]*>FAILED<\/a>/);
   assert.doesNotMatch(body, /<a(?=[^>]*aria-current="page")[^>]*>All<\/a>/);
   assert.equal(testid(body, "status-ignored"), undefined, "a valid filter shows no notice");
 
   await dashboard.get("/jobs?status=NOPE&offset=-3");
-  assert.equal(api.state.requests.at(-1).search, "?limit=51&offset=0");
+  assert.equal(api.state.requests.at(-1).search, "?limit=51&offset=0&order=newest");
 
   await dashboard.get("/jobs?status=FAILED%26workflow_id%3Dx&offset=1e3");
-  assert.equal(api.state.requests.at(-1).search, "?limit=51&offset=0");
+  assert.equal(api.state.requests.at(-1).search, "?limit=51&offset=0&order=newest");
 });
 
 test("an unknown status filter is ignored with a visible notice that does not echo it", async () => {
@@ -139,7 +140,7 @@ test("unknown job states and null fields render as plain text and placeholders",
   ];
   const { status, body } = await dashboard.get("/jobs");
   assert.equal(status, 200);
-  assert.deepEqual(testids(body, "job-status"), ["BRAND_NEW_STATE", "—"]);
+  assert.deepEqual(testids(body, "job-status"), ["—", "BRAND_NEW_STATE"]);
   assert.doesNotMatch(body, /href="[^"]*BRAND_NEW_STATE/, "an unknown status is never put into a link");
   const text = visibleText(body);
   assert.doesNotMatch(text, /\bnull\b/);
@@ -447,7 +448,7 @@ test("a queued job says why it waits, on the list and on its page, under fixed l
     job({ id: "r1", status: "RUNNING", scheduling_reason: "NO_WORKER_ONLINE" }),
   ];
   const { body } = await dashboard.get("/jobs");
-  assert.deepEqual(testids(body, "waiting-reason"), ["No free capacity", "Other reason", "Not checked yet"]);
+  assert.deepEqual(testids(body, "waiting-reason"), ["Not checked yet", "Other reason", "No free capacity"]);
   assert.equal(visibleText(body).includes("SOMETHING_NEW"), false);
 
   handler.data.jobDetail = jobDetail({ status: "QUEUED", scheduling_reason: "WORKFLOW_DISABLED" });
@@ -468,7 +469,7 @@ test("the workflow name filters the list by family, and the filter is kept with 
     job({ id: "other", status: "FAILED", workflow_family_id: OTHER_FAMILY, workflow_name: "other.flow" }),
   ];
   ({ body } = await dashboard.get(`/jobs?status=FAILED&workflow_id=${FAMILY}&offset=50`));
-  assert.equal(listSearch(), `?status=FAILED&workflow_id=${FAMILY}&limit=51&offset=50`);
+  assert.equal(listSearch(), `?status=FAILED&workflow_id=${FAMILY}&limit=51&offset=50&order=newest`);
   assert.equal(body.includes("other.flow"), false);
   assert.equal(testid(body, "workflow-filter"), "Workflow: example.page_title");
   assert.equal(link(body, "Clear"), "/jobs?status=FAILED");
@@ -482,7 +483,7 @@ test("an uppercase workflow id is sent and matched in lowercase", async () => {
   const family = "abcdefab-cdef-4abc-8def-abcdefabcdef";
   handler.data.jobs = [job({ workflow_family_id: family })];
   const { body } = await dashboard.get(`/jobs?workflow_id=${family.toUpperCase()}`);
-  assert.equal(listSearch(), `?workflow_id=${family}&limit=51&offset=0`);
+  assert.equal(listSearch(), `?workflow_id=${family}&limit=51&offset=0&order=newest`);
   assert.equal(testid(body, "workflow-filter"), "Workflow: example.page_title");
 });
 
@@ -497,12 +498,99 @@ test("a malformed workflow id is not sent, and the notice does not echo it", asy
   for (const query of ["workflow_id=%3Cb%3EWEIRD%3C%2Fb%3E", `workflow_id=${FAMILY}x`, `workflow_id=${FAMILY}&workflow_id=${FAMILY}`]) {
     const { status, body } = await dashboard.get(`/jobs?${query}`);
     assert.equal(status, 200);
-    assert.equal(listSearch(), "?limit=51&offset=0", query);
+    assert.equal(listSearch(), "?limit=51&offset=0&order=newest", query);
     assert.match(testid(body, "workflow-ignored") ?? "", /not recognised/, query);
     assert.equal(testid(body, "workflow-filter"), undefined);
     assert.equal(visibleText(body).includes("WEIRD"), false);
   }
   assert.equal(testid((await dashboard.get("/jobs")).body, "workflow-ignored"), undefined);
+});
+
+/** `count` jobs created a minute apart, oldest first: the order the API lists them in by default. */
+const minutesApart = (count, make = () => ({})) =>
+  jobs(count, (index) => ({ created_at: new Date(Date.UTC(2026, 11, 15, 10, index)).toISOString(), ...make(index) }));
+const listedIds = (html) => [...html.matchAll(/<a[^>]*href="\/jobs\/([^"?]+)"/g)].map((match) => match[1]);
+const ids = (items) => items.map(({ id }) => id);
+const OLDER_API = "Oldest first: this API version cannot list the newest first. Upgrade the API.";
+
+test("the jobs list shows the newest job first and says so", async () => {
+  handler.data.jobs = minutesApart(3);
+  const { body } = await dashboard.get("/jobs");
+  assert.deepEqual(listedIds(body), ids(handler.data.jobs).reverse());
+  assert.match(visibleText(body), /Newest first\./);
+  assert.equal(testid(body, "order-unsupported"), undefined);
+});
+
+test("paging goes from the newest jobs to the oldest", async () => {
+  handler.data.jobs = minutesApart(60);
+  const newestFirst = ids(handler.data.jobs).reverse();
+  let { body } = await dashboard.get("/jobs");
+  assert.deepEqual(listedIds(body), newestFirst.slice(0, 50));
+  assert.equal(link(body, "Next"), "/jobs?offset=50", "the order is fixed, so it is not in the address");
+  ({ body } = await dashboard.get("/jobs?offset=50"));
+  assert.equal(listSearch(), "?limit=51&offset=50&order=newest");
+  assert.deepEqual(listedIds(body), newestFirst.slice(50), "the last page holds the 10 oldest");
+  assert.match(visibleText(body), /Newest first\./);
+  assert.equal(testid(body, "order-unsupported"), undefined);
+});
+
+test("an older API that ignores the order still shows its jobs, with a message instead of a false claim", async () => {
+  handler.data.ignoresOrder = true;
+  handler.data.jobs = minutesApart(3, () => ({ status: "FAILED" }));
+  let { status, body } = await dashboard.get("/jobs?status=FAILED");
+  assert.equal(status, 200);
+  assert.deepEqual(listedIds(body), ids(handler.data.jobs), "the rows are kept, in the order the API gave");
+  assert.equal(testid(body, "order-unsupported"), OLDER_API);
+  assert.match(body, /<span(?=[^>]*data-testid="order-unsupported")[^>]*role="status"/);
+  assert.doesNotMatch(visibleText(body), /Newest first/);
+  assert.match(visibleText(body), /Filtered to FAILED\./);
+
+  // Only the extra row, which is not shown, is newer than the rest.
+  handler.data.jobs = minutesApart(51, (index) => (index < 50 ? { created_at: "2026-12-15T10:00:00Z" } : {}));
+  ({ status, body } = await dashboard.get("/jobs"));
+  assert.equal(status, 200);
+  assert.equal(listedIds(body).length, 50);
+  assert.equal(testid(body, "order-unsupported"), OLDER_API);
+});
+
+test("times that do not prove the order show no message about the API", async () => {
+  handler.data.ignoresOrder = true;
+  const early = "2026-12-15T10:00:00Z";
+  const late = "2026-12-15T10:05:00Z";
+  const cases = {
+    equal: [early, early],
+    "both missing": [null, null],
+    "first missing": [null, late],
+    "last missing": [early, null],
+    "field absent": [undefined, undefined],
+    "first invalid": ["not a time", late],
+    "last invalid": [early, "2026-99-99T10:00:00Z"],
+    "one row": [early],
+    "no rows": [],
+  };
+  for (const [name, times] of Object.entries(cases)) {
+    handler.data.jobs = jobs(times.length, (index) => ({ created_at: times[index] }));
+    const { status, body } = await dashboard.get("/jobs");
+    assert.equal(status, 200, name);
+    assert.deepEqual(listedIds(body), ids(handler.data.jobs), name);
+    assert.equal(testid(body, "order-unsupported"), undefined, name);
+    assert.match(visibleText(body), /Newest first\./, name);
+  }
+});
+
+test("the fake API orders jobs like the real one, and like an older one on request", () => {
+  const ask = (query) => handler(new URL(`http://fake/api/v1/jobs?${query}`));
+  handler.data.jobs = minutesApart(4, (index) => ({ status: index === 1 ? "FAILED" : "RUNNING" }));
+  const [a, b, c, d] = ids(handler.data.jobs);
+  assert.deepEqual(ids(ask("").body.items), [a, b, c, d]);
+  assert.deepEqual(ids(ask("order=oldest").body.items), [a, b, c, d]);
+  assert.deepEqual(ids(ask("order=newest").body.items), [d, c, b, a]);
+  assert.deepEqual(ids(ask("order=newest&status=RUNNING&limit=2&offset=1").body.items), [c, a], "filter, order, then page");
+  assert.deepEqual(ids(handler.data.jobs), [a, b, c, d], "the dataset itself is not reordered");
+  for (const value of ["NEWEST", "desc", ""]) assert.equal(ask(`order=${value}`).status, 422, value);
+  handler.data.ignoresOrder = true;
+  assert.deepEqual(ids(ask("order=newest").body.items), [a, b, c, d]);
+  assert.deepEqual(ids(ask("order=desc").body.items), [a, b, c, d]);
 });
 
 test("a family id that is not a UUID never becomes a link, and the detail page links the workflow", async () => {
