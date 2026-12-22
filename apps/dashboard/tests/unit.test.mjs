@@ -14,7 +14,6 @@ import {
   isMissing,
   json,
   label,
-  overviewJobTotals,
   pageSlice,
   ratio,
   relative,
@@ -42,6 +41,7 @@ import {
   parseEventPage,
   parseJob,
   parseJobPage,
+  parseJobStats,
   parsePool,
   parseWorker,
   parseWorkerPage,
@@ -50,6 +50,7 @@ import {
 } from "../app/lib/guards.ts";
 import { REFRESH_INTERVAL_MS, createRefresher, startAutoRefresh } from "../app/lib/refresh-logic.ts";
 import { JOB_STATES, WORKER_STATUSES } from "../app/lib/types.ts";
+import { jobStats } from "./support/fake-api.mjs";
 
 const NOW = Date.parse("2026-12-15T12:00:00Z");
 const ago = (seconds) => new Date(NOW - seconds * 1000).toISOString();
@@ -324,20 +325,67 @@ test("attemptError shows the code, then the message only when there is one", () 
   assert.equal(attemptError("", null), "");
 });
 
-test("overviewJobTotals is exact when the unfiltered sample is not full", () => {
-  const sample = [{ status: "QUEUED" }, { status: "BRAND_NEW" }, { status: null }];
-  assert.deepEqual(overviewJobTotals(sample, JOB_STATES, [1, ...JOB_STATES.slice(1).map(() => 0)], 1000), {
-    other: "2",
-    total: "3",
+test("parseJobStats keeps the counts, works out the unknown states and drops the rest", () => {
+  const raw = jobStats();
+  assert.deepEqual(parseJobStats(raw), {
+    total: 200001,
+    by_status: raw.by_status,
+    other: 1,
+    queued_by_reason: raw.queued_by_reason,
+    last_hour: { succeeded: 120, failed: 12, timed_out: 4, cancelled: 4 },
+    last_day: { succeeded: 2800, failed: 300, timed_out: 100, cancelled: 100 },
   });
+  // A state of a later API is counted as other, and its name is not kept. The windows are found by their length.
+  const later = parseJobStats(
+    jobStats({
+      total: 200008,
+      by_status: { ...raw.by_status, BRAND_NEW: 7 },
+      ended: [{ window_seconds: 60, succeeded: 9, failed: 9, timed_out: 9, cancelled: 9 }, ...raw.ended.toReversed()],
+    }),
+  );
+  assert.equal(later.other, 8);
+  assert.deepEqual(Object.keys(later.by_status).sort(), [...JOB_STATES].sort());
+  assert.equal(later.last_hour.succeeded, 120);
+  assert.equal(later.last_day.succeeded, 2800);
 });
 
-test("overviewJobTotals marks other and total as lower bounds when the sample is full", () => {
-  const sample = Array.from({ length: 1000 }, (_, index) => ({ status: index < 5 ? "BRAND_NEW" : "QUEUED" }));
-  const known = JOB_STATES.map((state) => (state === "QUEUED" ? 995 : state === "FAILED" ? 400 : 0));
-  assert.deepEqual(overviewJobTotals(sample, JOB_STATES, known, 1000), { other: "5+", total: "1400+" });
-  const small = [...known].map((count) => Math.min(count, 10));
-  assert.deepEqual(overviewJobTotals(sample, JOB_STATES, small, 1000), { other: "5+", total: "1000+" });
+test("parseJobStats rejects any count that is not a whole number from 0 up, and never makes it 0", () => {
+  const raw = jobStats();
+  const wrong = [undefined, null, -1, 1.5, "12", true, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 53];
+  for (const value of wrong) {
+    const name = String(value);
+    assert.equal(parseJobStats(jobStats({ total: value })), undefined, `total ${name}`);
+    assert.equal(parseJobStats(jobStats({ other: value })), undefined, `other ${name}`);
+    for (const state of JOB_STATES) {
+      assert.equal(parseJobStats(jobStats({ by_status: { ...raw.by_status, [state]: value } })), undefined, `${state} ${name}`);
+    }
+    assert.equal(parseJobStats(jobStats({ queued_by_reason: [{ reason: null, count: value }] })), undefined, `reason ${name}`);
+    for (const index of [0, 1]) {
+      for (const outcome of ["succeeded", "failed", "timed_out", "cancelled"]) {
+        const ended = raw.ended.map((entry, at) => (at === index ? { ...entry, [outcome]: value } : entry));
+        assert.equal(parseJobStats(jobStats({ ended })), undefined, `${outcome} ${name}`);
+      }
+    }
+  }
+});
+
+test("parseJobStats rejects a response with a part missing or that does not add up", () => {
+  const raw = jobStats();
+  for (const [name, value] of [
+    ["null", null],
+    ["a list", []],
+    ["no states", jobStats({ by_status: null })],
+    ["reasons not a list", jobStats({ queued_by_reason: {} })],
+    ["a reason entry that is not an object", jobStats({ queued_by_reason: [null] })],
+    ["a reason left out", jobStats({ queued_by_reason: [{ count: 1 }] })],
+    ["a reason that is not text", jobStats({ queued_by_reason: [{ reason: 5, count: 1 }] })],
+    ["windows not a list", jobStats({ ended: null })],
+    ["no last hour", jobStats({ ended: [raw.ended[1]] })],
+    ["no last day", jobStats({ ended: [raw.ended[0]] })],
+    ["a total below the sum of the states", jobStats({ total: 199999 })],
+  ]) {
+    assert.equal(parseJobStats(value), undefined, name);
+  }
 });
 
 function fakeEnvironment(overrides = {}) {
@@ -486,28 +534,27 @@ test("a list can be one worker's active jobs only if it is short enough and ever
   assert.equal(couldBeActiveJobs(rows(1, null)), false);
 });
 
-test("waiting reasons are counted under fixed labels, most common first", () => {
-  const jobs = [
-    "NO_FREE_CAPACITY",
-    "NO_FREE_CAPACITY",
-    "NO_WORKER_ONLINE",
-    "NO_COMPATIBLE_WORKER",
-    "WORKFLOW_NOT_ADVERTISED",
-    "REQUIREMENTS_UNSUPPORTED",
-    "WORKFLOW_DISABLED",
-    null,
-    "BRAND_NEW_REASON",
-    "constructor",
-  ].map((scheduling_reason) => ({ scheduling_reason }));
-  assert.deepEqual(reasonCounts(jobs), [
-    { label: "No free capacity", count: 2 },
-    { label: "Other reason", count: 2 },
-    { label: "No worker online", count: 1 },
-    { label: "No compatible worker", count: 1 },
-    { label: "Workflow not advertised", count: 1 },
-    { label: "Requirements unsupported", count: 1 },
+test("waiting reasons get fixed labels, unlisted ones are merged, most common first", () => {
+  const reasons = [
+    { reason: "NO_FREE_CAPACITY", count: 1300 },
+    { reason: "BRAND_NEW_REASON", count: 800 },
+    { reason: null, count: 732 },
+    { reason: "constructor", count: 700 },
+    { reason: "NO_WORKER_ONLINE", count: 5 },
+    { reason: "NO_COMPATIBLE_WORKER", count: 4 },
+    { reason: "WORKFLOW_NOT_ADVERTISED", count: 3 },
+    { reason: "REQUIREMENTS_UNSUPPORTED", count: 2 },
+    { reason: "WORKFLOW_DISABLED", count: 1 },
+  ];
+  assert.deepEqual(reasonCounts(reasons), [
+    { label: "Other reason", count: 1500 },
+    { label: "No free capacity", count: 1300 },
+    { label: "Not checked yet", count: 732 },
+    { label: "No worker online", count: 5 },
+    { label: "No compatible worker", count: 4 },
+    { label: "Workflow not advertised", count: 3 },
+    { label: "Requirements unsupported", count: 2 },
     { label: "Workflow disabled", count: 1 },
-    { label: "Not checked yet", count: 1 },
   ]);
   assert.deepEqual(reasonCounts([]), []);
 });

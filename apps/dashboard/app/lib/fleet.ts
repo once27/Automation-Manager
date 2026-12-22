@@ -70,14 +70,14 @@ export function reasonLabel(reason: string | null): string {
   return Object.hasOwn(REASONS, reason) ? REASONS[reason] : "Other reason";
 }
 
-/** How many of the queued jobs wait for each reason, most common first. */
+/** How many queued jobs wait under each label, most common first. Reasons that share a label are added up. */
 export function reasonCounts(
-  queued: ReadonlyArray<{ scheduling_reason: string | null }>,
+  reasons: ReadonlyArray<{ reason: string | null; count: number }>,
 ): Array<{ label: string; count: number }> {
   const counts = new Map<string, number>();
-  for (const job of queued) {
-    const label = reasonLabel(job.scheduling_reason);
-    counts.set(label, (counts.get(label) ?? 0) + 1);
+  for (const { reason, count } of reasons) {
+    const label = reasonLabel(reason);
+    counts.set(label, (counts.get(label) ?? 0) + count);
   }
   return [...counts].map(([label, count]) => ({ label, count })).sort((a, b) => b.count - a.count);
 }

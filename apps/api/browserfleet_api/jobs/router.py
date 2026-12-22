@@ -25,10 +25,13 @@ from browserfleet_api.jobs.schemas import (
     JobAttemptListResponse,
     JobAttemptResponse,
     JobDetailResponse,
+    JobEndedCounts,
     JobEventListResponse,
     JobEventResponse,
     JobLinks,
     JobListResponse,
+    JobReasonCount,
+    JobStatsResponse,
     JobSubmission,
     JobSummary,
 )
@@ -51,6 +54,7 @@ from browserfleet_api.jobs.state_machine import (
     WorkflowDisabledError,
     parse_storage_state,
 )
+from browserfleet_api.jobs.stats import read_job_stats
 from browserfleet_api.request_body import is_storable
 from browserfleet_api.scheduler.capacity import counts_as_active
 from browserfleet_api.structured_logs import bind_log_context
@@ -666,6 +670,36 @@ def list_jobs(
         items=[_summary(row[0], row[1], row[2]) for row in rows],
         limit=limit,
         offset=offset,
+    )
+
+
+# Before "/{job_id}", which would take "stats" for a job ID and answer 422.
+@router.get("/stats", response_model=JobStatsResponse)
+def get_job_stats(
+    principal: JobReader,
+    session: Annotated[Session, Depends(_session)],
+) -> JobStatsResponse:
+    """Count the tenant's jobs: by state, by waiting reason, and recently ended."""
+    stats = read_job_stats(session, tenant_id=principal.tenant_id)
+    return JobStatsResponse(
+        as_of=stats.as_of,
+        total=stats.total,
+        by_status=stats.by_status,
+        other=stats.other,
+        queued_by_reason=[
+            JobReasonCount(reason=reason, count=count)
+            for reason, count in stats.queued_by_reason
+        ],
+        ended=[
+            JobEndedCounts(
+                window_seconds=window.window_seconds,
+                succeeded=window.succeeded,
+                failed=window.failed,
+                timed_out=window.timed_out,
+                cancelled=window.cancelled,
+            )
+            for window in stats.ended
+        ],
     )
 
 

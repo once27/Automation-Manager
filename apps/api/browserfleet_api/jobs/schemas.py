@@ -238,6 +238,36 @@ class JobListResponse(BaseModel):
     offset: int
 
 
+class JobReasonCount(BaseModel):
+    # Null: the scheduler has not looked at these jobs yet.
+    reason: str | None
+    count: int
+
+
+class JobEndedCounts(BaseModel):
+    """Jobs whose ending was recorded in the last ``window_seconds``."""
+
+    window_seconds: int
+    succeeded: int
+    failed: int
+    timed_out: int
+    cancelled: int
+
+
+class JobStatsResponse(BaseModel):
+    as_of: datetime
+    # The nine states and ``other``.
+    total: int
+    by_status: dict[JobState, int]
+    other: int
+    queued_by_reason: list[JobReasonCount]
+    ended: list[JobEndedCounts]
+
+    @field_serializer("as_of", when_used="json")
+    def serialize_as_of(self, value: datetime) -> str:
+        return _utc_string(value)
+
+
 class JobDetailResponse(JobSummary):
     execution: dict[str, Any]
     requirements: dict[str, Any]
