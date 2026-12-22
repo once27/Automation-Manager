@@ -1,206 +1,39 @@
-# CI only: put the Windows worker on a throwaway machine as a service, check it and
-# remove it. It registers services, writes under Program Files and ProgramData and
-# kills processes, so it refuses to run on a machine that already has an install.
+# CI only: put the Windows worker on a throwaway machine with install.ps1, check it,
+# update it, roll it back, crash it and remove it. It registers services, writes
+# under Program Files and ProgramData and kills processes, so it refuses to run on a
+# machine that already has an install.
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File workers\windows\check_native.ps1
 #
 # It needs CI=true, an elevated PowerShell 5.1, uv 0.13.7 on PATH, Git's openssl and
 # the workspace (uv sync --locked --all-packages), which runs fake_api.py.
 #
-# There is no installer yet: the script lays the files out itself. It does not check
-# updates, rollback, uninstall, the folders' permissions against other users, the
-# removal of service profiles, window close, sign-out, shutdown or reboot.
+# It does not check window close, sign-out, shutdown, reboot, log rotation, a
+# connection through a proxy, or Windows 11 (the runner is Windows Server).
 #
 # Dot-sourcing it defines the functions and runs nothing.
 
-Set-StrictMode -Version 2.0
-$ErrorActionPreference = 'Stop'
-$ProgressPreference = 'SilentlyContinue'
+# The installer's functions, constants and pins; dot-sourced, it installs nothing.
+. (Join-Path $PSScriptRoot 'install.ps1')
 
-$Checkout = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
-$UvVersion = '0.13.7'
-$PythonVersion = '3.12.16'
-$WrapperUrl = 'https://github.com/winsw/winsw/releases/download/v2.15.0/WinSW.NET462.exe'
-$WrapperSha256 = 'ebe20e08107b2bb0b27125d22aee432018b1a55f33fb2f4d9acc678328d0515b'
-$ServiceName = 'browserfleet-worker'
-$CheckName = 'browserfleet-check'
-$Install = Join-Path $env:ProgramFiles 'BrowserFleet'
-$Data = Join-Path $env:ProgramData 'BrowserFleet'
+$Checkout = $SourceRoot
 $Credential = 'not-a-real-windows-check-credential'
 $WrongCredential = 'not-the-credential-the-server-knows'
-# All that a release holds. Never the whole checkout, which can hold .env.
-$ReleaseFiles = @(
-    'pyproject.toml',
-    'uv.lock',
-    'apps\api\pyproject.toml',
-    'workers\agent\pyproject.toml',
-    'packages\sdk-python\pyproject.toml',
-    'workers\agent\browserfleet_worker',
-    'workers\windows\launch.py',
-    'workers\windows\check.py',
-    'workers\windows\smoke.py'
-)
-
-# ---- general
-
-function Assert-That([bool]$Condition, [string]$Message) {
-    if (-not $Condition) { throw $Message }
-}
-
-# A native command's stderr must not end the script; its exit code does.
-function Invoke-Native([string]$Program, [string[]]$Arguments) {
-    $ErrorActionPreference = 'Continue'
-    & $Program @Arguments | Out-Host
-    if ($LASTEXITCODE -ne 0) { throw "$Program $($Arguments -join ' ') exited $LASTEXITCODE" }
-}
-
-function Get-NativeOutput([string]$Program, [string[]]$Arguments) {
-    $ErrorActionPreference = 'Continue'
-    $output = & $Program @Arguments
-    if ($LASTEXITCODE -ne 0) { throw "$Program $($Arguments -join ' ') exited $LASTEXITCODE" }
-    return ($output | Out-String)
-}
-
-function Wait-Until([int]$Seconds, [string]$What, [scriptblock]$Condition) {
-    $watch = [Diagnostics.Stopwatch]::StartNew()
-    while (-not (& $Condition)) {
-        if ($watch.Elapsed.TotalSeconds -ge $Seconds) {
-            throw "$What did not happen in $Seconds seconds"
-        }
-        Start-Sleep -Milliseconds 250
-    }
-}
-
-# Without a byte order mark, which check.py and the worker refuse in worker.json.
-function Write-Utf8([string]$Path, [string]$Text) {
-    [IO.File]::WriteAllText($Path, $Text, (New-Object Text.UTF8Encoding($false)))
-}
-
-# A file that another process is still writing.
-function Read-Shared([string]$Path) {
-    if (-not (Test-Path -LiteralPath $Path)) { return '' }
-    $stream = New-Object IO.FileStream($Path, 'Open', 'Read', 'ReadWrite, Delete')
-    try {
-        return (New-Object IO.StreamReader($stream)).ReadToEnd()
-    } finally {
-        $stream.Dispose()
-    }
-}
+$OtherPythonVersion = '3.12.15'  # another patch, to see that a rollback goes back to it
 
 # ---- what must be true before anything is touched
 
 # Why this machine must not be used, or nothing.
-function Get-InstallFound([string]$InstallRoot, [string]$DataRoot, [string[]]$Services) {
+function Get-InstallFound([string]$InstallFolder, [string]$DataFolder, [string[]]$Services) {
     foreach ($name in $Services) {
         if (Get-Service -Name $name -ErrorAction SilentlyContinue) { "the service $name exists" }
     }
-    foreach ($folder in @($InstallRoot, $DataRoot)) {
+    foreach ($folder in @($InstallFolder, $DataFolder)) {
         if (Test-Path -LiteralPath $folder) { "$folder exists" }
     }
 }
 
-function Test-Elevated {
-    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-    $principal = New-Object Security.Principal.WindowsPrincipal($identity)
-    return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-}
-
-# ---- building what is installed
-
-function Assert-UvVersion([string]$Uv) {
-    $found = (Get-NativeOutput $Uv @('--version')).Trim()
-    Assert-That ($found -match "^uv $([regex]::Escape($UvVersion))( |$)") "uv $UvVersion is needed, found: $found"
-}
-
-# The pinned interpreter, in a folder of the install's own. Returns its python.exe,
-# by the folder of the exact patch and not uv's 3.12 alias.
-function Install-Python([string]$Uv, [string]$PythonRoot) {
-    Invoke-Native $Uv @('python', 'install', $PythonVersion, '--install-dir', $PythonRoot, '--no-bin', '--no-registry')
-    $python = Join-Path $PythonRoot "cpython-$PythonVersion-windows-x86_64-none\python.exe"
-    Assert-That (Test-Path -LiteralPath $python) "uv did not install $python"
-    return $python
-}
-
-function New-Release([string]$Uv, [string]$Python, [string]$Release) {
-    foreach ($file in $ReleaseFiles) {
-        $target = Join-Path $Release $file
-        New-Item -ItemType Directory -Force (Split-Path $target) | Out-Null
-        Copy-Item -LiteralPath (Join-Path $Checkout $file) -Destination $target -Recurse
-    }
-    Get-ChildItem -LiteralPath $Release -Recurse -Directory -Filter '__pycache__' |
-        Remove-Item -Recurse -Force
-    $saved = @{}
-    foreach ($name in @('UV_PROJECT_ENVIRONMENT', 'UV_LINK_MODE', 'PLAYWRIGHT_BROWSERS_PATH')) {
-        $saved[$name] = [Environment]::GetEnvironmentVariable($name)
-    }
-    try {
-        $env:UV_PROJECT_ENVIRONMENT = Join-Path $Release '.venv'
-        # Copies: a hard link keeps the permissions of the cache in the builder's
-        # profile, which the service account may not read.
-        $env:UV_LINK_MODE = 'copy'
-        Invoke-Native $Uv @('sync', '--directory', $Release, '--locked', '--no-dev',
-            '--package', 'browserfleet-worker', '--no-install-project',
-            '--python', $Python, '--no-python-downloads')
-        $env:PLAYWRIGHT_BROWSERS_PATH = Join-Path $Release 'browsers'
-        Invoke-Native (Join-Path $Release '.venv\Scripts\python.exe') @('-m', 'playwright', 'install', 'chromium')
-    } finally {
-        foreach ($name in $saved.Keys) {
-            [Environment]::SetEnvironmentVariable($name, $saved[$name])
-        }
-    }
-}
-
-# The worker's definition, from the template that install.ps1 is to use. $Extra adds
-# environment variables that only this check needs.
-function New-Definition([string]$Python, [string]$Release, [string]$DataRoot, [hashtable]$Extra) {
-    $text = [IO.File]::ReadAllText((Join-Path $Checkout 'workers\windows\browserfleet-worker.xml'))
-    $values = @{ '@PYTHON@' = $Python; '@RELEASE@' = $Release; '@DATA@' = $DataRoot }
-    foreach ($placeholder in $values.Keys) {
-        $text = $text.Replace($placeholder, [Security.SecurityElement]::Escape($values[$placeholder]))
-    }
-    $definition = New-Object Xml.XmlDocument
-    $definition.PreserveWhitespace = $true
-    $definition.LoadXml($text)
-    foreach ($name in $Extra.Keys) {
-        $element = $definition.CreateElement('env')
-        $element.SetAttribute('name', $name)
-        $element.SetAttribute('value', $Extra[$name])
-        [void]$definition.DocumentElement.AppendChild($element)
-    }
-    return $definition
-}
-
-# The temporary service that runs check.py: the worker's definition under another
-# account, with no restart, no access to worker.json and folders of its own.
-function ConvertTo-CheckDefinition([Xml.XmlDocument]$Definition, [string]$Release, [string]$Temp) {
-    $check = $Definition.Clone()
-    $root = $check.DocumentElement
-    $root.SelectSingleNode('id').InnerText = $CheckName
-    $root.SelectSingleNode('name').InnerText = 'BrowserFleet check'
-    $root.SelectSingleNode('serviceaccount/user').InnerText = $CheckName
-    $root.SelectSingleNode('startmode').InnerText = 'Manual'
-    $root.SelectSingleNode('logpath').InnerText = $Temp
-    foreach ($node in @($root.SelectNodes('argument|onfailure|resetfailure|env'))) {
-        [void]$root.RemoveChild($node)
-    }
-    foreach ($value in @('-I', '-S', '-B', '-X', 'utf8', (Join-Path $Release 'workers\windows\check.py'))) {
-        $element = $check.CreateElement('argument')
-        $element.InnerText = $value
-        [void]$root.AppendChild($element)
-    }
-    $environment = @{
-        PLAYWRIGHT_BROWSERS_PATH = (Join-Path $Release 'browsers')
-        TEMP                     = $Temp
-        TMP                      = $Temp
-    }
-    foreach ($name in $environment.Keys) {
-        $element = $check.CreateElement('env')
-        $element.SetAttribute('name', $name)
-        $element.SetAttribute('value', $environment[$name])
-        [void]$root.AppendChild($element)
-    }
-    return $check
-}
+# ---- the config and the certificate
 
 function Write-WorkerConfig([string]$Path, [string]$Endpoint, [string]$Secret) {
     $config = [ordered]@{
@@ -274,11 +107,6 @@ function Start-FakeApi([string]$Folder, [hashtable]$Tls) {
     return $api
 }
 
-function Stop-Tree([int]$Id) {
-    $ErrorActionPreference = 'Continue'
-    & taskkill.exe /T /F /PID $Id | Out-Null
-}
-
 function Send-Command([hashtable]$Api, [string]$Command) {
     [IO.File]::AppendAllText($Api.Commands, "$Command`n", (New-Object Text.UTF8Encoding($false)))
 }
@@ -289,63 +117,11 @@ function Wait-FakeApiEvent([hashtable]$Api, [int]$From, [string]$Pattern, [int]$
     }
 }
 
-# ---- services
+# ---- the services
 
-function Get-ServiceSid([string]$Name) {
-    $text = Get-NativeOutput 'sc.exe' @('showsid', $Name)
-    Assert-That ($text -match 'S-1-5-80-[\d-]+') "no SID for the service $Name"
-    return $Matches[0]
-}
-
-function Grant-Folder([string]$Folder, [string]$Sid, [string]$Rights) {
-    Invoke-Native 'icacls.exe' @($Folder, '/grant', "*${Sid}:(OI)(CI)$Rights", '/q')
-}
-
-# To list one folder and nothing in it: unlike Grant-Folder, nothing inherits this.
-function Grant-Listing([string]$Folder, [string]$Sid) {
-    Invoke-Native 'icacls.exe' @($Folder, '/grant', "*${Sid}:(RX)", '/q')
-}
-
-# The wrapper beside its definition; "install" registers the service.
-function Install-Wrapper([string]$Wrapper, [string]$Folder, [string]$Name, [Xml.XmlDocument]$Definition) {
-    New-Item -ItemType Directory -Force $Folder | Out-Null
-    Copy-Item -LiteralPath $Wrapper -Destination (Join-Path $Folder "$Name.exe")
-    Write-Utf8 (Join-Path $Folder "$Name.xml") $Definition.OuterXml
-    Invoke-Native (Join-Path $Folder "$Name.exe") @('install')
-}
-
-function Get-ServiceState([string]$Name) {
-    $service = Get-Service -Name $Name -ErrorAction SilentlyContinue
-    if ($service) { return [string]$service.Status }
-    return 'Absent'
-}
-
-function Uninstall-Wrapper([string]$Folder, [string]$Name) {
-    if ((Get-ServiceState $Name) -eq 'Absent') { return }
-    if ((Get-ServiceState $Name) -ne 'Stopped') {
-        Invoke-Native 'sc.exe' @('stop', $Name)
-        Wait-Until 40 "$Name stopping" { (Get-ServiceState $Name) -eq 'Stopped' }
-    }
-    Invoke-Native (Join-Path $Folder "$Name.exe") @('uninstall')
-    Wait-Until 30 "$Name being removed" { (Get-ServiceState $Name) -eq 'Absent' }
-}
-
-function Get-ProcessesUnder([string]$Folder) {
-    Get-CimInstance Win32_Process |
-        Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith("$Folder\", 'OrdinalIgnoreCase') }
-}
-
-function Get-WorkerProcesses([string]$Python) {
-    Get-CimInstance Win32_Process |
-        Where-Object { $_.ExecutablePath -eq $Python -and $_.CommandLine -like '*launch.py*' }
-}
-
-# The process id in the ready file, if that process is running; else 0.
-function Get-ReadyPid([string]$ReadyFile) {
-    $text = (Read-Shared $ReadyFile).Trim()
-    if ($text -notmatch '^\d+$') { return 0 }
-    if (-not (Get-Process -Id ([int]$text) -ErrorAction SilentlyContinue)) { return 0 }
-    return [int]$text
+function Stop-Tree([int]$Id) {
+    $ErrorActionPreference = 'Continue'
+    & taskkill.exe /T /F /PID $Id | Out-Null
 }
 
 # Start the worker's service and wait until it has registered. Returns its worker's id.
@@ -369,7 +145,7 @@ function Assert-ExitedCleanly([Diagnostics.Process]$Process, [string]$What) {
     Assert-That ($Process.WaitForExit(30000)) "${What}: the worker did not exit"
     Assert-That ($Process.ExitCode -eq 0) "${What}: the worker exited $($Process.ExitCode), not 0"
     Wait-Until 20 "${What}: every process of the install ending" {
-        @(Get-ProcessesUnder $Install).Count -eq 0
+        @(Get-ProcessesUnder $InstallRoot).Count -eq 0
     }
 }
 
@@ -487,10 +263,10 @@ function Assert-WorkerToken([int]$Id, [string]$Sid) {
 
 # ---- what a failure shows
 
-function Show-Diagnostics([string]$DataRoot, [hashtable]$Api) {
+function Show-Diagnostics([hashtable]$Api) {
     $ErrorActionPreference = 'Continue'
-    $files = @(Get-ChildItem -Path "$DataRoot\logs", "$DataRoot\check-temp", "$Install\service",
-            "$Install\check-service" -Filter '*.log' -ErrorAction SilentlyContinue |
+    $files = @(Get-ChildItem -Path "$DataRoot\logs", "$DataRoot\check-temp", "$InstallRoot\service",
+            "$InstallRoot\check-service" -Filter '*.log' -ErrorAction SilentlyContinue |
             ForEach-Object { $_.FullName })
     if ($Api) { $files += $Api.Events }
     foreach ($file in $files) {
@@ -508,70 +284,163 @@ function Show-Diagnostics([string]$DataRoot, [hashtable]$Api) {
         ForEach-Object { "$($_.TimeCreated) $($_.Id) $($_.Message)" } | Out-Host
 }
 
+# ---- what must hold
+
+# Run install.ps1's action, as its command line does, and judge how it ended.
+function Step-Installer([string]$Action, [int]$Expected = 0, [string[]]$Saying = @()) {
+    Write-Host "-- install.ps1 $Action"
+    $said = @(Invoke-Installer $Action 6>&1)
+    $code = $said[-1]
+    $text = ($said | Select-Object -SkipLast 1 | ForEach-Object { "$_" }) -join "`n"
+    Write-Host $text
+    Assert-That ($code -eq $Expected) "$Action exited $code, not $Expected"
+    foreach ($part in $Saying) {
+        Assert-That ($text -like "*$part*") "$Action did not say '$part'"
+    }
+}
+
+# A copy of what a release is made of, to change without changing the checkout.
+function New-Source([string]$Folder, [string]$File, [string]$Find, [string]$Replace) {
+    $SourceRoot = $Checkout  # for Copy-ReleaseFiles: an earlier step may have changed it
+    Copy-ReleaseFiles $Folder
+    $path = Join-Path $Folder $File
+    $text = [IO.File]::ReadAllText($path)
+    if ($Find) {
+        Assert-That $text.Contains($Find) "'$Find' is not in $File"
+        $text = $text.Replace($Find, $Replace)
+    } else {
+        $text += $Replace
+    }
+    Write-Utf8 $path $text
+}
+
+# A release that differs from the checkout's in a setting of its registration, so that
+# an update and a rollback show whether the settings are applied again.
+function New-NewerSource([string]$Folder) {
+    New-Source $Folder 'workers\windows\browserfleet-worker.xml' '<resetfailure>5 min</resetfailure>' '<resetfailure>6 min</resetfailure>'
+}
+
+# What Get-Registration says for that release, from what it says for the checkout's.
+function Get-NewerRegistration([string]$Usual) {
+    $newer = $Usual -replace '(RESET_PERIOD \(in seconds\)\s*:\s*)300\b', '${1}360'
+    Assert-That ($newer -ne $Usual) 'the reset period of 300 s was not found in the settings'
+    return $newer
+}
+
+function Get-Registration {
+    $failure = Get-NativeOutput 'sc.exe' @('qfailure', $ServiceName, '5000')
+    $privileges = Get-NativeOutput 'sc.exe' @('qprivs', $ServiceName, '5000')
+    $service = Get-CimInstance Win32_Service -Filter "Name='$ServiceName'"
+    # Read from the registry: a handle from Get-Service would keep a deleted service.
+    $depends = @((Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName").DependOnService | Sort-Object)
+    return "$failure`n$privileges`n$($service.StartName) $($service.PathName) $($depends -join ',')"
+}
+
+function Assert-Registration([string]$Expected) {
+    $found = Get-Registration
+    Assert-That ($found -eq $Expected) "the service's settings changed:`n$found`nwere:`n$Expected"
+}
+
+# The worker runs from this release, with its interpreter, as its account.
+function Assert-Worker([string]$Release, [string]$Version) {
+    Assert-That ((Get-CurrentRelease) -eq $Release) "the current release is $(Get-CurrentRelease), not $Release"
+    Assert-That ((Get-ServiceState $ServiceName) -eq 'Running') 'the service is not running'
+    $python = Join-Path $InstallRoot "python\cpython-$Version-windows-x86_64-none\python.exe"
+    $processes = @(Get-WorkerProcesses $python)
+    Assert-That ($processes.Count -eq 1) "there is not exactly one worker under Python $Version"
+    Assert-That ($processes[0].CommandLine -like "*releases\$Release\workers\windows\launch.py*") "the worker runs from another release: $($processes[0].CommandLine)"
+    $all = @(Get-ProcessesUnder (Join-Path $InstallRoot 'python') | Where-Object { $_.CommandLine -like '*launch.py*' })
+    Assert-That ($all.Count -eq 1) 'there is more than one worker'
+    Assert-WorkerToken ([int]$processes[0].ProcessId) (Get-ServiceSid $ServiceName)
+}
+
+# Who may do what with a path, by SID.
+function Get-AccessRules([string]$Path) {
+    (Get-Acl -LiteralPath $Path).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+}
+
+function Assert-Access {
+    $sid = Get-ServiceSid $ServiceName
+    $write = [Security.AccessControl.FileSystemRights]'WriteData, AppendData, Delete, ChangePermissions, TakeOwnership'
+    foreach ($relative in @('', 'config', 'config\worker.json', 'logs', 'temp')) {
+        $path = if ($relative) { Join-Path $DataRoot $relative } else { $DataRoot }
+        $others = @(Get-AccessRules $path | Where-Object { @('S-1-5-32-544', 'S-1-5-18', $sid) -notcontains $_.IdentityReference.Value })
+        Assert-That ($others.Count -eq 0) "$path is open to $(@($others | ForEach-Object { $_.IdentityReference.Value }) -join ', ')"
+        Assert-That ($ServiceSids -contains (Get-Acl -LiteralPath $path).GetOwner([Security.Principal.SecurityIdentifier]).Value) "$path has another owner"
+    }
+    Assert-That (Get-Acl -LiteralPath $DataRoot).AreAccessRulesProtected 'the data folder inherits permissions'
+    foreach ($relative in @('config', 'config\worker.json')) {
+        $writing = @(Get-AccessRules (Join-Path $DataRoot $relative) |
+                Where-Object { $_.IdentityReference.Value -eq $sid -and ($_.FileSystemRights -band $write) })
+        Assert-That ($writing.Count -eq 0) "the worker can change $relative"
+    }
+    # The install: the worker and ordinary users read it and change nothing.
+    $release = Get-ReleasePath (Get-CurrentRelease)
+    foreach ($path in @($InstallRoot, (Join-Path $InstallRoot 'service'), $release, (Join-Path $release 'browsers'), (Get-ReleasePython (Get-CurrentRelease)))) {
+        $writing = @(Get-AccessRules $path |
+                Where-Object { $_.AccessControlType -eq 'Allow' -and ($_.FileSystemRights -band $write) -and
+                    @($sid, 'S-1-5-32-545', 'S-1-5-11', 'S-1-1-0') -contains $_.IdentityReference.Value })
+        Assert-That ($writing.Count -eq 0) "$path can be changed by the worker or a user"
+    }
+}
+
+function Test-ServiceProfile([string]$Name) {
+    return (Test-ProfileKey (Get-ServiceSid $Name)) -or
+        @(Get-ChildItem -LiteralPath $ServiceProfiles -Directory -Force |
+                Where-Object { $_.Name -eq $Name -or $_.Name -like "$Name.*" }).Count -gt 0
+}
+
+function Assert-NoServiceProfile([string]$Name) {
+    Assert-That (-not (Test-ServiceProfile $Name)) "the profile of $Name is left: its folder or ProfileList entry"
+}
+
 # ---- the check
 
-function Invoke-Checks([string]$Work, [hashtable]$Tls, [hashtable]$Api) {
-    $uv = (Get-Command uv.exe).Source
-    $release = Join-Path $Install 'releases\check'
-    $serviceFolder = Join-Path $Install 'service'
-    $checkFolder = Join-Path $Install 'check-service'
-    $config = Join-Path $Data 'config\worker.json'
-    $certificate = Join-Path $Data 'config\cert.pem'
-    $logs = Join-Path $Data 'logs'
-    $temp = Join-Path $Data 'temp'
-    $checkTemp = Join-Path $Data 'check-temp'
-    $ready = Join-Path $temp 'worker.ready'
+function Invoke-Checks([string]$Work, [hashtable]$Api) {
+    $config = Join-Path $DataRoot 'config\worker.json'
+    $certificate = Join-Path $DataRoot 'config\cert.pem'
+    $logs = Join-Path $DataRoot 'logs'
+    $ready = Join-Path $DataRoot 'temp\worker.ready'
     $endpoint = "wss://127.0.0.1:$($Api.Port)/api/v1/workers/connect"
     $sid = Get-ServiceSid $ServiceName
-    $checkSid = Get-ServiceSid $CheckName
+    # The service trusts the test certificate through SSL_CERT_FILE, so the
+    # machine's trusted roots are not changed.
+    $script:ExtraEnvironment = @{ SSL_CERT_FILE = $certificate }
 
-    Write-Host '== get the wrapper and check its hash'
-    $wrapper = Join-Path $Work 'winsw.exe'
-    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-    Invoke-WebRequest -Uri $WrapperUrl -OutFile $wrapper -UseBasicParsing
-    Assert-That ((Get-FileHash -LiteralPath $wrapper -Algorithm SHA256).Hash -eq $WrapperSha256) 'the wrapper is not the pinned one'
+    Write-Host '== install without a worker.json: installed, not started'
+    # The check service's profile and event log source are said when they are there
+    # to remove, or their absence afterwards would show nothing.
+    Step-Installer 'Install' 0 "removing the profile of $CheckName,", "removing the event log source $CheckName"
+    Assert-That ((Get-ServiceMode $ServiceName) -eq 'Manual') 'a service with no config starts at boot'
+    Assert-That ((Get-ServiceState $ServiceName) -eq 'Stopped') 'a service with no config was started'
+    Assert-That ((Get-ServiceState $CheckName) -eq 'Absent') 'the check service was left'
+    Assert-NoServiceProfile $CheckName
 
-    Write-Host '== build a release'
-    New-Item -ItemType Directory -Force $Install, $Data | Out-Null
-    # Closed to other users before anything is put in it; Program Files stays as is.
-    Invoke-Native 'icacls.exe' @($Data, '/inheritance:r', '/grant:r', '*S-1-5-32-544:(OI)(CI)F', '*S-1-5-18:(OI)(CI)F', '/q')
-    New-Item -ItemType Directory -Force (Split-Path $config), $logs, $temp, $checkTemp | Out-Null
-    $python = Install-Python $uv (Join-Path $Install 'python')
-    New-Release $uv $python $release
-    # As the sandbox probe does: Chromium's sandboxed processes read the browser.
-    Invoke-Native 'icacls.exe' @((Join-Path $release 'browsers'), '/grant', '*S-1-15-2-1:(OI)(CI)RX', '*S-1-15-2-2:(OI)(CI)RX', '/q')
-    Copy-Item -LiteralPath $Tls.Certificate -Destination $certificate
-    Write-WorkerConfig $config $endpoint $Credential
-    Invoke-Native $python @('-I', '-S', '-B', '-X', 'utf8', (Join-Path $release 'workers\windows\check.py'), '--config', $config)
-    $definition = New-Definition $python $release $Data @{ SSL_CERT_FILE = $certificate }
+    Write-Host '== with the config: started at boot, as its own account'
+    Copy-Item -LiteralPath (Join-Path $Work 'cert.pem') -Destination $certificate
+    Write-WorkerConfig (Join-Path $Work 'worker.json') $endpoint $Credential
+    Copy-Item -LiteralPath (Join-Path $Work 'worker.json') -Destination $config
+    $from = @(Get-FakeApiEvents $Api.Events).Count
+    Step-Installer 'Install'
+    Wait-FakeApiEvent $Api $from 'registered *' 60
+    $first = Get-CurrentRelease
+    Assert-Worker $first $PythonVersion
+    Assert-That ((Get-ServiceMode $ServiceName) -eq 'Auto') 'the service does not start at boot'
+    $registration = Get-Registration
+    Write-Host $registration
+    Assert-That (@([regex]::Matches($registration, 'RESTART')).Count -eq 5) 'there are not five restarts'
+    Assert-That (@([regex]::Matches($registration, 'Se\w+Privilege')).Count -eq 1) 'there is not exactly one privilege'
+    Assert-That ($registration -like '*Dnscache,Tcpip*') 'the dependencies are missing'
+    Assert-Access
+    Assert-NoServiceProfile $CheckName
+    # Or "removed" at the end would show nothing.
+    Assert-That (Test-ServiceProfile $ServiceName) 'the worker service has no profile to remove later'
+    Assert-That ([Diagnostics.EventLog]::SourceExists($ServiceName)) 'the worker service has no event log source to remove later'
 
-    Write-Host '== check.py under a service account: the sandbox'
-    Install-Wrapper $wrapper $checkFolder $CheckName (ConvertTo-CheckDefinition $definition $release $checkTemp)
-    # After registering: icacls cannot grant to a service that does not exist.
-    # On the data folder itself, as the sandbox probe granted its own root.
-    Grant-Listing $Data $checkSid
-    Grant-Folder $checkTemp $checkSid 'M'
-    Invoke-Native 'sc.exe' @('start', $CheckName)
-    Wait-Until 150 'the check ending' { (Get-ServiceState $CheckName) -eq 'Stopped' }
-    $said = Read-Shared (Join-Path $checkTemp "$CheckName.out.log")
-    Write-Host $said
-    Assert-That ($said -like '*ok: headless Chromium opens, sandboxed (renderer 0x0)*') 'the check service did not show a sandboxed renderer'
-    Uninstall-Wrapper $checkFolder $CheckName
-
-    Write-Host '== register, start, ready'
-    Install-Wrapper $wrapper $serviceFolder $ServiceName $definition
-    Grant-Listing $Data $sid
-    Grant-Folder (Split-Path $config) $sid 'RX'
-    Grant-Folder $logs $sid 'M'
-    Grant-Folder $temp $sid 'M'
-    $worker = Start-Worker $Api $ready
-    $service = Get-CimInstance Win32_Service -Filter "Name='$ServiceName'"
-    Assert-That ($service.StartName -eq "NT SERVICE\$ServiceName") "the service's account is $($service.StartName)"
-    Assert-That ($service.StartMode -eq 'Auto') "the service's start type is $($service.StartMode)"
-    Assert-WorkerToken $worker $sid
-    Assert-That (@(Get-WorkerProcesses $python).Count -eq 1) 'there is not exactly one worker'
-
+    # These come first: Windows counts crashes against the service for 5 minutes, so
+    # after the broken releases below it would not restart a killed worker.
     Write-Host '== stopping the service during a job'
+    $worker = Get-ReadyPid $ready
     $from = @(Get-FakeApiEvents $Api.Events).Count
     Send-Command $Api 'job'
     Wait-FakeApiEvent $Api $from 'holding' 60
@@ -581,6 +450,7 @@ function Invoke-Checks([string]$Work, [hashtable]$Tls, [hashtable]$Api) {
     Wait-FakeApiEvent $Api $from 'failed error_code=WORKER_SHUTDOWN' 10
     Assert-ExitedCleanly $handle 'stop during a job'
 
+    $python = Get-ReleasePython $first
     Write-Host '== a killed worker is restarted'
     $worker = Start-Worker $Api $ready
     $from = @(Get-FakeApiEvents $Api.Events).Count
@@ -611,11 +481,153 @@ function Invoke-Checks([string]$Work, [hashtable]$Tls, [hashtable]$Api) {
     Start-Sleep -Seconds 25 # well past the 10 s restart delay
     Assert-That ((Get-ServiceState $ServiceName) -eq 'Stopped') 'the service was started again after exit 0'
 
+    Start-Worker $Api $ready | Out-Null
+
+    Write-Host '== a second installer is refused'
+    $lock = Lock-Installer
+    try {
+        $ErrorActionPreference = 'Continue'
+        $said = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Checkout 'workers\windows\install.ps1') -Check
+        $code = $LASTEXITCODE
+        $ErrorActionPreference = 'Stop'
+        Assert-That ($code -eq 1 -and "$said" -like '*another install.ps1 is running*') "a second installer was not refused: $code $said"
+    } finally {
+        Unlock-Installer $lock
+    }
+
+    Write-Host '== -Check, beside the running worker, takes away access added by hand'
+    foreach ($relative in @('', 'config', 'logs')) {
+        Grant-Folder (Join-Path $DataRoot $relative) 'S-1-5-32-545' 'R'
+    }
+    $worker = Get-ReadyPid $ready
+    Step-Installer 'Check' 0 'removed access to', 'S-1-5-32-545'
+    Assert-That ((Get-ReadyPid $ready) -eq $worker) '-Check restarted the worker'
+    Assert-Access
+
+    Write-Host '== a junction where a service folder belongs is refused'
+    Stop-WorkerService
+    $temp = Join-Path $DataRoot 'temp'
+    $canary = Join-Path $Work 'canary'
+    New-Item -ItemType Directory $canary | Out-Null
+    Write-Utf8 (Join-Path $canary 'worker.ready') 'keep'
+    $before = (Get-Acl -LiteralPath $canary).Sddl
+    Rename-Item -LiteralPath $temp -NewName 'temp.saved'
+    New-Item -ItemType Junction -Path $temp -Target $canary | Out-Null
+    Step-Installer 'Install' 1 'is a link or junction'
+    Assert-That ((Read-Shared (Join-Path $canary 'worker.ready')) -eq 'keep') 'the installer wrote through the junction'
+    Assert-That ((Get-Acl -LiteralPath $canary).Sddl -eq $before) 'the installer changed permissions through the junction'
+    Remove-Tree $temp
+    Rename-Item -LiteralPath (Join-Path $DataRoot 'temp.saved') -NewName 'temp'
+    Invoke-Native 'sc.exe' @('start', $ServiceName)
+    Wait-Until 90 'the worker being ready again' { (Get-ReadyPid $ready) -ne 0 }
+
+    Write-Host '== a build that fails leaves the current release'
+    $definition = [IO.File]::ReadAllText((Get-DefinitionPath))
+    $worker = Get-ReadyPid $ready
+    New-Source (Join-Path $Work 'unbuildable') 'workers\agent\pyproject.toml' 'psutil==7.2.2' 'psutil==7.2.1'
+    $script:SourceRoot = Join-Path $Work 'unbuildable'
+    Step-Installer 'Install' 1 'sync --directory'
+    Assert-That ([IO.File]::ReadAllText((Get-DefinitionPath)) -eq $definition) 'the definition changed'
+    Assert-That ((Get-ReadyPid $ready) -eq $worker) 'the worker was restarted'
+
+    Write-Host '== update, to another release and another Python'
+    New-NewerSource (Join-Path $Work 'newer')
+    $newerRegistration = Get-NewerRegistration $registration
+    $script:SourceRoot = Join-Path $Work 'newer'
+    $usual = $PythonVersion
+    $script:PythonVersion = $OtherPythonVersion
+    Step-Installer 'Install'
+    $script:PythonVersion = $usual
+    $newer = Get-CurrentRelease
+    Assert-That ($newer -ne $first -and (Get-PreviousRelease) -eq $first) 'the update did not keep the release before'
+    Assert-Worker $newer $OtherPythonVersion
+    Assert-Registration $newerRegistration
+    Assert-Access
+
+    Write-Host '== rollback, to the previous Python and browser'
+    $script:SourceRoot = Join-Path $Work 'no-such-checkout'  # a rollback builds nothing
+    Step-Installer 'Rollback'
+    Assert-Worker $first $PythonVersion
+    Assert-That ((Get-PreviousRelease) -eq $newer) 'the release rolled away from was not kept'
+    $browsers = Join-Path (Get-ReleasePath $first) 'browsers'
+    Assert-That ([IO.File]::ReadAllText((Get-DefinitionPath)).Contains($browsers)) 'the browsers are not the old release''s'
+    Assert-Registration $registration
+
+    Write-Host '== a release that does not stay up is switched back'
+    New-Source (Join-Path $Work 'broken') 'workers\windows\launch.py' 'raise SystemExit(main(sys.argv[1:]))' 'raise SystemExit(1)'
+    $script:SourceRoot = Join-Path $Work 'broken'
+    Step-Installer 'Install' 1 'Went back'
+    Assert-Worker $first $PythonVersion
+    Assert-That ((Get-PreviousRelease) -eq $newer) 'the previous release was lost'
+    Assert-Registration $registration
+
+    Write-Host '== a rollback to a release that will not start goes back'
+    $launcher = Join-Path (Get-ReleasePath $newer) 'workers\windows\launch.py'
+    $text = [IO.File]::ReadAllText($launcher)
+    Write-Utf8 $launcher $text.Replace('raise SystemExit(main(sys.argv[1:]))', 'raise SystemExit(1)')
+    Step-Installer 'Rollback' 1 'Went back'
+    Assert-Worker $first $PythonVersion
+    Assert-Registration $registration
+
+    # What a cut-off update leaves: the definition names a release that never stayed
+    # up, and the same release is installed again. The launcher is still broken.
+    Write-Host '== a switch cut off after it named an unproven release goes back'
+    Stop-WorkerService
+    Remove-Item -LiteralPath (Join-Path (Get-ReleasePath $newer) '.proven')
+    Set-PreviousRelease $first
+    Write-Definition (New-Definition (Get-ReleasePython $newer) (Get-ReleasePath $newer) $DataRoot $ExtraEnvironment)
+    $script:SourceRoot = Join-Path $Work 'newer'
+    $script:PythonVersion = $OtherPythonVersion
+    Step-Installer 'Install' 1 "release $newer did not stay running", 'Went back'
+    $script:PythonVersion = $usual
+    Assert-Worker $first $PythonVersion
+    Assert-Registration $registration
+    Write-Utf8 $launcher $text
+
+    Write-Host '== a disabled service is updated and stays disabled'
+    Stop-WorkerService
+    Invoke-Native 'sc.exe' @('config', $ServiceName, 'start=', 'disabled')
+    $script:SourceRoot = Join-Path $Work 'newer'
+    Step-Installer 'Install'
+    Assert-That ((Get-ServiceMode $ServiceName) -eq 'Disabled') 'the service is no longer disabled'
+    Assert-That ((Get-ServiceState $ServiceName) -eq 'Stopped') 'a disabled service was started'
+    Assert-That ((Get-CurrentRelease) -ne $first) 'the disabled service was not updated'
+
+    Write-Host '== disabled while running is refused'
+    Invoke-Native 'sc.exe' @('config', $ServiceName, 'start=', 'auto')
+    Invoke-Native 'sc.exe' @('start', $ServiceName)
+    Wait-Until 90 'the worker being ready' { (Get-ReadyPid $ready) -ne 0 }
+    Invoke-Native 'sc.exe' @('config', $ServiceName, 'start=', 'disabled')
+    $script:SourceRoot = $Checkout
+    Step-Installer 'Install' 1 'disabled but still running'
+    Invoke-Native 'sc.exe' @('config', $ServiceName, 'start=', 'auto')
+    Step-Installer 'Install'
+    Assert-Worker $first $PythonVersion
+
+    Write-Host '== uninstall keeps the config, and leaves no service, process or profile'
+    $kept = (Get-FileHash -LiteralPath $config).Hash
+    Step-Installer 'Uninstall'
+    foreach ($name in @($ServiceName, $CheckName)) {
+        Assert-That ((Get-ServiceState $name) -eq 'Absent') "the service $name is left"
+        Assert-That (-not [Diagnostics.EventLog]::SourceExists($name)) "the event log source $name is left"
+        Assert-NoServiceProfile $name
+    }
+    Assert-That (-not (Test-Path -LiteralPath $InstallRoot)) 'the install folder is left'
+    Assert-That (-not (Test-Path -LiteralPath (Join-Path $DataRoot 'temp'))) 'the temp folder is left'
+    Assert-That ((Get-FileHash -LiteralPath $config).Hash -eq $kept) 'the config changed'
+    Assert-That (Test-Path -LiteralPath $logs) 'the logs are gone'
+    Assert-That (@(Get-AccessRules $config | Where-Object { $_.IdentityReference.Value -eq $sid }).Count -eq 0) 'the removed service can still read the config'
+    Step-Installer 'Uninstall'  # again: nothing left to do, and no error
+
+    Write-Host '== install again, straight after'
+    Step-Installer 'Install'
+    Assert-Worker $first $PythonVersion
+    Assert-Access
+
     Write-Host '== exit 1 is restarted five times, then given up'
-    # Registered anew, so that the restarts above are not counted.
-    Uninstall-Wrapper $serviceFolder $ServiceName
+    # The service is new again, so no earlier failure is counted.
+    Stop-WorkerService
     Write-WorkerConfig $config $endpoint $WrongCredential
-    Invoke-Native (Join-Path $serviceFolder "$ServiceName.exe") @('install')
     $from = @(Get-FakeApiEvents $Api.Events).Count
     Invoke-Native 'sc.exe' @('start', $ServiceName)
     Wait-Until 300 'six refused connections' { @(Find-FakeApiEvent $Api.Events $from 'rejected').Count -ge 6 }
@@ -625,7 +637,7 @@ function Invoke-Checks([string]$Work, [hashtable]$Tls, [hashtable]$Api) {
     Assert-That ($starts -eq 6) "the worker was started $starts times, not 6"
 
     Write-Host '== logs have times, and no log or definition holds a credential'
-    $written = @(Get-ChildItem -Path $logs, $checkTemp, $serviceFolder, $checkFolder -File |
+    $written = @(Get-ChildItem -Path $logs, (Join-Path $InstallRoot 'service') -File |
             Where-Object { $_.Extension -eq '.log' -or $_.Extension -eq '.xml' })
     $errors = Read-Shared (Join-Path $logs "$ServiceName.err.log")
     Assert-That ($errors -match '(?m)^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d') 'the log has no times'
@@ -642,7 +654,7 @@ function Invoke-Main {
         Write-Host 'FAILED: for CI only: it installs and removes the service on this machine'
         return 1
     }
-    $found = @(Get-InstallFound $Install $Data @($ServiceName, $CheckName))
+    $found = @(Get-InstallFound $InstallRoot $DataRoot @($ServiceName, $CheckName))
     if ($found.Count -gt 0) {
         Write-Host "FAILED: something is already installed here: $($found -join '; ')"
         return 1
@@ -651,7 +663,6 @@ function Invoke-Main {
         Write-Host 'FAILED: run it from an elevated PowerShell'
         return 1
     }
-    Assert-UvVersion (Get-Command uv.exe).Source
 
     # From here on, everything removed at the end is something this run made.
     $work = Join-Path $env:TEMP "browserfleet-check-$([guid]::NewGuid().ToString('N'))"
@@ -661,29 +672,25 @@ function Invoke-Main {
     try {
         $tls = New-Certificate $work
         $api = Start-FakeApi $work $tls
-        Invoke-Checks $work $tls $api | Out-Host
-        Write-Host 'ok: the Windows service passed'
+        Invoke-Checks $work $api | Out-Host
+        Write-Host 'ok: the Windows installer and service passed'
         $status = 0
     } catch {
         Write-Host "FAILED: $($_.Exception.Message)"
         Write-Host $_.ScriptStackTrace
-        try { Show-Diagnostics $Data $api | Out-Host } catch { Write-Host "no diagnostics: $_" }
+        try { Show-Diagnostics $api | Out-Host } catch { Write-Host "no diagnostics: $_" }
     } finally {
-        foreach ($pair in @(@('check-service', $CheckName), @('service', $ServiceName))) {
-            try {
-                Uninstall-Wrapper (Join-Path $Install $pair[0]) $pair[1]
-            } catch {
-                Write-Host "cleanup: $_"
-                & sc.exe delete $pair[1] | Out-Host
-            }
+        try { [void](Invoke-Installer 'Uninstall') } catch { Write-Host "cleanup: $_" }
+        foreach ($name in @($CheckName, $ServiceName)) {
+            if ((Get-ServiceState $name) -ne 'Absent') { & sc.exe delete $name | Out-Host }
         }
         if ($api) { Stop-Tree $api.Process.Id }
-        foreach ($process in @(Get-ProcessesUnder $Install)) {
+        foreach ($process in @(Get-ProcessesUnder $InstallRoot)) {
             Stop-Process -Id $process.ProcessId -Force -ErrorAction SilentlyContinue
         }
-        foreach ($folder in @($Install, $Data, $work)) {
+        foreach ($folder in @($InstallRoot, $DataRoot, $work)) {
             try {
-                if (Test-Path -LiteralPath $folder) { Remove-Item -LiteralPath $folder -Recurse -Force }
+                Remove-Tree $folder
             } catch {
                 Write-Host "cleanup: $folder could not be removed: $_"
             }

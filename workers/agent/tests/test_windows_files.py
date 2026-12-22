@@ -326,6 +326,27 @@ def test_fake_api_ignores_a_command_until_its_line_is_complete(tmp_path: Path) -
     assert fake.complete_lines(tmp_path / "none.txt") == []
 
 
+# --- what the installer pins
+
+
+def test_installer_pins_uv_and_an_exact_python() -> None:
+    installer = (WINDOWS / "install.ps1").read_text(encoding="utf-8")
+    pins = dict(
+        re.findall(
+            r"(?m)^\$(UvVersion|PythonVersion|WrapperSha256) = '([^']+)'", installer
+        )
+    )
+    ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+
+    assert re.fullmatch(r"3\.12\.\d+", pins["PythonVersion"])
+    assert f'version: "{pins["UvVersion"]}"' in ci
+    assert re.fullmatch(r"[0-9a-f]{64}", pins["WrapperSha256"])
+    assert "/releases/download/v2.15.0/WinSW.NET462.exe" in installer
+    # One copy of the pins and of the list of files a release holds.
+    check = (WINDOWS / "check_native.ps1").read_text(encoding="utf-8")
+    assert not re.search(r"(?m)^\$(UvVersion|WrapperSha256|ReleaseFiles) =", check)
+
+
 # --- check_native.ps1's look at the running worker's token
 
 CHECK_SCRIPT = WINDOWS / "check_native.ps1"
