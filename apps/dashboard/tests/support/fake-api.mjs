@@ -248,11 +248,17 @@ function listResponse(url, items) {
 /**
  * Routes backed by a mutable dataset: `handler.data.jobs`, `.workers`, `.attempts`, `.events`, `.artifacts`,
  * `.jobDetail`, `.workflows`, `.versions` (of every workflow), `.pools`. Like the real API it honours `limit` and `offset` (not on artifacts, which are not paged),
- * filters jobs by `status` and by `workflow_id` (the family id), and answers 422 for an invalid value of any. Timestamps written with `secondsAgo(n)` are resolved per request.
+ * filters jobs by `status`, by `workflow_id` (the family id) and by `active_worker_id`, and answers 422 for an invalid value of any. Timestamps written with `secondsAgo(n)` are resolved per request.
+ *
+ * `.activeJobs` maps a job id to the id of the worker holding it now. It is separate from the jobs because the
+ * real API's job rows do not say which worker has them. `.ignoresActiveWorker` makes the fake an older API, which
+ * ignores `active_worker_id` and returns every job.
  */
 export function makeHandler(initial = {}) {
   const data = {
     jobs: [job()],
+    activeJobs: { [JOB_ID]: WORKER_ID },
+    ignoresActiveWorker: false,
     workers: [worker()],
     attempts: [attempt()],
     events: [event()],
@@ -294,11 +300,15 @@ export function makeHandler(initial = {}) {
       if (status !== null && !JOB_STATES.includes(status)) return envelope(422, "VALIDATION_ERROR");
       const family = url.searchParams.get("workflow_id");
       if (family !== null && !UUID.test(family)) return envelope(422, "VALIDATION_ERROR");
+      const holder = data.ignoresActiveWorker ? null : url.searchParams.get("active_worker_id");
+      if (holder !== null && !UUID.test(holder)) return envelope(422, "VALIDATION_ERROR");
       return listResponse(
         url,
         data.jobs.filter(
           (item) =>
-            (status === null || item.status === status) && (family === null || item.workflow_family_id === family),
+            (status === null || item.status === status) &&
+            (family === null || item.workflow_family_id === family) &&
+            (holder === null || data.activeJobs[item.id] === holder.toLowerCase()),
         ),
       );
     }

@@ -2,16 +2,19 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { cache } from "react";
+import { DataTable } from "../../components/data-table";
 import { beatState } from "../../components/heartbeat";
 import { ProblemPanel } from "../../components/problem";
 import { Slots } from "../../components/slots";
 import { StatusPill } from "../../components/status";
+import { Time } from "../../components/time";
 import { Card } from "../../components/ui/card";
 import { Ratio, Value } from "../../components/value";
-import { apiGet } from "../../lib/api";
-import { isOff, isSilent } from "../../lib/fleet";
+import { apiGet, type ApiResult } from "../../lib/api";
+import { WORKER_JOBS_CAP, couldBeActiveJobs, isOff, isSilent } from "../../lib/fleet";
 import { currentTimeMs, heartbeat, isMissing, isUuid, json, label, shortId } from "../../lib/format";
-import { parsePool, parseWorker } from "../../lib/guards";
+import { parseJobPage, parsePool, parseWorker } from "../../lib/guards";
+import type { JobSummary, Page } from "../../lib/types";
 
 // The title and the page read the same record; `cache` makes that one request per view.
 const getWorker = cache((id: string) => apiGet(`/api/v1/workers/${id}`, {}, parseWorker));
@@ -23,6 +26,15 @@ async function poolText(poolId: string | null): Promise<string> {
   if (!isUuid(poolId)) return shortId(poolId);
   const result = await apiGet(`/api/v1/worker-pools/${poolId}`, {}, parsePool);
   return label(result.ok ? result.data.name : null, shortId(poolId));
+}
+
+/**
+ * The jobs the worker holds now. An idle worker needs no request. One job more than a worker can hold is asked
+ * for, so that a longer list shows (see `couldBeActiveJobs`).
+ */
+async function getActiveJobs(workerId: string, count: number | null): Promise<ApiResult<Page<JobSummary>>> {
+  if (count === 0) return { ok: true, data: { items: [] } };
+  return apiGet("/api/v1/jobs", { active_worker_id: workerId, limit: WORKER_JOBS_CAP + 1 }, parseJobPage);
 }
 
 export async function generateMetadata({ params }: PageProps<"/workers/[id]">): Promise<Metadata> {
@@ -47,8 +59,9 @@ export default async function WorkerPage({ params }: PageProps<"/workers/[id]">)
     );
   }
   const worker = result.data;
-  const pool = await poolText(worker.pool_id);
-  const beat = heartbeat(worker.last_heartbeat_at, currentTimeMs());
+  const [pool, activeJobs] = await Promise.all([poolText(worker.pool_id), getActiveJobs(id, worker.active_jobs)]);
+  const now = currentTimeMs();
+  const beat = heartbeat(worker.last_heartbeat_at, now);
   const silent = isSilent(worker.status, beat.stale);
 
   return (
@@ -115,6 +128,7 @@ export default async function WorkerPage({ params }: PageProps<"/workers/[id]">)
             </div>
           </dl>
         </Card>
+        <ActiveJobs result={activeJobs} now={now} />
         <Card>
           <h2 className="mb-3">Capabilities</h2>
           <pre>{json(worker.capabilities)}</pre>
@@ -129,5 +143,60 @@ export default async function WorkerPage({ params }: PageProps<"/workers/[id]">)
         </Card>
       </div>
     </>
+  );
+}
+
+/** The table, or a card with the reason there is none. A failed request is reported here only. */
+function ActiveJobs({ result, now }: Readonly<{ result: ApiResult<Page<JobSummary>>; now: number }>) {
+  if (!result.ok || !couldBeActiveJobs(result.data.items) || result.data.items.length === 0) {
+    return (
+      <Card>
+        <h2 className="mb-3">Active jobs</h2>
+        {!result.ok ? (
+          <ProblemPanel problem={result.problem} />
+        ) : result.data.items.length === 0 ? (
+          <p>No active jobs.</p>
+        ) : (
+          <p className="warn" data-testid="active-jobs-unsupported">
+            This API version cannot list a worker&apos;s jobs. Upgrade the API.
+          </p>
+        )}
+      </Card>
+    );
+  }
+  return (
+    <DataTable caption="Active jobs" columns={["Job", "Workflow", "Status", "Attempts", "Created", "Updated"]}>
+      {result.data.items.map((job) => (
+        <tr key={job.id}>
+          <td>
+            <span className="name mono" title={job.id}>
+              <Link href={`/jobs/${encodeURIComponent(job.id)}`}>{job.id}</Link>
+            </span>
+          </td>
+          <td>
+            {job.workflow_family_id && isUuid(job.workflow_family_id) && !isMissing(job.workflow_name) ? (
+              <Link href={`/jobs?workflow_id=${encodeURIComponent(job.workflow_family_id)}`}>{job.workflow_name}</Link>
+            ) : (
+              <Value value={job.workflow_name} />
+            )}{" "}
+            <span className="muted">
+              <Value value={job.workflow_version} />
+            </span>
+          </td>
+          <td>
+            <StatusPill status={job.status} kind="job" testid="job-status" />
+          </td>
+          <td>
+            <Ratio left={job.attempt_count} right={job.max_attempts} />
+          </td>
+          <td>
+            <Time value={job.created_at} now={now} />
+          </td>
+          <td>
+            <Time value={job.updated_at} now={now} />
+          </td>
+        </tr>
+      ))}
+    </DataTable>
   );
 }

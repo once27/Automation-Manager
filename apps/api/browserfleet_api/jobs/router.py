@@ -6,7 +6,7 @@ from typing import Annotated, Any, NoReturn, Protocol
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, Header, Query, Request, Response, status
-from sqlalchemy import select
+from sqlalchemy import exists, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -51,6 +51,7 @@ from browserfleet_api.jobs.state_machine import (
     WorkflowDisabledError,
     parse_storage_state,
 )
+from browserfleet_api.scheduler.capacity import counts_as_active
 from browserfleet_api.workers.pools import PoolNotFoundError, find_pool
 from browserfleet_api.workflow_locks import lock_family_shared
 
@@ -597,6 +598,15 @@ def list_jobs(
         UUID | None,
         Query(description="Filter by the stable tenant-scoped workflow family ID."),
     ] = None,
+    active_worker_id: Annotated[
+        UUID | None,
+        Query(
+            description=(
+                "Only jobs this worker holds now, by the rule of the worker's "
+                "active_jobs. An unknown worker gives an empty list."
+            )
+        ),
+    ] = None,
 ) -> JobListResponse:
     """List jobs for the authenticated tenant with bounded pagination."""
     statement = (
@@ -620,6 +630,16 @@ def list_jobs(
             statement = statement.where(Job.status == job_status.value)
     if workflow_id is not None:
         statement = statement.where(Workflow.workflow_family_id == workflow_id)
+    if active_worker_id is not None:
+        # Not jobs.assigned_worker_id: a finished job and one queued again keep it.
+        statement = statement.where(
+            exists().where(
+                JobAttempt.tenant_id == principal.tenant_id,
+                JobAttempt.job_id == Job.id,
+                JobAttempt.worker_id == active_worker_id,
+                counts_as_active(),
+            )
+        )
     statement = statement.order_by(Job.created_at, Job.id).limit(limit).offset(offset)
     rows = session.execute(statement).all()
     return JobListResponse(

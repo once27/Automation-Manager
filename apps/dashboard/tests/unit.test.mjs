@@ -25,7 +25,17 @@ import {
   statusTone,
 } from "../app/lib/format.ts";
 import { LANE_CAP, finishedAfter, flightPath } from "../app/lib/flight-path.ts";
-import { FLEET_CARD_CAP, SLOT_CAP, fleetOrder, isOnline, isSilent, reasonCounts, slotView } from "../app/lib/fleet.ts";
+import {
+  FLEET_CARD_CAP,
+  SLOT_CAP,
+  WORKER_JOBS_CAP,
+  couldBeActiveJobs,
+  fleetOrder,
+  isOnline,
+  isSilent,
+  reasonCounts,
+  slotView,
+} from "../app/lib/fleet.ts";
 import {
   parseArtifactPage,
   parseAttemptPage,
@@ -460,6 +470,20 @@ test("online is ONLINE or BUSY; silent is ONLINE, BUSY or DRAINING with a stale 
   assert.deepEqual(WORKER_STATUSES.filter((status) => isSilent(status, false)), []);
   assert.equal(isOnline(null), false);
   assert.equal(isSilent(null, true), false);
+});
+
+test("a list can be one worker's active jobs only if it is short enough and every row is in an active state", () => {
+  const rows = (count, status = "RUNNING") => Array.from({ length: count }, () => ({ status }));
+  assert.equal(WORKER_JOBS_CAP, 100);
+  assert.equal(couldBeActiveJobs([]), true);
+  assert.equal(couldBeActiveJobs(rows(WORKER_JOBS_CAP)), true);
+  assert.equal(couldBeActiveJobs(rows(WORKER_JOBS_CAP + 1)), false);
+  assert.deepEqual(
+    JOB_STATES.filter((status) => couldBeActiveJobs([{ status: "RUNNING" }, { status }])),
+    ["DISPATCHED", "RUNNING", "CANCEL_REQUESTED"],
+  );
+  assert.equal(couldBeActiveJobs(rows(1, "BRAND_NEW")), false);
+  assert.equal(couldBeActiveJobs(rows(1, null)), false);
 });
 
 test("waiting reasons are counted under fixed labels, most common first", () => {

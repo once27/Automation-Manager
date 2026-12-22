@@ -1,12 +1,28 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { API_KEY, MISSING_ID, POOL_ID, WORKER_ID, envelope, makeHandler, pool, secondsAgo, startFakeApi, worker } from "./support/fake-api.mjs";
+import {
+  API_KEY,
+  JOB_ID,
+  MISSING_ID,
+  POOL_ID,
+  WORKER_ID,
+  WORKFLOW_ID,
+  envelope,
+  job,
+  makeHandler,
+  many,
+  pool,
+  secondsAgo,
+  startFakeApi,
+  worker,
+} from "./support/fake-api.mjs";
 import { startDashboard } from "./support/dashboard.mjs";
 import { h1Count, testid, testids, titleOf, visibleText } from "./support/html.mjs";
 
 const handler = makeHandler();
 let failing = false;
 let poolsFailing = false;
+let jobsProblem = null;
 let api;
 let dashboard;
 
@@ -14,6 +30,7 @@ test.before(async () => {
   api = await startFakeApi((url, request) => {
     if (failing && url.pathname.startsWith("/api/v1/workers")) return envelope(500, "INTERNAL_ERROR", "req-500");
     if (poolsFailing && url.pathname.startsWith("/api/v1/worker-pools")) return envelope(500, "INTERNAL_ERROR", "req-500");
+    if (jobsProblem && url.pathname === "/api/v1/jobs") return jobsProblem;
     return handler(url, request);
   });
   dashboard = await startDashboard({
@@ -30,6 +47,10 @@ test.after(async () => {
 test.beforeEach(() => {
   failing = false;
   poolsFailing = false;
+  jobsProblem = null;
+  handler.data.jobs = [job()];
+  handler.data.activeJobs = { [JOB_ID]: WORKER_ID };
+  handler.data.ignoresActiveWorker = false;
   handler.data.workers = [worker()];
   handler.data.pools = [pool()];
 });
@@ -123,6 +144,8 @@ test("the worker detail handles never, invalid and null values", async () => {
   assert.equal(testid(body, "worker-heartbeat"), "invalid date");
 });
 
+const ACTIVE_JOBS_REQUEST = `/api/v1/jobs?active_worker_id=${WORKER_ID}&limit=101`;
+
 const poolRequests = (from) =>
   api.state.requests.slice(from).filter((request) => request.path.startsWith("/api/v1/worker-pools"));
 
@@ -173,10 +196,147 @@ test("a pool id that is not a UUID is never put in a request", async () => {
     assert.equal(status, 200, poolId);
     assert.equal(testid(body, "worker-pool"), poolId.slice(0, 8), poolId);
     assert.deepEqual(
-      api.state.requests.slice(before).map((request) => request.path),
-      [`/api/v1/workers/${WORKER_ID}`],
+      api.state.requests.slice(before).map((request) => request.path + request.search),
+      [`/api/v1/workers/${WORKER_ID}`, ACTIVE_JOBS_REQUEST],
     );
   }
+});
+
+const jobRequests = (from) =>
+  api.state.requests
+    .slice(from)
+    .filter((request) => request.path.startsWith("/api/v1/jobs"))
+    .map((request) => request.path + request.search);
+
+/** The ids of the jobs the page links to, in order. */
+const linkedJobs = (body) => [...body.matchAll(/href="\/jobs\/([^"/?]+)"/g)].map((match) => match[1]);
+
+test("the worker detail lists the jobs the worker holds now, each linking to its job", async () => {
+  const cancelling = "00000000-0000-4000-8000-000000000001";
+  const elsewhere = "00000000-0000-4000-8000-000000000002";
+  const unnamed = "00000000-0000-4000-8000-000000000003";
+  handler.data.jobs = [
+    job(),
+    job({ id: cancelling, status: "CANCEL_REQUESTED", attempt_count: 2 }),
+    job({ id: elsewhere }),
+    job({ id: unnamed, status: "DISPATCHED", workflow_name: null }),
+  ];
+  handler.data.activeJobs = {
+    [JOB_ID]: WORKER_ID,
+    [cancelling]: WORKER_ID,
+    [elsewhere]: MISSING_ID,
+    [unnamed]: WORKER_ID,
+  };
+  const before = api.state.requests.length;
+  const { status, body } = await dashboard.get(`/workers/${WORKER_ID}`);
+  assert.equal(status, 200);
+  assert.deepEqual(jobRequests(before), [ACTIVE_JOBS_REQUEST]);
+  assert.deepEqual(linkedJobs(body), [JOB_ID, cancelling, unnamed], "a job on another worker is not listed");
+  assert.deepEqual(testids(body, "job-status"), ["RUNNING", "CANCEL_REQUESTED", "DISPATCHED"]);
+  assert.match(body, /<caption>Active jobs<\/caption>/);
+  assert.deepEqual(
+    [...body.matchAll(/<th scope="col">([^<]*)<\/th>/g)].map((match) => match[1]),
+    ["Job", "Workflow", "Status", "Attempts", "Created", "Updated"],
+  );
+  assert.equal((body.match(new RegExp(`href="/jobs\\?workflow_id=${WORKFLOW_ID}"`, "g")) ?? []).length, 2);
+  assert.match(visibleText(body), /2 \/ 3/);
+  assert.match(visibleText(body), /2026-12-15 10:00:05/);
+  assert.equal(testid(body, "worker-capacity"), "1 / 2", "the count stays the worker's own");
+});
+
+test("a worker's jobs are listed beside its pool", async () => {
+  handler.data.workers = [worker({ pool_id: POOL_ID })];
+  const before = api.state.requests.length;
+  const { body } = await dashboard.get(`/workers/${WORKER_ID}`);
+  assert.equal(testid(body, "worker-pool"), "pool-one");
+  assert.deepEqual(linkedJobs(body), [JOB_ID]);
+  // The pool and the jobs are asked for together, so their order is not fixed.
+  const [first, ...rest] = api.state.requests.slice(before).map((request) => request.path + request.search);
+  assert.equal(first, `/api/v1/workers/${WORKER_ID}`);
+  assert.deepEqual(rest.sort(), [ACTIVE_JOBS_REQUEST, `/api/v1/worker-pools/${POOL_ID}`]);
+});
+
+test("a worker with no active jobs says so without asking for them", async () => {
+  handler.data.workers = [worker({ active_jobs: 0 })];
+  const before = api.state.requests.length;
+  const { body } = await dashboard.get(`/workers/${WORKER_ID}`);
+  assert.match(visibleText(body), /Active jobs No active jobs\./);
+  assert.deepEqual(jobRequests(before), []);
+});
+
+test("jobs are asked for when the count is missing, and an empty list is not an error", async () => {
+  handler.data.workers = [worker({ active_jobs: null })];
+  let before = api.state.requests.length;
+  let { body } = await dashboard.get(`/workers/${WORKER_ID}`);
+  assert.deepEqual(jobRequests(before), [ACTIVE_JOBS_REQUEST]);
+  assert.deepEqual(linkedJobs(body), [JOB_ID]);
+
+  // The job ended between the two requests: the count still says 1.
+  handler.data.workers = [worker({ active_jobs: 1 })];
+  handler.data.activeJobs = {};
+  before = api.state.requests.length;
+  ({ body } = await dashboard.get(`/workers/${WORKER_ID}`));
+  assert.deepEqual(jobRequests(before), [ACTIVE_JOBS_REQUEST]);
+  assert.match(visibleText(body), /Active jobs No active jobs\./);
+  assert.equal(testid(body, "problem-kind"), undefined);
+  assert.equal(testid(body, "worker-capacity"), "1 / 2");
+});
+
+test("a failed jobs request is reported in its card and leaves the rest of the page", async () => {
+  const cases = {
+    server: envelope(500, "INTERNAL_ERROR", "req-500"),
+    forbidden: envelope(403, "INSUFFICIENT_SCOPE"),
+    not_found: envelope(404, "NOT_FOUND"),
+    invalid: { body: { items: "odd" } },
+  };
+  for (const [kind, problem] of Object.entries(cases)) {
+    jobsProblem = problem;
+    const { status, body } = await dashboard.get(`/workers/${WORKER_ID}`);
+    assert.equal(status, 200, kind);
+    assert.deepEqual(testids(body, "problem-kind"), [kind]);
+    assert.match(visibleText(body), new RegExp(`Active jobs ${kind} `), "the problem is under the card's heading");
+    assert.match(body, /<h1[^>]*>worker-one<\/h1>/, kind);
+    assert.match(body, /chromium/, kind);
+    assert.doesNotMatch(visibleText(body), /No active jobs/, kind);
+  }
+});
+
+test("a list no worker could hold, from an API without the worker filter, gives a message and no rows", async () => {
+  handler.data.ignoresActiveWorker = true;
+  const cases = {
+    "a finished job": [job(), job({ id: "00000000-0000-4000-8000-000000000001", status: "SUCCEEDED" })],
+    "more jobs than a worker can hold": many(101, ({ id }) => job({ id })),
+  };
+  for (const [name, jobs] of Object.entries(cases)) {
+    handler.data.jobs = jobs;
+    const { status, body } = await dashboard.get(`/workers/${WORKER_ID}`);
+    assert.equal(status, 200, name);
+    assert.equal(
+      testid(body, "active-jobs-unsupported"),
+      "This API version cannot list a worker&#x27;s jobs. Upgrade the API.",
+      name,
+    );
+    assert.deepEqual(linkedJobs(body), [], name);
+    assert.doesNotMatch(visibleText(body), /No active jobs/, name);
+    assert.match(body, /chromium/, name);
+  }
+});
+
+test("a worker holding the most jobs it can has them all listed", async () => {
+  handler.data.jobs = many(100, ({ id }) => job({ id }));
+  handler.data.activeJobs = Object.fromEntries(handler.data.jobs.map(({ id }) => [id, WORKER_ID]));
+  const { body } = await dashboard.get(`/workers/${WORKER_ID}`);
+  assert.equal(linkedJobs(body).length, 100);
+});
+
+test("the fake API filters jobs by the worker holding them, like the real one", () => {
+  const ask = (query) => handler(new URL(`http://fake/api/v1/jobs?${query}`));
+  assert.deepEqual(ask(`active_worker_id=${WORKER_ID}`).body.items, [job()], "a row does not name its worker");
+  assert.deepEqual(ask(`active_worker_id=${WORKER_ID}&status=QUEUED`).body.items, []);
+  assert.deepEqual(ask(`active_worker_id=${MISSING_ID}`).body.items, []);
+  assert.equal(ask("active_worker_id=nope").status, 422);
+  handler.data.ignoresActiveWorker = true;
+  assert.deepEqual(ask("active_worker_id=nope").body.items, [job()]);
 });
 
 test("worker pages keep a heading and the navigation when the API fails", async () => {
@@ -191,9 +351,15 @@ test("worker pages keep a heading and the navigation when the API fails", async 
 });
 
 test("a missing worker and a malformed id give a not-found page without calling the API", async () => {
+  let before = api.state.requests.length;
   const missing = await dashboard.get(`/workers/${MISSING_ID}`);
   assert.equal(missing.status, 404);
-  const before = api.state.requests.length;
+  assert.deepEqual(
+    api.state.requests.slice(before).map((request) => request.path),
+    [`/api/v1/workers/${MISSING_ID}`],
+    "no pool and no jobs are asked for",
+  );
+  before = api.state.requests.length;
   const malformed = await dashboard.get("/workers/not-a-uuid%2F..%2Fjobs");
   assert.equal(malformed.status, 404);
   assert.equal(api.state.requests.length, before);

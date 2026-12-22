@@ -41,6 +41,20 @@ export function fleetOrder<T extends { status: string | null; silent: boolean }>
   return [...entries].sort((a, b) => rank(a) - rank(b));
 }
 
+/** The most jobs the scheduler gives one worker: `MAX_WORKER_CONCURRENCY` in the API's `scheduler/capacity.py`. */
+export const WORKER_JOBS_CAP = 100;
+
+const ACTIVE_STATES = ["DISPATCHED", "RUNNING", "CANCEL_REQUESTED"];
+
+/**
+ * Whether a list can be one worker's active jobs. An API older than the `active_worker_id` filter ignores it and
+ * returns every job, and a row does not name its worker, so a list no worker could hold is the only sign.
+ * It is not proof: 100 jobs or fewer, all active, pass even when they are on other workers.
+ */
+export function couldBeActiveJobs(jobs: ReadonlyArray<{ status: string | null }>): boolean {
+  return jobs.length <= WORKER_JOBS_CAP && jobs.every((job) => job.status !== null && ACTIVE_STATES.includes(job.status));
+}
+
 const REASONS: Record<string, string> = {
   NO_WORKER_ONLINE: "No worker online",
   NO_COMPATIBLE_WORKER: "No compatible worker",
