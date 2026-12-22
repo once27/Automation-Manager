@@ -7,7 +7,8 @@ out does: an empty report must mean that everything was looked up.
     scan_report.py pins EXPORT                      (prints ``name==version`` lines)
     scan_report.py python --exit-code N --report R --all EXPORT --production EXPORT
     scan_report.py pnpm --exit-code N --report R --label TEXT
-    scan_report.py image --exit-code N --report R --packages CYCLONEDX --label TEXT
+    scan_report.py image --exit-code N --report R --packages CYCLONEDX
+                         --worker PYPROJECT --label TEXT
 
 The summary goes to ``$GITHUB_STEP_SUMMARY``, and every finding to the log. Names,
 versions and ids come from outside (the lock files of a pull request, public
@@ -20,6 +21,7 @@ import json
 import os
 import re
 import sys
+import tomllib
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -30,10 +32,19 @@ SEVERITIES = ("critical", "high", "medium", "low", "negligible", "unknown")
 _SAME_SEVERITY = {"moderate": "medium", "info": "negligible"}
 # GitHub drops a summary above 1 MiB. The log has every row.
 MAX_ROWS = 100
-IMAGE_NOTE = (
-    "Ubuntu packages are listed by source package. **Not covered:** the browsers that "
-    "Playwright brings, which Grype does not recognize. Compare their version with "
-    "the current Chrome release by hand."
+# One browser can have hundreds of findings, which would push all others out.
+MAX_ROWS_PER_PACKAGE = 5
+# A package whose worst finding is one of these is in the table whatever its length.
+# pip-audit knows no severity, so an unknown one may be critical.
+_ALWAYS_SHOWN = ("critical", "high", "unknown")
+# The browsers in the image and the name Grype gives each. Grype 0.122.1 knows Chrome
+# only by a byte pattern that Playwright's build lacks, and has no rule for the
+# headless shell or WebKit. A later version may find more, so the report decides.
+_BROWSERS = (
+    ("Chromium", "chrome"),
+    ("Chromium's headless shell", "chrome-headless-shell"),
+    ("Firefox", "firefox"),
+    ("WebKit", "webkit"),
 )
 _EXPORTED = re.compile(r"([A-Za-z0-9][A-Za-z0-9._-]*)==([A-Za-z0-9.!+_-]+)( *;.*)?")
 _UNPRINTABLE = re.compile(r"[^A-Za-z0-9 .,_+~:@/<>=()-]")
@@ -153,12 +164,56 @@ def pnpm_findings(report: dict[str, Any]) -> tuple[list[Finding], int]:
                     str(found["paths"][0]) if found["paths"] else "",
                 )
             )
-    if any(report["metadata"]["vulnerabilities"].values()) and not findings:
-        raise ScanFailed("pnpm audit counted findings that its report does not list")
+    # pnpm takes hidden advisories out of the list but not out of the count. Both have
+    # one entry for each vulnerable version. It never lists informational ones.
+    counted = Counter(
+        {
+            severity_of(name): int(number)
+            for name, number in report["metadata"]["vulnerabilities"].items()
+            if name != "info"
+        }
+    )
+    hidden = counted - Counter(finding.severity for finding in findings)
+    if hidden:
+        raise ScanFailed(
+            f"pnpm audit counted findings that its report does not list "
+            f"({by_severity(hidden)}). A setting hides them: remove auditConfig "
+            "(pnpm-workspace.yaml, package.json) or audit-level (.npmrc). To hide one "
+            "on purpose, change this check in scripts/ci/scan_report.py so that the "
+            "decision can be reviewed"
+        )
     count = int(report["metadata"]["totalDependencies"])
     if count == 0:
         raise ScanFailed("pnpm audit looked at no packages")
     return findings, count
+
+
+def pnpm_note(report: dict[str, Any]) -> str:
+    number = int(report["metadata"]["vulnerabilities"].get("info", 0))
+    if not number:
+        return ""
+    return f"pnpm also counted {number} informational findings, which it never lists."
+
+
+def by_severity(counts: Counter[str]) -> str:
+    return ", ".join(f"{counts[name]} {name}" for name in SEVERITIES if counts[name])
+
+
+def read_worker_pins(path: Path) -> set[tuple[str, str]]:
+    """The worker's own dependencies, each an exact pin in its pyproject.toml."""
+    try:
+        project = tomllib.loads(path.read_text(encoding="utf-8"))["project"]
+    except OSError:
+        raise ScanFailed("the worker's pyproject.toml cannot be read") from None
+    pins: set[tuple[str, str]] = set()
+    for line in project["dependencies"]:
+        match = _EXPORTED.fullmatch(line)
+        if match is None:
+            raise ScanFailed("the worker has a dependency that is no exact pin")
+        pins.add((match[1].lower(), match[2]))
+    if not pins:
+        raise ScanFailed("the worker has no dependencies")
+    return pins
 
 
 def _source_package(artifact: dict[str, Any]) -> str:
@@ -168,7 +223,7 @@ def _source_package(artifact: dict[str, Any]) -> str:
 
 
 def image_findings(
-    report: dict[str, Any], packages: dict[str, Any]
+    report: dict[str, Any], packages: dict[str, Any], worker: set[tuple[str, str]]
 ) -> tuple[list[Finding], int]:
     # Without a known distribution Grype matches no system package, and says nothing.
     if not (report.get("distro") or {}).get("name"):
@@ -177,9 +232,25 @@ def image_findings(
         str(component.get("purl", "")).split("/")[0]
         for component in packages.get("components", [])
     )
-    for kind in ("pkg:deb", "pkg:pypi"):
-        if not kinds[kind]:
-            raise ScanFailed(f"Grype found no {kind} packages in the image")
+    if not kinds["pkg:deb"]:
+        raise ScanFailed("Grype found no pkg:deb packages in the image")
+    # The base image has Python packages of its own, so any one proves nothing.
+    missing = worker - {
+        (str(component["name"]).lower(), str(component.get("version")))
+        for component in packages.get("components", [])
+        if str(component.get("purl", "")).startswith("pkg:pypi/")
+    }
+    if missing:
+        names = ", ".join(f"{plain(n)} {plain(v)}" for n, v in sorted(missing))
+        raise ScanFailed(f"Grype did not find the worker's Python packages: {names}")
+    # Grype says nothing about a release its database does not have. A supported one
+    # always has some flaw without a fix.
+    if not any(match["artifact"]["type"] == "deb" for match in report["matches"]):
+        distro = f"{report['distro']['name']} {report['distro'].get('version', '')}"
+        raise ScanFailed(
+            f"Grype has no finding for any of the {kinds['pkg:deb']} system packages: "
+            f"its database probably does not have {plain(distro.strip())}"
+        )
     findings = [
         Finding(
             severity_of(match["vulnerability"].get("severity")),
@@ -192,6 +263,32 @@ def image_findings(
         for match in report["matches"]
     ]
     return findings, sum(count for kind, count in kinds.items() if kind)
+
+
+def image_note(report: dict[str, Any], packages: dict[str, Any]) -> str:
+    purls = [str(c.get("purl", "")) for c in packages.get("components", [])]
+    missing = [
+        browser
+        for browser, name in _BROWSERS
+        if not any(purl.startswith(f"pkg:generic/{name}@") for purl in purls)
+    ]
+    notes = ["Ubuntu packages are listed by source package."]
+    if missing:
+        notes.append(
+            f"**Not covered:** {', '.join(missing)}, which Grype did not recognize. "
+            "Compare the version with the current release by hand."
+        )
+    # Only the kernel's headers are ignored by default; a .grype.yaml can add more.
+    ignored = len(report.get("ignoredMatches") or [])
+    notes.append(f"Matches that Grype's rules ignored: {ignored}.")
+    alerts = Counter(
+        str(alert["message"])
+        for package in report.get("alertsByPackage") or []
+        for alert in package["alerts"]
+    )
+    for message, number in sorted(alerts.items()):
+        notes.append(f"**Grype warns** for {number} packages: `{plain(message)}`.")
+    return " ".join(notes)
 
 
 def link(advisory: str) -> str:
@@ -214,6 +311,34 @@ def order(finding: Finding) -> tuple[object, ...]:
     )
 
 
+def table(findings: list[Finding]) -> list[str]:
+    """The worst rows of each package, and how many more it has."""
+    packages: dict[tuple[str, str], list[Finding]] = {}
+    for finding in findings:
+        packages.setdefault((finding.package, finding.version), []).append(finding)
+    rows = sorted(
+        (row for group in packages.values() for row in group[:MAX_ROWS_PER_PACKAGE]),
+        key=order,
+    )
+    kept = {g[0] for g in packages.values() if g[0].severity in _ALWAYS_SHOWN}
+    kept.update(rows[:MAX_ROWS])
+    lines: list[str] = []
+    for finding in (row for row in rows if row in kept):
+        name = f"| `{plain(finding.package)}` | `{plain(finding.version)}` |"
+        lines.append(
+            f"| {finding.severity} {name} {link(finding.advisory)} "
+            f"| `{plain(finding.fixed) or '-'}` | `{plain(finding.where) or '-'}` |"
+        )
+        group = packages[finding.package, finding.version]
+        shown = [row for row in group if row in kept]
+        if finding == shown[-1] and len(group) > len(shown):
+            rest = Counter(row.severity for row in group if row not in kept)
+            lines.append(f"| ... {name} {rest.total()} more: {by_severity(rest)} | | |")
+    if len(findings) > len(kept):
+        lines += ["", f"{len(findings) - len(kept)} more are in the job's log."]
+    return lines
+
+
 def render(title: str, count: int, found: Iterable[Finding], note: str) -> str:
     findings = sorted(set(found), key=order)
     lines = [f"## {title}", "", f"{count} packages looked up. {note}".strip(), ""]
@@ -229,15 +354,8 @@ def render(title: str, count: int, found: Iterable[Finding], note: str) -> str:
         "",
         "| Severity | Package | Version | Advisory | Fixed in | Where |",
         "|---|---|---|---|---|---|",
+        *table(findings),
     ]
-    for finding in findings[:MAX_ROWS]:
-        lines.append(
-            f"| {finding.severity} | `{plain(finding.package)}` "
-            f"| `{plain(finding.version)}` | {link(finding.advisory)} "
-            f"| `{plain(finding.fixed) or '-'}` | `{plain(finding.where) or '-'}` |"
-        )
-    if len(findings) > MAX_ROWS:
-        lines += ["", f"{len(findings) - MAX_ROWS} more are in the job's log."]
     return "\n".join([*lines, ""])
 
 
@@ -266,6 +384,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
             command.add_argument("--label", required=True)
         if name == "image":
             command.add_argument("--packages", type=Path, required=True)
+            command.add_argument("--worker", type=Path, required=True)
     return parser.parse_args(argv)
 
 
@@ -280,12 +399,13 @@ def scan(args: argparse.Namespace) -> tuple[list[Finding], int, str]:
     if args.command == "pnpm":
         findings, count = pnpm_findings(report)
         check_exit_code(args.exit_code, findings)
-        return findings, count, ""
+        return findings, count, pnpm_note(report)
     # Grype is not told to fail on findings, so any other code is an error.
     if args.exit_code != 0:
         raise ScanFailed(f"the scanner ended with exit code {args.exit_code}")
-    findings, count = image_findings(report, read_json(args.packages))
-    return findings, count, IMAGE_NOTE
+    packages = read_json(args.packages)
+    findings, count = image_findings(report, packages, read_worker_pins(args.worker))
+    return findings, count, image_note(report, packages)
 
 
 def main(argv: list[str]) -> int:

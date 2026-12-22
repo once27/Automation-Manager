@@ -20,6 +20,10 @@ on:
       - "uv.lock"
       - "pnpm-lock.yaml"
       - "pnpm-workspace.yaml"
+      # Settings here can hide findings.
+      - "package.json"
+      - ".npmrc"
+      - ".grype.yaml"
       - "**/Dockerfile"
       - ".github/workflows/security.yml"
       - "scripts/ci/scan_report.py"
@@ -144,4 +148,5 @@ jobs:
             -o "cyclonedx-json=$RUNNER_TEMP/packages.json" || code=$?
           python3 scripts/ci/scan_report.py image --exit-code "$code" \
             --report "$RUNNER_TEMP/grype.json" --packages "$RUNNER_TEMP/packages.json" \
+            --worker workers/agent/pyproject.toml \
             --label "Worker image (workers/docker/Dockerfile)"

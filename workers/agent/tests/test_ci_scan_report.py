@@ -62,7 +62,7 @@ def _pnpm(severity: str | None = None, name: str = "minimatch") -> dict[str, Any
     return {
         "advisories": {"1": advisory} if severity else {},
         "metadata": {
-            "vulnerabilities": {"moderate": int(severity is not None)},
+            "vulnerabilities": {severity: 1} if severity else {"moderate": 0},
             "totalDependencies": 340,
         },
     }
@@ -84,14 +84,25 @@ def _match(severity: str, name: str, source: str, fixed: list[str]) -> dict[str,
     }
 
 
+def _python_match() -> dict[str, Any]:
+    match = _match("Medium", "filelock", "filelock", ["4.3.0"])
+    match["artifact"]["type"] = "python"
+    return match
+
+
 def _image(*matches: dict[str, Any]) -> dict[str, Any]:
     return {"distro": {"name": "ubuntu"}, "matches": list(matches)}
 
 
-PACKAGES = {
+WORKER = """[project]
+dependencies = ["playwright==1.65.1", "psutil==7.2.2"]
+"""
+PACKAGES: dict[str, Any] = {
     "components": [
-        {"purl": "pkg:deb/ubuntu/libc6@2.39"},
-        {"purl": "pkg:pypi/playwright@1.65.1"},
+        {"name": "libc6", "purl": "pkg:deb/ubuntu/libc6@2.39"},
+        {"name": "playwright", "version": "1.65.1", "purl": "pkg:pypi/playwright"},
+        {"name": "psutil", "version": "7.2.2", "purl": "pkg:pypi/psutil@7.2.2"},
+        {"name": "firefox", "purl": "pkg:generic/firefox@159.0"},
         {"type": "file"},
     ]
 }
@@ -107,6 +118,7 @@ class Run:
         self._write("all.txt", EXPORT)
         self._write("production.txt", PRODUCTION)
         self._write("packages.json", json.dumps(PACKAGES))
+        self._write("pyproject.toml", WORKER)
 
     def _write(self, name: str, text: str) -> Path:
         path = self.folder / name
@@ -128,6 +140,7 @@ class Run:
             args += ["--label", "The label"]
         if command == "image":
             args += ["--packages", str(self.folder / "packages.json")]
+            args += ["--worker", str(self.folder / "pyproject.toml")]
         return subprocess.run(
             [sys.executable, "-I", str(SCRIPT), *args],
             check=False,
@@ -157,7 +170,7 @@ def test_findings_are_listed_and_do_not_fail_the_job(run: Run) -> None:
 
 @pytest.mark.parametrize(
     ("command", "report"),
-    [("python", _python()), ("pnpm", _pnpm()), ("image", _image())],
+    [("python", _python()), ("pnpm", _pnpm())],
 )
 def test_a_complete_scan_without_findings_says_so(
     run: Run, command: str, report: dict[str, Any]
@@ -210,6 +223,8 @@ def _unlisted() -> dict[str, Any]:
         ("image", _image(), 1, "exit code 1"),
         ("image", {"distro": None, "matches": []}, 0, "distribution"),
         ("image", {"distro": {"name": "ubuntu"}}, 0, "unknown form"),
+        ("image", _image(), 0, "any of the 1 system packages"),
+        ("image", _image(_python_match()), 0, "any of the 1 system packages"),
     ],
 )
 def test_a_scan_that_proves_nothing_fails(
@@ -223,13 +238,72 @@ def test_a_scan_that_proves_nothing_fails(
     assert "No known vulnerabilities" not in summary
 
 
-@pytest.mark.parametrize("kind", ["pkg:deb", "pkg:pypi"])
-def test_an_image_whose_packages_were_not_found_fails(run: Run, kind: str) -> None:
-    left = [c for c in PACKAGES["components"] if kind not in c.get("purl", "")]
+@pytest.mark.parametrize(
+    ("purl", "reason"),
+    [
+        ("pkg:deb", "no pkg:deb packages"),
+        # Playwright is in the base image too; psutil only in the worker's own.
+        ("pkg:pypi/psutil", "the worker's Python packages: psutil 7.2.2"),
+    ],
+)
+def test_an_image_whose_packages_were_not_found_fails(
+    run: Run, purl: str, reason: str
+) -> None:
+    left = [c for c in PACKAGES["components"] if purl not in c.get("purl", "")]
     (run.folder / "packages.json").write_text(json.dumps({"components": left}))
-    done = run("image", _image())
+    done = run("image", _image(_match("Low", "bash", "bash", [])))
     assert done.returncode == 1
-    assert f"no {kind} packages" in done.stderr
+    assert reason in done.stderr
+
+
+def test_a_worker_package_of_another_version_does_not_count(run: Run) -> None:
+    (run.folder / "pyproject.toml").write_text(WORKER.replace("7.2.2", "7.2.3"))
+    done = run("image", _image(_match("Low", "bash", "bash", [])))
+    assert done.returncode == 1
+    assert "the worker's Python packages: psutil 7.2.3" in done.stderr
+
+
+def test_the_workers_real_dependencies_can_be_read() -> None:
+    pins = scan_report.read_worker_pins(ROOT / "workers" / "agent" / "pyproject.toml")
+    assert "psutil" in {name for name, _ in pins}
+
+
+def test_findings_that_a_pnpm_setting_hides_fail_the_job(run: Run) -> None:
+    report = _pnpm("critical")
+    report["metadata"]["vulnerabilities"] = {"critical": 1, "high": 2, "low": 1}
+    done = run("pnpm", report, code=1)
+    assert done.returncode == 1
+    assert "does not list (2 high, 1 low)" in done.stderr
+    assert "auditConfig" in done.stderr and "audit-level" in done.stderr
+
+
+def test_what_pnpm_counts_without_hiding_is_no_failure(run: Run) -> None:
+    # One advisory in two versions counts twice; informational ones are never listed.
+    report = _pnpm("high")
+    report["advisories"]["1"]["findings"].append({"version": "3.0.4", "paths": ["a"]})
+    report["metadata"]["vulnerabilities"] = {"info": 3, "high": 2}
+    done = run("pnpm", report, code=1)
+    assert done.returncode == 0, done.stderr
+    assert "3 informational findings" in run.summary.read_text(encoding="utf-8")
+
+
+def test_the_summary_says_what_grype_left_out(run: Run) -> None:
+    report = _image(_match("Low", "bash", "bash", []))
+    assert run("image", report).returncode == 0
+    summary = run.summary.read_text(encoding="utf-8")
+    # Firefox is among the packages, so it is covered.
+    missing = "**Not covered:** Chromium, Chromium's headless shell, WebKit, which"
+    assert missing in summary
+    assert "rules ignored: 0." in summary and "Grype warns" not in summary
+
+    alert = {"type": "distro-eol", "message": "Package is from <b> distro: ubuntu"}
+    report["alertsByPackage"] = [{"package": {}, "alerts": [alert]}] * 2
+    report["ignoredMatches"] = [{}, {}, {}]
+    assert run("image", report).returncode == 0
+    summary = run.summary.read_text(encoding="utf-8")
+    assert "rules ignored: 3." in summary
+    warning = "for 2 packages: `Package is from <b> distro: ubuntu`"
+    assert warning in summary
 
 
 def test_untrusted_text_cannot_leave_its_table_cell(run: Run) -> None:
@@ -269,7 +343,37 @@ def test_one_flaw_in_a_source_package_is_one_row_and_the_worst_comes_first(
     assert packages == ["zlib", "glibc", "bash", "tar"]
     summary = run.summary.read_text(encoding="utf-8")
     assert "| high | 2 | 1 |" in summary and "| unknown | 1 | 0 |" in summary
-    assert "**Not covered:** the browsers" in summary
+
+
+def _many(severity: str, package: str, count: int) -> list[dict[str, Any]]:
+    matches = [_match(severity, package, package, []) for _ in range(count)]
+    for number, match in enumerate(matches):
+        match["vulnerability"]["id"] = f"CVE-2026-{10000 + number}"
+    return matches
+
+
+def test_a_package_with_many_findings_does_not_hide_the_others(run: Run) -> None:
+    firefox = [*_many("Critical", "firefox", 120), *_many("High", "firefox", 7)]
+    for number, match in enumerate(firefox):
+        match["vulnerability"]["id"] = f"CVE-2026-{20000 + number}"
+    done = run("image", _image(*firefox, _match("High", "shadow", "shadow", [])))
+    assert done.returncode == 0, done.stderr
+    assert len(done.stdout.splitlines()) == 128
+    summary = run.summary.read_text(encoding="utf-8")
+    assert summary.count("| critical | `firefox` |") == 5
+    rest = "| ... | `firefox` | `2.39` | 122 more: 115 critical, 7 high | | |"
+    assert rest in summary
+    assert "| high | `shadow` |" in summary
+    assert "122 more are in the job's log." in summary
+
+
+def test_every_package_with_a_high_finding_is_shown(run: Run) -> None:
+    matches = [m for n in range(130) for m in _many("High", f"p{n}", 2)]
+    done = run("image", _image(*matches, *_many("Medium", "tar", 1)))
+    assert done.returncode == 0, done.stderr
+    summary = run.summary.read_text(encoding="utf-8")
+    assert all(f"| high | `p{n}` |" in summary for n in range(130))
+    assert "`tar`" not in summary
 
 
 def test_a_long_list_is_cut_in_the_summary_and_whole_in_the_log(run: Run) -> None:
@@ -304,6 +408,8 @@ def test_the_workflow_is_pinned_read_only_and_cannot_hide_a_failure() -> None:
     assert re.findall(r"^ *permissions:\n((?: +.*\n)+)", text, re.MULTILINE) == [
         "  contents: read\n"
     ]
+    # Also not in the one-line form, such as `permissions: write-all` on a job.
+    assert text.count("permissions:") == 1
     assert not re.search(
         r"secrets\.|continue-on-error|pull_request_target|upload",
         text.split("\non:")[1],
@@ -311,3 +417,31 @@ def test_the_workflow_is_pinned_read_only_and_cannot_hide_a_failure() -> None:
     # A scanner may exit with 1; its code goes to the script, which decides.
     assert text.count("|| code=$?") == text.count('--exit-code "$code"') == 4
     assert "|| true" not in text
+
+
+def test_the_workflow_checks_its_tools_and_looks_up_every_package() -> None:
+    text = re.sub(r" *\\\n *", " ", WORKFLOW.read_text(encoding="utf-8"))
+    lines = [line.strip() for line in text.splitlines()]
+    archive = '"$RUNNER_TEMP/grype.tar.gz"'
+    check = 'echo "$SHA256  $RUNNER_TEMP/grype.tar.gz" | sha256sum --check --strict'
+    unpack = f'tar -xzf {archive} -C "$RUNNER_TEMP/grype" grype'
+    assert lines.index(check) < lines.index(unpack)
+    assert re.search(r'^ +SHA256: "[0-9a-f]{64}"$', text, re.MULTILINE)
+    assert re.search(r'^ +checksum: "[0-9a-f]{64}"$', text, re.MULTILINE)
+    install = (
+        'uv pip install --python "$RUNNER_TEMP/pip-audit" --only-binary :all: '
+        "--require-hashes -r scripts/ci/pip-audit-requirements.txt"
+    )
+    export = (
+        "uv export --locked --all-packages --all-extras --no-emit-workspace "
+        '--no-hashes --no-annotate --no-header "$@"'
+    )
+    for command in (
+        install,
+        export,
+        'export_lock --all-groups > "$RUNNER_TEMP/all.txt"',
+        'export_lock --no-dev > "$RUNNER_TEMP/production.txt"',
+        'pnpm audit --prod --json > "$RUNNER_TEMP/production.json" || code=$?',
+        'pnpm audit --dev --json > "$RUNNER_TEMP/development.json" || code=$?',
+    ):
+        assert lines.count(command) == 1, command
