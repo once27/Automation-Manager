@@ -281,6 +281,8 @@ jobs:
   # of the service check below does not hide it.
   windows-firewall:
     name: Windows firewall rules for job pages
+    needs: changes
+    if: needs.changes.outputs.workers == 'true'
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
@@ -300,6 +302,8 @@ jobs:
   # install.ps1, so only on a throwaway machine.
   windows-native-worker:
     name: Worker as a Windows service
+    needs: changes
+    if: needs.changes.outputs.workers == 'true'
     runs-on: windows-latest
     # Each release the script installs downloads its own Python packages and browser.
     timeout-minutes: 60

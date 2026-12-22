@@ -734,5 +734,3 @@ def test_ci_runs_the_firewall_proof_in_a_job_of_its_own() -> None:
     assert job, "no windows-firewall job"
     assert "runs-on: windows-latest" in job[1]
     assert "workers/windows/check_firewall.ps1" in job[1]
-    # Never skipped here: `changes` on main may gate it on workers/ later.
-    assert not re.search(r"(?m)^    if:", job[1])
