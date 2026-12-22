@@ -12,8 +12,9 @@
 # -UvPath names uv 0.13.7 if the one on PATH is another. -WrapperPath names a local
 # copy of WinSW 2.15.0 (WinSW.NET462.exe) instead of downloading it.
 #
-# A new release is built beside the running one and checked under a temporary
-# service account. Only then does the service's definition name it. If it then does
+# A new release is built beside the running one, gets its firewall rules, and is
+# checked under a temporary service account. Only then does the service's definition
+# name it. If it then does
 # not stay running, the release before is put back. A service the operator has
 # disabled stays disabled. Drain the worker first: an update stops it.
 #
@@ -21,7 +22,8 @@
 # removed there by this elevated script, the service is stopped and the folders are
 # checked for links.
 #
-# Dot-sourcing it defines the functions and runs nothing (check_native.ps1 does).
+# Dot-sourcing it defines the functions and runs nothing (check_native.ps1 and
+# check_firewall.ps1 do).
 
 [CmdletBinding()]
 param(
@@ -74,10 +76,19 @@ $ReadySeconds = 90
 $SettleSeconds = 20
 $ProfileListKey = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList'
 $ServiceProfiles = Join-Path $env:SystemRoot 'ServiceProfiles'
+# What check.py --all prints last if every check passed. Any installer may judge any
+# release by it, so it must not change; the other lines can.
+$AllChecksPassed = 'ok: every check passed'
+# What launch.py removes from the worker's environment, removed from the build's too:
+# some would have another Node run, or fetch another system's browser.
+$RemovedVariables = @(
+    'DEBUG', 'PWDEBUG', 'npm_config_pwdebug', 'npm_package_config_pwdebug', 'NODE_OPTIONS',
+    'PLAYWRIGHT_NODEJS_PATH', 'PLAYWRIGHT_HOST_PLATFORM_OVERRIDE', 'SELENIUM_REMOTE_URL'
+)
 # What could not be removed; reported at the end, with exit code 1.
 $Leftovers = New-Object Collections.ArrayList
-# Profiles that Windows still has loaded, which only a restart is sure to end; reported
-# too, and no failure of the action.
+# Reported too, and no failure of the action: profiles that Windows still has loaded,
+# which only a restart is sure to end, and a release from before the firewall check.
 $Warnings = New-Object Collections.ArrayList
 
 # ---- general
@@ -334,15 +345,18 @@ function Copy-ReleaseFiles([string]$Release) {
         ForEach-Object { Remove-Tree $_.FullName }
 }
 
+function Get-TextHash([string]$Text) {
+    $bytes = [Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($Text))
+    return ([BitConverter]::ToString($bytes) -replace '-', '').ToLower()
+}
+
 # Named for what is in it, and for the Python patch: the same give the same release.
 function Get-ReleaseId([string]$Folder) {
-    $sha = [Security.Cryptography.SHA256]::Create()
     $root = (Get-Item -LiteralPath $Folder).FullName
     $lines = @(Get-ChildItem -LiteralPath $root -Recurse -File -Force | ForEach-Object {
             '{0} {1}' -f $_.FullName.Substring($root.Length + 1), (Get-FileHash -LiteralPath $_.FullName).Hash
         } | Sort-Object)
-    $bytes = [Text.Encoding]::UTF8.GetBytes(($lines + "python $PythonVersion") -join "`n")
-    $hash = ([BitConverter]::ToString($sha.ComputeHash($bytes)) -replace '-', '').ToLower()
+    $hash = Get-TextHash (($lines + "python $PythonVersion") -join "`n")
     return "$PythonVersion-$($hash.Substring(0, 12))"
 }
 
@@ -370,10 +384,11 @@ function Install-Python([string]$Uv) {
 
 function Install-Dependencies([string]$Uv, [string]$Python, [string]$Release) {
     $saved = @{}
-    foreach ($name in @('UV_PROJECT_ENVIRONMENT', 'UV_LINK_MODE', 'PLAYWRIGHT_BROWSERS_PATH')) {
+    foreach ($name in @('UV_PROJECT_ENVIRONMENT', 'UV_LINK_MODE', 'PLAYWRIGHT_BROWSERS_PATH') + $RemovedVariables) {
         $saved[$name] = [Environment]::GetEnvironmentVariable($name)
     }
     try {
+        foreach ($name in $RemovedVariables) { [Environment]::SetEnvironmentVariable($name, $null) }
         $env:UV_PROJECT_ENVIRONMENT = Join-Path $Release '.venv'
         # Copies: a hard link keeps the permissions of the cache in the builder's
         # profile, which the service account may not read.
@@ -432,6 +447,193 @@ function Remove-OldReleases([string]$Current, [string]$Previous) {
     }
 }
 
+# ---- firewall rules
+
+# They keep a release's job pages off cloud metadata services: all of link-local, and
+# the single addresses that are elsewhere. They name programs, not accounts, so they
+# hold for the worker's service and the check service alike. Loopback is not blocked.
+# check_firewall.ps1 proves in CI that they work.
+#
+# Single addresses only, each as its vendor documents it: the ranges around them
+# hold other services, DNS and time among them.
+$BlockedAddresses = @(
+    # IPv4 and IPv6 link-local: most clouds' metadata (169.254.169.254).
+    '169.254.0.0/16', 'fe80::/10'
+    # AWS instance metadata over IPv6:
+    # https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/instancedata-data-retrieval.html
+    'fd00:ec2::254'
+    # AWS EKS Pod Identity credentials over IPv6:
+    # https://docs.aws.amazon.com/eks/latest/userguide/pod-id-agent-setup.html
+    'fd00:ec2::23'
+    # Google Compute Engine metadata on IPv6-only VMs:
+    # https://docs.cloud.google.com/compute/docs/metadata/querying-metadata
+    'fd20:ce::254'
+    # Oracle Cloud metadata on IPv6-only VNICs:
+    # https://docs.oracle.com/en-us/iaas/Content/Compute/Tasks/gettingmetadata.htm
+    'fd00:c1::a9fe:a9fe'
+    # Alibaba Cloud instance metadata:
+    # https://www.alibabacloud.com/help/en/ecs/user-guide/view-instance-metadata
+    '100.100.100.200'
+)
+# Azure's platform address. Its ports 80 and 32526 are the VM agent's (WireServer),
+# which these rules leave alone by naming programs; it also serves DNS and DHCP,
+# so only those two ports are blocked:
+# https://learn.microsoft.com/en-us/azure/virtual-network/what-is-ip-address-168-63-129-16
+$AzureAddress = '168.63.129.16'
+$AzurePorts = @('80', '32526')
+$RuleGroup = 'BrowserFleet metadata block'
+
+# A rule does nothing while the firewall is off, and where a company policy has local
+# rules ignored. For every network type, not only the one in use: that can change.
+function Assert-FirewallUsable {
+    try {
+        $profiles = @(Get-NetFirewallProfile -PolicyStore ActiveStore -ErrorAction Stop)
+    } catch {
+        throw "Windows Firewall does not answer, so nothing would keep job pages off cloud metadata services: $($_.Exception.Message)"
+    }
+    $wrong = @(foreach ($name in @('Domain', 'Private', 'Public')) {
+            $found = @($profiles | Where-Object { $_.Name -eq $name })
+            if ($found.Count -ne 1) { "its settings for $name networks cannot be read" }
+            elseif ("$($found[0].Enabled)" -ne 'True') { "it is off for $name networks" }
+            elseif ("$($found[0].AllowLocalFirewallRules)" -eq 'False') { "a policy ignores local rules for $name networks" }
+        })
+    Assert-That ($wrong.Count -eq 0) "Windows Firewall cannot keep job pages off cloud metadata services: $($wrong -join '; '). Turn it on, and let local rules apply, for every network type. There is no option to go on without it."
+}
+
+# The name of a release's group of rules. It holds the path, so one release must not be
+# known by two: a short (8.3) path would name a group that is never found again.
+function Get-RuleGroup([string]$Id) {
+    Assert-That ($Id -match '^[0-9A-Za-z][0-9A-Za-z.-]*$') "'$Id' is not a release"
+    $release = Get-ReleasePath $Id
+    Assert-That ([IO.Path]::GetFullPath($release) -eq $release) "$release is not the full path of a release"
+    return "$RuleGroup $release"
+}
+
+# Everything in a release that can open a connection for a job: the worker's Python,
+# the browsers, and Playwright's Node, which makes a page's API requests. With
+# -Present, only what is there.
+function Get-ReleaseProgram([string]$Id, [switch]$Present) {
+    $release = Get-ReleasePath $Id
+    $version = (Read-Shared (Join-Path $release '.complete')).Trim()
+    Assert-That ($version -match '^\d+\.\d+\.\d+$') "incomplete release, no rules made: $release has no .complete file that names its Python"
+    $single = @((Get-ReleasePython $Id), (Join-Path $release '.venv\Lib\site-packages\playwright\driver\node.exe'))
+    $folder = Join-Path $release 'browsers'
+    $browsers = @(if (Test-Path -LiteralPath $folder) {
+            Get-ChildItem -LiteralPath $folder -Recurse -File -Force -Filter '*.exe' -ErrorAction Stop | ForEach-Object { $_.FullName }
+        })
+    # A rule for a path that is not there protects nothing, and nothing says so.
+    $missing = @($single | Where-Object { -not (Test-Path -LiteralPath $_) })
+    if (-not @($browsers -like '*\chrome*.exe').Count) { $missing += 'a chrome*.exe under browsers' }
+    Assert-That ($Present -or $missing.Count -eq 0) "incomplete release, no rules made: $($missing -join ', ')"
+    return @($single | Where-Object { $missing -notcontains $_ }) + $browsers
+}
+
+# Two for each program, each named for all that it says: another list of addresses
+# gives other names.
+function Get-ExpectedRule([string]$Id, [switch]$Present) {
+    $release = Get-ReleasePath $Id
+    foreach ($program in @(Get-ReleaseProgram $Id -Present:$Present)) {
+        foreach ($what in @(
+                @{ RemoteAddress = $BlockedAddresses; Protocol = 'Any' }
+                @{ RemoteAddress = @($AzureAddress); Protocol = 'TCP'; RemotePort = $AzurePorts })) {
+            $text = @($release, $program, ($what['RemoteAddress'] -join ','), $what['Protocol'], ($what['RemotePort'] -join ',')) -join '|'
+            @{
+                Name    = "browserfleet-metadata-$((Get-TextHash $text.ToLowerInvariant()).Substring(0, 32))"
+                Program = $program
+                What    = $what
+            }
+        }
+    }
+}
+
+function Get-RulesOfGroup([string]$Group) {
+    Get-NetFirewallRule -PolicyStore PersistentStore -ErrorAction Stop | Where-Object { $_.Group -eq $Group }
+}
+
+# Whether a rule of ours still does what it was made for. What it applies to is in its
+# name, so an administrator who edits that and keeps the name is not noticed here.
+function Test-BlockingRule($Rule) {
+    return "$($Rule.Enabled)" -eq 'True' -and "$($Rule.Action)" -eq 'Block' -and
+        "$($Rule.Direction)" -eq 'Outbound' -and "$($Rule.Profile)" -eq 'Any'
+}
+
+# By name, one at a time: with nothing to remove, the removing cmdlet is not run at
+# all. Without a selection it would not be limited to these rules.
+function Remove-RulesByName([string[]]$Names) {
+    foreach ($name in $Names) { Remove-NetFirewallRule -Name $name -ErrorAction Stop }
+}
+
+# See that a release has all its rules, and return what had to be changed for it. A
+# rule that is there is never taken away first, so a running release is never without
+# one; if this fails, the release has no fewer than before.
+# With -Present, for the release that is being replaced: what is missing from it cannot
+# run, and must not keep a damaged release from being replaced.
+function Add-BrowserFleetFirewallRules([string]$Id, [switch]$Present) {
+    $group = Get-RuleGroup $Id
+    $expected = @(Get-ExpectedRule $Id -Present:$Present)
+    $found = @(Get-RulesOfGroup $group)
+    $made = @()
+    $changes = @()
+    try {
+        foreach ($rule in $expected) {
+            $what = $rule.What
+            $label = "$($rule.Program) ($($what['RemoteAddress'][0])...)"
+            $there = @($found | Where-Object { $_.Name -eq $rule.Name })
+            if ($there.Count -eq 0) {
+                New-NetFirewallRule -Name $rule.Name `
+                    -DisplayName "BrowserFleet: no metadata access ($(Split-Path $rule.Program -Leaf))" `
+                    -Group $group -Direction Outbound -Action Block -Program $rule.Program `
+                    -Profile Any -Enabled True -ErrorAction Stop @what | Out-Null
+                $made += $rule.Name
+                $changes += "made: $label"
+            } elseif (-not (Test-BlockingRule $there[0])) {
+                Set-NetFirewallRule -Name $rule.Name -Enabled True -Action Block `
+                    -Direction Outbound -Profile Any -ErrorAction Stop | Out-Null
+                $changes += "repaired: $label"
+            }
+        }
+        if ($changes.Count) {
+            $good = @(Get-RulesOfGroup $group | Where-Object { Test-BlockingRule $_ } | ForEach-Object { $_.Name })
+            $missing = @($expected | Where-Object { $good -notcontains $_.Name } | ForEach-Object { $_.Program })
+            Assert-That ($missing.Count -eq 0) "Windows did not keep the firewall rules for: $($missing -join ', ')"
+        }
+    } catch {
+        $failure = $_
+        foreach ($name in $made) {
+            try { Remove-RulesByName $name } catch { Write-Host "the firewall rule $name was left: $($_.Exception.Message)" }
+        }
+        throw $failure
+    }
+    if (-not $Present) {
+        $names = @($expected | ForEach-Object { $_.Name })
+        foreach ($rule in @($found | Where-Object { $names -notcontains $_.Name })) {
+            Remove-RulesByName $rule.Name
+            $changes += "removed, replaced by the ones above: $($rule.Name)"
+        }
+    }
+    return $changes
+}
+
+function Protect-Release([string]$Id, [switch]$Present) {
+    foreach ($change in @(Add-BrowserFleetFirewallRules $Id -Present:$Present)) {
+        Write-Host "firewall rule of release $Id $change"
+    }
+}
+
+function Remove-BrowserFleetFirewallRules([string]$Id) {
+    Remove-RulesByName @(Get-RulesOfGroup (Get-RuleGroup $Id) | ForEach-Object { $_.Name })
+}
+
+# The rules of this install's releases that are gone, also when the whole install is.
+function Remove-OrphanFirewallRules {
+    $prefix = "$RuleGroup $(Join-Path $InstallRoot 'releases')\"
+    $orphans = @(Get-NetFirewallRule -PolicyStore PersistentStore -ErrorAction Stop | Where-Object {
+            "$($_.Group)".StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) -and
+            -not (Test-Path -LiteralPath $_.Group.Substring($RuleGroup.Length + 1)) })
+    Remove-RulesByName @($orphans | ForEach-Object { $_.Name })
+    if ($orphans.Count) { Write-Host "removed $($orphans.Count) firewall rules of releases that are gone" }
+}
+
 # ---- definitions
 
 # A release's own template, filled, so that a rollback gets the old release's.
@@ -466,7 +668,7 @@ function ConvertTo-CheckDefinition([Xml.XmlDocument]$Definition, [string]$Releas
     foreach ($node in @($root.SelectNodes('argument|onfailure|resetfailure|env'))) {
         [void]$root.RemoveChild($node)
     }
-    foreach ($value in @('-I', '-S', '-B', '-X', 'utf8', (Join-Path $Release 'workers\windows\check.py'))) {
+    foreach ($value in @('-I', '-S', '-B', '-X', 'utf8', (Join-Path $Release 'workers\windows\check.py'), '--all')) {
         $element = $checkDefinition.CreateElement('argument')
         $element.InnerText = $value
         [void]$root.AppendChild($element)
@@ -709,14 +911,17 @@ function Get-LoadedHives([string]$Sid) {
     }
 }
 
-# Not forced: Windows refuses while anything has a key of the hive open.
+# Not forced: Windows refuses while anything has a key of the hive open. That refusal
+# alone is an UnauthorizedAccessException.
 function Dismount-Hive([string]$Key) {
     $ErrorActionPreference = 'Continue'
     # The text of a stderr line is its TargetObject; a blank line has none.
     $said = @(& reg.exe unload "HKU\$Key" 2>&1 |
             ForEach-Object { if ($_ -is [Management.Automation.ErrorRecord]) { "$($_.TargetObject)" } else { "$_" } } |
             Where-Object { $_.Trim() }) -join ' '
-    if ($LASTEXITCODE -ne 0) { throw "reg unload HKU\$Key exited ${LASTEXITCODE}: $said" }
+    if ($LASTEXITCODE -ne 0) {
+        throw (New-Object UnauthorizedAccessException "reg unload HKU\$Key exited ${LASTEXITCODE}: $said")
+    }
 }
 
 # What can be seen of why a profile stays loaded. Nothing here may end the script, and
@@ -768,7 +973,8 @@ function Get-LoadedProfileWarning([string]$Name, [string]$Sid) {
 
 # Windows makes a profile for a service account and keeps it when the service goes,
 # and can leave its hives mounted, which only an unload or a restart ends. It can
-# refuse the unload too (seen in CI): that alone is a warning.
+# refuse the unload too (180 of 180 tries in CI): that alone is a warning, and not
+# tried again. Any other error is.
 # Returns what else could not be removed.
 function Remove-ServiceProfile([string]$Name, [int]$Tries = 10, [int]$DelaySeconds = 3) {
     Assert-That (@($ServiceName, $CheckName) -contains $Name) "$Name is not one of BrowserFleet's services"
@@ -779,12 +985,20 @@ function Remove-ServiceProfile([string]$Name, [int]$Tries = 10, [int]$DelaySecon
         return "the profile of ${Name}: the service is still registered ($sid)"
     }
     $image = Get-ProfileImagePath $sid
+    $refused = $false
     for ($try = 1; $try -le $Tries; $try++) {
         try {
             foreach ($hive in @(Get-LoadedHives $sid)) {
                 Write-Host "unloading HKU\$hive, left mounted after $Name"
-                Dismount-Hive $hive
+                try {
+                    Dismount-Hive $hive
+                } catch [UnauthorizedAccessException] {
+                    Write-Host "  refused: $($_.Exception.Message)"
+                    # Unless Windows let go of it meanwhile.
+                    if (@(Get-LoadedHives $sid) -contains $hive) { $refused = $true; break }
+                }
             }
+            if ($refused) { break }
             $found = @(Get-CimInstance Win32_UserProfile -Filter "SID='$sid'" -ErrorAction Stop)
             if ($found.Count -eq 0) { break }
             Write-Host "removing the profile of $Name, try $try (Loaded=$([bool]$found[0].Loaded), $image)"
@@ -839,7 +1053,20 @@ function Remove-CheckService {
     }
 }
 
-# check.py under a service account of its own, as the worker will run: the sandbox.
+# Whether a release's check.py has --all, which tries the firewall rules too.
+function Test-BlockCheck([string]$Id) {
+    return (Read-Shared (Join-Path (Get-ReleasePath $Id) 'workers\windows\check.py')).Contains('"--all"')
+}
+
+# Whether check.py --all printed that all passed, last, and no failure anywhere. Output
+# that was cut off did not pass.
+function Test-CheckOutput([string]$Said) {
+    $lines = @($Said -split '\r?\n' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    return $lines.Count -gt 0 -and $lines[-1] -ceq $AllChecksPassed -and @($lines -like 'FAILED:*').Count -eq 0
+}
+
+# check.py --all under a service account of its own, as the worker will run: the
+# sandbox, and the firewall rules.
 function Invoke-CheckService([string]$Id) {
     $release = Get-ReleasePath $Id
     $folder = Join-Path $InstallRoot 'check-service'
@@ -863,11 +1090,12 @@ function Invoke-CheckService([string]$Id) {
         Grant-Listing $DataRoot $sid
         Grant-Folder $temp $sid 'M'
         Invoke-Native 'sc.exe' @('start', $CheckName)
-        Wait-Until 150 'the check ending' { (Get-ServiceState $CheckName) -eq 'Stopped' }
+        # Two checks, each at most 60 s and 20 s more to close its browser.
+        Wait-Until 240 'the check ending' { (Get-ServiceState $CheckName) -eq 'Stopped' }
         $said = Read-Shared (Join-Path $temp "$CheckName.out.log")
         Write-Host $said
     } finally {
-        $passed = $said -like '*ok: headless Chromium opens, sandboxed (renderer 0x0)*'
+        $passed = Test-CheckOutput $said
         # Shown before it is removed: nothing else keeps it.
         if (-not $passed) { Invoke-Cleanup @({ Show-CheckFailure $temp }) }
         Invoke-Cleanup @(
@@ -894,10 +1122,28 @@ function Show-CheckFailure([string]$Temp) {
     & sc.exe queryex $CheckName | Out-Host
 }
 
-# The config as administrator (the check service cannot read it), then the sandbox.
+# The rules first: the check needs them. The current release's too, before anything
+# stops it: if this run is killed after that, Windows starts that one at the next boot,
+# and a release of an installer that made no rules has none. Without a service (an
+# uninstall that stopped half way) nothing starts it, except this run going back to it,
+# which makes its rules first or does not start it.
+# Then the config as administrator (the check service cannot read it), and the service.
 function Test-Release([string]$Id) {
     $config = Join-Path $DataRoot 'config\worker.json'
     try {
+        Protect-Release $Id
+        $current = Get-CurrentRelease
+        # Without its folder nothing can start from it, and this run may be the repair.
+        if ($current -and $current -ne $Id -and (Test-Path -LiteralPath (Get-ReleasePath $current)) -and
+            (Get-ServiceState $ServiceName) -ne 'Absent') {
+            try { Protect-Release $current -Present } catch {
+                $way = if ($_.Exception.Message -like 'incomplete release*') {
+                    ". The service $ServiceName can still start that release. Remove it and install again: install.ps1 -Uninstall (it keeps the config and the logs), then install.ps1"
+                }
+                throw "$($_.Exception.Message)$way"
+            }
+        }
+        Assert-That (Test-BlockCheck $Id) 'it is from before the check of the firewall rules. Update: run install.ps1 from the newest checkout'
         if (Test-Path -LiteralPath $config) {
             Invoke-Native (Get-ReleasePython $Id) @('-I', '-S', '-B', '-X', 'utf8',
                 (Join-Path (Get-ReleasePath $Id) 'workers\windows\check.py'), '--config', $config)
@@ -970,8 +1216,10 @@ function Clear-ServiceFiles {
 }
 
 # The service stopped, its definition naming the release, registered and granted.
-# 2c adds the firewall rules for the release here, before anything can start it.
+# The only place that names a release for the service to run, so its rules come first:
+# a release that is gone back to was not checked in this run.
 function Set-Definition([string]$Id, [string]$PreviousId) {
+    Protect-Release $Id
     Stop-WorkerService
     Clear-ServiceFiles
     New-Item -ItemType Directory -Force (Join-Path $InstallRoot 'service') | Out-Null
@@ -1042,6 +1290,12 @@ function Set-Release([string]$Id) {
         -First $first -StartMode $mode -Running $wanted
     Assert-That (-not $plan.Refuse) "$ServiceName is disabled but still running, and Windows cannot start a disabled service again. Nothing was switched. Stop it (sc.exe stop $ServiceName) or enable it (sc.exe config $ServiceName start= auto), then run this again."
 
+    # Before anything is touched: a failure must not end in a go-back, which would stop
+    # a worker that runs. What an earlier run left owed stays so.
+    try { Protect-Release $Id } catch {
+        throw "the firewall rules of release $Id could not be made, and nothing was switched: $($_.Exception.Message). $(Get-Standing) Run this again."
+    }
+
     if ($first) { Write-Utf8 $marker '' }
     if ($running) { Write-Utf8 $owed '' }
     $configured = Test-Path -LiteralPath (Join-Path $DataRoot 'config\worker.json')
@@ -1072,7 +1326,8 @@ function Set-Release([string]$Id) {
             throw "release $Id started, but that could not be recorded: $($_.Exception.Message). $(Get-Standing) Run install.ps1 again."
         }
         # The update is done: what cannot be removed is left over, not a failure of it.
-        Invoke-Cleanup @({ Remove-OldReleases $Id (Get-PreviousRelease) })
+        # The rules last: a release whose folder could not be removed keeps them.
+        Invoke-Cleanup @({ Remove-OldReleases $Id (Get-PreviousRelease) }, { Remove-OrphanFirewallRules })
         return
     }
 
@@ -1093,6 +1348,9 @@ function Set-Release([string]$Id) {
         $start = $plan.Run -and $configured
         try {
             Set-Definition $back $keep
+            if (-not (Test-BlockCheck $back)) {
+                [void]$Warnings.Add("release $back is from before the check of the firewall rules. It has its rules, but they were not tried; its job pages may follow Windows' own proxy settings and ignore the browser proxy, and machine-wide variables (PLAYWRIGHT_NODEJS_PATH) can have it start a program that no rule names. Install a newer release.")
+            }
             if ($start) {
                 if ($first) { Set-StartMode $ServiceName 'Auto' }
                 $stayed = Test-StaysRunning
@@ -1123,6 +1381,7 @@ function Install-Worker {
     Initialize-DataFolders
     New-Item -ItemType Directory -Force $InstallRoot | Out-Null
     Protect-ConfigFile
+    Assert-FirewallUsable  # before the long build
     $id = New-Release $uv
     Test-Release $id
     Set-Release $id
@@ -1132,6 +1391,7 @@ function Install-Worker {
 function Test-Worker {
     $current = Get-CurrentRelease
     Assert-That ([bool]$current) 'nothing is installed'
+    Assert-FirewallUsable
     Initialize-DataFolders
     Protect-ConfigFile
     Test-Release $current
@@ -1143,6 +1403,8 @@ function Restore-Worker {
     # The same as the current one after a switch that was cut off before it named
     # the new release.
     Assert-That ([bool]$previous -and $previous -ne (Get-CurrentRelease)) 'there is no earlier release to go back to'
+    Assert-FirewallUsable
+    Assert-That (Test-BlockCheck $previous) "release $previous is from before the check of the firewall rules, so it cannot be shown to keep job pages off cloud metadata services. Nothing was changed. Install a newer release instead."
     Initialize-DataFolders
     Protect-ConfigFile
     Test-Release $previous
@@ -1171,6 +1433,8 @@ function Uninstall-Worker {
     Remove-Tree (Join-Path $DataRoot 'check-temp')
     Remove-Tree (Join-Path $DataRoot 'temp')
     Remove-Tree $InstallRoot
+    # Last, and found by name: also after a run that removed the folders and not these.
+    Invoke-Cleanup @({ Remove-OrphanFirewallRules })
     Write-Host "removed. Kept: $DataRoot\config (it holds the credential) and $DataRoot\logs"
 }
 

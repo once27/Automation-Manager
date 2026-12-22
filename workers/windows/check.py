@@ -3,12 +3,13 @@
 check.py                   open Chromium headless, and read that it is sandboxed
 check.py --config <path>   the worker must accept this worker.json
 check.py --blocked         Chromium must be refused the link-local addresses, by
-                           the firewall rules of check_firewall.ps1. With no IPv4
-                           route to them, the IPv6 refusal alone proves the rules
+                           the firewall rules of install.ps1. With no route to one
+                           of the two, the refusal of the other proves the rules
+check.py --all             the first and the third; the last line then says that
+                           every check passed, or it did not
 
-install.ps1 runs the first under a temporary service account, as the worker will
-run, and the second as administrator. Each prints "ok:" or "FAILED:" lines and
-exits 0 or 1. It runs with the interpreter's -I -S, as launch.py does, and takes its
+install.ps1 runs --all under a temporary service account, as the worker will run,
+and --config as administrator. Each prints "ok:" or "FAILED:" lines and exits 0 or 1. It runs with the interpreter's -I -S, as launch.py does, and takes its
 imports from the release it is in.
 """
 
@@ -57,8 +58,12 @@ _LINK_LOCAL = (
 # unreachable.
 _REFUSED = "net::ERR_NETWORK_ACCESS_DENIED"
 # A machine with no IPv4 link-local route, as one outside a cloud may be, gives this
-# for IPv4 with or without a rule.
+# for IPv4 with or without a rule, and one with IPv6 switched off for IPv6. Any other
+# error, however alike, shows nothing.
 _UNROUTED = "net::ERR_ADDRESS_UNREACHABLE"
+# What install.ps1 looks for: the last line of --all, only if all passed. The two may
+# be of different releases, so it must not change.
+_ALL_PASSED = "ok: every check passed"
 _NAVIGATION_SECONDS = 30  # Windows gives up a connection attempt after 21
 
 
@@ -154,7 +159,7 @@ async def _visit_link_local(environment: BrowserEnvironment) -> list[int | str]:
 
 async def check_blocked(environment: BrowserEnvironment) -> bool:
     """True if Chromium, as the worker starts it, is refused both link-local
-    addresses, or is refused the IPv6 one and has no route to the IPv4 one."""
+    addresses, or is refused one of them and has no route to the other."""
     try:
         try:
             outcomes = await _visit_link_local(environment)
@@ -164,15 +169,18 @@ async def check_blocked(environment: BrowserEnvironment) -> bool:
         reason = " ".join(str(error).split())[:_REASON_CHARACTERS]
         print(f"FAILED: link-local block: {reason or type(error).__name__}", flush=True)
         return False
-    ipv4, ipv6 = outcomes
-    # One way only: an IPv4 refusal does not excuse an unrouted IPv6 address.
-    unrouted = ipv4 == _UNROUTED and ipv6 == _REFUSED
+    # One rule holds both addresses, so the refusal of one shows that it is there.
+    refused = [
+        family
+        for (family, _, _), outcome in zip(_LINK_LOCAL, outcomes, strict=True)
+        if outcome == _REFUSED
+    ]
     for (family, address, _), outcome in zip(_LINK_LOCAL, outcomes, strict=True):
         name = f"link-local {family} ({address})"
-        if unrouted and family == "IPv4":
+        if outcome == _UNROUTED and refused:
             print(
                 f"ok: {name} has no route from this machine ({_UNROUTED}): "
-                "only IPv6 proved the rule",
+                f"only {refused[0]} proved the rule",
                 flush=True,
             )
         elif outcome == _REFUSED:
@@ -184,7 +192,14 @@ async def check_blocked(environment: BrowserEnvironment) -> bool:
             )
         else:
             print(f"FAILED: {name} is not shown to be blocked: {outcome}", flush=True)
-    return unrouted or ipv4 == ipv6 == _REFUSED
+    if all(outcome == _UNROUTED for outcome in outcomes):
+        print(
+            "FAILED: link-local block: this machine has a route to neither address, "
+            "so the firewall rules cannot be shown to work. Switch IPv6 on and try "
+            "again",
+            flush=True,
+        )
+    return bool(refused) and all(o in (_REFUSED, _UNROUTED) for o in outcomes)
 
 
 def check_config(path: Path) -> bool:
@@ -230,10 +245,20 @@ def main(arguments: list[str]) -> int:
         return run_with_adapter(check_browser, "headless Chromium")
     if arguments == ["--blocked"]:
         return run_with_adapter(check_blocked, "link-local block")
+    if arguments == ["--all"]:
+        # Both, whatever the first says: each names a fault of its own.
+        failed = [
+            run_with_adapter(check_browser, "headless Chromium"),
+            run_with_adapter(check_blocked, "link-local block"),
+        ]
+        if any(failed):
+            return 1
+        print(_ALL_PASSED, flush=True)
+        return 0
     if len(arguments) == 2 and arguments[0] == "--config":
         return 0 if check_config(Path(arguments[1])) else 1
     # Anything else must not pass for a check that was asked for and not made.
-    print("FAILED: usage: check.py [--blocked | --config <path>]", flush=True)
+    print("FAILED: usage: check.py [--blocked | --all | --config <path>]", flush=True)
     return 1
 
 

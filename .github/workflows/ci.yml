@@ -277,7 +277,8 @@ jobs:
         run: uv run --directory workers/agent python ../windows/smoke.py
 
   # The firewall rules that keep job pages off cloud metadata services, made,
-  # tried and removed on a throwaway machine. A job of its own, so that a failure
+  # tried, repaired and removed on a throwaway machine, and that job pages do not
+  # follow a proxy set in Windows. A job of its own, so that a failure
   # of the service check below does not hide it.
   windows-firewall:
     name: Windows firewall rules for job pages

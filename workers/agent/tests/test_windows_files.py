@@ -12,7 +12,6 @@ import csv
 import importlib.util
 import json
 import re
-import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -28,6 +27,7 @@ from browserfleet_worker.client import (
     WorkerTransport,
 )
 from browserfleet_worker.config import WorkerConfig
+from windows_scripts import run_functions
 
 ROOT = Path(__file__).resolve().parents[3]
 WINDOWS = ROOT / "workers" / "windows"
@@ -358,26 +358,7 @@ _ADMINISTRATORS = "S-1-5-32-544"
 def _powershell(tmp_path: Path, body: str) -> str:
     """What ``body`` prints, with the check's functions defined; dot-sourcing the
     script runs nothing else of it."""
-    script = tmp_path / "probe.ps1"
-    path = str(CHECK_SCRIPT).replace("'", "''")
-    script.write_text(f". '{path}'\n{body}\n", encoding="utf-8-sig")
-    done = subprocess.run(
-        [
-            "powershell.exe",
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            str(script),
-        ],
-        capture_output=True,
-        text=True,
-        timeout=60,
-        check=False,
-    )
-    assert done.returncode == 0, f"{done.stdout}\n{done.stderr}"
-    return done.stdout
+    return run_functions(tmp_path, [CHECK_SCRIPT], body)
 
 
 @windows_only

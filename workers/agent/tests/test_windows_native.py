@@ -33,6 +33,7 @@ from browserfleet_worker.environments.base import (
     BrowserEnvironment,
     DisplayUnavailable,
 )
+from browserfleet_worker.environments.docker_linux import DockerLinuxEnvironment
 from browserfleet_worker.environments.windows_native import (
     BrowserCheckError,
     WindowsNativeEnvironment,
@@ -274,7 +275,60 @@ def test_without_the_setting_no_proxy_reaches_the_launch(
         monkeypatch.setenv(_PROXY_URL, value)
         monkeypatch.setenv(_PROXY_BYPASS, "corp.example")
 
-    assert "proxy" not in _launched_with()
+    options = _launched_with()
+
+    assert "proxy" not in options
+    # Or Chromium would follow Windows' own settings, automatic detection included,
+    # and a proxy fetches pages that the firewall rules cannot see.
+    assert "--proxy-server=direct://" in options["args"]
+
+
+def test_with_a_proxy_chromium_is_not_told_to_connect_directly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(_PROXY_URL, "http://proxy.corp.example:3128")
+
+    assert not [a for a in _launched_with()["args"] if a.startswith("--proxy")]
+
+
+def test_without_a_proxy_real_chromium_does_not_look_for_one(
+    windows_chromium: None, tmp_path: Path
+) -> None:
+    """Its own network log says where its proxy setting came from. The control is the
+    same browser without the adapter's switch."""
+
+    class Plain(WindowsNativeEnvironment):
+        async def _launch(
+            self,
+            browser_name: str,
+            headless: bool,
+            extra_args: list[str] | None = None,
+            **options: Any,
+        ) -> Any:
+            return await DockerLinuxEnvironment._launch(
+                self, browser_name, headless, extra_args, **options
+            )
+
+    async def settings(environment: WindowsNativeEnvironment, name: str) -> str:
+        log = tmp_path / name
+        try:
+            browser = await environment.launch_browser(
+                extra_args=[f"--log-net-log={log}"]
+            )
+            page = await (await environment.create_context(browser)).new_page()
+            await page.goto(f"http://127.0.0.1:{port}/")
+            await environment.close_browser(browser)
+        finally:
+            await environment.stop()
+        return log.read_text(encoding="utf-8")
+
+    with _serving(_Page) as port:
+        direct = asyncio.run(settings(WindowsNativeEnvironment(), "direct.json"))
+        plain = asyncio.run(settings(Plain(), "plain.json"))
+
+    assert '"from_system":true' in plain
+    assert '"from_system":true' not in direct
+    assert '"auto_detect":true' not in direct
 
 
 @pytest.mark.parametrize(
@@ -500,6 +554,33 @@ def test_a_browser_that_dies_after_launch_does_not_tell_the_proxy(
     # A short name is not cut out of other words.
     assert "proxying through a proxy-like intranet" in message
     assert "localhost" not in message
+
+
+@pytest.mark.parametrize(
+    ("proxy", "bypass", "text", "expected"),
+    [
+        # As written, and as Chromium prints it.
+        ("[FD00:0:0::5]", "", "to fd00:0:0::5 or [fd00::5]:80", "to X or [X]:80"),
+        ("[fd00:0:0::5]", "", "to fd00::55", "to fd00::55"),  # another address
+        ("[::FFFF:10.0.0.5]", "", "at [::ffff:a00:5]:8080", "at [X]:8080"),
+        ("[::ffff:0A00:5]", "", "at ::ffff:a00:5", "at X"),
+        ("proxy", "FD00:0:0::7", "asking [fd00::7]", "asking [X]"),
+        ("proxy", "[FD00:0:0::7]:8443", "asking [fd00::7]:8443", "asking [X]:8443"),
+        ("proxy", "http://[FD00:0:0::7]", "asking [fd00::7]", "asking [X]"),
+        ("proxy", "FD00:0:0::/48", "rule fd00::/48", "rule X"),
+        # Accepted, though no address: redacted as written.
+        ("[fd00:::5]", "fd00:*", "to fd00:::5", "to X"),
+    ],
+)
+def test_an_ipv6_address_is_redacted_however_it_is_written(
+    proxy: str, bypass: str, text: str, expected: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(_PROXY_URL, f"http://{proxy}:8080")
+    monkeypatch.setenv(_PROXY_BYPASS, bypass)
+
+    message = WindowsNativeEnvironment().public_error(PlaywrightError(text))
+
+    assert message == expected.replace("X", "[redacted]")
 
 
 def test_without_a_proxy_a_launch_error_is_reported_whole() -> None:
