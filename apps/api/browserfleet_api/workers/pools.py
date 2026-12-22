@@ -5,8 +5,9 @@ a worker runs. Operators set both; a worker never reports them. A job's requirem
 can name a pool, pool labels and regions, and the scheduler keeps to a pool's limit
 (ADR-0008).
 
-Callers own the transaction. The errors are ``ValueError`` so that the CLI can
-print them.
+Callers own the transaction; the audit row of each change is written in it, by the
+functions here. Setting a value to what it already is changes nothing and leaves no
+row. The errors are ``ValueError`` so that the CLI can print them.
 """
 
 import hashlib
@@ -19,6 +20,8 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from browserfleet_api.audit.actions import POOL_FIELDS, Action
+from browserfleet_api.audit.log import Actor, record
 from browserfleet_api.db.models import MAX_REGION_LENGTH, Worker, WorkerPool
 
 MAX_POOL_NAME = 120
@@ -102,6 +105,7 @@ def pool_version(pool: WorkerPool) -> str:
 
 def create_pool(
     session: Session,
+    actor: Actor,
     *,
     tenant_id: UUID,
     name: str,
@@ -125,7 +129,41 @@ def create_pool(
             raise PoolNameTakenError from error
         raise
     session.refresh(pool)
+    record(
+        session,
+        actor,
+        tenant_id=tenant_id,
+        action=Action.POOL_CREATED,
+        target_id=pool.id,
+        max_concurrency=max_concurrency,
+    )
     return pool
+
+
+def edit_pool(
+    session: Session, actor: Actor, pool: WorkerPool, changes: dict[str, Any]
+) -> None:
+    """Apply the changes to a pool that the caller has locked."""
+    changed = [
+        name
+        for name in POOL_FIELDS
+        if name in changes and changes[name] != getattr(pool, name)
+    ]
+    if not changed:
+        return
+    previous = pool.max_concurrency
+    for name in changed:
+        setattr(pool, name, changes[name])
+    record(
+        session,
+        actor,
+        tenant_id=pool.tenant_id,
+        action=Action.POOL_UPDATED,
+        target_id=pool.id,
+        changed_fields=changed,
+        old_max_concurrency=previous,
+        new_max_concurrency=pool.max_concurrency,
+    )
 
 
 def get_pool(
@@ -172,21 +210,49 @@ def lock_worker(session: Session, *, tenant_id: UUID, worker_id: UUID) -> Worker
 
 
 def move_worker(
-    session: Session, *, tenant_id: UUID, worker_id: UUID, pool_id: UUID | None
+    session: Session,
+    actor: Actor,
+    *,
+    tenant_id: UUID,
+    worker_id: UUID,
+    pool_id: UUID | None,
 ) -> Worker:
     """Put the worker in a pool, or in none. Jobs it already has are not touched."""
     worker = lock_worker(session, tenant_id=tenant_id, worker_id=worker_id)
     if pool_id is not None:
         get_pool(session, tenant_id=tenant_id, pool_id=pool_id)
-    worker.pool_id = pool_id
-    session.flush()
+    previous = worker.pool_id
+    if previous != pool_id:
+        worker.pool_id = pool_id
+        record(
+            session,
+            actor,
+            tenant_id=tenant_id,
+            action=Action.WORKER_POOL_CHANGED,
+            target_id=worker.id,
+            old_pool_id=previous,
+            new_pool_id=pool_id,
+        )
     return worker
 
 
 def set_worker_region(
-    session: Session, *, tenant_id: UUID, worker_id: UUID, region: str | None
+    session: Session,
+    actor: Actor,
+    *,
+    tenant_id: UUID,
+    worker_id: UUID,
+    region: str | None,
 ) -> Worker:
     worker = lock_worker(session, tenant_id=tenant_id, worker_id=worker_id)
-    worker.region = region
-    session.flush()
+    if worker.region != region:
+        worker.region = region
+        record(
+            session,
+            actor,
+            tenant_id=tenant_id,
+            action=Action.WORKER_REGION_CHANGED,
+            target_id=worker.id,
+            cleared=region is None,
+        )
     return worker

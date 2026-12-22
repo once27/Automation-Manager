@@ -16,6 +16,7 @@ from typing import Any, cast
 from uuid import UUID, uuid4
 
 import pytest
+from browserfleet_api.audit.log import SYSTEM
 from browserfleet_api.db.models import (
     ApiInstance,
     Artifact,
@@ -1172,6 +1173,7 @@ def _set_disabled(engine: Engine, seed: Seed) -> None:
         tenant_id=tenant_id,
         worker_id=seed.worker_id,
         enabled=False,
+        actor=SYSTEM,
     )
 
 

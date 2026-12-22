@@ -8,6 +8,7 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from browserfleet_api.audit.log import cli_actor
 from browserfleet_api.db.config import get_database_url
 from browserfleet_api.db.models import Tenant
 from browserfleet_api.db.session import create_engine, create_session_factory
@@ -117,6 +118,7 @@ def _create_pool(args: argparse.Namespace) -> str:
     with _tenant_transaction(args.tenant_slug) as (session, tenant_id):
         pool = create_pool(
             session,
+            cli_actor(),
             tenant_id=tenant_id,
             name=args.name,
             max_concurrency=args.max_concurrency,
@@ -134,7 +136,11 @@ def _set_worker_pool(args: argparse.Namespace) -> str:
             else find_pool(session, tenant_id=tenant_id, name=args.pool).id
         )
         move_worker(
-            session, tenant_id=tenant_id, worker_id=args.worker_id, pool_id=pool_id
+            session,
+            cli_actor(),
+            tenant_id=tenant_id,
+            worker_id=args.worker_id,
+            pool_id=pool_id,
         )
     return f"Worker {args.worker_id} pool: {'none' if args.no_pool else args.pool}"
 
@@ -142,6 +148,10 @@ def _set_worker_pool(args: argparse.Namespace) -> str:
 def _set_worker_region(args: argparse.Namespace) -> str:
     with _tenant_transaction(args.tenant_slug) as (session, tenant_id):
         set_worker_region(
-            session, tenant_id=tenant_id, worker_id=args.worker_id, region=args.region
+            session,
+            cli_actor(),
+            tenant_id=tenant_id,
+            worker_id=args.worker_id,
+            region=args.region,
         )
     return f"Worker {args.worker_id} region: {args.region or 'none'}"

@@ -674,11 +674,27 @@ class AuditLog(UUIDPrimaryKey, CreatedAt, Base):
             ["users.tenant_id", "users.id"],
             ondelete="RESTRICT",
         ),
+        ForeignKeyConstraint(
+            ["tenant_id", "actor_api_key_id"],
+            ["api_keys.tenant_id", "api_keys.id"],
+            ondelete="RESTRICT",
+            name="fk_audit_logs_actor_api_key",
+        ),
+        CheckConstraint(
+            "length(actor_label) BETWEEN 1 AND 255",
+            name="ck_audit_logs_actor_label_length",
+        ),
     )
 
     tenant_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
     actor_user_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True))
+    actor_api_key_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True))
+    # ``api_key``, ``cli`` or ``system``.
     actor_type: Mapped[str] = mapped_column(String(30), nullable=False)
+    # ``user@host`` of an admin command. A hint, not proof; never shown over HTTP.
+    actor_label: Mapped[str | None] = mapped_column(Text)
+    # The request that made the change, as in ``X-Request-ID`` and the log lines.
+    request_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True))
     action: Mapped[str] = mapped_column(String(80), nullable=False)
     target_type: Mapped[str] = mapped_column(String(50), nullable=False)
     target_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True))

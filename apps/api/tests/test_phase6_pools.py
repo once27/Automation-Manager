@@ -18,6 +18,7 @@ from alembic import command
 from alembic.config import Config
 from alembic.script import ScriptDirectory
 from browserfleet_api import cli
+from browserfleet_api.audit.log import SYSTEM
 from browserfleet_api.db.models import (
     ApiKey,
     Job,
@@ -562,7 +563,7 @@ def test_a_placement_waits_for_a_move_and_reports_do_not(
 ) -> None:
     pool_id, worker_id, job_id = _placeable(factory, tenant_id)
     with factory() as moving:
-        move_worker(moving, tenant_id=tenant_id, worker_id=worker_id, pool_id=pool_id)
+        move_worker(moving, SYSTEM, tenant_id=tenant_id, worker_id=worker_id, pool_id=pool_id)
         with factory() as report:
             # What inserting a row that names the worker takes: not blocked.
             report.execute(
@@ -591,7 +592,7 @@ def test_a_move_that_waited_for_another_move_still_applies(
     pool_id = UUID(_create(client, auth)["id"])
     worker_id = _worker(factory, tenant_id, pool_id=pool_id)
     with factory() as leaving:
-        move_worker(leaving, tenant_id=tenant_id, worker_id=worker_id, pool_id=None)
+        move_worker(leaving, SYSTEM, tenant_id=tenant_id, worker_id=worker_id, pool_id=None)
         thread, answers = _in_thread(
             lambda: client.put(
                 f"/api/v1/workers/{worker_id}/pool",
