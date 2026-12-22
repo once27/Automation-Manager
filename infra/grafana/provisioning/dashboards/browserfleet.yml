@@ -1,0 +1,12 @@
+# Read-only in the page: to change a dashboard, edit its file.
+apiVersion: 1
+providers:
+  - name: browserfleet
+    folder: BrowserFleet
+    type: file
+    disableDeletion: true
+    allowUiUpdates: false
+    # Up to 10 it waits for file events, which Docker Desktop does not pass on.
+    updateIntervalSeconds: 30
+    options:
+      path: /etc/grafana/dashboards
