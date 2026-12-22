@@ -28,6 +28,7 @@ from browserfleet_api.auth import APIKeyPrincipal, require_api_key
 from browserfleet_api.db.models import Worker
 from browserfleet_api.errors import APIError
 from browserfleet_api.jobs.service import GrantDecision
+from browserfleet_api.request_body import RequestBody
 from browserfleet_api.scheduler.capacity import active_counts, count_active
 from browserfleet_api.workers.connections import WorkerConnectionRegistry
 from browserfleet_api.workers.disabling import disconnect_disabled_worker
@@ -132,7 +133,7 @@ class WorkerResponse(BaseModel):
         )
 
 
-class WorkerRegistrationRequest(BaseModel):
+class WorkerRegistrationRequest(RequestBody):
     """A new worker identity. The tenant always comes from the API key."""
 
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)

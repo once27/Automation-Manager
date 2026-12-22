@@ -51,6 +51,7 @@ from browserfleet_api.jobs.state_machine import (
     WorkflowDisabledError,
     parse_storage_state,
 )
+from browserfleet_api.request_body import is_storable
 from browserfleet_api.scheduler.capacity import counts_as_active
 from browserfleet_api.workers.pools import PoolNotFoundError, find_pool
 from browserfleet_api.workflow_locks import lock_family_shared
@@ -307,11 +308,11 @@ def _resolve_idempotency_header(value: str | None) -> str | None:
     if value is None:
         return None
     normalized = value.strip()
-    if not normalized or len(normalized) > 200:
+    if not normalized or len(normalized) > 200 or not is_storable(normalized):
         raise APIError(
             status_code=422,
             code="INVALID_IDEMPOTENCY_KEY",
-            message="The idempotency key must contain 1 to 200 characters.",
+            message="The idempotency key must contain 1 to 200 characters, without NUL.",
         )
     return normalized
 

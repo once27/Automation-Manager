@@ -22,6 +22,7 @@ from browserfleet_api.jobs.retry import (
     is_backoff_setting,
 )
 from browserfleet_api.jobs.state_machine import JobState
+from browserfleet_api.request_body import RequestBody
 from browserfleet_api.workers.protocol import ArtifactPolicySpec, ExecutionSpec
 
 
@@ -67,14 +68,14 @@ def artifact_policy_spec(artifacts: dict[str, Any]) -> ArtifactPolicySpec:
     )
 
 
-class WorkflowReference(BaseModel):
+class WorkflowReference(RequestBody):
     model_config = ConfigDict(extra="forbid")
 
     name: Annotated[str, Field(min_length=1, max_length=160), AfterValidator(_required_text)]
     version: Annotated[str, Field(min_length=1, max_length=40), AfterValidator(_required_text)]
 
 
-class JobSubmission(BaseModel):
+class JobSubmission(RequestBody):
     model_config = ConfigDict(
         extra="forbid",
         json_schema_extra={
