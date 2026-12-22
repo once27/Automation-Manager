@@ -11,6 +11,8 @@ import time
 from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
+from datetime import UTC, datetime
+from email.utils import format_datetime
 from functools import partial
 from http.server import (
     BaseHTTPRequestHandler,
@@ -737,7 +739,16 @@ class _HeldStorage(BaseHTTPRequestHandler):
 
     def do_PUT(self) -> None:
         body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
-        self.objects[self.path.split("?")[0]] = body
+        path = self.path.split("?")[0]
+        source = self.headers.get("x-amz-copy-source")
+        if source is not None:
+            self.objects[path] = self.objects[source]
+            self._answer(
+                b"<CopyObjectResult><ETag>test</ETag><LastModified>"
+                b"2026-12-14T00:00:00.000Z</LastModified></CopyObjectResult>"
+            )
+            return
+        self.objects[path] = body
         self._answer(b"")
 
     def do_HEAD(self) -> None:
@@ -759,7 +770,10 @@ class _HeldStorage(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Content-Type", "image/png")
         self.send_header("ETag", '"test"')
-        self.send_header("Last-Modified", "Mon, 14 Dec 2026 00:00:00 GMT")
+        # A fresh upload: an old one is not recorded.
+        self.send_header(
+            "Last-Modified", format_datetime(datetime.now(UTC), usegmt=True)
+        )
         self.end_headers()
         if send_body:
             self.wfile.write(body)

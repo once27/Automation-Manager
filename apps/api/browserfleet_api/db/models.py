@@ -30,6 +30,7 @@ StringArray = ARRAY(String())
 
 # Also the longest string a job's requirements can hold (jobs/requirements.py).
 MAX_REGION_LENGTH = 100
+MAX_ARTIFACT_RETENTION_DAYS = 3650
 
 
 class Tenant(UUIDPrimaryKey, CreatedUpdatedAt, Base):
@@ -37,6 +38,10 @@ class Tenant(UUIDPrimaryKey, CreatedUpdatedAt, Base):
     __table_args__ = (
         CheckConstraint(
             "max_concurrent_jobs > 0", name="ck_tenants_max_concurrent_jobs"
+        ),
+        CheckConstraint(
+            f"artifact_retention_days BETWEEN 0 AND {MAX_ARTIFACT_RETENTION_DAYS}",
+            name="ck_tenants_artifact_retention_days",
         ),
     )
 
@@ -51,6 +56,9 @@ class Tenant(UUIDPrimaryKey, CreatedUpdatedAt, Base):
     # The most jobs of this tenant on workers at once; null means no limit. Set by an
     # operator (the CLI), enforced by the scheduler when it places a job.
     max_concurrent_jobs: Mapped[int | None] = mapped_column(Integer)
+    # How long a new artifact is kept: null means the API's default, 0 forever. Set by
+    # an operator (the CLI), written to ``Artifact.retention_until`` when recorded.
+    artifact_retention_days: Mapped[int | None] = mapped_column(Integer)
 
 
 class User(UUIDPrimaryKey, CreatedAt, Base):
@@ -623,9 +631,12 @@ class Artifact(UUIDPrimaryKey, CreatedAt, Base):
     attempt_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True))
     artifact_type: Mapped[str] = mapped_column(String(40), nullable=False)
     object_key: Mapped[str] = mapped_column(Text, nullable=False)
+    # The bucket that holds the object; null if it was recorded before this column.
+    bucket: Mapped[str | None] = mapped_column(Text)
     content_type: Mapped[str] = mapped_column(String(120), nullable=False)
     size_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
     checksum: Mapped[str] = mapped_column(String(128), nullable=False)
+    # Not shown after this time, and deleted soon after it; null means never.
     retention_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
@@ -634,6 +645,12 @@ Index(
     Artifact.tenant_id,
     Artifact.job_id,
     Artifact.created_at,
+)
+Index(
+    "ix_artifacts_retention_until",
+    Artifact.retention_until,
+    Artifact.id,
+    postgresql_where=Artifact.retention_until.is_not(None),
 )
 
 

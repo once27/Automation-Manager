@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.sql import ColumnElement
 
 from browserfleet_api.artifacts.keys import artifact_object_key, screenshot_artifact_id
+from browserfleet_api.artifacts.retention import new_artifact_expiry
 from browserfleet_api.artifacts.storage import ArtifactStore
 from browserfleet_api.db.models import (
     Artifact,
@@ -739,11 +740,18 @@ def record_uploaded_screenshot(
                 JobAttempt.lease_id == lease_id,
             )
         )
-    if attempt_id is None:
-        return
-    artifact_id = screenshot_artifact_id(attempt_id)
-    if artifact_id not in artifact_ids:
-        return
+        if attempt_id is None:
+            return
+        artifact_id = screenshot_artifact_id(attempt_id)
+        if artifact_id not in artifact_ids:
+            return
+        # ``inspect`` writes the object, which must not change once it is recorded.
+        if session.scalar(
+            select(Artifact.id).where(
+                Artifact.tenant_id == principal.tenant_id, Artifact.id == artifact_id
+            )
+        ):
+            return
     key = artifact_object_key(
         tenant_id=principal.tenant_id,
         job_id=job_id,
@@ -769,8 +777,10 @@ def record_uploaded_screenshot(
                 attempt_id=attempt_id,
                 artifact_type="screenshot",
                 object_key=key,
+                bucket=stored.bucket,
                 content_type="image/png",
                 size_bytes=stored.size_bytes,
                 checksum=stored.checksum,
+                retention_until=new_artifact_expiry(session, principal.tenant_id),
             )
         )

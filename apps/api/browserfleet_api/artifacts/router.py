@@ -10,6 +10,7 @@ from pydantic import BaseModel, field_serializer
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from browserfleet_api.artifacts.retention import not_expired
 from browserfleet_api.auth import APIKeyPrincipal, require_api_key
 from browserfleet_api.db.models import Artifact, Job
 from browserfleet_api.errors import APIError
@@ -28,9 +29,13 @@ class ArtifactResponse(BaseModel):
     size_bytes: int
     checksum: str
     created_at: datetime
+    # Not listed or downloadable after this time; null means it is kept.
+    retention_until: datetime | None
 
-    @field_serializer("created_at", when_used="json")
-    def serialize_created_at(self, value: datetime) -> str:
+    @field_serializer("created_at", "retention_until", when_used="json")
+    def serialize_time(self, value: datetime | None) -> str | None:
+        if value is None:
+            return None
         return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
@@ -58,14 +63,22 @@ def list_job_artifacts(
         select(Job.id).where(Job.tenant_id == principal.tenant_id, Job.id == job_id)
     )
     if job is None:
-        raise APIError(status_code=404, code="JOB_NOT_FOUND", message="The job was not found.")
+        raise APIError(
+            status_code=404, code="JOB_NOT_FOUND", message="The job was not found."
+        )
     rows = session.scalars(
         select(Artifact)
-        .where(Artifact.tenant_id == principal.tenant_id, Artifact.job_id == job_id)
+        .where(
+            Artifact.tenant_id == principal.tenant_id,
+            Artifact.job_id == job_id,
+            not_expired(),
+        )
         .order_by(Artifact.created_at, Artifact.id)
     )
     return ArtifactListResponse(
-        items=[ArtifactResponse.model_validate(row, from_attributes=True) for row in rows]
+        items=[
+            ArtifactResponse.model_validate(row, from_attributes=True) for row in rows
+        ]
     )
 
 
@@ -78,7 +91,9 @@ def artifact_download_url(
 ) -> DownloadUrlResponse:
     artifact = session.scalar(
         select(Artifact).where(
-            Artifact.tenant_id == principal.tenant_id, Artifact.id == artifact_id
+            Artifact.tenant_id == principal.tenant_id,
+            Artifact.id == artifact_id,
+            not_expired(),
         )
     )
     if artifact is None:
