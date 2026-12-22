@@ -280,9 +280,9 @@ function Assert-NotBlocked([string]$Release, [string]$Python, [string]$Folder, [
 }
 
 function Invoke-FirewallProof([string]$Folder) {
-    $uv = (Get-Command uv.exe).Source
-    $release = Join-Path $Folder 'release'
-    Assert-UvVersion $uv
+    # The installer's functions build under this folder instead of the real one.
+    $InstallRoot = $Folder
+    $uv = Get-Uv
 
     Write-Host '== the firewall as this machine has it'
     $profiles = @(Get-NetFirewallProfile -PolicyStore ActiveStore)
@@ -294,10 +294,9 @@ function Invoke-FirewallProof([string]$Folder) {
     Assert-That ($off.Count -eq 0) "the firewall is off for: $($off -join ', '). A rule does nothing there, so nothing can be proven on this machine"
 
     Write-Host '== build a release'
-    New-Item -ItemType Directory $Folder | Out-Null
-    $python = Install-Python $uv (Join-Path $Folder 'python')
-    New-Release $uv $python $release
-    Invoke-Native 'icacls.exe' @((Join-Path $release 'browsers'), '/grant', '*S-1-15-2-1:(OI)(CI)RX', '*S-1-15-2-2:(OI)(CI)RX', '/q')
+    $id = New-Release $uv
+    $release = Get-ReleasePath $id
+    $python = Get-ReleasePython $id
     Write-Utf8 (Join-Path $Folder 'probe.py') $PythonProbe
     Write-Utf8 (Join-Path $Folder 'probe.js') $NodeProbe
     Write-Utf8 (Join-Path $Folder 'chromium.py') $ChromiumProbe
@@ -327,9 +326,9 @@ function Invoke-FirewallMain {
         Write-Host 'FAILED: for CI only: it changes the firewall of this machine'
         return 1
     }
-    # For what the two scripts share: building a release and running programs. In
-    # this function's scope; it also turns on strict mode and stop on error.
-    . (Join-Path $PSScriptRoot 'check_native.ps1')
+    # The installer's functions, which build a release and run programs. In this
+    # function's scope; it also turns on strict mode and stop on error.
+    . (Join-Path $PSScriptRoot 'install.ps1')
     if (-not (Test-Elevated)) {
         Write-Host 'FAILED: run it from an elevated PowerShell'
         return 1
@@ -340,7 +339,6 @@ function Invoke-FirewallMain {
         Write-Host "FAILED: $folder exists"
         return 1
     }
-    $release = Join-Path $folder 'release'
     $status = 1
     try {
         Invoke-FirewallProof $folder | Out-Host
@@ -351,7 +349,9 @@ function Invoke-FirewallMain {
         Write-Host $_.ScriptStackTrace
     } finally {
         try {
-            Remove-BrowserFleetFirewallRules $release
+            foreach ($release in @(Get-ChildItem -LiteralPath (Join-Path $folder 'releases') -Directory -ErrorAction SilentlyContinue)) {
+                Remove-BrowserFleetFirewallRules $release.FullName
+            }
         } catch {
             Write-Host "cleanup: the rules could not be removed: $_"
             $status = 1

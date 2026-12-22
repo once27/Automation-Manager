@@ -454,6 +454,30 @@ def test_firewall_script_refuses_to_run_outside_ci() -> None:
     assert "FAILED: for CI only" in result.stdout
 
 
+@windows_only
+def test_the_proof_finds_every_function_it_takes_from_the_installer() -> None:
+    # Only CI runs the proof, on a machine of its own. PowerShell looks a function
+    # up when it is called, so nothing here would notice one that was renamed.
+    result = _powershell(
+        "-Command",
+        """
+. $env:BF_SCRIPT
+. $env:BF_INSTALLER
+$tree = [Management.Automation.Language.Parser]::ParseFile($env:BF_SCRIPT, [ref]$null, [ref]$null)
+$calls = $tree.FindAll({ $args[0] -is [Management.Automation.Language.CommandAst] }, $true)
+$names = @($calls | ForEach-Object { $_.GetCommandName() } | Where-Object { $_ } | Select-Object -Unique)
+"calls New-Release: $($names -contains 'New-Release')"
+$names | Where-Object { -not (Get-Command $_ -ErrorAction SilentlyContinue) } | ForEach-Object { "missing: $_" }
+""",
+        BF_SCRIPT=str(FIREWALL),
+        BF_INSTALLER=str(FIREWALL.with_name("install.ps1")),
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.split("\n")[0].strip() == "calls New-Release: True"
+    assert "missing" not in result.stdout
+
+
 _STUBS = """
 $ErrorActionPreference = 'Stop'
 . $env:BF_SCRIPT
