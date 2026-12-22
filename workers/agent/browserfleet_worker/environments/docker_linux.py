@@ -69,7 +69,8 @@ class DockerLinuxEnvironment(BrowserEnvironment):
 
     async def _start_driver(self) -> None:
         client = PlaywrightClient()
-        limit = asyncio.timeout(_DRIVER_START_SECONDS)
+        seconds = _DRIVER_START_SECONDS  # as when this start began
+        limit = asyncio.timeout(seconds)
         try:
             async with limit:
                 started = await asyncio.shield(client._playwright)
@@ -79,7 +80,7 @@ class DockerLinuxEnvironment(BrowserEnvironment):
             self._starting = None  # first, so that a new job does not join this one
             await _kill_driver(client)
             if limit.expired():
-                message = f"the browser driver did not start in {_DRIVER_START_SECONDS} seconds"
+                message = f"the browser driver did not start in {seconds} seconds"
                 logger.error("%s; stopped it", message)
                 raise RuntimeError(message) from error
             raise
@@ -233,6 +234,7 @@ async def _kill_driver(client: PlaywrightClient) -> None:
         client._transport.request_stop()  # so that its end is not taken for a crash
         with suppress(ProcessLookupError):
             process.kill()
+    # It ends with an error that is expected. Read it whenever it comes, also after
+    # the wait below, so that asyncio does not log it as never retrieved.
+    starting.add_done_callback(lambda t: t.cancelled() or t.exception())
     await asyncio.wait({starting}, timeout=_DRIVER_KILL_SECONDS)
-    if starting.done() and not starting.cancelled():
-        starting.exception()  # expected; read, so that asyncio does not log it
