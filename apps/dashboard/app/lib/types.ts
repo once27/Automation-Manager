@@ -78,6 +78,8 @@ export type Worker = {
   name: string | null;
   platform: string | null;
   environment: string | null;
+  pool_id: string | null;
+  region: string | null;
   status: string | null;
   capabilities: Record<string, unknown>;
   resource_capacity: Record<string, unknown>;
@@ -88,6 +90,35 @@ export type Worker = {
   protocol_version: string | null;
   last_heartbeat_at: string | null;
   lease_expires_at: string | null;
+};
+
+export type WorkflowSummary = {
+  /** The family id: what the jobs list filters by. */
+  id: string;
+  name: string | null;
+  /** Null when the API did not say; never read as "disabled". */
+  enabled: boolean | null;
+  created_at: string | null;
+};
+
+/** The package reference, entrypoint, checksum and config schema are not declared, so they cannot be shown. */
+export type WorkflowVersion = {
+  id: string;
+  version: string | null;
+  enabled: boolean | null;
+  retry_safe: boolean | null;
+  created_at: string | null;
+};
+
+export type WorkflowDetail = WorkflowSummary & { versions: WorkflowVersion[] };
+
+export type WorkerPool = {
+  id: string;
+  name: string | null;
+  description: string | null;
+  labels: Record<string, unknown>;
+  max_concurrency: number | null;
+  created_at: string | null;
 };
 
 export type Page<T> = { items: T[] };

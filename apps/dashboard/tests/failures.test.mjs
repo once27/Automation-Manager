@@ -20,7 +20,8 @@ import {
 import { appDirectory, startDashboard } from "./support/dashboard.mjs";
 import { h1Count, testid, titleOf } from "./support/html.mjs";
 
-const PAGES = ["/", "/jobs", "/workers"];
+const PAGES = ["/", "/jobs", "/workers", "/pools", "/workflows"];
+const WORKFLOW_PAGE = "/workflows/33333333-3333-4333-8333-333333333333";
 
 test("missing key shows a setup message naming the variable and sends no request", { timeout: 90_000 }, async () => {
   const api = await startFakeApi(defaultHandler);
@@ -198,6 +199,27 @@ test("API errors map to safe messages and never show the key or stack traces", {
   }
 });
 
+test("a key without workflow:read still works on every page but Workflows", { timeout: 90_000 }, async () => {
+  const api = await startFakeApi((url) =>
+    url.pathname.startsWith("/api/v1/workflows") ? envelope(403, "INSUFFICIENT_SCOPE") : defaultHandler(url),
+  );
+  const dashboard = await startDashboard({
+    BROWSERFLEET_DASHBOARD_API_URL: api.url,
+    BROWSERFLEET_DASHBOARD_API_KEY: API_KEY,
+  });
+  try {
+    for (const page of ["/", "/jobs", `/jobs/${JOB_ID}`, "/workers", `/workers/${WORKER_ID}`, "/pools"]) {
+      const { status, body } = await dashboard.get(page);
+      assert.equal(status, 200, page);
+      assert.equal(testid(body, "problem-kind"), undefined, page);
+    }
+    assert.equal(testid((await dashboard.get("/workflows")).body, "problem-kind"), "forbidden");
+  } finally {
+    await dashboard.stop();
+    await api.close();
+  }
+});
+
 test("the API key is absent from every page's HTML and RSC payload", { timeout: 90_000 }, async () => {
   const api = await startFakeApi(defaultHandler);
   const dashboard = await startDashboard({
@@ -207,7 +229,7 @@ test("the API key is absent from every page's HTML and RSC payload", { timeout: 
   try {
     const detail = "/jobs/11111111-1111-4111-8111-111111111111";
     const filtered = "/jobs?workflow_id=33333333-3333-4333-8333-333333333333";
-    for (const page of [...PAGES, filtered, detail, `${detail}?events=200`, "/workers/22222222-2222-4222-8222-222222222222"]) {
+    for (const page of [...PAGES, filtered, detail, `${detail}?events=200`, WORKFLOW_PAGE, "/workers/22222222-2222-4222-8222-222222222222"]) {
       for (const rsc of [false, true]) {
         const { body } = await dashboard.get(page, { rsc });
         assert.equal(body.includes(API_KEY), false, `${page} rsc=${rsc}`);
@@ -246,7 +268,7 @@ test("client components never import the API module and no NEXT_PUBLIC variable 
   assert.doesNotMatch(api, /method: "(POST|PUT|PATCH|DELETE)"/);
 });
 
-test("hidden job fields are absent from every page's HTML and RSC payload", { timeout: 90_000 }, async () => {
+test("hidden job and workflow fields are absent from every page's HTML and RSC payload", { timeout: 90_000 }, async () => {
   // Every job response here carries the fields the dashboard must not show, list rows included.
   const handler = makeHandler({
     jobs: [jobDetail(), jobDetail({ id: "99999999-0000-4000-8000-000000000001", status: "QUEUED" })],
@@ -266,11 +288,12 @@ test("hidden job fields are absent from every page's HTML and RSC payload", { ti
   });
   try {
     const filtered = "/jobs?workflow_id=33333333-3333-4333-8333-333333333333";
-    for (const page of [...PAGES, filtered, `/jobs/${JOB_ID}`, `/jobs/${JOB_ID}?events=200`, `/workers/${WORKER_ID}`]) {
+    for (const page of [...PAGES, filtered, `/jobs/${JOB_ID}`, `/jobs/${JOB_ID}?events=200`, `/workers/${WORKER_ID}`, WORKFLOW_PAGE]) {
       for (const rsc of [false, true]) {
         const { status, body } = await dashboard.get(page, { rsc });
         assert.equal(status, 200, `${page} rsc=${rsc}`);
-        const unshown = ["OBJECT-KEY-HIDDEN", "URL-HIDDEN", "CONTENT-TYPE-HIDDEN", "ATTEMPT-ID-HIDDEN"];
+        const unshown = ["OBJECT-KEY-HIDDEN", "URL-HIDDEN", "CONTENT-TYPE-HIDDEN", "ATTEMPT-ID-HIDDEN",
+          "PACKAGE-REF-HIDDEN", "ENTRYPOINT-HIDDEN", "CHECKSUM-HIDDEN", "CONFIG-SCHEMA-HIDDEN"];
         for (const hidden of [SECRET_INPUT, SECRET_RESULT, "EXECUTION-HIDDEN", "REQUIREMENTS-HIDDEN", ...unshown]) {
           assert.equal(body.includes(hidden), false, `${page} rsc=${rsc} contains ${hidden}`);
         }

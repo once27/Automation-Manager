@@ -4,7 +4,7 @@ import { once } from "node:events";
 import { readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
-import { API_KEY, JOB_ID, MISSING_ID, WORKER_ID, defaultHandler, startFakeApi } from "./support/fake-api.mjs";
+import { API_KEY, JOB_ID, MISSING_ID, WORKER_ID, WORKFLOW_ID, defaultHandler, startFakeApi } from "./support/fake-api.mjs";
 import { appDirectory, startDashboard } from "./support/dashboard.mjs";
 import { h1Count, testid, titleOf } from "./support/html.mjs";
 
@@ -14,7 +14,7 @@ const DIST_DIR = ".next-build-check";
 // throwaway file (which extends the real one) so the checked-in tsconfig.json is never rewritten, even if the
 // test run is killed. It is git-ignored.
 const BUILD_TSCONFIG = "tsconfig.build-check.json";
-const ROUTES = ["/", "/jobs", "/jobs/[id]", "/workers", "/workers/[id]"];
+const ROUTES = ["/", "/jobs", "/jobs/[id]", "/workers", "/workers/[id]", "/pools", "/workflows", "/workflows/[id]"];
 
 function files(directory) {
   const found = [];
@@ -105,7 +105,7 @@ test("a production build makes no API calls, bundles no key and renders every ro
       { command: "start" },
     );
     try {
-      const pages = ["/", "/jobs", "/workers", `/jobs/${JOB_ID}`, `/workers/${WORKER_ID}`];
+      const pages = ["/", "/jobs", "/workers", `/jobs/${JOB_ID}`, `/workers/${WORKER_ID}`, "/pools", "/workflows", `/workflows/${WORKFLOW_ID}`];
       // Every class on a page has a rule. Tailwind says nothing about a class it cannot build, such as a
       // colour that is not one of the tokens, so this is where that shows.
       const views = ["/jobs?workflow_id=33333333-3333-4333-8333-333333333333", `/jobs/${JOB_ID}?events=200`];
@@ -130,7 +130,7 @@ test("a production build makes no API calls, bundles no key and renders every ro
       // A notFound() thrown by a page is answered with status 404 and an error shell that the browser fills in
       // (Next 16.4 behaviour, also for a bare notFound() call), so only its status can be checked without a
       // browser. A URL that matches no route is rendered on the server with the layout.
-      for (const page of [`/jobs/${MISSING_ID}`, `/workers/${MISSING_ID}`, "/jobs/not-a-uuid"]) {
+      for (const page of [`/jobs/${MISSING_ID}`, `/workers/${MISSING_ID}`, `/workflows/${MISSING_ID}`, "/jobs/not-a-uuid"]) {
         assert.equal((await server.get(page)).status, 404, page);
       }
       const unmatched = await server.get("/no-such-page");

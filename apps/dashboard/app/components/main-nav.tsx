@@ -7,6 +7,8 @@ const LINKS = [
   { href: "/", text: "Overview" },
   { href: "/jobs", text: "Jobs" },
   { href: "/workers", text: "Workers" },
+  { href: "/pools", text: "Pools" },
+  { href: "/workflows", text: "Workflows" },
 ];
 
 /** Takes no props: a client component's props are serialised into the page, and this one needs no data. */

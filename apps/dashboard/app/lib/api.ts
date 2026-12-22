@@ -27,6 +27,13 @@ function safeToken(value: unknown): string | undefined {
   return typeof value === "string" && SAFE_TOKEN.test(value) ? value : undefined;
 }
 
+/** Only the Workflows pages need workflow:read; a key without it still works everywhere else. */
+function forbiddenMessage(path: string): string {
+  return path.startsWith("/api/v1/workflows")
+    ? "This page needs the workflow:read scope, which the dashboard key does not have."
+    : "The dashboard key needs the job:read and worker:read scopes.";
+}
+
 function fail<T>(problem: Problem): ApiResult<T> {
   return { ok: false, problem };
 }
@@ -51,7 +58,7 @@ export async function apiGet<T>(
     return fail({
       kind: "config",
       message:
-        "The dashboard has no API key. Set BROWSERFLEET_DASHBOARD_API_KEY to a key with only the job:read and worker:read scopes, then restart the dashboard.",
+        "The dashboard has no API key. Set BROWSERFLEET_DASHBOARD_API_KEY to a key with only the job:read, worker:read and workflow:read scopes, then restart the dashboard.",
     });
   }
   // The URL is shown to the reader when the API is unreachable, so it must
@@ -119,7 +126,7 @@ export async function apiGet<T>(
       return fail({ kind: "unauthorized", message: "The API rejected the dashboard key. It is invalid, revoked or its tenant is not active.", ...base });
     }
     if (response.status === 403) {
-      return fail({ kind: "forbidden", message: "The dashboard key needs the job:read and worker:read scopes.", ...base });
+      return fail({ kind: "forbidden", message: forbiddenMessage(path), ...base });
     }
     if (response.status === 404) {
       return fail({ kind: "not_found", message: "Not found.", ...base });

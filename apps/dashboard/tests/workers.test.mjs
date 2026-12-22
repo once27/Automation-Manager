@@ -1,17 +1,19 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { API_KEY, MISSING_ID, WORKER_ID, envelope, makeHandler, secondsAgo, startFakeApi, worker } from "./support/fake-api.mjs";
+import { API_KEY, MISSING_ID, POOL_ID, WORKER_ID, envelope, makeHandler, pool, secondsAgo, startFakeApi, worker } from "./support/fake-api.mjs";
 import { startDashboard } from "./support/dashboard.mjs";
 import { h1Count, testid, testids, titleOf, visibleText } from "./support/html.mjs";
 
 const handler = makeHandler();
 let failing = false;
+let poolsFailing = false;
 let api;
 let dashboard;
 
 test.before(async () => {
   api = await startFakeApi((url, request) => {
     if (failing && url.pathname.startsWith("/api/v1/workers")) return envelope(500, "INTERNAL_ERROR", "req-500");
+    if (poolsFailing && url.pathname.startsWith("/api/v1/worker-pools")) return envelope(500, "INTERNAL_ERROR", "req-500");
     return handler(url, request);
   });
   dashboard = await startDashboard({
@@ -27,7 +29,9 @@ test.after(async () => {
 
 test.beforeEach(() => {
   failing = false;
+  poolsFailing = false;
   handler.data.workers = [worker()];
+  handler.data.pools = [pool()];
 });
 
 test("the workers list shows status, platform, environment, capacity and heartbeat", { timeout: 90_000 }, async () => {
@@ -117,6 +121,62 @@ test("the worker detail handles never, invalid and null values", async () => {
   handler.data.workers = [worker({ last_heartbeat_at: "garbage" })];
   ({ body } = await dashboard.get(`/workers/${WORKER_ID}`));
   assert.equal(testid(body, "worker-heartbeat"), "invalid date");
+});
+
+const poolRequests = (from) =>
+  api.state.requests.slice(from).filter((request) => request.path.startsWith("/api/v1/worker-pools"));
+
+test("the worker detail shows the pool's name and the region", async () => {
+  handler.data.workers = [worker({ pool_id: POOL_ID, region: "eu-west" })];
+  const before = api.state.requests.length;
+  const { status, body } = await dashboard.get(`/workers/${WORKER_ID}`);
+  assert.equal(status, 200);
+  assert.equal(testid(body, "worker-pool"), "pool-one");
+  assert.equal(testid(body, "worker-region"), "eu-west");
+  assert.deepEqual(
+    poolRequests(before).map((request) => request.path + request.search),
+    [`/api/v1/worker-pools/${POOL_ID}`],
+  );
+});
+
+test("a worker without a pool or region says none and asks for no pool", async () => {
+  const before = api.state.requests.length;
+  const { body } = await dashboard.get(`/workers/${WORKER_ID}`);
+  assert.equal(testid(body, "worker-pool"), "none");
+  assert.equal(testid(body, "worker-region"), "none");
+  assert.deepEqual(poolRequests(before), []);
+});
+
+test("a pool that cannot be read or has no name is shown by its short id, with no problem panel", async () => {
+  handler.data.workers = [worker({ pool_id: POOL_ID })];
+  const cases = {
+    error: () => (poolsFailing = true),
+    missing: () => (handler.data.pools = []),
+    unnamed: () => (handler.data.pools = [pool({ name: " " })]),
+  };
+  for (const [name, arrange] of Object.entries(cases)) {
+    poolsFailing = false;
+    arrange();
+    const { status, body } = await dashboard.get(`/workers/${WORKER_ID}`);
+    assert.equal(status, 200, name);
+    assert.equal(testid(body, "worker-pool"), "77777777", name);
+    assert.equal(testid(body, "problem-kind"), undefined, name);
+    assert.match(body, /chromium/, name);
+  }
+});
+
+test("a pool id that is not a UUID is never put in a request", async () => {
+  for (const poolId of ["../workers", "7777", `${POOL_ID}/x`]) {
+    handler.data.workers = [worker({ pool_id: poolId })];
+    const before = api.state.requests.length;
+    const { status, body } = await dashboard.get(`/workers/${WORKER_ID}`);
+    assert.equal(status, 200, poolId);
+    assert.equal(testid(body, "worker-pool"), poolId.slice(0, 8), poolId);
+    assert.deepEqual(
+      api.state.requests.slice(before).map((request) => request.path),
+      [`/api/v1/workers/${WORKER_ID}`],
+    );
+  }
 });
 
 test("worker pages keep a heading and the navigation when the API fails", async () => {

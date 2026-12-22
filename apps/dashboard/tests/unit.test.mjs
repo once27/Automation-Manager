@@ -32,8 +32,11 @@ import {
   parseEventPage,
   parseJob,
   parseJobPage,
+  parsePool,
   parseWorker,
   parseWorkerPage,
+  parseWorkflow,
+  parseWorkflowDetail,
 } from "../app/lib/guards.ts";
 import { REFRESH_INTERVAL_MS, createRefresher, startAutoRefresh } from "../app/lib/refresh-logic.ts";
 import { JOB_STATES, WORKER_STATUSES } from "../app/lib/types.ts";
@@ -181,6 +184,34 @@ test("parse functions reject a response they cannot key or iterate", () => {
   assert.equal(parseJobPage({ items: [jobRaw(), { id: 3 }] }), undefined);
   assert.equal(parseJobPage({ items: [jobRaw()] })?.items.length, 1);
   assert.equal(parseWorkerPage({ items: [] })?.items.length, 0);
+});
+
+test("workflow flags stay unknown unless they are booleans, and hidden version fields are dropped", () => {
+  assert.equal(parseWorkflow({ id: "f1", enabled: false })?.enabled, false);
+  for (const enabled of [undefined, null, "true", 0]) assert.equal(parseWorkflow({ id: "f1", enabled })?.enabled, null);
+  const detail = parseWorkflowDetail({
+    id: "f1",
+    name: "a",
+    enabled: true,
+    versions: [{ id: "v1", version: "1.0.0", enabled: true, package_ref: "p", entrypoint: "e", checksum: "c", config_schema: {} }],
+  });
+  assert.deepEqual(detail?.versions, [
+    { id: "v1", version: "1.0.0", enabled: true, retry_safe: null, created_at: null },
+  ]);
+  assert.equal(parseWorkflowDetail({ id: "f1" }), undefined, "no versions list");
+  assert.equal(parseWorkflowDetail({ id: "f1", versions: [{}] }), undefined, "a version without an id");
+  assert.equal(parseWorkflowDetail(null), undefined);
+});
+
+test("parsePool coerces its fields", () => {
+  assert.deepEqual(parsePool({ id: "p1", name: 3, description: { x: 1 }, labels: "odd", max_concurrency: "4" }), {
+    id: "p1",
+    name: "3",
+    description: null,
+    labels: {},
+    max_concurrency: null,
+    created_at: null,
+  });
 });
 
 test("parseWorker, attempts and events coerce too", () => {
