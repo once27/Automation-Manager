@@ -8,7 +8,7 @@ import { buttonVariants } from "../components/ui/button";
 import { Ratio, Value } from "../components/value";
 import { apiGet } from "../lib/api";
 import { reasonLabel } from "../lib/fleet";
-import { currentTimeMs, isMissing, isUuid, pageSlice, parseOffset, shortId } from "../lib/format";
+import { currentTimeMs, isMissing, isUuid, pageSlice, parseOffset, secondsBetween, shortId } from "../lib/format";
 import { parseJobPage } from "../lib/guards";
 import { JOB_STATES } from "../lib/types";
 
@@ -39,11 +39,15 @@ export default async function JobsPage({ searchParams }: PageProps<"/jobs">) {
   // One row more than a page is requested: it proves that a next page exists, so the last page is never empty.
   const result = await apiGet(
     "/api/v1/jobs",
-    { status, workflow_id: family, limit: PAGE_SIZE + 1, offset },
+    { status, workflow_id: family, limit: PAGE_SIZE + 1, offset, order: "newest" },
     parseJobPage,
   );
 
-  const { shown, hasMore } = pageSlice(result.ok ? result.data.items : [], PAGE_SIZE);
+  const fetched = result.ok ? result.data.items : [];
+  const { shown, hasMore } = pageSlice(fetched, PAGE_SIZE);
+  // An API without the `order` parameter ignores it and lists the oldest job first. A first row older than the
+  // last one proves that; missing, equal or unreadable times prove nothing.
+  const oldestFirst = (secondsBetween(fetched[0]?.created_at, fetched.at(-1)?.created_at) ?? 0) > 0;
   const now = currentTimeMs();
   // The family's name is taken from a row that has it; with no such row, its short id stands in.
   const familyName = shown.find((job) => job.workflow_family_id === family && !isMissing(job.workflow_name));
@@ -72,7 +76,14 @@ export default async function JobsPage({ searchParams }: PageProps<"/jobs">) {
         ) : null}
       </div>
       <p className="note">
-        Oldest first, as the API returns them. {status ? `Filtered to ${status}.` : "All shows every state, including any this dashboard does not list."}
+        {oldestFirst ? (
+          <span role="status" data-testid="order-unsupported">
+            Oldest first: this API version cannot list the newest first. Upgrade the API.
+          </span>
+        ) : (
+          "Newest first."
+        )}{" "}
+        {status ? `Filtered to ${status}.` : "All shows every state, including any this dashboard does not list."}
       </p>
       {statusIgnored ? (
         <p className="note" role="status" data-testid="status-ignored">

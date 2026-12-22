@@ -2,7 +2,7 @@
 
 from collections.abc import Generator
 from functools import partial
-from typing import Annotated, Any, NoReturn, Protocol
+from typing import Annotated, Any, Literal, NoReturn, Protocol
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, Header, Query, Request, Response, status
@@ -608,6 +608,14 @@ def list_jobs(
             )
         ),
     ] = None,
+    order: Annotated[
+        Literal["oldest", "newest"],
+        Query(
+            description=(
+                "By creation time, then job ID. newest is the exact reverse of oldest."
+            )
+        ),
+    ] = "oldest",
 ) -> JobListResponse:
     """List jobs for the authenticated tenant with bounded pagination."""
     statement = (
@@ -641,7 +649,11 @@ def list_jobs(
                 counts_as_active(),
             )
         )
-    statement = statement.order_by(Job.created_at, Job.id).limit(limit).offset(offset)
+    if order == "newest":
+        statement = statement.order_by(Job.created_at.desc(), Job.id.desc())
+    else:
+        statement = statement.order_by(Job.created_at, Job.id)
+    statement = statement.limit(limit).offset(offset)
     rows = session.execute(statement).all()
     return JobListResponse(
         items=[_summary(row[0], row[1], row[2]) for row in rows],

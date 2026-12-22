@@ -103,6 +103,9 @@ test("the overview asks the API only for limits it allows", async () => {
   const jobCalls = recent.filter((request) => request.path === "/api/v1/jobs");
   assert.equal(jobCalls.length, 10);
   assert.equal(jobCalls.filter((request) => !request.search.includes("status=")).length, 1, "exactly one unfiltered call");
+  for (const request of recent) {
+    assert.doesNotMatch(request.search, /order=/, "the oldest queued job needs the API's default order, oldest first");
+  }
 });
 
 test("the dashboard only sends authenticated GET requests", async () => {
