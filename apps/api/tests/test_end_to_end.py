@@ -733,6 +733,7 @@ class _HeldStorage(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     released: threading.Event
     objects: dict[str, bytes]
+    reads: list[str]  # the paths of the objects it was asked for
 
     def log_message(self, format: str, *args: Any) -> None:
         pass
@@ -762,6 +763,7 @@ class _HeldStorage(BaseHTTPRequestHandler):
         if "/tenants/" not in path:  # the bucket check
             self._answer(b"")
             return
+        self.reads.append(path)
         self.released.wait(30)
         self._answer(self.objects[path], send_body=send_body)
 
@@ -780,10 +782,10 @@ class _HeldStorage(BaseHTTPRequestHandler):
 
 
 @pytest.fixture
-def held_storage(monkeypatch: pytest.MonkeyPatch) -> Iterator[threading.Event]:
-    """Point the API and its workers at storage that answers reads once set."""
-    released = threading.Event()
-    handler = type("_Storage", (_HeldStorage,), {"released": released, "objects": {}})
+def held_storage(monkeypatch: pytest.MonkeyPatch) -> Iterator[type[_HeldStorage]]:
+    """Point the API and its workers at storage that answers reads once released."""
+    state: dict[str, Any] = {"released": threading.Event(), "objects": {}, "reads": []}
+    handler = type("_Storage", (_HeldStorage,), state)
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     monkeypatch.setenv(
@@ -792,8 +794,8 @@ def held_storage(monkeypatch: pytest.MonkeyPatch) -> Iterator[threading.Event]:
     )
     monkeypatch.setenv("BROWSERFLEET_TEST_ARTIFACT_ACCESS_KEY", "browserfleet")
     monkeypatch.setenv("BROWSERFLEET_TEST_ARTIFACT_SECRET_KEY", "browserfleet-local")
-    yield released
-    released.set()
+    yield handler
+    handler.released.set()
     server.shutdown()
     server.server_close()
 
@@ -813,12 +815,21 @@ def short_lease(monkeypatch: pytest.MonkeyPatch) -> float:
 
 def test_slow_storage_delays_only_the_screenshot(
     short_lease: float,
-    held_storage: threading.Event,
+    held_storage: type[_HeldStorage],
     api: httpx2.Client,
     worker_process: _Worker,
+    environment: _RecordingEnvironment,
     demo_url: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Reading a screenshot once held up the heartbeats and reports behind it."""
+
+    async def capture(page: Any) -> bytes:
+        """Chromium now and then refuses one, which is not what this tests."""
+        del page
+        return b"\x89PNG\r\n\x1a\n"
+
+    monkeypatch.setattr(environment, "capture_screenshot", capture)
 
     def status(job: dict[str, Any]) -> str:
         return api.get(f"/api/v1/jobs/{job['id']}").json()["status"]
@@ -831,10 +842,13 @@ def test_slow_storage_delays_only_the_screenshot(
         job = _submit_job(
             api, "demo_extraction", demo_url, artifacts={"screenshots": "always"}
         )
-        deadline = time.monotonic() + 6
-        while status(job) != "SUCCEEDED":
-            assert time.monotonic() < deadline, "the report waited for storage"
-            time.sleep(0.1)
+        # The report is applied before its screenshot is read. No tight limit on the
+        # job, which would also count the browser's start on a busy machine.
+        _wait_for(
+            lambda job_id=job["id"]: any(job_id in path for path in held_storage.reads),
+            "storage to be asked for the screenshot",
+        )
+        assert status(job) == "SUCCEEDED", "the report waited for storage"
         jobs.append(job)
 
     time.sleep(short_lease + 1)  # past the lease and a sweep, storage still silent
@@ -843,9 +857,11 @@ def test_slow_storage_delays_only_the_screenshot(
     assert worker_process.connections() == 1
     assert [artifacts(job) for job in jobs] == [0, 0]
 
-    held_storage.set()
+    held_storage.released.set()
 
-    _wait_for(lambda: [artifacts(job) for job in jobs] == [1, 1], "the screenshots")
+    # Only the last: the API gives up a read after about 20 seconds, which the first
+    # one may have reached while the second job ran.
+    _wait_for(lambda: artifacts(jobs[-1]) == 1, "the last screenshot")
 
 
 def test_duplicate_broker_delivery_executes_once(
