@@ -104,6 +104,21 @@ class WorkerConfig(BaseModel):
             raise PydanticCustomError("blank", "must not be blank")
         return normalized
 
+    @field_validator("environment")
+    @classmethod
+    def require_matching_platform(cls, value: str, info: ValidationInfo) -> str:
+        # The API's rule at provisioning, said here before anything connects.
+        platform = info.data.get("platform")
+        if platform is not None and (platform == "windows") != (
+            value == "windows_native"
+        ):
+            raise PydanticCustomError(
+                "platform_mismatch",
+                "this environment cannot run on platform {platform}",
+                {"platform": platform},
+            )
+        return value
+
     @field_validator("capabilities")
     @classmethod
     def require_display_for_headed(
@@ -117,6 +132,17 @@ class WorkerConfig(BaseModel):
                 'execution_modes "headed" needs a worker provisioned with '
                 'environment "linux_headed": a "docker" worker has no display',
             )
+        if environment == "windows_native":
+            if "headed" in value.execution_modes:
+                raise PydanticCustomError(
+                    "windows_native_is_headless",
+                    'a "windows_native" worker cannot run "headed" jobs yet',
+                )
+            if value.browsers != ["chromium"]:
+                raise PydanticCustomError(
+                    "windows_native_is_chromium_only",
+                    'a "windows_native" worker runs "chromium" only',
+                )
         return value
 
     @model_validator(mode="after")

@@ -2,7 +2,7 @@
 """Each headed job draws on a display of its own, and nothing of it is left behind.
 
 The display is a real Xvfb and the browser a real Chromium, so most of these tests
-run only on Linux. With ``CI=true``, a missing Xvfb or Chromium is a failure.
+run only on Linux. There, with ``CI=true``, a missing Xvfb or Chromium is a failure.
 """
 
 from __future__ import annotations
@@ -51,7 +51,8 @@ from test_headed_startup import _command, _config  # pyright: ignore[reportPriva
 
 
 def _unavailable(what: str) -> None:
-    if os.environ.get("CI") == "true":
+    # CI also runs these files on Windows, where they can only be skipped.
+    if os.environ.get("CI") == "true" and sys.platform == "linux":
         pytest.fail(f"{what}: CI must run these tests, not skip them")
     pytest.skip(what)
 

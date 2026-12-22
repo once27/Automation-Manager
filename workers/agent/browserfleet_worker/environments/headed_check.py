@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from contextlib import suppress
 from pathlib import Path
 
 from browserfleet_worker.environments.base import BrowserEnvironment
@@ -55,17 +54,27 @@ async def check_headed(environment: BrowserEnvironment, browsers: list[str]) -> 
             raise HeadedCheckError(name, error) from error
         finally:
             if browser is not None:
-                await _close(environment, browser)
+                await close_checked_browser(environment, browser)
 
 
-async def _close(environment: BrowserEnvironment, browser: object) -> None:
+async def close_checked_browser(
+    environment: BrowserEnvironment, browser: object
+) -> None:
+    """Close a browser that was only opened, or kill it; both within a limit."""
     try:
         async with asyncio.timeout(_CLOSE_SECONDS):
             await environment.close_browser(browser)
     except TimeoutError:
         logger.warning("a checked browser did not close; killing it")
-        with suppress(Exception):
-            await environment.kill_browser(browser)
+        try:
+            async with asyncio.timeout(_CLOSE_SECONDS):
+                await environment.kill_browser(browser)
+        except Exception as error:  # a hung driver does not answer this either
+            logger.warning(
+                "could not kill a checked browser; it may still be running: %s",
+                str(error) or type(error).__name__,
+                exc_info=True,
+            )
 
 
 # Documented limits (LOCAL_DEVELOPMENT.md): one headed job in 512 processes, two in
