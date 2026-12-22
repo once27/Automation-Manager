@@ -190,6 +190,37 @@ jobs:
       - name: Install, check, update, roll back and remove the worker
         run: sudo env "PATH=$PATH" CI=true bash workers/linux/check_native.sh
 
+  # A worker installed directly on Windows: its tests, and one job in a sandboxed
+  # headless Chromium. The API's tests need PostgreSQL and RabbitMQ, so stay on Linux.
+  windows-worker:
+    name: Worker on Windows
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.12"
+
+      - uses: astral-sh/setup-uv@v10.3.3
+        with:
+          version: "0.13.7"
+          enable-cache: true
+
+      - name: Install locked Python dependencies
+        run: uv sync --locked --all-packages
+
+      - name: Install pinned Chromium
+        run: uv run --package browserfleet-worker playwright install chromium
+
+      # The tests that need Linux skip here; the reasons are listed.
+      - name: Test the worker
+        run: uv run --all-packages pytest workers/agent/tests -rfEs
+
+      - name: Run a job in a sandboxed Chromium
+        run: uv run --directory workers/agent python ../windows/smoke.py
+
   dashboard:
     name: Dashboard quality and build
     runs-on: ubuntu-latest

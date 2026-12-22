@@ -19,6 +19,7 @@ from typing import Any
 from browserfleet_worker.agent.execution_manager import ExecutionManager
 from browserfleet_worker.client import WorkerClient
 from browserfleet_worker.config import WorkerConfig, load_config
+from browserfleet_worker.environments.base import BrowserEnvironment
 from browserfleet_worker.environments.headed_check import (
     check_headed,
     process_limit,
@@ -29,6 +30,10 @@ from browserfleet_worker.environments.linux_headed import LinuxHeadedEnvironment
 from browserfleet_worker.environments.viewer_folder import (
     VIEWER_FOLDER,
     take_viewer_folder,
+)
+from browserfleet_worker.environments.windows_native import (
+    WindowsNativeEnvironment,
+    check_browsers,
 )
 
 
@@ -51,7 +56,7 @@ _ENVIRONMENT_STOP_SECONDS = 1
 
 
 class _Shutdown:
-    """Turns SIGTERM and SIGINT into a clean client shutdown.
+    """Turns SIGTERM, SIGINT and Ctrl+Break into a clean client shutdown.
 
     ``signal.signal`` rather than ``loop.add_signal_handler``, which Windows
     does not have. As PID 1 in a container, an unhandled SIGTERM is ignored.
@@ -64,9 +69,11 @@ class _Shutdown:
         self._task: asyncio.Task[Any] | None = None
         self._deadline: threading.Timer | None = None
         self._client_finished = False
+        numbers = [signal.SIGTERM, signal.SIGINT]
+        if sys.platform == "win32":  # Ctrl+Break, which the console sends apart
+            numbers.append(signal.SIGBREAK)
         self._previous = {
-            number: signal.signal(number, self._handle)
-            for number in (signal.SIGTERM, signal.SIGINT)
+            number: signal.signal(number, self._handle) for number in numbers
         }
 
     def _handle(self, signum: int, frame: FrameType | None) -> None:
@@ -101,6 +108,15 @@ class _Shutdown:
         except asyncio.CancelledError:
             if not self._requested:
                 raise  # not ours
+            return False
+        except Exception as error:
+            # The signal can reach what the work was using, such as a browser, and
+            # fail the work before it is cancelled.
+            if not self._requested:
+                raise
+            logging.getLogger(__name__).warning(
+                "stopping; not treating this error as a failure: %s", error
+            )
             return False
         finally:
             self._task = None
@@ -142,10 +158,21 @@ _NO_DISPLAYS_TO_SHOW = (
 )
 
 
+def _on_windows() -> bool:
+    return sys.platform == "win32"
+
+
 async def _run(config_path: Path, shutdown: _Shutdown) -> None:
     config = load_config(config_path)
     log = logging.getLogger(__name__)
     viewer = os.environ.get("BROWSERFLEET_VIEWER") == "1"
+    if config.environment == "windows_native":
+        if not _on_windows():
+            raise RuntimeError('environment "windows_native" needs a Windows host')
+        if viewer:
+            log.warning(_NO_DISPLAYS_TO_SHOW)
+        await _run_windows(config, shutdown)
+        return
     if config.environment != "linux_headed":
         if viewer:
             log.warning(_NO_DISPLAYS_TO_SHOW)
@@ -184,25 +211,50 @@ async def _check_headed(
     warning = process_limit_warning(capabilities.max_concurrency, process_limit())
     if warning is not None:
         log.warning(warning)
+    passed = await _startup_check(
+        check_headed(environment, capabilities.browsers), environment, shutdown
+    )
+    if passed:
+        log.info("headed browsers can be opened on a display")
+    return passed
+
+
+async def _startup_check(
+    check: Coroutine[Any, Any, None],
+    environment: BrowserEnvironment,
+    shutdown: _Shutdown,
+) -> bool:
+    """Run ``check``; unless it passed, stop the runtime it started."""
     passed = False
     try:
-        passed = await shutdown.until_stopped(
-            check_headed(environment, capabilities.browsers)
-        )
+        passed = await shutdown.until_stopped(check)
     finally:
         if not passed:
             try:
                 async with asyncio.timeout(_ENVIRONMENT_STOP_SECONDS):
                     await environment.stop()
             except Exception as error:  # noqa: BLE001
-                log.warning("the browser runtime did not stop cleanly: %r", error)
-    if passed:
-        log.info("headed browsers can be opened on a display")
+                logging.getLogger(__name__).warning(
+                    "the browser runtime did not stop cleanly: %r", error
+                )
     return passed
 
 
+async def _run_windows(config: WorkerConfig, shutdown: _Shutdown) -> None:
+    environment = WindowsNativeEnvironment()
+    # Before the client exists, as for a headed worker. No image guarantees that
+    # the browser is installed here, or that this user can start its sandbox.
+    check = check_browsers(environment, config.capabilities.browsers)
+    if not await _startup_check(check, environment, shutdown):
+        return
+    logging.getLogger(__name__).info("sandboxed headless Chromium can be opened")
+    await shutdown.run(
+        WorkerClient(config, execution_manager=ExecutionManager(environment))
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
-    """Run until the server, SIGTERM or Ctrl+C asks the worker to stop."""
+    """Run until the server, SIGTERM, Ctrl+C or Ctrl+Break asks the worker to stop."""
 
     args = _parser().parse_args(argv)
     logging.basicConfig(

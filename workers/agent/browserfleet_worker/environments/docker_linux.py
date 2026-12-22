@@ -129,9 +129,7 @@ class DockerLinuxEnvironment(BrowserEnvironment):
         """Launch with the started driver; ``options`` go to every browser type."""
         assert self._playwright is not None
 
-        # The worker image turns the sandbox on. Elsewhere it stays off, because
-        # many hosts and CI runners cannot create it.
-        sandbox = os.environ.get("BROWSERFLEET_CHROMIUM_SANDBOX") == "1"
+        sandbox = self._sandbox_enabled()
         args = ["--disable-dev-shm-usage"]
         if not sandbox:
             args += ["--no-sandbox", "--disable-setuid-sandbox"]
@@ -162,6 +160,12 @@ class DockerLinuxEnvironment(BrowserEnvironment):
                 )
             case _:
                 raise ValueError(f"unsupported browser: {browser_name}")
+
+    def _sandbox_enabled(self) -> bool:
+        """Whether Chromium is launched with its sandbox."""
+        # The worker image turns it on. Elsewhere it stays off, because many hosts
+        # and CI runners cannot create it.
+        return os.environ.get("BROWSERFLEET_CHROMIUM_SANDBOX") == "1"
 
     async def create_context(
         self,
