@@ -113,6 +113,40 @@ def test_a_hung_first_driver_start_does_not_stop_later_jobs(
     assert [r.getMessage() for r in caplog.records if r.name == "asyncio"] == []
 
 
+def test_a_hung_start_that_ends_after_the_wait_for_it_logs_no_unread_error(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The killed driver's start ends in an error, maybe later than the wait for it.
+
+    On a loaded machine it does; the wait is made too short to be sure of it here.
+    The limit changes while the driver is being killed (as the other test does, once
+    the hung driver is gone): the message names the one the start had.
+    """
+    monkeypatch.setattr(docker_linux, "_DRIVER_START_SECONDS", 1)
+    monkeypatch.setattr(docker_linux, "_DRIVER_KILL_SECONDS", 0.0001)
+    kill_driver = docker_linux._kill_driver
+
+    async def changing_the_limit(client: Any) -> None:
+        monkeypatch.setattr(docker_linux, "_DRIVER_START_SECONDS", 30)
+        await kill_driver(client)
+
+    monkeypatch.setattr(docker_linux, "_kill_driver", changing_the_limit)
+
+    async def main() -> None:
+        drivers = Drivers(monkeypatch, hung=1)
+        environment = NoBrowser()
+        with pytest.raises(RuntimeError) as raised:
+            await environment.start()
+        assert str(raised.value) == "the browser driver did not start in 1 seconds"
+        await asyncio.sleep(1)  # for the start to end
+        assert (len(drivers.processes), drivers.running()) == (1, 0)
+
+    asyncio.run(main())
+    gc.collect()  # when asyncio logs an error that nobody read
+
+    assert [r.getMessage() for r in caplog.records if r.name == "asyncio"] == []
+
+
 def test_jobs_waiting_for_a_hung_start_fail_together(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
