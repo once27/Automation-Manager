@@ -10,12 +10,44 @@ permissions:
   contents: read
 
 jobs:
+  # Decides which optional jobs a pull request needs, from the files it changes
+  # (scripts/ci/changed_paths.py). A push to main runs every job. The python job
+  # always runs. The jobs it skips show as "skipped", which `ci-ok` accepts.
+  changes:
+    name: Which jobs this change needs
+    runs-on: ubuntu-latest
+    outputs:
+      workers: ${{ steps.paths.outputs.workers }}
+      dashboard: ${{ steps.paths.outputs.dashboard }}
+    steps:
+      # The merge commit of the pull request: its first parent is the base branch,
+      # so the diff is what merging would change.
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 2
+
+      - name: List what the change touches
+        id: paths
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT" != "pull_request" ]; then
+            python3 scripts/ci/changed_paths.py --all < /dev/null | tee -a "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # A diff that cannot be read means every job runs.
+          if ! git diff --name-only --no-renames -z HEAD^1 HEAD > "$RUNNER_TEMP/changed.txt"; then
+            : > "$RUNNER_TEMP/changed.txt"
+          fi
+          tr '\0' '\n' < "$RUNNER_TEMP/changed.txt" | sed 's/^/changed: /'
+          python3 scripts/ci/changed_paths.py < "$RUNNER_TEMP/changed.txt" | tee -a "$GITHUB_OUTPUT"
+
   python:
     name: Python quality and browser runtime
     runs-on: ubuntu-latest
     services:
-      # Same image as compose.yaml. The API integration tests create and drop
-      # their own temporary schemas inside this database.
+      # Same image as compose.yaml. Each test process migrates one temporary schema
+      # in this database, and the tests empty it between tests.
       postgres:
         image: postgres:17.6-alpine
         env:
@@ -98,8 +130,17 @@ jobs:
           docker logs minio
           exit 1
 
+      # Shows how many CPUs the runner has, to compare with the worker count below.
+      - name: Show the runner's CPUs
+        run: nproc
+
       - name: Test Python
         env:
+          # The default (physical cores) gave 2 workers. 4 is UNMEASURED until the first
+          # PR run: GitHub lists 4 vCPUs for a standard runner of a public repository;
+          # compare the nproc line above with the time of this step, and lower this
+          # if the runner has fewer CPUs.
+          PYTEST_XDIST_AUTO_NUM_WORKERS: "4"
           BROWSERFLEET_TEST_DATABASE_URL: postgresql+psycopg://browserfleet:browserfleet-ci@127.0.0.1:5432/browserfleet
           BROWSERFLEET_TEST_ARTIFACT_ENDPOINT: http://127.0.0.1:9000
           BROWSERFLEET_TEST_ARTIFACT_ACCESS_KEY: browserfleet
@@ -122,6 +163,8 @@ jobs:
 
   worker-image:
     name: Linux Docker worker image (${{ matrix.runner }})
+    needs: changes
+    if: needs.changes.outputs.workers == 'true'
     runs-on: ${{ matrix.runner }}
     # Hosts differ in how they restrict the sandbox, so each is checked.
     strategy:
@@ -184,6 +227,8 @@ jobs:
   # restriction, neither of which a container shows. 24.04 is the supported version.
   native-worker:
     name: Worker installed directly on Ubuntu 24.04
+    needs: changes
+    if: needs.changes.outputs.workers == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -202,6 +247,8 @@ jobs:
   # headless Chromium. The API's tests need PostgreSQL and RabbitMQ, so stay on Linux.
   windows-worker:
     name: Worker on Windows
+    needs: changes
+    if: needs.changes.outputs.workers == 'true'
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
@@ -262,6 +309,8 @@ jobs:
 
   dashboard:
     name: Dashboard quality and build
+    needs: changes
+    if: needs.changes.outputs.dashboard == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.1
@@ -289,3 +338,24 @@ jobs:
 
       - name: Build dashboard
         run: pnpm run build:web
+
+  # One result for the whole run. A job skipped by `changes` is fine; a failed or
+  # cancelled one is not. Branch protection should require this job, not the others,
+  # which a skipped run would leave waiting forever.
+  ci-ok:
+    name: All needed checks passed
+    needs: [changes, python, worker-image, native-worker, windows-worker, dashboard]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check the results of the jobs
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "results: $RESULTS"
+          for result in $RESULTS; do
+            case "$result" in
+              success | skipped) ;;
+              *) echo "a job ended as: $result"; exit 1 ;;
+            esac
+          done

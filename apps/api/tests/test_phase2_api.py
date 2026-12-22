@@ -1,7 +1,6 @@
 """Phase 2 API behavior tests against an isolated PostgreSQL schema."""
 
 import hashlib
-import os
 from collections.abc import AsyncGenerator, Iterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -9,8 +8,6 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
-from alembic import command
-from alembic.config import Config
 from browserfleet_api.db.models import (
     ApiKey,
     Job,
@@ -29,49 +26,21 @@ from browserfleet_api.errors import (
 from browserfleet_api.jobs.dispatch_message import check_sendable
 from browserfleet_api.jobs.router import router as jobs_router
 from browserfleet_api.workflows import router as workflows_router
+from database_support import migrated_engine
 from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
 from fastapi.testclient import TestClient
-from sqlalchemy import Engine, create_engine, func, select
+from sqlalchemy import Engine, func, select
 from sqlalchemy.orm import Session
 from starlette.exceptions import HTTPException as StarletteHTTPException
+
+# Fixtures other test modules import from here.
+__all__ = ["migrated_engine"]
 
 API_ROOT = Path(__file__).parents[1]
 ALEMBIC_INI = API_ROOT / "alembic.ini"
 TENANT_A_KEY = "bf_test_tenant_a_key_0001"
 TENANT_B_KEY = "bf_test_tenant_b_key_0001"
-
-
-@pytest.fixture
-def migrated_engine() -> Iterator[Engine]:
-    """Apply migrations in a uniquely named schema, then remove that schema."""
-    database_url = os.environ.get("BROWSERFLEET_TEST_DATABASE_URL")
-    if database_url is None:
-        pytest.skip(
-            "set BROWSERFLEET_TEST_DATABASE_URL to run PostgreSQL integration tests"
-        )
-
-    admin_engine = create_engine(database_url)
-    schema = f"test_{uuid4().hex}"
-    with admin_engine.begin() as connection:
-        connection.exec_driver_sql(f'CREATE SCHEMA "{schema}"')
-
-    engine = create_engine(
-        database_url, connect_args={"options": f"-csearch_path={schema},public"}
-    )
-    config = Config(str(ALEMBIC_INI))
-    config.attributes["version_table_schema"] = schema
-    try:
-        with engine.connect() as connection:
-            config.attributes["connection"] = connection
-            command.upgrade(config, "head")
-            command.check(config)
-        yield engine
-    finally:
-        engine.dispose()
-        with admin_engine.begin() as connection:
-            connection.exec_driver_sql(f'DROP SCHEMA "{schema}" CASCADE')
-        admin_engine.dispose()
 
 
 @pytest.fixture

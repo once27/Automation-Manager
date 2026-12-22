@@ -5,16 +5,11 @@ the same selection and the same locked placement as the pass does, without touch
 the other queued jobs, for tests that follow one job through its life.
 """
 
-import os
-from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
-import pytest
-from alembic import command
-from alembic.config import Config
 from browserfleet_api.db.models import (
     Job,
     Tenant,
@@ -31,7 +26,8 @@ from browserfleet_api.scheduler.dispatch import (
     run_dispatch_pass,
 )
 from browserfleet_api.scheduler.eligibility import JobNeeds, match_workers
-from sqlalchemy import Engine, create_engine, update
+from database_support import migrated_engine
+from sqlalchemy import update
 from sqlalchemy.orm import Session, sessionmaker
 
 API_ROOT = Path(__file__).parents[1]
@@ -50,35 +46,6 @@ __all__ = [
     "migrated_engine",
     "run_dispatch_pass",
 ]
-
-
-@pytest.fixture
-def migrated_engine() -> Iterator[Engine]:
-    database_url = os.environ.get("BROWSERFLEET_TEST_DATABASE_URL")
-    if database_url is None:
-        pytest.skip(
-            "set BROWSERFLEET_TEST_DATABASE_URL to run PostgreSQL integration tests"
-        )
-    admin_engine = create_engine(database_url)
-    schema = f"test_{uuid4().hex}"
-    with admin_engine.begin() as connection:
-        connection.exec_driver_sql(f'CREATE SCHEMA "{schema}"')
-    engine = create_engine(
-        database_url, connect_args={"options": f"-csearch_path={schema},public"}
-    )
-    config = Config(str(ALEMBIC_INI))
-    config.attributes["version_table_schema"] = schema
-    try:
-        with engine.connect() as connection:
-            config.attributes["connection"] = connection
-            command.upgrade(config, "head")
-            command.check(config)
-        yield engine
-    finally:
-        engine.dispose()
-        with admin_engine.begin() as connection:
-            connection.exec_driver_sql(f'DROP SCHEMA "{schema}" CASCADE')
-        admin_engine.dispose()
 
 
 def full_capabilities(

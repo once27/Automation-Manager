@@ -31,6 +31,7 @@ from browserfleet_api.scheduler import dispatch as scheduler_dispatch
 from browserfleet_api.scheduler.dispatch import Outcome
 from browserfleet_api.workers import pools_cli
 from browserfleet_api.workers.pools import move_worker
+from database_support import fresh_migrated_engine
 from fastapi.testclient import TestClient
 from scheduling_support import (
     ALEMBIC_INI,
@@ -48,6 +49,8 @@ from test_phase5_scheduler import (  # noqa: F401  (fixtures)
     _waiters_behind,
     factory,
 )
+
+__all__ = ["fresh_migrated_engine"]
 
 POOLS = "/api/v1/worker-pools"
 REGION_REVISION = "b91c4e7a2d60"
@@ -642,8 +645,12 @@ def test_a_move_leaves_a_running_job_alone(
 # ---------------------------------------------------------------------- migration
 
 
-def test_region_migration_goes_down_and_up(migrated_engine: Engine) -> None:
-    """The fixture has upgraded to head and checked the models for drift."""
+def test_region_migration_goes_down_and_up(fresh_migrated_engine: Engine) -> None:
+    """The fixture has upgraded to head and checked the models for drift.
+
+    It has a schema of its own: the downgrade changes the shared one.
+    """
+    migrated_engine = fresh_migrated_engine
     config = Config(str(ALEMBIC_INI))
     with migrated_engine.connect() as connection:
         schema = connection.execute(text("SELECT current_schema()")).scalar_one()
