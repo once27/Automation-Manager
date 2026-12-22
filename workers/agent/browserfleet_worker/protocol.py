@@ -427,8 +427,9 @@ def decode_message(raw_message: str) -> MessageEnvelope:
         raise ProtocolError("message exceeds maximum protocol size")
     try:
         return MessageEnvelope.model_validate_json(raw_message)
-    except ValueError as error:
-        raise ProtocolError("invalid protocol envelope") from error
+    except ValueError:
+        # Not chained: a validation error quotes what it was given.
+        raise ProtocolError("invalid protocol envelope") from None
 
 
 def parse_payload(envelope: MessageEnvelope) -> BaseModel:
@@ -456,5 +457,6 @@ def parse_payload(envelope: MessageEnvelope) -> BaseModel:
             raise ProtocolError(f"unexpected server message: {envelope.message_type}")
     try:
         return payload_type.model_validate(envelope.payload)
-    except ValueError as error:
-        raise ProtocolError("invalid server message payload") from error
+    except ValueError:
+        # Not chained: a dispatch holds the job's input.
+        raise ProtocolError("invalid server message payload") from None

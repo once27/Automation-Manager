@@ -8,12 +8,15 @@ registered in two versions; whether a job may be retried automatically is the AP
 from __future__ import annotations
 
 from typing import Any
-from urllib.parse import urlsplit
 
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import Page
 
-from browserfleet_worker.workflows.base import WorkflowExecutionError
+from browserfleet_worker.workflows.base import (
+    WorkflowExecutionError,
+    failure_reason,
+    require_web_url,
+)
 
 # Longer than the 40 s the demo's page holds its first reply, so that reply is still
 # in flight when the demo kills the container.
@@ -27,9 +30,7 @@ class SideEffectDemoWorkflow:
         url = input_payload.get("url")
         if not url or not isinstance(url, str):
             raise WorkflowExecutionError("input_payload must contain a non-empty 'url' string")
-        # file:, chrome: and similar would read the worker's own machine.
-        if urlsplit(url.strip()).scheme.lower() not in ("http", "https"):
-            raise WorkflowExecutionError("'url' must be an http or https address")
+        require_web_url(url)
         try:
             response = await page.goto(url, wait_until="domcontentloaded", timeout=GOTO_TIMEOUT_MS)
             return {
@@ -38,4 +39,5 @@ class SideEffectDemoWorkflow:
                 "title": await page.title(),
             }
         except (PlaywrightError, OSError, ValueError) as error:
-            raise WorkflowExecutionError(f"side effect demo failed: {error}") from error
+            reason = failure_reason(error)
+            raise WorkflowExecutionError(f"side effect demo failed: {reason}") from error

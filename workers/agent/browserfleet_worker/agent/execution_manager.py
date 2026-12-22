@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import traceback
 from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -17,7 +18,11 @@ from browserfleet_worker.environments.base import (
     DisplayUnavailable,
 )
 from browserfleet_worker.protocol import JobDispatchPayload
-from browserfleet_worker.workflows.base import WorkflowError, WorkflowNotFoundError
+from browserfleet_worker.workflows.base import (
+    WorkflowError,
+    WorkflowNotFoundError,
+    failure_reason,
+)
 from browserfleet_worker.workflows.registry import WorkflowRegistry, default_registry
 
 logger = logging.getLogger(__name__)
@@ -43,6 +48,12 @@ _NO_DISPLAY_HERE = (
 _CANCELLED = ("JOB_CANCELLED", "the job was stopped on request")
 
 ProgressReporter = Callable[[int, str], Awaitable[None]]
+
+
+def frames_only(error: BaseException) -> str:
+    """Where an error was raised, without its text or its causes: for an error from
+    a running job, whose text can quote the job's input."""
+    return "".join(traceback.format_tb(error.__traceback__)).rstrip()
 
 
 async def finishes_in_time[T](
@@ -282,7 +293,27 @@ class ExecutionManager:
                 logger.error("job %s: %s", dispatch.job_id, error)
                 failure = ("DISPLAY_UNAVAILABLE", str(error))
             elif isinstance(error, WorkflowError):
+                # Not its message: a workflow may quote the job's input in it.
+                cause = error.__cause__ or error
+                logger.warning(
+                    "job %s: workflow failed: %s\n%s",
+                    dispatch.job_id,
+                    failure_reason(cause),
+                    frames_only(cause),
+                )
                 failure = ("WORKFLOW_ERROR", str(error))
+            elif workflow_started:
+                name = type(error).__name__
+                logger.error(
+                    "job %s failed unexpectedly: %s\n%s",
+                    dispatch.job_id,
+                    name,
+                    frames_only(error),
+                )
+                failure = (
+                    "EXECUTION_ERROR",
+                    f"unexpected browser execution error: {name}",
+                )
             else:
                 logger.exception("job %s failed unexpectedly", dispatch.job_id)
                 failure = (
