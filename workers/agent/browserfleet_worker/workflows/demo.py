@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 from typing import Any
-from urllib.parse import urlsplit
 
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import Page
 
-from browserfleet_worker.workflows.base import WorkflowExecutionError
+from browserfleet_worker.workflows.base import (
+    WorkflowExecutionError,
+    failure_reason,
+    require_web_url,
+)
 
 
 class DemoExtractionWorkflow:
@@ -19,9 +22,7 @@ class DemoExtractionWorkflow:
         url = input_payload.get("url")
         if not url or not isinstance(url, str):
             raise WorkflowExecutionError("input_payload must contain a non-empty 'url' string")
-        # file:, chrome: and similar would read the worker's own machine.
-        if urlsplit(url.strip()).scheme.lower() not in ("http", "https"):
-            raise WorkflowExecutionError("'url' must be an http or https address")
+        require_web_url(url)
 
         try:
             response = await page.goto(url, wait_until="domcontentloaded", timeout=30_000)
@@ -51,4 +52,5 @@ class DemoExtractionWorkflow:
                 "items_count": len(items),
             }
         except (PlaywrightError, OSError, ValueError) as error:
-            raise WorkflowExecutionError(f"demo workflow failed: {error}") from error
+            reason = failure_reason(error)
+            raise WorkflowExecutionError(f"demo workflow failed: {reason}") from error

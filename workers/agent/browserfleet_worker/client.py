@@ -19,6 +19,7 @@ from websockets.exceptions import (
     InvalidProxy,
     InvalidProxyStatus,
     InvalidStatus,
+    InvalidURI,
     ProxyError,
 )
 from websockets.uri import get_proxy, parse_proxy, parse_uri
@@ -27,6 +28,7 @@ from browserfleet_worker.agent.execution_manager import (
     ExecutionManager,
     ExecutionResult,
     finishes_in_time,
+    frames_only,
 )
 from browserfleet_worker.config import WorkerConfig
 from browserfleet_worker.environments.docker_linux import DockerLinuxEnvironment
@@ -123,6 +125,19 @@ class _ShutdownRequested(Exception):
     """A local shutdown interrupted a wait."""
 
 
+class _NoDebugLog(logging.LoggerAdapter[logging.Logger]):
+    """``websockets`` logs the handshake headers at DEBUG, the credential with them.
+
+    Here and not only in ``main``, for a caller that does not go through it.
+    """
+
+    def isEnabledFor(self, level: int) -> bool:
+        return level > logging.DEBUG and super().isEnabledFor(level)
+
+    def process(self, msg: Any, kwargs: Any) -> tuple[Any, Any]:
+        return msg, kwargs  # keeps the ``extra`` that ``websockets`` adds
+
+
 class _WebSocketAdapter:
     """Thin adapter that makes a ``websockets.ClientConnection`` satisfy ``WorkerTransport``."""
 
@@ -151,7 +166,13 @@ def _check_proxy_setting(endpoint: str) -> None:
     Checked apart from ``connect``, whose own error quotes the setting, password and
     all, and whose ``ValueError`` family also holds certificate failures, to be retried.
     """
-    uri = parse_uri(endpoint)
+    try:
+        uri = parse_uri(endpoint)
+    except (InvalidURI, ValueError):
+        # Both errors quote the address, and with it any password in it.
+        raise ConnectionRejectedError(
+            "cannot connect: the endpoint is not a valid WebSocket URL"
+        ) from None
     try:
         proxy = get_proxy(uri)
         if proxy is not None:
@@ -185,6 +206,7 @@ async def connect_websocket(config: WorkerConfig) -> WorkerTransport:
         },
         max_size=65_536,
         close_timeout=_CLOSE_TIMEOUT_SECONDS,
+        logger=_NoDebugLog(logging.getLogger("websockets.client")),
     )
     return _WebSocketAdapter(connection)
 
@@ -676,7 +698,12 @@ class WorkerClient:
             (dispatch.job_id, dispatch.dispatch_id, dispatch.lease_id), None
         )
         if not job.cancelled() and (error := job.exception()):
-            logger.error("job %s was not reported", dispatch.job_id, exc_info=error)
+            logger.error(
+                "job %s was not reported: %s\n%s",
+                dispatch.job_id,
+                type(error).__name__,
+                frames_only(error),
+            )
         self._wake.set()
 
     async def _run_job(
@@ -686,11 +713,13 @@ class WorkerClient:
         execution_id = uuid4()
         try:
             await self._run_granted_job(dispatch, execution_id, cancel)
-        except Exception as error:
+        except Exception as error:  # noqa: BLE001
             # One job must not take the others down, and must not be left unreported.
             logger.error(
-                "job %s failed unexpectedly: %s", dispatch.job_id, type(error).__name__,
-                exc_info=error,
+                "job %s failed unexpectedly: %s\n%s",
+                dispatch.job_id,
+                type(error).__name__,
+                frames_only(error),
             )
             await self._report_task_error(dispatch, execution_id)
         finally:

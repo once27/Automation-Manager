@@ -316,11 +316,13 @@ def test_unexpected_error_in_a_job_is_reported_and_the_worker_carries_on(
     real = manager.execute_job
     calls = 0
 
+    secret = "secret page text"  # not on the raising line, which the log quotes
+
     async def breaks_once(*args: Any, **kwargs: Any) -> Any:
         nonlocal calls
         calls += 1
         if calls == 1:
-            raise RuntimeError("secret page text")
+            raise RuntimeError(secret)
         return await real(*args, **kwargs)
 
     manager.execute_job = breaks_once
@@ -334,8 +336,8 @@ def test_unexpected_error_in_a_job_is_reported_and_the_worker_carries_on(
 
     [failed] = socket.messages(MessageType.JOB_FAILED)
     assert failed.payload["error_code"] == "EXECUTION_ERROR"
-    assert "secret page text" not in failed.payload["error_message"]
-    assert "secret page text" not in " ".join(r.getMessage() for r in caplog.records)
+    assert secret not in failed.payload["error_message"]
+    assert secret not in caplog.text  # tracebacks included
     assert len(socket.messages(MessageType.JOB_COMPLETED)) == 1  # the second job ran
 
 
