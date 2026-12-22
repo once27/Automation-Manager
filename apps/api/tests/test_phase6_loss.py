@@ -47,6 +47,7 @@ from browserfleet_api.workers.service import (
     record_worker_job_completed,
     set_worker_enabled,
 )
+from database_support import fresh_migrated_engine  # noqa: F401  (fixture)
 from fastapi.testclient import TestClient
 from scheduling_support import make_tenant, make_worker, run_dispatch_pass
 from sqlalchemy import Engine, delete, event, func, select, update
@@ -704,8 +705,10 @@ def test_stop_lookup_is_tenant_scoped(
     assert len(find_lost_runs_held(factory, owner, lease_ids=leases)) == 1
 
 
-def test_stop_lookup_reads_the_lost_runs_index(migrated_engine: Engine) -> None:
+def test_stop_lookup_reads_the_lost_runs_index(fresh_migrated_engine: Engine) -> None:
     """It runs after every busy heartbeat, so it must not scan all attempts."""
+    # A schema of its own: statistics left by other tests' rows change the plan.
+    migrated_engine = fresh_migrated_engine
     emitted: list[tuple[str, dict[str, Any]]] = []
 
     def keep(*args: Any) -> None:
