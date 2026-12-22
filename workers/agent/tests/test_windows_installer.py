@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -29,7 +30,7 @@ def _quoted(value: object) -> str:
     return "'" + str(value).replace("'", "''") + "'"
 
 
-def _run(tmp_path: Path, body: str) -> str:
+def _run(tmp_path: Path, body: str, env: dict[str, str] | None = None) -> str:
     """What ``body`` prints, with the installer's functions defined and its two roots
     under ``tmp_path``. The space and the ampersand are deliberate."""
     script = tmp_path / "probe.ps1"
@@ -54,6 +55,7 @@ def _run(tmp_path: Path, body: str) -> str:
         text=True,
         timeout=90,
         check=False,
+        env=env,
     )
     assert done.returncode == 0, f"{done.stdout}\n{done.stderr}"
     return done.stdout
@@ -77,6 +79,95 @@ def test_dot_sourcing_runs_nothing(tmp_path: Path) -> None:
     assert _run(tmp_path, "").strip() == ""
     assert not (tmp_path / "data").exists()
     assert not (tmp_path / "Program Files & co").exists()
+
+
+# --- the PowerShell it was started from
+
+
+def _other_edition_modules(folder: Path) -> Path:
+    """Modules of PowerShell 7's names that Windows PowerShell cannot load, as its
+    own on the path of a process that PowerShell 7 started."""
+    for name, guid, cmdlet in (
+        ("Security", "a94c8c7e-9810-47c0-b8af-65089c13a35a", "Get-Acl"),
+        ("Utility", "1da87e53-152b-403e-98dc-74d7b4d63d59", "Get-FileHash"),
+    ):
+        module = folder / f"Microsoft.PowerShell.{name}"
+        module.mkdir(parents=True)
+        (module / f"{module.name}.psd1").write_text(
+            f"@{{ GUID='{guid}'; ModuleVersion='7.0.0.0'; "
+            "CompatiblePSEditions=@('Core'); PowerShellVersion='3.0'; "
+            f"NestedModules='Missing.dll'; CmdletsToExport=@('{cmdlet}') }}\n",
+            encoding="utf-8",
+        )
+    return folder
+
+
+def test_modules_of_the_powershell_that_started_it_are_not_used(
+    tmp_path: Path,
+) -> None:
+    planted = _other_edition_modules(tmp_path / "modules")
+    env = {**os.environ}
+    env["PSModulePath"] = f"{planted};{env.get('PSModulePath', '')}"
+
+    said = _run(
+        tmp_path,
+        f"""
+(Get-Acl -LiteralPath $PSHOME).Owner -ne ''
+(Get-FileHash -LiteralPath {_quoted(INSTALLER)}).Hash.Length
+""",
+        env=env,
+    )
+
+    assert said.split() == ["True", "64"]
+
+
+def test_a_restart_in_windows_powershell_keeps_arguments_and_exit_code(
+    tmp_path: Path,
+) -> None:
+    other = tmp_path / "a folder" / "probe.ps1"
+    other.parent.mkdir()
+    other.write_text(
+        "param([switch]$Check, [switch]$Rollback, [string]$UvPath)\n"
+        '"edition=$($PSVersionTable.PSEdition) check=$Check rollback=$Rollback"\n'
+        '"uv=$UvPath"\n'
+        "exit 7\n",
+        encoding="utf-8-sig",
+    )
+    said = _run(
+        tmp_path,
+        f"""
+$bound = @{{ Check = [switch]$true; Rollback = [switch]$false; UvPath = 'C:\\a b\\uv & co.exe' }}
+"exit=$(Invoke-InWindowsPowerShell {_quoted(other)} $bound)"
+""",
+    )
+
+    assert "edition=Desktop check=True rollback=False" in said
+    assert "uv=C:\\a b\\uv & co.exe" in said
+    assert "exit=7" in said
+
+
+@pytest.mark.skipif(shutil.which("pwsh") is None, reason="needs PowerShell 7")
+def test_started_in_powershell_7_it_runs_in_windows_powershell() -> None:
+    # Two actions are refused before anything is looked at: CI's runner is elevated.
+    done = subprocess.run(
+        [
+            "pwsh",
+            "-NoProfile",
+            "-NonInteractive",
+            "-File",
+            str(INSTALLER),
+            "-Rollback",
+            "-Uninstall",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=90,
+        check=False,
+    )
+
+    assert done.returncode == 1, f"{done.stdout}\n{done.stderr}"
+    assert "running it in Windows PowerShell" in done.stdout
+    assert "one of -Check, -Rollback and -Uninstall" in done.stdout
 
 
 # --- what a release is
@@ -430,6 +521,16 @@ _PROFILE_STUBS = """
 $script:removed = 0
 $script:failures = FAILURES
 $script:loaded = $false
+$script:mounted = @()
+$script:refuse = $false
+function Get-ServiceState($Name) { 'Absent' }
+function Get-MountedHives { $script:mounted }
+function Dismount-Hive($Key) {
+    Write-Host "unload $Key"
+    if ($script:refuse) { throw "reg unload HKU\\$Key exited 1: Access is denied." }
+    $script:mounted = @($script:mounted | Where-Object { $_ -ne $Key })
+}
+function Show-ProfileHolders($Sid) { Write-Host "holders of $Sid" }
 function Get-ServiceSid($Name) { if ($Name -eq 'browserfleet-check') { 'S-1-5-80-2' } else { 'S-1-5-80-1' } }
 $ProfileListKey = 'TestRegistryMissing:'
 $ServiceProfiles = Join-Path $DataRoot 'ServiceProfiles'
@@ -485,14 +586,146 @@ def test_a_profile_that_cannot_be_removed_is_reported(tmp_path: Path) -> None:
         "$null",
         """
 $script:loaded = $true
+$script:mounted = @('S-1-5-80-1', 'S-1-5-80-1_Classes')
+$script:refuse = $true
 @(Remove-ServiceProfile 'browserfleet-worker' -Tries 3 -DelaySeconds 0)
 "folder=$(Test-Path "$ServiceProfiles\\browserfleet-worker")"
 """,
     )
 
-    assert "Loaded=True" in said
     assert "still loaded" in said
     assert "folder=True" in said  # not pulled from under a loaded profile
+    assert "Access is denied" in said
+    assert "holders of S-1-5-80-1" in said
+
+
+def test_a_profile_windows_left_loaded_is_unloaded_first(tmp_path: Path) -> None:
+    said = _profile(
+        tmp_path,
+        0,
+        "$null",
+        """
+$script:mounted = @('S-1-5-18', 'S-1-5-80-1', 'S-1-5-80-1_Classes', 'S-1-5-80-2')
+function Remove-CimInstance {
+    process {
+        if (@($script:mounted) -contains 'S-1-5-80-1') { throw 'the hive is in use' }
+        $script:removed = 1
+    }
+}
+$left = @(Remove-ServiceProfile 'browserfleet-worker' -DelaySeconds 0)
+"left=$($left.Count) mounted=$($script:mounted -join ',')"
+""",
+    )
+
+    unloaded = [line for line in said.splitlines() if line.startswith("unload ")]
+    assert unloaded == ["unload S-1-5-80-1_Classes", "unload S-1-5-80-1"]
+    assert "the hive is in use" not in said
+    assert "left=0 mounted=S-1-5-18,S-1-5-80-2" in said
+
+
+def test_a_stale_loaded_flag_does_not_keep_an_unloaded_profile(
+    tmp_path: Path,
+) -> None:
+    said = _profile(
+        tmp_path,
+        99,
+        "$null",
+        """
+$script:loaded = $true
+$left = @(Remove-ServiceProfile 'browserfleet-worker' -Tries 2 -DelaySeconds 0)
+"left=$($left.Count)"
+"folder=$(Test-Path "$ServiceProfiles\\browserfleet-worker")"
+""",
+    )
+
+    assert said.split()[-2:] == ["left=0", "folder=False"]
+
+
+def test_the_profile_of_a_registered_service_is_not_touched(tmp_path: Path) -> None:
+    said = _profile(
+        tmp_path,
+        0,
+        "$null",
+        """
+$script:mounted = @('S-1-5-80-1')
+function Get-ServiceState($Name) { 'Stopped' }
+@(Remove-ServiceProfile 'browserfleet-worker' -DelaySeconds 0)
+"folder=$(Test-Path "$ServiceProfiles\\browserfleet-worker")"
+""",
+    )
+
+    assert "unload " not in said
+    assert "still registered" in said
+    assert "folder=True" in said
+
+
+def test_loaded_hives_are_read_from_the_registry(tmp_path: Path) -> None:
+    said = _run(
+        tmp_path,
+        """
+$me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+@(Get-LoadedHives $me) -contains $me
+@(Get-LoadedHives 'S-1-5-80-1-2-3').Count
+# A key that is not there: reg.exe's refusal is an error that can be read.
+try { Dismount-Hive 'S-1-5-80-1-2-3' } catch { $_.Exception.Message }
+Show-ProfileHolders 'S-1-5-80-1-2-3'
+'done'
+""",
+    )
+
+    lines = said.split("\n")
+    assert lines[0].strip() == "True" and lines[1].strip() == "0"
+    assert "reg unload HKU\\S-1-5-80-1-2-3 exited 1: ERROR" in said
+    assert "RemoteException" not in said  # what a blank line of its stderr reads as
+    assert "mounted hives: none" in said and said.strip().endswith("done")
+
+
+def test_the_holders_of_a_profile_are_shown_whatever_cannot_be_read(
+    tmp_path: Path,
+) -> None:
+    said = _run(
+        tmp_path,
+        r"""
+function Get-MountedHives { 'S-1-5-80-1' }
+# A record with no State, which strict mode refuses to read.
+$ProfileListKey = 'HKLM:\SOFTWARE\BrowserFleetMissing'
+function Get-ItemProperty { New-Object PSObject -Property @{ ProfileImagePath = 'C:\somewhere' } }
+function New-Process($Id, $Name, $Path, $Session = 0) {
+    New-Object PSObject -Property @{
+        ProcessId = $Id; Name = $Name; ExecutablePath = $Path; CommandLine = $Path; SessionId = $Session
+    }
+}
+function Get-CimInstance {
+    New-Process 11 'python.exe' "$InstallRoot\python\python.exe"
+    New-Process 12 'other.exe' 'C:\other.exe'
+    New-Process 13 'Registry' $null
+    New-Process 14 'conhost.exe' 'C:\Windows\System32\conhost.exe'
+    New-Process 15 'conhost.exe' 'C:\Windows\System32\conhost.exe' 1
+    New-Process 16 'gone.exe' "$InstallRoot\gone.exe"
+}
+function Invoke-CimMethod {
+    [CmdletBinding()] param($InputObject, $MethodName)
+    Write-Host "asked $($InputObject.ProcessId)"
+    if ($InputObject.ProcessId -eq 16) { throw 'it has ended' }
+    New-Object PSObject -Property @{ Sid = 'S-1-5-80-1' }
+}
+function Get-WinEvent {
+    [CmdletBinding()] param($FilterHashtable, $MaxEvents)
+    if ($FilterHashtable.LogName -ne 'Application') { throw 'No events were found' }
+    New-Object PSObject -Property @{ TimeCreated = Get-Date; Id = 1530; Message = "handles`r`nleft open" }
+}
+"returned=$(@(Show-ProfileHolders 'S-1-5-80-1').Count)"
+""",
+    )
+
+    assert "mounted hives: S-1-5-80-1" in said
+    asked = [line for line in said.splitlines() if line.startswith("asked ")]
+    assert asked == ["asked 11", "asked 14", "asked 16"]
+    assert "running as the account: 11 python.exe" in said
+    assert "running as the account: 14 conhost.exe" in said
+    # Nothing in the first log does not keep the second from being read.
+    assert "1530 handles left open" in said
+    assert "returned=0" in said  # what it returned would be reported as left behind
 
 
 def test_only_the_two_services_profiles_can_be_removed(tmp_path: Path) -> None:
@@ -600,6 +833,7 @@ def _switch(
     "start" throws before it works. ``stop_does`` is run by the stand-in for the stop,
     as something the service does before it goes. With ``unsettled`` a service that does
     not stay up is still Running when that is said."""
+
     def array(values: tuple[str, ...]) -> str:
         return "@(" + ", ".join(_quoted(value) for value in values) + ")"
 

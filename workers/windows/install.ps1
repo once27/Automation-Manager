@@ -7,6 +7,8 @@
 #   ...\install.ps1 -Rollback    back to the release before
 #   ...\install.ps1 -Uninstall   remove; keeps the config and the logs
 #
+# Started in PowerShell 7, it runs itself in Windows PowerShell 5.1.
+#
 # -UvPath names uv 0.13.7 if the one on PATH is another. -WrapperPath names a local
 # copy of WinSW 2.15.0 (WinSW.NET462.exe) instead of downloading it.
 #
@@ -33,6 +35,11 @@ param(
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+
+# A PowerShell 7 that started this process, however indirectly, leaves its modules on
+# the path, which Windows PowerShell cannot load (Get-Acl, Get-FileHash). Only the
+# ones that come with it are used: none from a folder that a user can write to.
+if ($PSVersionTable.PSEdition -ne 'Core') { $env:PSModulePath = "$PSHOME\Modules" }
 
 $UvVersion = '0.13.7'
 $PythonVersion = '3.12.16'
@@ -688,22 +695,92 @@ function Remove-ProfileKey([string]$Sid) {
     Remove-Item -LiteralPath "$ProfileListKey\$Sid" -Recurse -Force
 }
 
-# Windows makes a profile for a service account and keeps it when the service goes.
+function Get-MountedHives { [Microsoft.Win32.Registry]::Users.GetSubKeyNames() }
+
+# The account's registry hives that are mounted, the classes first: the order to
+# unload them in. Only the names are read; an open key would keep a hive mounted.
+function Get-LoadedHives([string]$Sid) {
+    $names = @(Get-MountedHives)
+    foreach ($name in @("${Sid}_Classes", $Sid)) {
+        if ($names -contains $name) { $name }
+    }
+}
+
+# Not forced: Windows refuses while anything has a key of the hive open.
+function Dismount-Hive([string]$Key) {
+    $ErrorActionPreference = 'Continue'
+    # The text of a stderr line is its TargetObject; a blank line has none.
+    $said = @(& reg.exe unload "HKU\$Key" 2>&1 |
+            ForEach-Object { if ($_ -is [Management.Automation.ErrorRecord]) { "$($_.TargetObject)" } else { "$_" } } |
+            Where-Object { $_.Trim() }) -join ' '
+    if ($LASTEXITCODE -ne 0) { throw "reg unload HKU\$Key exited ${LASTEXITCODE}: $said" }
+}
+
+# What can be seen of why a profile stays loaded. Nothing here may end the script, and
+# nothing is returned: Remove-ServiceProfile's output is what was left behind.
+function Show-ProfileHolders([string]$Sid) {
+    try {
+        $mounted = @(Get-LoadedHives $Sid)
+        Write-Host "  mounted hives: $(if ($mounted.Count) { $mounted -join ', ' } else { 'none' })"
+    } catch { Write-Host "  mounted hives: $($_.Exception.Message)" }
+    try {
+        $record = Get-ItemProperty -LiteralPath "$ProfileListKey\$Sid" -ErrorAction SilentlyContinue
+        if ($record) {
+            $values = @('ProfileImagePath', 'State') | ForEach-Object { $record.PSObject.Properties[$_] } |
+                Where-Object { $_ } | ForEach-Object { "$($_.Name) $($_.Value)" }
+            Write-Host "  ProfileList: $($values -join ', ')"
+        }
+    } catch { Write-Host "  ProfileList: $($_.Exception.Message)" }
+    try {
+        # Asking for an owner takes up to 0.3 s, too long for every process: only ours,
+        # and the two that Windows starts from its own folder for a service's process.
+        $candidates = @(Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object {
+                "$($_.ExecutablePath) $($_.CommandLine)".IndexOf("$InstallRoot\", [StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+                ($_.SessionId -eq 0 -and @('conhost.exe', 'WerFault.exe') -contains $_.Name) })
+        foreach ($process in $candidates) {
+            $owner = try { (Invoke-CimMethod -InputObject $process -MethodName GetOwnerSid -ErrorAction Stop).Sid } catch { '' }
+            if ($owner -eq $Sid) {
+                Write-Host "  running as the account: $($process.ProcessId) $($process.Name) $($process.CommandLine)"
+            }
+        }
+    } catch { Write-Host "  processes: $($_.Exception.Message)" }
+    # Each log on its own: one with no match throws. Event 1530, in the second, names
+    # the process that kept a hive open.
+    $since = (Get-Date).AddMinutes(-10)
+    foreach ($source in @(
+            @{ Most = 15; Filter = @{ LogName = 'Microsoft-Windows-User Profile Service/Operational'; StartTime = $since } },
+            @{ Most = 5; Filter = @{ LogName = 'Application'; ProviderName = 'Microsoft-Windows-User Profiles Service'; StartTime = $since } })) {
+        try {
+            Get-WinEvent -FilterHashtable $source.Filter -MaxEvents $source.Most -ErrorAction Stop |
+                ForEach-Object { Write-Host "  profile event $($_.TimeCreated.ToString('HH:mm:ss')) $($_.Id) $($_.Message -replace '\s+', ' ')" }
+        } catch {
+            Write-Host "  events in $($source.Filter.LogName): $($_.Exception.Message)"
+        }
+    }
+}
+
+# Windows makes a profile for a service account and keeps it when the service goes,
+# and can leave its hives mounted, which only an unload or a restart ends.
 # Returns what could not be removed.
 function Remove-ServiceProfile([string]$Name, [int]$Tries = 10, [int]$DelaySeconds = 3) {
     Assert-That (@($ServiceName, $CheckName) -contains $Name) "$Name is not one of BrowserFleet's services"
     $sid = Get-ServiceSid $Name
     Assert-That ($sid -like 'S-1-5-80-*') "$sid is not a service's SID"
+    # Its hives are in use for as long as there is a service that can run as it.
+    if ((Get-ServiceState $Name) -ne 'Absent') {
+        return "the profile of ${Name}: the service is still registered ($sid)"
+    }
     $image = Get-ProfileImagePath $sid
-    $loaded = $false
     for ($try = 1; $try -le $Tries; $try++) {
         try {
+            foreach ($hive in @(Get-LoadedHives $sid)) {
+                Write-Host "unloading HKU\$hive, left mounted after $Name"
+                Dismount-Hive $hive
+            }
             $found = @(Get-CimInstance Win32_UserProfile -Filter "SID='$sid'" -ErrorAction Stop)
-            if ($found.Count -eq 0) { $loaded = $false; break }
-            $loaded = [bool]$found[0].Loaded
-            Write-Host "removing the profile of $Name, try $try (Loaded=$loaded)"
+            if ($found.Count -eq 0) { break }
+            Write-Host "removing the profile of $Name, try $try (Loaded=$([bool]$found[0].Loaded), $image)"
             $found | Remove-CimInstance -ErrorAction Stop
-            $loaded = $false
             break
         } catch {
             $failure = $_.Exception
@@ -711,7 +788,12 @@ function Remove-ServiceProfile([string]$Name, [int]$Tries = 10, [int]$DelaySecon
             if ($try -lt $Tries) { Start-Sleep -Seconds $DelaySeconds }
         }
     }
-    if ($loaded) { return "the profile of $Name is still loaded ($sid)" }
+    # The mounted hives say whether it is loaded: Win32_UserProfile's flag can be out
+    # of date after an unload, and what it would not delete is removed below.
+    if (@(Get-LoadedHives $sid).Count -gt 0) {
+        Show-ProfileHolders $sid
+        return "the profile of $Name is still loaded ($sid)"
+    }
 
     # What Windows left: its record, and the folder.
     if (Test-ProfileKey $sid) {
@@ -1113,7 +1195,29 @@ function Invoke-Installer([string]$Action) {
     }
 }
 
+# The script again, under Windows PowerShell 5.1, with the arguments it was given.
+# Returns its exit code.
+function Invoke-InWindowsPowerShell([string]$Script, [Collections.IDictionary]$Bound) {
+    $arguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $Script)
+    foreach ($name in $Bound.Keys) {
+        $value = $Bound[$name]
+        if ($value -is [Management.Automation.SwitchParameter]) {
+            if ($value.IsPresent) { $arguments += "-$name" }
+        } else {
+            $arguments += @("-$name", "$value")
+        }
+    }
+    $ErrorActionPreference = 'Continue'
+    & (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') @arguments | Out-Host
+    return $LASTEXITCODE
+}
+
 if ($MyInvocation.InvocationName -ne '.') {
+    # The installer uses what only .NET Framework has (folders with their access).
+    if ($PSVersionTable.PSEdition -eq 'Core') {
+        Write-Host 'PowerShell 7 started the installer: running it in Windows PowerShell 5.1'
+        exit (Invoke-InWindowsPowerShell $PSCommandPath $PSBoundParameters)
+    }
     $actions = @(@('Check', $Check), @('Rollback', $Rollback), @('Uninstall', $Uninstall) |
             Where-Object { $_[1] } | ForEach-Object { $_[0] })
     if ($actions.Count -gt 1) {
