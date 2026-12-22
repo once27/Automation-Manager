@@ -1,0 +1,147 @@
+name: Security scan
+
+# Looks up the locked packages and the worker image in public advisory databases.
+# Report only: findings are in the summary of the run and never fail it. A scan that
+# did not run or was incomplete does (scripts/ci/scan_report.py). It is not part of
+# `ci-ok`, so it blocks no merge. Nothing is uploaded, and no secret is used.
+#
+# Actions are pinned by commit and tools by version, with a hash where there is one:
+# the tags of a popular scanner were replaced with malware in March 2026
+# (GHSA-69fq-xp46-6x23). To update one, change the version and the hash together, and
+# take a release that has been out for some weeks.
+on:
+  schedule:
+    # Mondays. New advisories appear for versions that did not change.
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths: &paths
+      - "uv.lock"
+      - "pnpm-lock.yaml"
+      - "pnpm-workspace.yaml"
+      - "**/Dockerfile"
+      - ".github/workflows/security.yml"
+      - "scripts/ci/scan_report.py"
+      - "scripts/ci/pip-audit-requirements.txt"
+  push:
+    branches: [main]
+    paths: *paths
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    name: Python packages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.13.7"
+          checksum: "c5221ff41b7892bfc223543883600125f6a47fe845093e0f5bdff4f359196d83"
+          enable-cache: false
+
+      - name: Install pip-audit
+        run: |
+          uv venv --python 3.12 "$RUNNER_TEMP/pip-audit"
+          uv pip install --python "$RUNNER_TEMP/pip-audit" --only-binary :all: \
+            --require-hashes -r scripts/ci/pip-audit-requirements.txt
+
+      # Every package of the workspace, also those only Windows installs.
+      - name: Look up the packages in uv.lock
+        run: |
+          export_lock() {
+            uv export --locked --all-packages --all-extras --no-emit-workspace \
+              --no-hashes --no-annotate --no-header "$@"
+          }
+          export_lock --all-groups > "$RUNNER_TEMP/all.txt"
+          export_lock --no-dev > "$RUNNER_TEMP/production.txt"
+          python3 scripts/ci/scan_report.py pins "$RUNNER_TEMP/all.txt" > "$RUNNER_TEMP/pins.txt"
+          code=0
+          "$RUNNER_TEMP/pip-audit/bin/pip-audit" --disable-pip --no-deps \
+            --progress-spinner off --format json --output "$RUNNER_TEMP/pip-audit.json" \
+            -r "$RUNNER_TEMP/pins.txt" || code=$?
+          python3 scripts/ci/scan_report.py python --exit-code "$code" \
+            --report "$RUNNER_TEMP/pip-audit.json" \
+            --all "$RUNNER_TEMP/all.txt" --production "$RUNNER_TEMP/production.txt"
+
+  javascript:
+    name: JavaScript packages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: "10.29.3"
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+          package-manager-cache: false
+
+      # Both read pnpm-lock.yaml; nothing is installed.
+      - name: Look up the production packages
+        run: |
+          code=0
+          pnpm audit --prod --json > "$RUNNER_TEMP/production.json" || code=$?
+          python3 scripts/ci/scan_report.py pnpm --exit-code "$code" \
+            --report "$RUNNER_TEMP/production.json" \
+            --label "JavaScript packages, production (pnpm-lock.yaml)"
+
+      - name: Look up the development packages
+        if: ${{ !cancelled() }}
+        run: |
+          code=0
+          pnpm audit --dev --json > "$RUNNER_TEMP/development.json" || code=$?
+          python3 scripts/ci/scan_report.py pnpm --exit-code "$code" \
+            --report "$RUNNER_TEMP/development.json" \
+            --label "JavaScript packages, development only (pnpm-lock.yaml)"
+
+  worker-image:
+    name: Worker image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The release's own file, not an install script or a third-party action.
+      - name: Install Grype
+        env:
+          VERSION: "0.122.1"
+          SHA256: "f1ba7e2917ee1395618de20a98da0aa7c0fb1788927797651047c50502a37538"
+        run: |
+          curl -fsSL --proto '=https' --retry 3 -o "$RUNNER_TEMP/grype.tar.gz" \
+            "https://github.com/anchore/grype/releases/download/v${VERSION}/grype_${VERSION}_linux_amd64.tar.gz"
+          echo "$SHA256  $RUNNER_TEMP/grype.tar.gz" | sha256sum --check --strict
+          mkdir "$RUNNER_TEMP/grype"
+          tar -xzf "$RUNNER_TEMP/grype.tar.gz" -C "$RUNNER_TEMP/grype" grype
+
+      - name: Build the worker image
+        run: docker build -f workers/docker/Dockerfile -t browserfleet-worker .
+
+      # The image takes about 4 GB, Grype's copy of it as much again, and its database
+      # 4 GB. If this step fails for lack of space, the first line shows why.
+      - name: Look up the packages in the image
+        env:
+          GRYPE_CHECK_FOR_APP_UPDATE: "false"
+        run: |
+          df -h / "$RUNNER_TEMP"
+          code=0
+          "$RUNNER_TEMP/grype/grype" docker:browserfleet-worker \
+            -o "json=$RUNNER_TEMP/grype.json" \
+            -o "cyclonedx-json=$RUNNER_TEMP/packages.json" || code=$?
+          python3 scripts/ci/scan_report.py image --exit-code "$code" \
+            --report "$RUNNER_TEMP/grype.json" --packages "$RUNNER_TEMP/packages.json" \
+            --label "Worker image (workers/docker/Dockerfile)"
