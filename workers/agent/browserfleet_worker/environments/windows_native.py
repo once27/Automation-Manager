@@ -3,14 +3,15 @@
 Playwright and its browser run as the worker's own user, with no container around
 them, so the Chromium sandbox is always on. Headless Chromium only.
 
-Job pages go through an HTTP proxy only when PROXY_URL_VARIABLE names one:
-Chromium reads none of the HTTPS_PROXY variables that the worker's own connection
-and uploads use.
+Job pages go through an HTTP proxy only when PROXY_URL_VARIABLE names one, and else
+connect directly: Chromium reads none of the HTTPS_PROXY variables that the worker's
+own connection and uploads use, and is told to leave Windows' proxy settings alone.
 """
 
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import os
 import re
 from typing import Any
@@ -40,6 +41,10 @@ _BYPASS_ENTRY = re.compile(r"[A-Za-z0-9._*:/\[\]-]+")
 # As Playwright writes them into a command line, which its errors quote.
 _PROXY_SWITCH = re.compile(r"(--proxy-(?:server|bypass-list)=)\S*")
 _REDACTED = "[redacted]"
+# Without it Chromium follows Windows' own settings, automatic detection included, and
+# a proxy fetches pages past the firewall rules. "--no-proxy-server" does not do it in
+# the headless shell.
+_DIRECT = "--proxy-server=direct://"
 
 
 def _browser_proxy() -> dict[str, str] | None:
@@ -80,16 +85,31 @@ def _browser_proxy() -> dict[str, str] | None:
     }
 
 
+def _spellings(name: str) -> set[str]:
+    """``name``, and for an IPv6 address or network also as Chromium prints it."""
+    address, slash, prefix = name.replace("[", "").replace("]", "").partition("/")
+    try:
+        parsed = ipaddress.IPv6Address(address)
+    except ValueError:
+        return {name}
+    found = {name, f"{parsed}{slash}{prefix}"}
+    if parsed.ipv4_mapped is not None:
+        # Python may write the last 32 bits as an IPv4 address. Chromium does not.
+        low = int(parsed) & 0xFFFFFFFF
+        found.add(f"::ffff:{low >> 16:x}:{low & 0xFFFF:x}{slash}{prefix}")
+    return found
+
+
 def _private_names(proxy: dict[str, str]) -> list[str]:
     """The proxy's host and the bypassed ones, bare, the longest first."""
     server = proxy["server"].removeprefix("http://").rsplit(":", 1)[0]
-    names = {server.strip("[]")}
+    names = _spellings(server.strip("[]"))
     for entry in proxy["bypass"].split(","):
         if entry == "localhost":  # ours, and no secret
             continue
         name = entry.split("://")[-1]
         name = re.sub(r"^([^:]+|\[.*\]):[0-9]+$", r"\1", name)  # without a port
-        names.add(name.strip("[]").lstrip("*."))
+        names |= _spellings(name.strip("[]").lstrip("*."))
     return sorted(filter(None, names), key=len, reverse=True)
 
 
@@ -137,6 +157,8 @@ class WindowsNativeEnvironment(DockerLinuxEnvironment):
     ) -> Browser:
         if self._proxy is not None:
             options["proxy"] = self._proxy
+        else:
+            extra_args = [*(extra_args or ()), _DIRECT]
         return await super()._launch(browser_name, headless, extra_args, **options)
 
     def public_error(self, error: BaseException) -> str:
