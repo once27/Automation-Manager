@@ -7,6 +7,7 @@ import { once } from "node:events";
 import {
   API_KEY,
   JOB_ID,
+  NO_ANSWER,
   SECRET_INPUT,
   SECRET_RESULT,
   WORKER_ID,
@@ -192,6 +193,34 @@ test("API errors map to safe messages and never show the key or stack traces", {
       assert.match(body, pattern);
       assert.equal(body.includes(API_KEY), false);
       assert.doesNotMatch(body, /\n\s+at /);
+    }
+  } finally {
+    await dashboard.stop();
+    await api.close();
+  }
+});
+
+test("a failure of the job counts shows the problem panel instead of the overview", { timeout: 120_000 }, async () => {
+  let respond;
+  const api = await startFakeApi((url) => (url.pathname === "/api/v1/jobs/stats" ? respond() : defaultHandler(url)));
+  const dashboard = await startDashboard({
+    BROWSERFLEET_DASHBOARD_API_URL: api.url,
+    BROWSERFLEET_DASHBOARD_API_KEY: API_KEY,
+  });
+  try {
+    for (const [make, kind] of [
+      [() => envelope(401, "INVALID_API_KEY"), "unauthorized"],
+      [() => envelope(403, "INSUFFICIENT_SCOPE"), "forbidden"],
+      [() => envelope(500, "INTERNAL_ERROR"), "server"],
+      [() => NO_ANSWER, "unreachable"],
+    ]) {
+      respond = make;
+      const { status, body } = await dashboard.get("/");
+      assert.equal(status, 200, kind);
+      assert.equal(testid(body, "problem-kind"), kind);
+      assert.equal(h1Count(body), 1, kind);
+      assert.equal(testid(body, "job-count-TOTAL"), undefined, kind);
+      assert.doesNotMatch(body, /cannot count jobs/, kind);
     }
   } finally {
     await dashboard.stop();

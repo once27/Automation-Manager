@@ -423,6 +423,17 @@ Index(
         ("SUCCEEDED", "FAILED", "CANCELED", "CANCELLED", "TIMED_OUT")
     ),
 )
+# What the job counts read for throughput (``jobs/stats.py``). The drift check does
+# not compare INCLUDE or the condition: change them here and in a migration together.
+Index(
+    "ix_jobs_tenant_ended",
+    Job.tenant_id,
+    Job.updated_at,
+    postgresql_include=["status"],
+    postgresql_where=Job.status.in_(
+        ("SUCCEEDED", "FAILED", "CANCELED", "CANCELLED", "TIMED_OUT")
+    ),
+)
 
 
 class JobAttempt(UUIDPrimaryKey, CreatedAt, Base):

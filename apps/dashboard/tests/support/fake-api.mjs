@@ -184,9 +184,41 @@ export function envelope(status, code, requestId = "req-fake-1") {
   };
 }
 
+/** The API's answer to `GET /api/v1/jobs/stats`, as written in the plan of the job counts, with one job in an unknown state. */
+export function jobStats(overrides = {}) {
+  return {
+    as_of: "2026-12-22T10:00:00Z",
+    total: 200001,
+    by_status: {
+      QUEUED: 2032,
+      DISPATCHED: 0,
+      RUNNING: 113,
+      CANCEL_REQUESTED: 0,
+      RETRY_PENDING: 125,
+      SUCCEEDED: 168039,
+      FAILED: 17939,
+      CANCELLED: 5844,
+      TIMED_OUT: 5908,
+    },
+    other: 1,
+    queued_by_reason: [
+      { reason: "NO_FREE_CAPACITY", count: 1300 },
+      { reason: null, count: 732 },
+    ],
+    ended: [
+      { window_seconds: 3600, succeeded: 120, failed: 12, timed_out: 4, cancelled: 4 },
+      { window_seconds: 86400, succeeded: 2800, failed: 300, timed_out: 100, cancelled: 100 },
+    ],
+    ...overrides,
+  };
+}
+
+/** Returned by a handler to leave the request without an answer. */
+export const NO_ANSWER = Symbol("no answer");
+
 /**
  * A scripted stand-in for the control-plane API. `handler(url, request)` returns
- * `{status?, body, headers?}`; every request is recorded, and any method other
+ * `{status?, body, headers?}` or `NO_ANSWER`; every request is recorded, and any method other
  * than GET or a wrong bearer key is recorded as a violation the test can assert on.
  */
 export async function startFakeApi(handler) {
@@ -201,6 +233,7 @@ export async function startFakeApi(handler) {
       state.violations.push(`bad authorization on ${url.pathname}`);
     }
     const result = state.handler(url, request) ?? envelope(404, "NOT_FOUND");
+    if (result === NO_ANSWER) return;
     response.writeHead(result.status ?? 200, {
       "Content-Type": "application/json",
       ...(result.headers ?? {}),
@@ -245,6 +278,34 @@ function listResponse(url, items) {
   };
 }
 
+/** What the real API's stats route works out from the jobs. */
+function statsOf(jobs) {
+  const stateOf = (item) => (item.status === "CANCELED" ? "CANCELLED" : item.status);
+  const count = (items, state) => items.filter((item) => stateOf(item) === state).length;
+  const reasons = new Map();
+  for (const item of jobs.filter((entry) => entry.status === "QUEUED")) {
+    const reason = item.scheduling_reason ?? null;
+    reasons.set(reason, (reasons.get(reason) ?? 0) + 1);
+  }
+  return {
+    as_of: new Date().toISOString(),
+    total: jobs.length,
+    by_status: Object.fromEntries(JOB_STATES.map((state) => [state, count(jobs, state)])),
+    other: jobs.filter((item) => !JOB_STATES.includes(stateOf(item))).length,
+    queued_by_reason: [...reasons].map(([reason, total]) => ({ reason, count: total })).sort((a, b) => b.count - a.count),
+    ended: [3600, 86400].map((window) => {
+      const recent = jobs.filter((item) => Date.parse(resolveTime(item.updated_at)) >= Date.now() - window * 1000);
+      return {
+        window_seconds: window,
+        succeeded: count(recent, "SUCCEEDED"),
+        failed: count(recent, "FAILED"),
+        timed_out: count(recent, "TIMED_OUT"),
+        cancelled: count(recent, "CANCELLED"),
+      };
+    }),
+  };
+}
+
 /**
  * Routes backed by a mutable dataset: `handler.data.jobs`, `.workers`, `.attempts`, `.events`, `.artifacts`,
  * `.jobDetail`, `.workflows`, `.versions` (of every workflow), `.pools`. Like the real API it honours `limit` and `offset` (not on artifacts, which are not paged),
@@ -257,6 +318,9 @@ function listResponse(url, items) {
  * `.jobs` is written oldest first, the order the real API lists by default. `order=newest` reverses the
  * filtered list before it is paged, and any value but `oldest` and `newest` is a 422. `.ignoresOrder` makes the
  * fake an older API, which ignores `order` and always lists the oldest first.
+ *
+ * `/jobs/stats` is worked out from `.jobs`, unless `.stats` holds the body to send instead. `.lacksStats` makes the
+ * fake an older API, which takes "stats" for a job id and answers 422.
  */
 export function makeHandler(initial = {}) {
   const data = {
@@ -264,6 +328,8 @@ export function makeHandler(initial = {}) {
     activeJobs: { [JOB_ID]: WORKER_ID },
     ignoresActiveWorker: false,
     ignoresOrder: false,
+    stats: null,
+    lacksStats: false,
     workers: [worker()],
     attempts: [attempt()],
     events: [event()],
@@ -316,6 +382,9 @@ export function makeHandler(initial = {}) {
           (holder === null || data.activeJobs[item.id] === holder.toLowerCase()),
       );
       return listResponse(url, order === "newest" ? found.reverse() : found);
+    }
+    if (path === "/api/v1/jobs/stats") {
+      return data.lacksStats ? envelope(422, "VALIDATION_ERROR") : { body: data.stats ?? statsOf(data.jobs) };
     }
     const jobMatch = /^\/api\/v1\/jobs\/([^/]+)(\/attempts|\/events|\/artifacts)?$/.exec(path);
     if (jobMatch) {

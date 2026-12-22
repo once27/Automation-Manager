@@ -42,6 +42,20 @@ export type JobSummary = {
   scheduling_reason: string | null;
 };
 
+/** How many jobs ended in one window of time, by how they ended. */
+export type EndedJobs = { succeeded: number; failed: number; timed_out: number; cancelled: number };
+
+/** Exact counts of all jobs. Unlike other fields, a count is never null: see `parseJobStats`. */
+export type JobStats = {
+  total: number;
+  by_status: Record<JobState, number>;
+  /** Jobs in a state this dashboard does not know. */
+  other: number;
+  queued_by_reason: Array<{ reason: string | null; count: number }>;
+  last_hour: EndedJobs;
+  last_day: EndedJobs;
+};
+
 export type JobAttempt = {
   id: string;
   attempt_number: number | null;

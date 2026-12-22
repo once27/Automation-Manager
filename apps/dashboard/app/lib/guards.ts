@@ -8,9 +8,12 @@
 // No runtime imports, so tests can load this file directly.
 
 import type {
+  EndedJobs,
   JobArtifact,
   JobAttempt,
   JobEvent,
+  JobState,
+  JobStats,
   JobSummary,
   Page,
   Worker,
@@ -167,3 +170,68 @@ export const parseArtifactPage = page(parseArtifact);
 export const parseWorkerPage = page(parseWorker);
 export const parseWorkflowPage = page(parseWorkflow);
 export const parsePoolPage = page(parsePool);
+
+/** Every state, checked against `JobState` by the compiler (this file cannot import the list at runtime). */
+const STATES: Record<JobState, true> = {
+  QUEUED: true,
+  DISPATCHED: true,
+  RUNNING: true,
+  CANCEL_REQUESTED: true,
+  RETRY_PENDING: true,
+  SUCCEEDED: true,
+  FAILED: true,
+  CANCELLED: true,
+  TIMED_OUT: true,
+};
+
+/** The named fields of `value` when every one is a whole number from 0 up, else undefined. */
+function counts<K extends string>(value: unknown, names: ReadonlyArray<K>): Record<K, number> | undefined {
+  if (!isRecord(value)) return undefined;
+  const found = {} as Record<K, number>;
+  for (const name of names) {
+    const count = value[name];
+    if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0) return undefined;
+    found[name] = count;
+  }
+  return found;
+}
+
+function endedWithin(value: unknown, seconds: number): EndedJobs | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const entry: unknown = value.find((item) => isRecord(item) && item.window_seconds === seconds);
+  return counts(entry, ["succeeded", "failed", "timed_out", "cancelled"]);
+}
+
+/**
+ * The job counts. Stricter than the rule above: a count that is missing or not a whole number from 0 up makes the
+ * whole response invalid, because a coerced count would be a wrong number on the page.
+ * `other` is worked out as the total minus the known states, so a state only a later API knows is in it too.
+ */
+export function parseJobStats(value: unknown): JobStats | undefined {
+  const top = counts(value, ["total", "other"]);
+  if (!isRecord(value) || top === undefined || !Array.isArray(value.queued_by_reason)) return undefined;
+  const byStatus = counts(value.by_status, Object.keys(STATES) as JobState[]);
+  const lastHour = endedWithin(value.ended, 3600);
+  const lastDay = endedWithin(value.ended, 86400);
+  if (byStatus === undefined || lastHour === undefined || lastDay === undefined) return undefined;
+
+  const reasons: JobStats["queued_by_reason"] = [];
+  for (const entry of value.queued_by_reason) {
+    const counted = counts(entry, ["count"]);
+    if (counted === undefined || !isRecord(entry)) return undefined;
+    const { reason } = entry;
+    if (reason !== null && typeof reason !== "string") return undefined;
+    reasons.push({ reason, count: counted.count });
+  }
+
+  const other = top.total - Object.values(byStatus).reduce((sum, count) => sum + count, 0);
+  if (other < 0) return undefined;
+  return {
+    total: top.total,
+    by_status: byStatus,
+    other,
+    queued_by_reason: reasons,
+    last_hour: lastHour,
+    last_day: lastDay,
+  };
+}

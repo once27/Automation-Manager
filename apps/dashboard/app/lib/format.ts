@@ -94,25 +94,6 @@ export function countByStatus(
   return { counts, other };
 }
 
-/**
- * "Other / unknown" and "Total" texts for the overview's jobs. `sample` is the unfiltered jobs list fetched
- * with `limit`, `knownCounts` the returned row counts of the per-state calls (each capped at `limit`).
- * A sample shorter than `limit` holds every job, so both numbers are exact. A full sample is only the first
- * `limit` jobs the API lists (oldest first), so unknown states beyond it are unseen and both numbers are
- * lower bounds, written with a trailing "+".
- */
-export function overviewJobTotals(
-  sample: ReadonlyArray<{ status: string | null }>,
-  known: ReadonlyArray<string>,
-  knownCounts: ReadonlyArray<number>,
-  limit: number,
-): { other: string; total: string } {
-  const { other } = countByStatus(sample, known);
-  if (sample.length < limit) return { other: String(other), total: String(sample.length) };
-  const knownSum = knownCounts.reduce((sum, count) => sum + count, 0);
-  return { other: `${other}+`, total: `${Math.max(limit, knownSum + other)}+` };
-}
-
 /** Pretty JSON that never throws (a value too deep or circular to serialise shows as unrenderable). */
 export function json(value: unknown): string {
   try {

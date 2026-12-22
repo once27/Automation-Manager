@@ -21,8 +21,7 @@ export function Pipeline({
   counts,
   other,
   total,
-  sampled,
-}: Readonly<{ counts: Record<JobState, string>; other: string; total: string; sampled: boolean }>) {
+}: Readonly<{ counts: Record<JobState, number>; other: number; total: number }>) {
   return (
     <Card>
       <div className="head">
@@ -53,12 +52,6 @@ export function Pipeline({
           <b data-testid="job-count-TOTAL">{total}</b> in total
         </span>
       </div>
-      {sampled ? (
-        <p className="note">
-          Other / unknown is counted among the oldest 1000 jobs only, so it can be higher. Total is at least the
-          number shown.
-        </p>
-      ) : null}
     </Card>
   );
 }

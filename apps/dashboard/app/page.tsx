@@ -2,33 +2,41 @@ import type { Metadata } from "next";
 import { FleetGrid } from "./components/fleet-grid";
 import { Pipeline } from "./components/pipeline";
 import { ProblemPanel } from "./components/problem";
+import { Throughput } from "./components/throughput";
 import { Card } from "./components/ui/card";
 import { Waiting } from "./components/waiting";
-import { apiGet } from "./lib/api";
-import { isOnline, isSilent } from "./lib/fleet";
-import { countByStatus, countLabel, currentTimeMs, heartbeat, overviewJobTotals } from "./lib/format";
-import { parseJobPage, parseWorkerPage } from "./lib/guards";
-import { JOB_STATES, WORKER_STATUSES, type JobState } from "./lib/types";
+import { apiGet, type ApiResult } from "./lib/api";
+import { isOnline, isSilent, reasonCounts } from "./lib/fleet";
+import { countByStatus, currentTimeMs, heartbeat } from "./lib/format";
+import { parseJobPage, parseJobStats, parseWorkerPage } from "./lib/guards";
+import { WORKER_STATUSES, type JobStats } from "./lib/types";
 
 // The root layout's title template does not apply to a page in the same segment, so the full title is given.
 export const metadata: Metadata = { title: { absolute: "Overview | BrowserFleet" } };
 
 const LIMIT = 1000;
 
+/**
+ * An API without the stats route reads "stats" as a job id and answers VALIDATION_ERROR. The route itself takes no
+ * parameters, so it never answers that.
+ */
+function isTooOld(stats: ApiResult<JobStats>): boolean {
+  return !stats.ok && stats.problem.code === "VALIDATION_ERROR";
+}
+
 export default async function OverviewPage() {
-  // The API has no counts endpoint yet, so each state is counted from one list call. A full page (1000, the
-  // API maximum) is shown as "1000+", meaning "at least". A job in a state this list does not know cannot be
-  // asked for by name, so one more unfiltered call (the oldest 1000 jobs) is scanned for statuses outside the
-  // known nine. See overviewJobTotals. The fleet, the oldest queued job and the waiting reasons come from these
-  // same calls. No `order` is sent: the API's default, oldest first, is what the oldest queued job needs.
-  const [workers, unfiltered, ...jobs] = await Promise.all([
+  // The oldest queued job is the first of the queued list: no `order` is sent, because the API's default is oldest
+  // first. Every job number comes from the stats call. The workers are still counted from their list, which holds
+  // at most 1000 (the API maximum).
+  const [workers, stats, queued] = await Promise.all([
     apiGet("/api/v1/workers", { limit: LIMIT }, parseWorkerPage),
-    apiGet("/api/v1/jobs", { limit: LIMIT, offset: 0 }, parseJobPage),
-    ...JOB_STATES.map((status) => apiGet("/api/v1/jobs", { status, limit: LIMIT, offset: 0 }, parseJobPage)),
+    apiGet("/api/v1/jobs/stats", {}, parseJobStats),
+    apiGet("/api/v1/jobs", { status: "QUEUED", limit: 1 }, parseJobPage),
   ]);
 
-  const failure = [workers, unfiltered, ...jobs].find((result) => !result.ok);
-  if (!workers.ok || !unfiltered.ok || !jobs.every((result) => result.ok)) {
+  const tooOld = isTooOld(stats);
+  if (!workers.ok || !queued.ok || (!stats.ok && !tooOld)) {
+    const failure = [workers, ...(tooOld ? [] : [stats]), queued].find((result) => !result.ok);
     return (
       <>
         <h1>Overview</h1>
@@ -47,22 +55,19 @@ export default async function OverviewPage() {
     isSilent(worker.status, heartbeat(worker.last_heartbeat_at, now).stale),
   ).length;
 
-  const returned = jobs.map((result) => (result.ok ? result.data.items.length : 0));
-  const counts = Object.fromEntries(
-    JOB_STATES.map((status, index) => [status, countLabel(returned[index], LIMIT)]),
-  ) as Record<JobState, string>;
-  const sample = unfiltered.data.items;
-  const totals = overviewJobTotals(sample, JOB_STATES, returned, LIMIT);
-  const queuedResult = jobs[JOB_STATES.indexOf("QUEUED")];
-  const queued = queuedResult.ok ? queuedResult.data.items : [];
+  const jobs = stats.ok ? stats.data : null;
 
   return (
     <>
       <p className="eyebrow">Flight deck</p>
-      <h1 className="headline">
-        <em>{`${counts.RUNNING} ${counts.RUNNING === "1" ? "browser" : "browsers"}`}</em>
-        {` in the air, ${counts.QUEUED} ${counts.QUEUED === "1" ? "job" : "jobs"} waiting`}
-      </h1>
+      {jobs ? (
+        <h1 className="headline">
+          <em>{`${jobs.by_status.RUNNING} ${jobs.by_status.RUNNING === 1 ? "browser" : "browsers"}`}</em>
+          {` in the air, ${jobs.by_status.QUEUED} ${jobs.by_status.QUEUED === 1 ? "job" : "jobs"} waiting`}
+        </h1>
+      ) : (
+        <h1>Overview</h1>
+      )}
       <p className="muted">
         <span data-testid="workers-online">{`${workerCount(online)} of ${workerCount(fleet.length)} workers online.`}</span>{" "}
         {silent > 0 ? (
@@ -75,12 +80,16 @@ export default async function OverviewPage() {
       </p>
 
       <div className="stack">
-        <Pipeline
-          counts={counts}
-          other={totals.other}
-          total={totals.total}
-          sampled={sample.length >= LIMIT}
-        />
+        {jobs ? (
+          <>
+            <Pipeline counts={jobs.by_status} other={jobs.other} total={jobs.total} />
+            <Throughput lastHour={jobs.last_hour} lastDay={jobs.last_day} />
+          </>
+        ) : (
+          <Card>
+            <p className="warn">This API version cannot count jobs. Upgrade the API.</p>
+          </Card>
+        )}
 
         <Card>
           <div className="head">
@@ -107,7 +116,11 @@ export default async function OverviewPage() {
           {workerCapped ? <p className="note">{`Only the ${LIMIT} oldest workers are known here.`}</p> : null}
         </Card>
 
-        <Waiting queued={queued} now={now} capped={queued.length >= LIMIT} limit={LIMIT} />
+        <Waiting
+          oldest={queued.data.items[0]}
+          reasons={jobs && reasonCounts(jobs.queued_by_reason)}
+          now={now}
+        />
       </div>
     </>
   );
