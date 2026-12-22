@@ -7,7 +7,18 @@
 // undefined, an object or an array becomes null, which the pages show as a placeholder.
 // No runtime imports, so tests can load this file directly.
 
-import type { JobArtifact, JobAttempt, JobEvent, JobSummary, Page, Worker } from "./types";
+import type {
+  JobArtifact,
+  JobAttempt,
+  JobEvent,
+  JobSummary,
+  Page,
+  Worker,
+  WorkerPool,
+  WorkflowDetail,
+  WorkflowSummary,
+  WorkflowVersion,
+} from "./types";
 
 type Raw = Record<string, unknown>;
 
@@ -24,6 +35,11 @@ function text(value: unknown): string | null {
 
 function num(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+/** Only a real boolean counts: anything else is unknown, not false. */
+function flag(value: unknown): boolean | null {
+  return typeof value === "boolean" ? value : null;
 }
 
 function record(value: unknown): Raw {
@@ -98,6 +114,8 @@ export const parseWorker = entity<Worker>((raw, id) => ({
   name: text(raw.name),
   platform: text(raw.platform),
   environment: text(raw.environment),
+  pool_id: text(raw.pool_id),
+  region: text(raw.region),
   status: text(raw.status),
   capabilities: record(raw.capabilities),
   resource_capacity: record(raw.resource_capacity),
@@ -110,8 +128,42 @@ export const parseWorker = entity<Worker>((raw, id) => ({
   lease_expires_at: text(raw.lease_expires_at),
 }));
 
+function workflowFields(raw: Raw, id: string): WorkflowSummary {
+  return { id, name: text(raw.name), enabled: flag(raw.enabled), created_at: text(raw.created_at) };
+}
+
+export const parseWorkflow = entity<WorkflowSummary>(workflowFields);
+
+export const parseWorkflowVersion = entity<WorkflowVersion>((raw, id) => ({
+  id,
+  version: text(raw.version),
+  enabled: flag(raw.enabled),
+  retry_safe: flag(raw.retry_safe),
+  created_at: text(raw.created_at),
+}));
+
+const parseVersions = page(parseWorkflowVersion);
+
+/** A family with its versions. Versions that cannot be listed make the whole response invalid. */
+export function parseWorkflowDetail(value: unknown): WorkflowDetail | undefined {
+  if (!isRecord(value) || typeof value.id !== "string") return undefined;
+  const versions = parseVersions({ items: value.versions });
+  return versions && { ...workflowFields(value, value.id), versions: versions.items };
+}
+
+export const parsePool = entity<WorkerPool>((raw, id) => ({
+  id,
+  name: text(raw.name),
+  description: text(raw.description),
+  labels: record(raw.labels),
+  max_concurrency: num(raw.max_concurrency),
+  created_at: text(raw.created_at),
+}));
+
 export const parseJobPage = page(parseJob);
 export const parseAttemptPage = page(parseAttempt);
 export const parseEventPage = page(parseEvent);
 export const parseArtifactPage = page(parseArtifact);
 export const parseWorkerPage = page(parseWorker);
+export const parseWorkflowPage = page(parseWorkflow);
+export const parsePoolPage = page(parsePool);

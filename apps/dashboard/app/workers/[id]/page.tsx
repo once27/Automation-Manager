@@ -10,11 +10,20 @@ import { Card } from "../../components/ui/card";
 import { Ratio, Value } from "../../components/value";
 import { apiGet } from "../../lib/api";
 import { isOff, isSilent } from "../../lib/fleet";
-import { currentTimeMs, heartbeat, isUuid, json, label, shortId } from "../../lib/format";
-import { parseWorker } from "../../lib/guards";
+import { currentTimeMs, heartbeat, isMissing, isUuid, json, label, shortId } from "../../lib/format";
+import { parsePool, parseWorker } from "../../lib/guards";
 
 // The title and the page read the same record; `cache` makes that one request per view.
 const getWorker = cache((id: string) => apiGet(`/api/v1/workers/${id}`, {}, parseWorker));
+
+/** The pool's name, or its short id when the name cannot be read: the page never fails because of it. */
+async function poolText(poolId: string | null): Promise<string> {
+  if (poolId === null || isMissing(poolId)) return "none";
+  // Anything but a UUID stays out of the request path.
+  if (!isUuid(poolId)) return shortId(poolId);
+  const result = await apiGet(`/api/v1/worker-pools/${poolId}`, {}, parsePool);
+  return label(result.ok ? result.data.name : null, shortId(poolId));
+}
 
 export async function generateMetadata({ params }: PageProps<"/workers/[id]">): Promise<Metadata> {
   const { id } = await params;
@@ -38,6 +47,7 @@ export default async function WorkerPage({ params }: PageProps<"/workers/[id]">)
     );
   }
   const worker = result.data;
+  const pool = await poolText(worker.pool_id);
   const beat = heartbeat(worker.last_heartbeat_at, currentTimeMs());
   const silent = isSilent(worker.status, beat.stale);
 
@@ -62,6 +72,18 @@ export default async function WorkerPage({ params }: PageProps<"/workers/[id]">)
               <dt>Platform / environment</dt>
               <dd>
                 <Value value={worker.platform} /> / <Value value={worker.environment} />
+              </dd>
+            </div>
+            <div>
+              <dt>Pool</dt>
+              <dd className="wrap-anywhere" data-testid="worker-pool">
+                {pool}
+              </dd>
+            </div>
+            <div>
+              <dt>Region</dt>
+              <dd className="wrap-anywhere" data-testid="worker-region">
+                {isMissing(worker.region) ? "none" : worker.region}
               </dd>
             </div>
             <div>

@@ -21,6 +21,8 @@ export const WORKER_STATUSES = ["REGISTERING", "ONLINE", "BUSY", "DRAINING", "OF
 
 export const JOB_ID = "11111111-1111-4111-8111-111111111111";
 export const WORKER_ID = "22222222-2222-4222-8222-222222222222";
+export const WORKFLOW_ID = "33333333-3333-4333-8333-333333333333";
+export const POOL_ID = "77777777-7777-4777-8777-777777777777";
 export const MISSING_ID = "99999999-9999-4999-8999-999999999999";
 
 /** A timestamp resolved when the fake API answers, so "10 seconds ago" is exact whenever the page is fetched. */
@@ -72,6 +74,8 @@ export function worker(overrides = {}) {
     name: "worker-one",
     platform: "linux",
     environment: "docker",
+    pool_id: null,
+    region: null,
     status: "ONLINE",
     capabilities: { browsers: ["chromium"] },
     resource_capacity: { cpu: 4 },
@@ -82,6 +86,44 @@ export function worker(overrides = {}) {
     protocol_version: "v1",
     last_heartbeat_at: secondsAgo(1),
     lease_expires_at: null,
+    ...overrides,
+  };
+}
+
+export function workflow(overrides = {}) {
+  return {
+    id: WORKFLOW_ID,
+    name: "example.page_title",
+    enabled: true,
+    created_at: "2026-12-15T09:00:00Z",
+    ...overrides,
+  };
+}
+
+/** One version as the API returns it, including the fields the dashboard must not show. */
+export function workflowVersion(overrides = {}) {
+  return {
+    id: "44444444-4444-4444-8444-444444444444",
+    version: "1.0.0",
+    package_ref: "PACKAGE-REF-HIDDEN",
+    entrypoint: "ENTRYPOINT-HIDDEN",
+    checksum: "CHECKSUM-HIDDEN",
+    config_schema: { note: "CONFIG-SCHEMA-HIDDEN" },
+    retry_safe: false,
+    enabled: true,
+    created_at: "2026-12-15T09:00:00Z",
+    ...overrides,
+  };
+}
+
+export function pool(overrides = {}) {
+  return {
+    id: POOL_ID,
+    name: "pool-one",
+    description: "General work",
+    labels: { tier: "standard" },
+    max_concurrency: 4,
+    created_at: "2026-12-15T09:00:00Z",
     ...overrides,
   };
 }
@@ -205,7 +247,7 @@ function listResponse(url, items) {
 
 /**
  * Routes backed by a mutable dataset: `handler.data.jobs`, `.workers`, `.attempts`, `.events`, `.artifacts`,
- * `.jobDetail`. Like the real API it honours `limit` and `offset` (not on artifacts, which are not paged),
+ * `.jobDetail`, `.workflows`, `.versions` (of every workflow), `.pools`. Like the real API it honours `limit` and `offset` (not on artifacts, which are not paged),
  * filters jobs by `status` and by `workflow_id` (the family id), and answers 422 for an invalid value of any. Timestamps written with `secondsAgo(n)` are resolved per request.
  */
 export function makeHandler(initial = {}) {
@@ -216,6 +258,9 @@ export function makeHandler(initial = {}) {
     events: [event()],
     artifacts: [],
     jobDetail: jobDetail(),
+    workflows: [workflow()],
+    versions: [workflowVersion()],
+    pools: [pool()],
     ...initial,
   };
   function handler(url) {
@@ -231,6 +276,18 @@ export function makeHandler(initial = {}) {
       const found = data.workers.find((item) => item.id === workerMatch[1]);
       if (!found) return envelope(404, "WORKER_NOT_FOUND");
       return { body: { ...found, last_heartbeat_at: resolveTime(found.last_heartbeat_at) } };
+    }
+    if (path === "/api/v1/worker-pools") return listResponse(url, data.pools);
+    const poolMatch = /^\/api\/v1\/worker-pools\/([^/]+)$/.exec(path);
+    if (poolMatch) {
+      const found = data.pools.find((item) => item.id === poolMatch[1]);
+      return found ? { body: found } : envelope(404, "WORKER_POOL_NOT_FOUND");
+    }
+    if (path === "/api/v1/workflows") return listResponse(url, data.workflows);
+    const workflowMatch = /^\/api\/v1\/workflows\/([^/]+)$/.exec(path);
+    if (workflowMatch) {
+      const found = data.workflows.find((item) => item.id === workflowMatch[1]);
+      return found ? { body: { ...found, versions: data.versions } } : envelope(404, "WORKFLOW_NOT_FOUND");
     }
     if (path === "/api/v1/jobs") {
       const status = url.searchParams.get("status");

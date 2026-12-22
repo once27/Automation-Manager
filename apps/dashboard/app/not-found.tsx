@@ -11,7 +11,7 @@ export default function NotFound() {
       <h1>Not found</h1>
       <Card className="mt-4 max-w-2xl">
         <p>
-          This page does not exist, or the job or worker is not visible to the dashboard key.{" "}
+          This page does not exist, or the job, worker or workflow is not visible to the dashboard key.{" "}
           <Link href="/">Back to the overview</Link>
         </p>
       </Card>
