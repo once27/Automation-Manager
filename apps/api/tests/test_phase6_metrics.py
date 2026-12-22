@@ -907,7 +907,10 @@ def test_main_serves_with_the_token_and_tls_it_was_given(
     assert settings.cert_file == files["BROWSERFLEET_METRICS_TLS_CERT_FILE"]
     assert settings.key_file == files["BROWSERFLEET_METRICS_TLS_KEY_FILE"]
     assert _call(app, headers={})[0] == 401
-    assert _call(app, headers={"Authorization": "Bearer s3cret-token"})[0] == 200
+    status, _, body = _call(app, headers={"Authorization": "Bearer s3cret-token"})
+    assert status == 200
+    assert _get(_samples(body), "metrics_history_ready") == 1
+    assert _get(_samples(body), "queue_oldest_wait_seconds") == 0
 
 
 def test_a_host_name_is_judged_by_the_address_it_resolves_to(

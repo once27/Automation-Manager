@@ -42,5 +42,9 @@ _CATEGORIES: dict[str, ErrorCategory] = {
 }
 
 
+# Every code the platform itself gives a meaning. Workers may send others.
+KNOWN_ERROR_CODES = tuple(_CATEGORIES)
+
+
 def categorize(error_code: str | None) -> ErrorCategory:
     return _CATEGORIES.get(error_code or "", ErrorCategory.UNKNOWN)

@@ -226,6 +226,6 @@ def _processes(session: Session) -> list[Metric]:
 
 
 def collect(session_factory: sessionmaker[Session]) -> list[Metric]:
-    """One reading of every series. Raises if the database cannot be read."""
+    """One reading of every gauge. Raises if the database cannot be read."""
     with session_factory() as session:
         return [*_jobs(session), *_workers(session), *_processes(session)]
