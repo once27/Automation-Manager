@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from browserfleet_api.jobs.service import find_lost_runs, record_run_lost
 from browserfleet_api.liveness import SETTLE_SECONDS, an_api_has_been_alive
 from browserfleet_api.scheduler.expiry import MAX_PAGES, PASS_LIMIT
+from browserfleet_api.structured_logs import log_context
 
 logger = logging.getLogger(__name__)
 
@@ -56,17 +57,20 @@ class LossPass:
                 with session_factory() as session:
                     due = find_lost_runs(session, limit=self._limit, after=cursor)
             for tenant_id, job_id, attempt_id, _ in due:
-                try:
-                    with session_factory.begin() as session:
-                        if record_run_lost(
-                            session,
-                            tenant_id=tenant_id,
-                            job_id=job_id,
-                            attempt_id=attempt_id,
-                        ):
-                            ended += 1
-                except Exception:
-                    logger.exception("could not end the lost run of job %s", job_id)
+                with log_context(
+                    tenant_id=tenant_id, job_id=job_id, attempt_id=attempt_id
+                ):
+                    try:
+                        with session_factory.begin() as session:
+                            if record_run_lost(
+                                session,
+                                tenant_id=tenant_id,
+                                job_id=job_id,
+                                attempt_id=attempt_id,
+                            ):
+                                ended += 1
+                    except Exception:
+                        logger.exception("could not end the lost run of job %s", job_id)
             if len(due) < self._limit:
                 break
         return ended

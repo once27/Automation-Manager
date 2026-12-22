@@ -9,8 +9,8 @@ API processes may run it at once and a crash at any point is finished by the nex
 import logging
 import os
 import threading
-from collections.abc import Callable, Sequence
-from contextlib import suppress
+from collections.abc import Callable, Generator, Sequence
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from itertools import batched
 from uuid import UUID
@@ -36,6 +36,7 @@ from browserfleet_api.db.models import (
     JobAttempt,
     Tenant,
 )
+from browserfleet_api.structured_logs import log_context
 
 logger = logging.getLogger(__name__)
 
@@ -135,9 +136,12 @@ class ArtifactCleanUp:
         self._not_found = 0
         self._failures = 0
         self._failures_in_a_row = 0
+        # Of the row whose unexpected error ended the last pass, for the log.
+        self.failed_ids: dict[str, UUID | None] = {}
 
     def __call__(self) -> None:
         self._failures = self._failures_in_a_row = 0
+        self.failed_ids = {}
         try:
             self._check_versioning()
             for part in (self._delete_expired, self._delete_leftovers):
@@ -187,6 +191,19 @@ class ArtifactCleanUp:
                 )
         self._versioning_checked = True
 
+    @contextmanager
+    def _run_ids(
+        self, *, tenant_id: UUID, job_id: UUID, attempt_id: UUID | None
+    ) -> Generator[None]:
+        """Log what happens to one artifact or upload with the IDs of its run."""
+        ids = {"tenant_id": tenant_id, "job_id": job_id, "attempt_id": attempt_id}
+        with log_context(**ids):
+            try:
+                yield
+            except Exception:
+                self.failed_ids = ids
+                raise
+
     # -------------------------------------------------------------------- expired
 
     def _delete_expired(self) -> None:
@@ -195,19 +212,23 @@ class ArtifactCleanUp:
         cursor: tuple[datetime, UUID] | None = None
         while not self._stopping():
             page = self._expired_page(cursor)
-            for tenant_id, artifact_id, key, bucket, _ in page:
+            for tenant_id, artifact_id, key, bucket, _, job_id, attempt_id in page:
                 if self._stopping():
                     return
                 try:
-                    if bucket is None:
-                        found = self._ask(key, self._store.holds)
-                        not_found += found is False
-                        if not found or self._stopping():
-                            continue
-                        # Before the object goes: a crash after that would leave a
-                        # row whose object is found nowhere.
-                        self._name_bucket(tenant_id, artifact_id)
-                    deleted = self._delete_object(key)
+                    with self._run_ids(
+                        tenant_id=tenant_id, job_id=job_id, attempt_id=attempt_id
+                    ):
+                        if bucket is None:
+                            found = self._ask(key, self._store.holds)
+                            not_found += found is False
+                            if not found or self._stopping():
+                                continue
+                            # Before the object goes: a crash after that would leave
+                            # a row whose object is found nowhere.
+                            self._name_bucket(tenant_id, artifact_id)
+                        if self._delete_object(key) and not self._stopping():
+                            self._delete_row(tenant_id, artifact_id)
                 except BucketMissingError as error:
                     # Not "already gone": the bucket may come back, and only these
                     # rows still say where the objects are.
@@ -217,8 +238,6 @@ class ArtifactCleanUp:
                         error,
                     )
                     raise
-                if deleted and not self._stopping():
-                    self._delete_row(tenant_id, artifact_id)
             if len(page) < _PAGE:
                 break
             # By key, past the ones that could not be deleted.
@@ -254,7 +273,7 @@ class ArtifactCleanUp:
 
     def _expired_page(
         self, after: tuple[datetime, UUID] | None
-    ) -> Sequence[tuple[UUID, UUID, str, str | None, datetime]]:
+    ) -> Sequence[tuple[UUID, UUID, str, str | None, datetime, UUID, UUID | None]]:
         """Expired artifacts of every tenant, the oldest expiry first.
 
         Without those of another bucket: deleting there would "succeed", since an
@@ -267,6 +286,8 @@ class ArtifactCleanUp:
                 Artifact.object_key,
                 Artifact.bucket,
                 Artifact.retention_until,
+                Artifact.job_id,
+                Artifact.attempt_id,
             )
             .where(
                 _due(),
@@ -282,8 +303,16 @@ class ArtifactCleanUp:
             )
         with self._session_factory() as session:
             return [
-                (tenant_id, artifact_id, key, bucket, until)
-                for tenant_id, artifact_id, key, bucket, until in session.execute(query)
+                (tenant_id, artifact_id, key, bucket, until, job_id, attempt_id)
+                for (
+                    tenant_id,
+                    artifact_id,
+                    key,
+                    bucket,
+                    until,
+                    job_id,
+                    attempt_id,
+                ) in session.execute(query)
                 if until is not None
             ]
 
@@ -340,24 +369,29 @@ class ArtifactCleanUp:
         for upload, identity in ours:
             if self._stopping():
                 break
-            if (identity.tenant_id, identity.artifact_id) in recorded:
-                self._delete_object(upload.key)
-            elif (
-                identity.tenant_id,
-                identity.job_id,
-                identity.attempt_id,
-            ) not in attempts:
-                # Another installation, or worktree, may share the bucket.
-                foreign += 1
-            elif (
-                datetime.now(UTC) - upload.last_modified > UPLOAD_KEPT_FOR
-                # Read again, and after the age: one that is old by now and has no row
-                # is past being recorded, however long this process stood still.
-                and not self._known([identity])[0]
-                # The copy first: the upload is what lets a later pass find it.
-                and self._delete_object(identity.object_key)
+            with self._run_ids(
+                tenant_id=identity.tenant_id,
+                job_id=identity.job_id,
+                attempt_id=identity.attempt_id,
             ):
-                self._delete_object(upload.key)
+                if (identity.tenant_id, identity.artifact_id) in recorded:
+                    self._delete_object(upload.key)
+                elif (
+                    identity.tenant_id,
+                    identity.job_id,
+                    identity.attempt_id,
+                ) not in attempts:
+                    # Another installation, or worktree, may share the bucket.
+                    foreign += 1
+                elif (
+                    datetime.now(UTC) - upload.last_modified > UPLOAD_KEPT_FOR
+                    # Read again, and after the age: one that is old by now and has no
+                    # row is past being recorded, however long this process stood still.
+                    and not self._known([identity])[0]
+                    # The copy first: the upload is what lets a later pass find it.
+                    and self._delete_object(identity.object_key)
+                ):
+                    self._delete_object(upload.key)
         return foreign
 
     def _known(
@@ -455,7 +489,10 @@ class CleanUpThread(threading.Thread):
             except Exception:
                 # A database outage must not end clean-up for the process's life.
                 if not self._stop_asked.is_set():
-                    logger.exception("artifact clean-up failed; retrying next interval")
+                    with log_context(**self._clean_up.failed_ids):
+                        logger.exception(
+                            "artifact clean-up failed; retrying next interval"
+                        )
 
     def stop(self) -> None:
         """Ask it to end after the storage request it is in, without waiting."""

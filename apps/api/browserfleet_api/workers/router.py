@@ -30,6 +30,11 @@ from browserfleet_api.errors import APIError
 from browserfleet_api.jobs.service import GrantDecision
 from browserfleet_api.request_body import RequestBody
 from browserfleet_api.scheduler.capacity import active_counts, count_active
+from browserfleet_api.structured_logs import (
+    bind_log_context,
+    current_log_context,
+    start_log_context,
+)
 from browserfleet_api.workers.connections import WorkerConnectionRegistry
 from browserfleet_api.workers.disabling import disconnect_disabled_worker
 from browserfleet_api.workers.protocol import (
@@ -386,6 +391,22 @@ async def _apply_report(
     return time.monotonic() - started
 
 
+def _run_ids(payload: object) -> dict[str, UUID]:
+    """The run a message is about, as the worker names it, for the log."""
+    found: dict[str, UUID] = {}
+    for name in ("job_id", "dispatch_id", "execution_id"):
+        value = getattr(payload, name, None)
+        if isinstance(value, UUID):
+            found[name] = value
+    return found
+
+
+async def _close(websocket: WebSocket, worker_id: UUID, reason: str) -> None:
+    """Close an accepted socket, and log why. ``reason`` never holds worker text."""
+    logger.warning("closing the socket of worker %s: %s", worker_id, reason)
+    await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+
+
 @router.websocket("/connect")
 async def connect_worker(websocket: WebSocket) -> None:
     """Authenticate a provisioned worker and process registration and heartbeats."""
@@ -405,13 +426,19 @@ async def connect_worker(websocket: WebSocket) -> None:
         return
 
     await websocket.accept()
+    log_ids: dict[str, UUID] = {
+        "tenant_id": principal.tenant_id,
+        "worker_id": principal.worker_id,
+    }
+    start_log_context(**log_ids)
+    failed_ids: dict[str, object] | None = None
     connection_id: UUID | None = None
     registry = _registry(websocket.app)
     closing = asyncio.Event()
     try:
         first_message = await _next_message(websocket, closing)
         if first_message is None:
-            await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+            await _close(websocket, principal.worker_id, "no registration in time")
             return
         first_envelope, first_payload = parse_worker_message(first_message)
         if (
@@ -435,6 +462,11 @@ async def connect_worker(websocket: WebSocket) -> None:
             register_worker, session_factory, principal, first_payload
         )
         connection_id = registered.connection_id
+        log_ids["connection_id"] = connection_id
+        start_log_context(**log_ids)
+        logger.info(
+            "worker %s connected", principal.worker_id, extra={"event": "worker.connected"}
+        )
         heartbeat_due = time.monotonic() + WORKER_HEARTBEAT_LIMIT_SECONDS
         await _send_registered(
             websocket, worker_id=registered.worker_id, connection_id=connection_id
@@ -458,15 +490,25 @@ async def connect_worker(websocket: WebSocket) -> None:
 
         bad_usage_logged = False
         while True:
+            # A new one each time: a screenshot check keeps that of its own message.
+            start_log_context(**log_ids)
             message = await _next_message(
                 websocket, closing, heartbeat_due - time.monotonic()
             )
             if message is None:
-                await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+                await _close(
+                    websocket,
+                    principal.worker_id,
+                    # The worker was disabled, or a message could not be sent to it.
+                    "this server ended the connection"
+                    if closing.is_set()
+                    else "no heartbeat in time",
+                )
                 return
             envelope, payload = parse_worker_message(message)
             if envelope.worker_id != principal.worker_id:
                 raise ProtocolValidationError("worker identity does not match connection")
+            bind_log_context(**_run_ids(payload))
             if envelope.message_type == "worker.heartbeat" and isinstance(
                 payload, HeartbeatPayload
             ):
@@ -604,21 +646,42 @@ async def connect_worker(websocket: WebSocket) -> None:
                 raise ProtocolValidationError("unhandled or invalid message type")
             # Checked after every message: a flood never lets the receive time out.
             if time.monotonic() >= heartbeat_due:
-                await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+                await _close(websocket, principal.worker_id, "no heartbeat in time")
                 return
-    except (ProtocolValidationError, WorkerAuthenticationError, WorkerConnectionError):
-        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+    except (
+        ProtocolValidationError,
+        WorkerAuthenticationError,
+        WorkerConnectionError,
+    ) as error:
+        # Fixed texts, or none. Not the cause, which quotes the message.
+        reason = str(error) or type(error).__name__
+        await _close(websocket, principal.worker_id, reason)
     except WebSocketDisconnect:
         pass
+    except BaseException:
+        failed_ids = current_log_context()
+        raise
     finally:
-        if connection_id is not None:
-            await registry.remove(
-                worker_id=principal.worker_id, connection_id=connection_id
-            )
-            _bindings_changed(websocket.app)
-            await run_in_threadpool(
-                disconnect_worker, session_factory, principal, connection_id
-            )
+        start_log_context(**log_ids)
+        try:
+            if connection_id is not None:
+                await registry.remove(
+                    worker_id=principal.worker_id, connection_id=connection_id
+                )
+                _bindings_changed(websocket.app)
+                await run_in_threadpool(
+                    disconnect_worker, session_factory, principal, connection_id
+                )
+                logger.info(
+                    "worker %s disconnected",
+                    principal.worker_id,
+                    extra={"event": "worker.disconnected"},
+                )
+        finally:
+            # The server logs the error once this has returned: with the IDs of the
+            # message it is about.
+            if failed_ids is not None:
+                start_log_context(**failed_ids)
 
 
 @router.post(

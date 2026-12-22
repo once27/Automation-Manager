@@ -8,6 +8,7 @@ from uuid import UUID
 
 from sqlalchemy import and_, exists, func, or_, select, update
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.util import identity_key
 from sqlalchemy.sql.elements import ColumnElement
 
 from browserfleet_api.db.models import (
@@ -20,6 +21,7 @@ from browserfleet_api.db.models import (
     Workflow,
     WorkflowFamily,
 )
+from browserfleet_api.db.session import run_after_commit
 from browserfleet_api.jobs.leases import (
     MAX_DISPATCH_FAILURES,
     REQUEUED_ATTEMPT_STATUSES,
@@ -54,16 +56,21 @@ from browserfleet_api.jobs.state_machine import (
     timeout_transition,
 )
 from browserfleet_api.liveness import an_api_has_been_alive
+from browserfleet_api.structured_logs import current_log_context
 from browserfleet_api.workflow_locks import lock_family_shared
 
 logger = logging.getLogger(__name__)
 
 
-def create_queued_job(session: Session, job: Job) -> Job:
+def create_queued_job(
+    session: Session, job: Job, *, request_id: str | None = None
+) -> Job:
     """Stage a new queued job, its initial event, and its pending outbox row.
 
     The caller must wrap this operation in a transaction. No input, execution,
     result, or credential payload is copied into event or outbox records.
+    ``request_id`` is the server's own ID of the HTTP request, kept in both; the API
+    does not show it to clients.
     """
     _require_transaction(session)
     job.status = "QUEUED"
@@ -83,6 +90,7 @@ def create_queued_job(session: Session, job: Job) -> Job:
         event_type="job.queued",
         from_status=None,
         to_status="QUEUED",
+        extra=None if request_id is None else {"request_id": request_id},
     )
     return job
 
@@ -281,6 +289,14 @@ def _record_late_report(
         )
     )
     session.flush()
+    _log_after_commit(
+        session,
+        "a late report settled the lost run of job %s",
+        event="job.late_result",
+        tenant_id=attempt.tenant_id,
+        job_id=attempt.job_id,
+        attempt_id=attempt.id,
+    )
 
 
 def record_job_accepted(
@@ -701,7 +717,7 @@ def record_job_failed(
         job.status == JobState.CANCEL_REQUESTED.value
         and attempt.status == "DISPATCHED"
     ):
-        logger.warning("job %s failed before its run was granted: %s", job_id, error_code)
+        logger.warning("job %s failed before its run was granted", job_id)
         _cancel_unstarted(
             session, job, attempt, now=database_now(session), source="worker"
         )
@@ -1680,6 +1696,48 @@ def _append_event_and_outbox(
         )
     )
     session.flush()
+    run = outbox_extra or {}
+    _log_after_commit(
+        session,
+        f"job %s {from_status or 'created'} -> {to_status}",
+        event=event_type,
+        tenant_id=job.tenant_id,
+        job_id=job.id,
+        attempt_id=attempt_id,
+        worker_id=run.get("worker_id"),
+        dispatch_id=run.get("dispatch_id"),
+        from_status=from_status,
+        to_status=to_status,
+        version=job.version,
+        error_code=payload.get("error_code"),
+    )
+
+
+def _log_after_commit(session: Session, message: str, **fields: object) -> None:
+    """Log one change to a job, once it is committed.
+
+    ``message`` has one place, for the job's ID. Every value is copied here: reading
+    an ORM attribute after the commit could start a query.
+    """
+    known = current_log_context()
+    known.update(_run_ids(session, fields.get("attempt_id")))
+    known.update({name: value for name, value in fields.items() if value is not None})
+    run_after_commit(
+        session, lambda: logger.info(message, known["job_id"], extra=known)
+    )
+
+
+def _run_ids(session: Session, attempt_id: object) -> dict[str, object]:
+    """Whose run it is, from the attempt this session already holds. No query."""
+    if attempt_id is None:
+        return {}
+    attempt = session.identity_map.get(identity_key(JobAttempt, attempt_id))
+    loaded = {} if attempt is None else vars(attempt)
+    return {
+        name: loaded[name]
+        for name in ("worker_id", "dispatch_id", "execution_id")
+        if loaded.get(name) is not None
+    }
 
 
 def _get_job(session: Session, *, tenant_id: UUID, job_id: UUID) -> Job:

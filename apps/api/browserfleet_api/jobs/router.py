@@ -53,6 +53,7 @@ from browserfleet_api.jobs.state_machine import (
 )
 from browserfleet_api.request_body import is_storable
 from browserfleet_api.scheduler.capacity import counts_as_active
+from browserfleet_api.structured_logs import bind_log_context
 from browserfleet_api.workers.pools import PoolNotFoundError, find_pool
 from browserfleet_api.workflow_locks import lock_family_shared
 
@@ -418,6 +419,7 @@ def _set_etag(response: Response, version: int) -> None:
 
 @router.post("", response_model=JobAccepted, status_code=status.HTTP_202_ACCEPTED)
 def submit_job(
+    request: Request,
     body: JobSubmission,
     principal: JobWriter,
     session: Annotated[Session, Depends(_session)],
@@ -427,6 +429,7 @@ def submit_job(
     """Create a queued job or replay an identical tenant-scoped request."""
     idempotency_key = _resolve_idempotency_header(idempotency_header)
     execution, timeout_seconds, retry_policy, max_attempts = _normalize_submission(body)
+    request_id: str | None = getattr(request.state, "request_id", None)
     result: JobAccepted
 
     try:
@@ -460,6 +463,7 @@ def submit_job(
                         timeout_seconds=timeout_seconds,
                         retry_policy=retry_policy,
                         max_attempts=max_attempts,
+                        request_id=request_id,
                     )
             else:
                 result = _create_job(
@@ -471,6 +475,7 @@ def submit_job(
                     timeout_seconds=timeout_seconds,
                     retry_policy=retry_policy,
                     max_attempts=max_attempts,
+                    request_id=request_id,
                 )
     except IntegrityError as error:
         if (
@@ -499,6 +504,7 @@ def submit_job(
                 _raise_idempotency_conflict()
             result = _accepted(job)
 
+    bind_log_context(job_id=result.id)
     _set_etag(response, result.version)
     return result
 
@@ -513,6 +519,7 @@ def _create_job(
     timeout_seconds: int,
     retry_policy: dict[str, Any],
     max_attempts: int,
+    request_id: str | None,
 ) -> JobAccepted:
     workflow, family = _workflow_for_request(
         session, tenant_id=tenant_id, request=request
@@ -583,7 +590,7 @@ def _create_job(
         deadline_at=request.deadline_at,
         priority=request.priority,
     )
-    create_queued_job(session, job)
+    create_queued_job(session, job, request_id=request_id)
     session.refresh(job)
     return _accepted(job)
 

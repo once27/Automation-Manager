@@ -7,6 +7,7 @@ from uuid import UUID
 from sqlalchemy.orm import Session, sessionmaker
 
 from browserfleet_api.jobs.service import expire_dispatch, find_expired_dispatches
+from browserfleet_api.structured_logs import log_context
 
 logger = logging.getLogger(__name__)
 
@@ -35,17 +36,18 @@ def expire_dispatches(
         with session_factory() as session:
             due = find_expired_dispatches(session, limit=limit, after=cursor)
         for tenant_id, job_id, attempt_id, _ in due:
-            try:
-                with session_factory.begin() as session:
-                    if expire_dispatch(
-                        session,
-                        tenant_id=tenant_id,
-                        job_id=job_id,
-                        attempt_id=attempt_id,
-                    ):
-                        expired += 1
-            except Exception:
-                logger.exception("could not expire the dispatch of job %s", job_id)
+            with log_context(tenant_id=tenant_id, job_id=job_id, attempt_id=attempt_id):
+                try:
+                    with session_factory.begin() as session:
+                        if expire_dispatch(
+                            session,
+                            tenant_id=tenant_id,
+                            job_id=job_id,
+                            attempt_id=attempt_id,
+                        ):
+                            expired += 1
+                except Exception:
+                    logger.exception("could not expire the dispatch of job %s", job_id)
         if len(due) < limit:
             break
         cursor = (due[-1][3], due[-1][2])

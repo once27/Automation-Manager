@@ -20,17 +20,19 @@ from browserfleet_api.db.config import get_database_url
 from browserfleet_api.db.schema_version import verify_schema_is_current
 from browserfleet_api.db.session import create_engine, create_session_factory
 from browserfleet_api.process_signals import install_stop_handlers
+from browserfleet_api.structured_logs import configure_logging
 
 logger = logging.getLogger(__name__)
 
 
 async def _serve() -> int:
     try:
+        configure_logging("publisher")
         settings = load_broker_settings()
         interval = publisher_poll_seconds()
         engine = create_engine(get_database_url())
     except (ValueError, RuntimeError) as error:  # BrokerConfigError is a ValueError
-        logger.error("publisher not started: %s", error)
+        logger.error("publisher not started: %s", str(error))  # our own fixed texts
         return 2
     loop = asyncio.get_running_loop()
     stop = asyncio.Event()
@@ -46,8 +48,8 @@ async def _serve() -> int:
         await run_publisher(
             create_session_factory(engine), publisher, stop, interval=interval
         )
-    except Exception as error:  # noqa: BLE001  (the top of the process: report, exit 1)
-        logger.error("publisher stopped: %s", error)
+    except Exception as error:  # the top of the process: report, exit 1
+        logger.error("publisher stopped: %s", error, exc_info=error)
         return 1
     finally:
         restore()
@@ -58,9 +60,6 @@ async def _serve() -> int:
 
 
 def main() -> int:
-    logging.basicConfig(
-        level=logging.INFO, format="%(levelname)s %(name)s: %(message)s"
-    )
     return asyncio.run(_serve())
 
 

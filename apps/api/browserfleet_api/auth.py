@@ -13,6 +13,7 @@ from sqlalchemy import or_, select, update
 
 from browserfleet_api.db.models import ApiKey, Tenant
 from browserfleet_api.errors import APIError
+from browserfleet_api.structured_logs import bind_log_context
 
 _bearer_scheme = HTTPBearer(auto_error=False)
 # Bounds the writes a busy key causes; last_used_at is only this precise.
@@ -70,6 +71,8 @@ def require_api_key(required_scope: str) -> Callable[..., APIKeyPrincipal]:
             raise _invalid_api_key()
 
         api_key = row[0]
+        # For the log only. The row's ID says nothing about the key itself.
+        bind_log_context(tenant_id=api_key.tenant_id, api_key_id=api_key.id)
         if api_key.last_used_at is None or api_key.last_used_at <= now - _LAST_USED_RESOLUTION:
             with session_factory.begin() as session:
                 # Re-checked in SQL so concurrent requests write once.

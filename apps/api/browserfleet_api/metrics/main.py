@@ -25,6 +25,7 @@ from browserfleet_api.metrics.collect import collect
 from browserfleet_api.metrics.config import MetricsSettings, load_metrics_settings
 from browserfleet_api.metrics.deadline import DeadlineConnection
 from browserfleet_api.process_signals import install_stop_handlers
+from browserfleet_api.structured_logs import configure_logging
 
 logger = logging.getLogger(__name__)
 
@@ -127,21 +128,12 @@ def serve(
 
 
 def main() -> int:
-    logging.basicConfig(
-        level=logging.INFO, format="%(levelname)s %(name)s: %(message)s"
-    )
     try:
+        configure_logging("metrics")
         settings = load_metrics_settings()
-    except ValueError as error:
-        logger.error("metrics exporter not started: %s", error)
-        return 2
-    try:
         engine = create_exporter_engine(get_database_url())
-    except Exception:  # noqa: BLE001  (the message can quote the URL: not logged)
-        logger.error(
-            "metrics exporter not started: BROWSERFLEET_DATABASE_URL is not a "
-            "PostgreSQL URL that can be used."
-        )
+    except ValueError as error:
+        logger.error("metrics exporter not started: %s", str(error))  # our own texts
         return 2
     stop = threading.Event()
     restore = install_stop_handlers(stop.set)
@@ -167,8 +159,8 @@ def main() -> int:
         )
         with listener:
             serve(app, settings, listener, stop)
-    except Exception as error:  # noqa: BLE001  (the top of the process: report, exit 1)
-        logger.error("metrics exporter stopped: %s", error)
+    except Exception as error:  # the top of the process: report, exit 1
+        logger.error("metrics exporter stopped: %s", error, exc_info=error)
         return 1
     finally:
         restore()
