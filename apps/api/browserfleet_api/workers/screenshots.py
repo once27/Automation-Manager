@@ -10,6 +10,7 @@ import logging
 import threading
 from collections.abc import Callable
 from contextlib import suppress
+from contextvars import copy_context
 from functools import partial
 from uuid import UUID
 
@@ -84,5 +85,8 @@ def _on_daemon_thread(work: Callable[[], None]) -> asyncio.Future[None]:
         with suppress(RuntimeError):
             loop.call_soon_threadsafe(finish, failure)
 
-    threading.Thread(target=run, name="screenshot-check", daemon=True).start()
+    # A plain thread starts without the IDs its log lines need.
+    threading.Thread(
+        target=copy_context().run, args=(run,), name="screenshot-check", daemon=True
+    ).start()
     return done

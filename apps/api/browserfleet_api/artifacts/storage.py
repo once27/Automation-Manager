@@ -25,6 +25,7 @@ from minio.commonconfig import REPLACE, CopySource
 from minio.error import InvalidResponseError, MinioException, S3Error, ServerError
 
 from browserfleet_api.artifacts.keys import UPLOAD_PREFIX, upload_key
+from browserfleet_api.structured_logs import current_log_context, start_log_context
 
 logger = logging.getLogger(__name__)
 
@@ -210,7 +211,11 @@ class ArtifactStore:
         outcome: Future[StoredObject | None] = Future()
         abandoned = threading.Event()
 
+        ids = current_log_context()
+
         def read() -> None:
+            # Its own copy: the caller goes on to other work after the deadline.
+            start_log_context(**ids)
             try:
                 outcome.set_result(self._read(key, abandoned))
             except BaseException as error:  # noqa: BLE001

@@ -26,6 +26,7 @@ from browserfleet_api.scheduler.dispatch import PLACE_LIMIT, Dispatcher
 from browserfleet_api.scheduler.expiry import PASS_LIMIT, expire_dispatches
 from browserfleet_api.scheduler.loss import LossPass
 from browserfleet_api.scheduler.promotion import promote_due_retries
+from browserfleet_api.structured_logs import configure_logging
 
 logger = logging.getLogger(__name__)
 
@@ -87,15 +88,13 @@ def run(
 
 
 def main() -> int:
-    logging.basicConfig(
-        level=logging.INFO, format="%(levelname)s %(name)s: %(message)s"
-    )
     try:
+        configure_logging("scheduler")
         interval = poll_seconds()
         lease = job_lease_seconds()
         engine = create_engine(get_database_url())
     except (ValueError, RuntimeError) as error:
-        logger.error("scheduler not started: %s", error)
+        logger.error("scheduler not started: %s", str(error))  # our own fixed texts
         return 2
     stop = threading.Event()
     restore = install_stop_handlers(stop.set)
@@ -105,8 +104,8 @@ def main() -> int:
             "scheduler started: polling every %.2f s, job lease %d s", interval, lease
         )
         run(create_session_factory(engine), stop, interval=interval)
-    except Exception as error:  # noqa: BLE001  (the top of the process: report, exit 1)
-        logger.error("scheduler stopped: %s", error)
+    except Exception as error:  # the top of the process: report, exit 1
+        logger.error("scheduler stopped: %s", error, exc_info=error)
         return 1
     finally:
         restore()

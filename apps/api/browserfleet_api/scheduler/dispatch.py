@@ -69,6 +69,7 @@ from browserfleet_api.scheduler.eligibility import (
     pool_labels_of,
     view_of,
 )
+from browserfleet_api.structured_logs import log_context
 from browserfleet_api.workflow_locks import (
     lock_family_shared,
     lock_pool,
@@ -697,19 +698,24 @@ def run_dispatch_pass(
     for candidate in candidates:
         if placed >= PLACE_LIMIT:
             break
-        try:
-            outcome, reason, used = _handle(
-                session_factory, state, candidate, workers, tenants[candidate.tenant_id]
-            )
-            errors = 0
-            if outcome is None:
-                waiting.append(candidate)
-        except Exception:
-            logger.exception("could not place job %s", candidate.job_id)
-            errors += 1
-            if errors >= MAX_CONSECUTIVE_ERRORS:
-                raise
-            continue
+        with log_context(tenant_id=candidate.tenant_id, job_id=candidate.job_id):
+            try:
+                outcome, reason, used = _handle(
+                    session_factory,
+                    state,
+                    candidate,
+                    workers,
+                    tenants[candidate.tenant_id],
+                )
+                errors = 0
+                if outcome is None:
+                    waiting.append(candidate)
+            except Exception:
+                logger.exception("could not place job %s", candidate.job_id)
+                errors += 1
+                if errors >= MAX_CONSECUTIVE_ERRORS:
+                    raise
+                continue
         if outcome is Outcome.PLACED and used is not None:
             placed += 1
             tenants[candidate.tenant_id].active += 1
@@ -780,24 +786,27 @@ def _fail_unsendable(
             rows = None
         for key in chunk:
             candidate = unchecked[key]
-            try:
-                found = _read_inputs(session_factory, [key]) if rows is None else rows
-                row = found.get(key)
-                if row is None:  # no longer queued
-                    continue
-                if _sendable(candidate, row):
-                    state.sendable_checked.add(candidate.job_id)
-                else:
-                    fail_if_unsendable(session_factory, candidate)
-                errors = 0
-            except DBAPIError:
-                logger.exception("could not check job %s", candidate.job_id)
-                errors += 1
-                if errors >= MAX_CONSECUTIVE_ERRORS:
-                    raise
-            except Exception:
-                errors = 0  # the database answered; the stored value is at fault
-                logger.exception("could not check job %s", candidate.job_id)
+            with log_context(tenant_id=candidate.tenant_id, job_id=candidate.job_id):
+                try:
+                    found = (
+                        _read_inputs(session_factory, [key]) if rows is None else rows
+                    )
+                    row = found.get(key)
+                    if row is None:  # no longer queued
+                        continue
+                    if _sendable(candidate, row):
+                        state.sendable_checked.add(candidate.job_id)
+                    else:
+                        fail_if_unsendable(session_factory, candidate)
+                    errors = 0
+                except DBAPIError:
+                    logger.exception("could not check job %s", candidate.job_id)
+                    errors += 1
+                    if errors >= MAX_CONSECUTIVE_ERRORS:
+                        raise
+                except Exception:
+                    errors = 0  # the database answered; the stored value is at fault
+                    logger.exception("could not check job %s", candidate.job_id)
 
 
 def _read_inputs(

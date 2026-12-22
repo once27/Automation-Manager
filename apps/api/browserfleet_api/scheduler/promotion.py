@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from browserfleet_api.jobs.service import find_due_retries, promote_retry
 from browserfleet_api.scheduler.dispatch import LOCK_TIMEOUT
 from browserfleet_api.scheduler.expiry import MAX_PAGES, PASS_LIMIT
+from browserfleet_api.structured_logs import log_context
 
 logger = logging.getLogger(__name__)
 
@@ -31,13 +32,16 @@ def promote_due_retries(
         with session_factory() as session:
             due = find_due_retries(session, limit=limit, after=cursor)
         for tenant_id, job_id, _ in due:
-            try:
-                with session_factory.begin() as session:
-                    session.execute(text(f"SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'"))
-                    if promote_retry(session, tenant_id=tenant_id, job_id=job_id):
-                        promoted += 1
-            except Exception:
-                logger.exception("could not queue the retry of job %s", job_id)
+            with log_context(tenant_id=tenant_id, job_id=job_id):
+                try:
+                    with session_factory.begin() as session:
+                        session.execute(
+                            text(f"SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'")
+                        )
+                        if promote_retry(session, tenant_id=tenant_id, job_id=job_id):
+                            promoted += 1
+                except Exception:
+                    logger.exception("could not queue the retry of job %s", job_id)
         if len(due) < limit:
             break
         cursor = (due[-1][2], due[-1][1])

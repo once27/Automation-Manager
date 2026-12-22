@@ -51,6 +51,7 @@ from browserfleet_api.jobs.dispatch_message import (
     runs_with_leases,
 )
 from browserfleet_api.jobs.service import seconds_until_deadline
+from browserfleet_api.structured_logs import bind_log_context, log_context
 from browserfleet_api.workers.connections import WorkerConnectionRegistry
 from browserfleet_api.workers.disabling import disconnect_disabled_worker
 from browserfleet_api.workers.protocol import (
@@ -293,6 +294,17 @@ class DeliveryHandler:
             logger.warning("dead-lettering a malformed broker message: %s", error)
             await self._settle(delivery.reject)
             return
+        ids = {"tenant_id": message.tenant_id, "worker_id": message.worker_id}
+        if not isinstance(message, ControlMessage):
+            ids |= {"job_id": message.job_id, "dispatch_id": message.dispatch_id}
+        with log_context(**ids):
+            await self._apply(message, delivery)
+
+    async def _apply(
+        self,
+        message: DispatchMessage | CancelMessage | ControlMessage,
+        delivery: Delivery,
+    ) -> None:
         try:
             if isinstance(message, DispatchMessage):
                 await self._dispatch(message)
@@ -340,6 +352,7 @@ class DeliveryHandler:
                 plan,
             )
             return
+        bind_log_context(attempt_id=plan.attempt_id)
         try:
             text = await asyncio.to_thread(build_message, plan, self._store())
         except (ValueError, DispatchTooLarge) as error:
@@ -367,6 +380,13 @@ class DeliveryHandler:
             self._session_factory,
             tenant_id=message.tenant_id,
             attempt_id=plan.attempt_id,
+        )
+        logger.info(
+            "dispatch %s of job %s sent to worker %s",
+            message.dispatch_id,
+            message.job_id,
+            message.worker_id,
+            extra={"event": "dispatch.sent"},
         )
 
     async def _cancel(self, message: CancelMessage) -> None:

@@ -45,6 +45,7 @@ from browserfleet_api.jobs.state_machine import (
     JobNotFoundError,
     JobVersionConflictError,
 )
+from browserfleet_api.structured_logs import bind_log_context
 from browserfleet_api.workers.protocol import (
     CANCEL_REQUESTED_REASON,
     FEATURE_JOB_CANCEL,
@@ -742,6 +743,8 @@ def record_uploaded_screenshot(
         )
         if attempt_id is None:
             return
+        # Also for the line of the caller, should this fail.
+        bind_log_context(attempt_id=attempt_id)
         artifact_id = screenshot_artifact_id(attempt_id)
         if artifact_id not in artifact_ids:
             return

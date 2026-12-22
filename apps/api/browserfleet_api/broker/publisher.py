@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from browserfleet_api.broker.messages import classify
 from browserfleet_api.broker.transport import BrokerUnavailable, Publisher
 from browserfleet_api.db.models import OutboxEvent
+from browserfleet_api.structured_logs import as_uuid
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +40,16 @@ class ClaimedRow:
     event_type: str
     payload: dict[str, Any]
     age_seconds: float  # on the database clock (D36)
+
+
+def _log_fields(row: ClaimedRow) -> dict[str, object]:
+    """The row's IDs, given to each log call.
+
+    Not a log context: the first publish opens the connection, whose tasks live on
+    and would keep this row's IDs for good.
+    """
+    names = ("tenant_id", "job_id", "worker_id", "dispatch_id")
+    return {"outbox_id": row.id, **{n: as_uuid(row.payload.get(n)) for n in names}}
 
 
 class ClaimedBatch:
@@ -107,6 +118,7 @@ def claim_batch(
                     "marking it failed",
                     row.id,
                     row.event_type,
+                    extra={"outbox_id": row.id},
                 )
                 unreadable.append(row.id)
                 continue
@@ -142,6 +154,7 @@ async def publish_pass(
     batch = await asyncio.to_thread(claim_batch, session_factory, limit=limit)
     try:
         decisions: dict[UUID, Decision] = {}
+        dispatches: list[ClaimedRow] = []
         for row in batch.rows:
             outgoing = classify(
                 row_id=row.id,
@@ -159,6 +172,8 @@ async def publish_pass(
             )
             if routed:
                 decisions[row.id] = "published"
+                if outgoing.kind == "dispatch":
+                    dispatches.append(row)
             elif outgoing.kind == "control":
                 # No process holds the socket: the stored state wins when the
                 # worker next connects.
@@ -169,6 +184,7 @@ async def publish_pass(
                     "dispatch of job %s (the lease will expire)",
                     outgoing.routing_key,
                     row.payload.get("job_id"),
+                    extra=_log_fields(row),
                 )
                 decisions[row.id] = "failed"
             # else: left pending, tried again on the next pass
@@ -176,6 +192,12 @@ async def publish_pass(
         await asyncio.to_thread(batch.abandon)
         raise
     await asyncio.to_thread(batch.finish, decisions)
+    for row in dispatches:
+        logger.info(
+            "dispatch of job %s published",
+            row.payload.get("job_id"),
+            extra={"event": "dispatch.published", **_log_fields(row)},
+        )
     return len(decisions) + len(batch.unreadable)
 
 

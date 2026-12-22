@@ -30,6 +30,7 @@ from browserfleet_api.jobs.service import (
 from browserfleet_api.scheduler import dispatch as scheduler_dispatch
 from browserfleet_api.scheduler import main as scheduler_main
 from browserfleet_api.scheduler.deadline import time_out_overdue_jobs
+from database_support import fresh_migrated_engine  # noqa: F401  (fixture)
 from fastapi.testclient import TestClient
 from scheduling_support import run_dispatch_pass
 from sqlalchemy import Engine, event, select, update
@@ -381,9 +382,11 @@ def test_grant_and_deadline_race(
     ],
 )
 def test_the_pass_reads_its_index(
-    migrated_engine: Engine, find: Callable[[Session], object], index: str
+    fresh_migrated_engine: Engine, find: Callable[[Session], object], index: str
 ) -> None:
     """Both run every second, so neither may scan all jobs."""
+    # A schema of its own: statistics left by other tests' rows change the plan.
+    migrated_engine = fresh_migrated_engine
     emitted: list[tuple[str, dict[str, Any]]] = []
 
     def keep(*args: Any) -> None:
