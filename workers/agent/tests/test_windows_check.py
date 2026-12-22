@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import importlib.util
 import json
 import os
@@ -23,7 +24,7 @@ from browserfleet_worker.agent.execution_manager import ExecutionManager
 from browserfleet_worker.environments.windows_native import WindowsNativeEnvironment
 from playwright.async_api import Error as PlaywrightError
 from test_execution import dispatch_payload_for
-from windows_scripts import GUARD, run_functions
+from windows_scripts import GUARD, GUARDED, run_functions
 
 ROOT = Path(__file__).resolve().parents[3]
 CHECK = ROOT / "workers" / "windows" / "check.py"
@@ -831,34 +832,64 @@ def test_the_direct_connection_proofs_verdicts() -> None:
     assert result.returncode == 0, result.stdout + result.stderr
     found = [line.split()[0] for line in result.stdout.splitlines()]
     assert found == [verdict for _, verdict in cases]
+    # A silent control: the setting was in force, so it is Chromium that ignored it.
+    silent = [line for line in result.stdout.splitlines() if line.startswith("NO")]
+    assert all("Windows did report the proxy" in line for line in silent)
 
 
-# The account's settings, in memory. Nothing here reads or writes the registry.
+# The account's settings, in memory. Nothing here reads or writes the registry. As on
+# the CI runner, what Windows reports follows its record, not the plain values.
 _SETTINGS = """
 $InstallRoot = 'none'
 function Assert-ThrowawayMachine {}
+$record = 'Connections\\DefaultConnectionSettings'
 $script:store = @{
     ProxyEnable = @{ Value = 0; Kind = 'DWord' }
     ProxyOverride = @{ Value = 'before'; Kind = 'String' }
-    'Connections\\DefaultConnectionSettings' = @{ Value = [byte[]](1, 2, 3); Kind = 'Binary' }
+    $record = @{ Value = 'as before'; Kind = 'String' }
 }
-$script:stuck = ''
+$script:stuck = ''; $script:deaf = $false; $script:policy = $null
+function Read-ProxyPolicy { $script:policy }
 function Read-ProxyValue($Name) { $script:store[$Name] }
 function Write-ProxyValue($Name, $Entry) {
     if ($Name -eq $script:stuck) { throw 'denied' }
     if ($Entry) { $script:store[$Name] = $Entry } else { $script:store.Remove($Name) }
 }
-$script:sent = 0
-function Send-ProxyChange {
-    $script:sent++
-    # As Windows may: its own record of the settings follows them.
-    $script:store['Connections\\DefaultConnectionSettings'] = @{ Value = [byte[]](9); Kind = 'Binary' }
+function Read-WindowsProxy { $script:store[$record].Value }
+function Set-WindowsProxy($Proxy, $Script) {
+    # As Windows does: the values and its record, and one that was not there.
+    $script:store['ProxyEnable'] = @{ Value = 1; Kind = 'DWord' }
+    $script:store['ProxyServer'] = @{ Value = $Proxy; Kind = 'String' }
+    $script:store['AutoDetect'] = @{ Value = 0; Kind = 'DWord' }
+    $script:store.Remove('ProxyOverride')
+    if (-not $script:deaf) {
+        $script:store[$record] = @{ Value = "detect=no script='$Script' proxy='$Proxy' bypass=''"; Kind = 'String' }
+    }
 }
+$script:sent = 0
+function Send-ProxyChange { $script:sent++ }
 function Show($When) {
     $all = $script:store.Keys | Sort-Object | ForEach-Object { "$_=$($script:store[$_].Value)" }
     Write-Output "$When $($all -join ' ') sent=$($script:sent) failures=$($Failures.Count)"
 }
 """
+_BEFORE = (
+    "Connections\\DefaultConnectionSettings=as before"
+    " ProxyEnable=0 ProxyOverride=before"
+)
+
+
+def _use_windows_proxy(tmp_path: Path, change: str, body: str = "'ran'") -> list[str]:
+    return run_functions(
+        tmp_path,
+        [FIREWALL.with_name("install.ps1"), FIREWALL],
+        f"""{_SETTINGS}
+{change}
+try {{ Use-WindowsProxy @{{ Proxy = 'p:1' }} {{ {body} }} }} catch {{ "caught $_" }}
+Show 'after'
+"failures: $($Failures -join ' | ')"
+""",
+    ).splitlines()
 
 
 @windows_only
@@ -866,37 +897,250 @@ function Show($When) {
 def test_the_proof_puts_windows_proxy_settings_back(
     tmp_path: Path, fails: bool
 ) -> None:
+    said = _use_windows_proxy(
+        tmp_path,
+        "",
+        "Show 'during'" + ("; throw 'the browser died'" if fails else ""),
+    )
+
+    # Only what was asked for: the exceptions of the account must not hide the control.
+    during = next(line for line in said if line.startswith("during"))
+    assert "script='' proxy='p:1' bypass=''" in during
+    assert "ProxyOverride" not in during
+    assert ("caught the browser died" in said) == fails
+    assert f"after {_BEFORE} sent=1 failures=0" in said
+    # The log shows that the setting was in force before the control ran.
+    reported = "Windows reports: detect=no script='' proxy='p:1' bypass=''"
+    assert said.index(reported) < said.index(during)
+
+
+@windows_only
+def test_the_proof_says_what_windows_reports_if_it_is_not_what_was_set(
+    tmp_path: Path,
+) -> None:
+    said = _use_windows_proxy(tmp_path, "$script:deaf = $true")
+
+    assert "ran" not in said
+    caught = next(line for line in said if line.startswith("caught"))
+    assert "NOT IN FORCE" in caught and "NO POSITIVE CONTROL" not in caught
+    assert "proxy='p:1'" in caught and "as before" in caught
+    assert f"after {_BEFORE} sent=1 failures=0" in said
+
+
+@windows_only
+def test_the_proof_notices_a_proxy_setting_that_did_not_last(tmp_path: Path) -> None:
+    # Else the worker's page could be direct only because the setting had gone.
+    said = _use_windows_proxy(
+        tmp_path, "", "$script:store[$record] = @{ Value = 'gone'; Kind = 'String' }"
+    )
+
+    caught = next(line for line in said if line.startswith("caught"))
+    assert "NOT IN FORCE" in caught and "gone" in caught
+    assert f"after {_BEFORE} sent=1 failures=0" in said
+
+
+@windows_only
+@pytest.mark.parametrize(
+    ("change", "complaint"),
+    [
+        ("$script:stuck = 'ProxyOverride'", "ProxyOverride was not put back: denied"),
+        ("$script:stuck = $record", "reports other proxy settings than before"),
+        ("$script:stuck = 'AutoDetect'", "AutoDetect is not as it was"),
+    ],
+)
+def test_the_proof_notices_proxy_settings_that_are_not_as_before(
+    tmp_path: Path, change: str, complaint: str
+) -> None:
+    said = _use_windows_proxy(tmp_path, change)
+
+    assert "ran" in said
+    assert complaint in said[-1]
+
+
+@windows_only
+@pytest.mark.parametrize(
+    ("policy", "runs"), [("$null", True), ("1", True), ("0", False)]
+)
+def test_the_proof_leaves_a_machine_wide_proxy_setting_alone(
+    tmp_path: Path, policy: str, runs: bool
+) -> None:
+    said = _use_windows_proxy(tmp_path, f"$script:policy = {policy}")
+
+    assert ("ran" in said) == runs
+    shown = [line for line in said if line.startswith("policy ProxySettingsPerUser")]
+    assert bool(shown) == (policy != "$null")
+    if not runs:
+        assert "ProxySettingsPerUser" in next(x for x in said if x.startswith("caught"))
+        assert f"after {_BEFORE} sent=0 failures=0" in said
+
+
+def _with_fake_api(tmp_path: Path, body: str, ci: str, elevated: bool) -> str:
+    """What ``body`` prints with the script's own functions, which can set nothing.
+
+    Not through run_functions, which replaces the functions this is about. The type
+    that changes settings is defined first, by one that only says what it was given;
+    the run ends if that fails.
+    """
+    script = tmp_path / "probe.ps1"
+    script.write_text(
+        """$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class BrowserFleetInternet
+{
+    public static int Set(int option, IntPtr buffer, int length)
+    {
+        Console.Out.WriteLine("reached " + option + " " + length);
+        if (buffer == IntPtr.Zero) return 0;
+        Console.Out.WriteLine("list " + Marshal.ReadInt32(buffer, 0) + " " + Marshal.ReadInt64(buffer, 8)
+            + " " + Marshal.ReadInt32(buffer, 16) + " " + Marshal.ReadInt32(buffer, 20));
+        IntPtr options = Marshal.ReadIntPtr(buffer, 24);
+        for (int i = 0; i < Marshal.ReadInt32(buffer, 16); i++)
+        {
+            int kind = Marshal.ReadInt32(options, 16 * i);
+            string value = kind == 1 ? Marshal.ReadInt32(options, 16 * i + 8).ToString()
+                : Marshal.PtrToStringUni(Marshal.ReadIntPtr(options, 16 * i + 8)) ?? "null";
+            Console.Out.WriteLine("option " + kind + " " + value);
+        }
+        Marshal.WriteInt32(buffer, 20, 3);
+        return Environment.GetEnvironmentVariable("BF_REFUSE") == "" + option ? 87 : 0;
+    }
+}
+"@
+"""
+        + "".join(
+            f". '{FIREWALL.with_name(n)}'\n" for n in ("install.ps1", FIREWALL.name)
+        )
+        + f"function Test-Elevated {{ ${str(elevated).lower()} }}\n"
+        f"$env:CI = '{ci}'\n"
+        "$ProxyKey = 'Software\\BrowserFleet-no-such-key'\n"
+        "function Get-NetAdapterBinding { 'reached' }\n"
+        f"try {{ {body}; 'went on' }} catch {{ $_.Exception.Message }}\n",
+        encoding="utf-8-sig",
+    )
+    result = _powershell("-File", str(script))
+    assert result.returncode == 0, result.stdout + result.stderr
+    return result.stdout
+
+
+@windows_only
+@pytest.mark.parametrize(
+    ("arguments", "options"),
+    [
+        (
+            "'http=127.0.0.1:1' ''",
+            [
+                "option 1 3",
+                "option 2 http=127.0.0.1:1",
+                "option 3 null",
+                "option 4 null",
+            ],
+        ),
+        (
+            "'' 'http://127.0.0.1:1/proxy.pac'",
+            [
+                "option 1 5",
+                "option 2 null",
+                "option 3 null",
+                "option 4 http://127.0.0.1:1/proxy.pac",
+            ],
+        ),
+    ],
+)
+def test_the_proxy_is_given_to_windows_as_it_documents(
+    tmp_path: Path, arguments: str, options: list[str]
+) -> None:
+    # Read from the memory at the offsets of a 64-bit INTERNET_PER_CONN_OPTION_LISTW:
+    # dwSize 0, pszConnection 8 (null: the LAN), dwOptionCount 16, dwOptionError 20,
+    # pOptions 24; each option takes 16 bytes, with its value at 8.
+    said = _with_fake_api(
+        tmp_path,
+        f"Set-WindowsProxy {arguments}",
+        "true",
+        True,
+    ).splitlines()
+
+    assert said == [
+        "reached 75 32",
+        "list 32 0 4 0",
+        *options,
+        "reached 39 0",
+        "reached 37 0",
+        "went on",
+    ]
+
+
+@windows_only
+def test_a_proxy_that_windows_refuses_names_the_error_and_the_option(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("BF_REFUSE", "75")
+    said = _with_fake_api(tmp_path, "Set-WindowsProxy 'p:1' ''", "true", True)
+
+    assert "went on" not in said and "reached 39" not in said
+    assert "InternetSetOption 75 failed: error 87, at option 3" in said
+
+
+class _IEProxyConfig(ctypes.Structure):
+    _fields_ = [
+        ("detect", ctypes.c_int),
+        ("script", ctypes.c_void_p),
+        ("proxy", ctypes.c_void_p),
+        ("bypass", ctypes.c_void_p),
+    ]
+
+
+@windows_only
+def test_the_proof_reads_what_windows_reports() -> None:
+    # Read only, on this machine: the same question asked by other means.
+    assert sys.platform == "win32"
+    winhttp = ctypes.WinDLL("winhttp", use_last_error=True)
+    config = _IEProxyConfig()
+    if winhttp.WinHttpGetIEProxyConfigForCurrentUser(ctypes.byref(config)):
+
+        def text(pointer: int | None) -> str:
+            return ctypes.wstring_at(pointer) if pointer else ""
+
+        expected = (
+            f"detect={'yes' if config.detect else 'no'} script='{text(config.script)}'"
+            f" proxy='{text(config.proxy)}' bypass='{text(config.bypass)}'"
+        )
+    else:
+        expected = f"nothing (error {ctypes.get_last_error()})"
+
+    result = _powershell(
+        "-Command", ". $env:BF_SCRIPT\nRead-WindowsProxy", BF_SCRIPT=str(FIREWALL)
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    # Compared without showing either: they are this account's own settings.
+    same = result.stdout.strip() == expected
+    assert same, "the script and ctypes read different proxy settings"
+
+
+@windows_only
+def test_only_guarded_functions_can_set_an_internet_option(tmp_path: Path) -> None:
+    # A call of a .NET type is no command, so no stand-in would stop it by itself.
     said = run_functions(
         tmp_path,
-        [FIREWALL.with_name("install.ps1"), FIREWALL],
-        _SETTINGS
-        + f"""
-try {{
-    Use-WindowsProxy @{{ ProxyEnable = @{{ Value = 1; Kind = 'DWord' }}; ProxyServer = @{{ Value = 'p:1'; Kind = 'String' }} }} {{
-        Show 'during'
-        if (${str(fails).lower()}) {{ throw 'the browser died' }}
-    }}
-}} catch {{ "caught $_" }}
-Show 'after'
-$script:stuck = 'ProxyOverride'
-try {{ Use-WindowsProxy @{{}} {{ 'never' }} }} catch {{ "caught $_" }}
-"$Failures"
+        [],
+        f"""
+$tree = [Management.Automation.Language.Parser]::ParseFile('{FIREWALL}', [ref]$null, [ref]$null)
+$uses = $tree.FindAll({{ $args[0] -is [Management.Automation.Language.TypeExpressionAst] -and
+    $args[0].TypeName.Name -eq 'BrowserFleetInternet' }}, $true)
+foreach ($use in $uses) {{
+    $at = $use
+    while ($at -and $at -isnot [Management.Automation.Language.FunctionDefinitionAst]) {{ $at = $at.Parent }}
+    if ($at) {{ "$($at.Name) $($at.Body.EndBlock.Statements[0].Extent.Text)" }} else {{ 'no function' }}
+}}
 """,
     ).splitlines()
 
-    record = "Connections\\DefaultConnectionSettings"
-    # Only what was asked for: the exceptions of the account must not hide the control.
-    assert (
-        said[0] == f"during {record}=9 ProxyEnable=1 ProxyServer=p:1 sent=1 failures=0"
-    )
-    assert ("caught the browser died" in said) == fails
-    after = next(line for line in said if line.startswith("after"))
-    assert (
-        after
-        == f"after {record}=9 ProxyEnable=0 ProxyOverride=before sent=2 failures=0"
-    )
-    assert "never" not in said and "caught denied" in said
-    assert "ProxyOverride was not put back" in said[-1]
+    assert said
+    for line in said:
+        name, first = line.split(" ", 1)
+        assert name in GUARDED and first == "Assert-ThrowawayMachine"
 
 
 # Four adapters, in memory: the last has no IPv6 from the start. $stuck throws when it
@@ -1018,6 +1262,9 @@ try {{ Assert-WithoutIPv6 'r' 'p'; 'passed' }} catch {{ "caught $_" }}
     [
         "Use-WindowsProxy @{} { 'ran' }",
         "Write-ProxyValue 'ProxyEnable' $null",
+        "Set-WindowsProxy 'p:1' ''",
+        "Send-ProxyChange",
+        "Invoke-InternetSetOption 39 ([IntPtr]::Zero) 0",
         "Assert-WithoutIPv6 'r' 'p'",
     ],
 )
@@ -1025,23 +1272,9 @@ try {{ Assert-WithoutIPv6 'r' 'p'; 'passed' }} catch {{ "caught $_" }}
 def test_the_proof_changes_settings_only_on_a_throwaway_machine(
     tmp_path: Path, call: str, ci: str, elevated: bool
 ) -> None:
-    # Not through run_functions: that replaces the functions this is about.
-    script = tmp_path / "probe.ps1"
-    script.write_text(
-        "".join(
-            f". '{FIREWALL.with_name(n)}'\n" for n in ("install.ps1", FIREWALL.name)
-        )
-        + f"function Test-Elevated {{ ${str(elevated).lower()} }}\n"
-        f"$env:CI = '{ci}'\n"
-        "$ProxyKey = 'Software\\BrowserFleet-no-such-key'\n"
-        "function Get-NetAdapterBinding { 'reached' }\n"
-        f"try {{ {call}; 'went on' }} catch {{ $_.Exception.Message }}\n",
-        encoding="utf-8-sig",
-    )
-    result = _powershell("-File", str(script))
+    said = _with_fake_api(tmp_path, call, ci, elevated)
 
-    assert result.returncode == 0, result.stderr
-    assert result.stdout.startswith("for CI only, elevated"), result.stdout
+    assert said.startswith("for CI only, elevated"), said
 
 
 def test_ci_runs_the_firewall_proof_in_a_job_of_its_own() -> None:

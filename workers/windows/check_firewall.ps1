@@ -210,10 +210,11 @@ function Assert-ThrowawayMachine {
     Assert-That ($env:CI -eq 'true' -and (Test-Elevated)) 'for CI only, elevated: it changes the settings of this machine'
 }
 
-# The Windows proxy settings of the account this runs as. The last two hold the same
-# again, and more; Windows may write them when the others change.
+# What Windows keeps the proxy settings of the account in, saved to put it back. The last
+# two are its own records: what it reports, and what Chromium asks for, comes from there
+# and not from the plain values, so a proxy is set with Set-WindowsProxy.
 $ProxyKey = 'Software\Microsoft\Windows\CurrentVersion\Internet Settings'
-$ProxySettings = @('ProxyEnable', 'ProxyServer', 'ProxyOverride', 'AutoConfigURL')
+$ProxySettings = @('ProxyEnable', 'ProxyServer', 'ProxyOverride', 'AutoConfigURL', 'AutoDetect')
 $ProxyRecords = @('Connections\DefaultConnectionSettings', 'Connections\SavedLegacySettings')
 
 # The value and its kind, or nothing: one that is not there is not an empty one.
@@ -237,36 +238,192 @@ function Write-ProxyValue([string]$Name, $Entry) {
     } finally { $key.Dispose() }
 }
 
-# Tells Windows that the values were changed.
-function Send-ProxyChange {
+# With 0, a policy makes the proxy settings the machine's. $null if it is not set.
+function Read-ProxyPolicy {
+    $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\Policies\Microsoft\Windows\CurrentVersion\Internet Settings')
+    if (-not $key) { return }
+    try { return $key.GetValue('ProxySettingsPerUser') } finally { $key.Dispose() }
+}
+
+# The memory that sets a proxy, and the question that Chromium asks. Nothing in these
+# types can change a setting.
+function Import-ProxyTypes {
+    if ('BrowserFleetProxyState' -as [type]) { return }
+    Add-Type -TypeDefinition @"
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+
+// An INTERNET_PER_CONN_OPTION_LISTW for the LAN connection. It names every setting, so
+// that none of the account's stays: an empty one is given as null.
+public sealed class BrowserFleetProxyOptions : IDisposable
+{
+    [StructLayout(LayoutKind.Explicit)]
+    struct Value
+    {
+        [FieldOffset(0)] public int Number;
+        [FieldOffset(0)] public IntPtr Text;
+        [FieldOffset(0)] public System.Runtime.InteropServices.ComTypes.FILETIME Time;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct Option { public int Kind; public Value Value; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct OptionList { public int Size; public IntPtr Connection; public int Count; public int Error; public IntPtr Options; }
+
+    public readonly IntPtr Buffer;
+    public readonly int Length = Marshal.SizeOf(typeof(OptionList));
+    readonly List<IntPtr> memory = new List<IntPtr>();
+
+    public BrowserFleetProxyOptions(string proxy, string script)
+    {
+        // PROXY_TYPE_DIRECT, _PROXY, _AUTO_PROXY_URL; without _AUTO_DETECT (8).
+        int flags = 1 | (string.IsNullOrEmpty(proxy) ? 0 : 2) | (string.IsNullOrEmpty(script) ? 0 : 4);
+        // INTERNET_PER_CONN_FLAGS, _PROXY_SERVER, _PROXY_BYPASS, _AUTOCONFIG_URL.
+        Option[] options = { new Option { Kind = 1 }, Text(2, proxy), Text(3, null), Text(4, script) };
+        options[0].Value.Number = flags;
+        int size = Marshal.SizeOf(typeof(Option));
+        IntPtr array = Allocate(size * options.Length);
+        for (int i = 0; i < options.Length; i++)
+            Marshal.StructureToPtr(options[i], new IntPtr(array.ToInt64() + i * size), false);
+        Buffer = Allocate(Length);
+        Marshal.StructureToPtr(new OptionList { Size = Length, Count = options.Length, Options = array }, Buffer, false);
+    }
+
+    // The option that Windows did not accept, counted from 0.
+    public int Refused { get { return ((OptionList)Marshal.PtrToStructure(Buffer, typeof(OptionList))).Error; } }
+
+    Option Text(int kind, string text)
+    {
+        Option option = new Option { Kind = kind };
+        if (!string.IsNullOrEmpty(text))
+        {
+            option.Value.Text = Marshal.StringToHGlobalUni(text);
+            memory.Add(option.Value.Text);
+        }
+        return option;
+    }
+
+    IntPtr Allocate(int size)
+    {
+        IntPtr block = Marshal.AllocHGlobal(size);
+        memory.Add(block);
+        return block;
+    }
+
+    public void Dispose()
+    {
+        foreach (IntPtr block in memory) Marshal.FreeHGlobal(block);
+        memory.Clear();
+    }
+}
+
+public static class BrowserFleetProxyState
+{
+    [StructLayout(LayoutKind.Sequential)]
+    struct Config { public int Detect; public IntPtr Script; public IntPtr Proxy; public IntPtr Bypass; }
+
+    [DllImport("winhttp.dll", ExactSpelling = true, SetLastError = true)]
+    static extern bool WinHttpGetIEProxyConfigForCurrentUser(out Config config);
+
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    static extern IntPtr GlobalFree(IntPtr memory);
+
+    static string Take(IntPtr text)
+    {
+        if (text == IntPtr.Zero) return "";
+        string taken = Marshal.PtrToStringUni(text);
+        GlobalFree(text);
+        return taken;
+    }
+
+    // A failure is an answer too: 2 where the account has no settings yet.
+    public static string Read()
+    {
+        Config config;
+        if (!WinHttpGetIEProxyConfigForCurrentUser(out config)) return "nothing (error " + Marshal.GetLastWin32Error() + ")";
+        return "detect=" + (config.Detect != 0 ? "yes" : "no") + " script='" + Take(config.Script)
+            + "' proxy='" + Take(config.Proxy) + "' bypass='" + Take(config.Bypass) + "'";
+    }
+}
+"@
+}
+
+# The proxy settings that Windows reports for this account, by the call that Chromium
+# makes for them.
+function Read-WindowsProxy {
+    Import-ProxyTypes
+    return [BrowserFleetProxyState]::Read()
+}
+
+# The only function that can set an option of Windows' internet settings.
+function Invoke-InternetSetOption([int]$Option, [IntPtr]$Buffer, [int]$Length) {
+    Assert-ThrowawayMachine
     if (-not ('BrowserFleetInternet' -as [type])) {
         Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
 public static class BrowserFleetInternet
 {
-    [DllImport("wininet.dll", SetLastError = true)]
-    public static extern bool InternetSetOption(IntPtr session, int option, IntPtr buffer, int length);
+    [DllImport("wininet.dll", EntryPoint = "InternetSetOptionW", ExactSpelling = true, SetLastError = true)]
+    static extern bool InternetSetOption(IntPtr session, int option, IntPtr buffer, int length);
+
+    // 0, or the system's error. No session: the settings of the account.
+    public static int Set(int option, IntPtr buffer, int length)
+    {
+        if (InternetSetOption(IntPtr.Zero, option, buffer, length)) return 0;
+        int error = Marshal.GetLastWin32Error();
+        return error == 0 ? -1 : error;
+    }
 }
 "@
     }
+    return [BrowserFleetInternet]::Set($Option, $Buffer, $Length)
+}
+
+# Tells Windows that the settings were changed.
+function Send-ProxyChange {
+    Assert-ThrowawayMachine
     foreach ($option in @(39, 37)) {  # INTERNET_OPTION_SETTINGS_CHANGED, _REFRESH
-        Assert-That ([BrowserFleetInternet]::InternetSetOption([IntPtr]::Zero, $option, [IntPtr]::Zero, 0)) "InternetSetOption $option failed"
+        $status = Invoke-InternetSetOption $option ([IntPtr]::Zero) 0
+        Assert-That ($status -eq 0) "InternetSetOption $option failed: error $status"
     }
+}
+
+# A proxy, or the address of a configuration script, and no other proxy setting.
+function Set-WindowsProxy([string]$Proxy, [string]$Script) {
+    Assert-ThrowawayMachine
+    Import-ProxyTypes
+    $options = New-Object BrowserFleetProxyOptions $Proxy, $Script
+    try {
+        $status = Invoke-InternetSetOption 75 $options.Buffer $options.Length  # INTERNET_OPTION_PER_CONNECTION_OPTION
+        Assert-That ($status -eq 0) "InternetSetOption 75 failed: error $status, at option $($options.Refused)"
+    } finally { $options.Dispose() }
+    Send-ProxyChange
 }
 
 # What the proof found wrong. It goes on after a failure, so that one run shows all.
 $Failures = New-Object Collections.ArrayList
 
-# Run something while Windows names these proxy settings and no others.
+# Run something while Windows names this Proxy or Script and no other. Windows must
+# report it before and afterwards: else what ran shows nothing about Chromium.
 function Use-WindowsProxy([hashtable]$Settings, [scriptblock]$Body) {
     Assert-ThrowawayMachine
+    $policy = Read-ProxyPolicy
+    if ($null -ne $policy) { Write-Host "policy ProxySettingsPerUser: $policy" }
+    Assert-That ("$policy" -ne '0') 'the policy ProxySettingsPerUser makes the proxy settings the machine''s, which this could not put back: nothing was set'
+    $wanted = "detect=no script='$($Settings['Script'])' proxy='$($Settings['Proxy'])' bypass=''"
+    $before = Read-WindowsProxy
+    Write-Host "Windows reported before: $before"
     $saved = @{}
     foreach ($name in $ProxySettings + $ProxyRecords) { $saved[$name] = Read-ProxyValue $name }
     try {
-        foreach ($name in $ProxySettings) { Write-ProxyValue $name $Settings[$name] }
-        Send-ProxyChange
+        Set-WindowsProxy $Settings['Proxy'] $Settings['Script']
+        $now = Read-WindowsProxy
+        Write-Host "Windows reports: $now"
+        Assert-That ($now -ceq $wanted) "THE PROXY SETTING IS NOT IN FORCE, so no browser was tried: it was set to $wanted, and Windows reports $now"
         & $Body
+        $now = Read-WindowsProxy
+        Assert-That ($now -ceq $wanted) "THE PROXY SETTING IS NOT IN FORCE any more after the browsers, so they show nothing: it was set to $wanted, and Windows reports $now"
     } finally {
         foreach ($name in $ProxySettings + $ProxyRecords) {
             try { Write-ProxyValue $name $saved[$name] } catch { [void]$Failures.Add("the proxy setting $name was not put back: $_") }
@@ -278,6 +435,10 @@ function Use-WindowsProxy([hashtable]$Settings, [scriptblock]$Body) {
             $same = if ($was) { $now -and "$($now.Value)" -ceq "$($was.Value)" } else { -not $now }
             if (-not $same) { [void]$Failures.Add("the proxy setting $name is not as it was") }
         }
+        try {
+            $now = Read-WindowsProxy
+            if ($now -cne $before) { [void]$Failures.Add("Windows reports other proxy settings than before: $now, not $before") }
+        } catch { [void]$Failures.Add("the proxy settings could not be read back: $_") }
     }
 }
 
@@ -304,7 +465,7 @@ function Start-FakeProxy([string]$Python, [string]$Folder) {
 # script too.
 function Get-ProxyVerdict([string]$Kind, [string[]]$Heard) {
     if (@($Heard | Where-Object { "$_ ".StartsWith("page http://$Kind-plain.invalid/ ") }).Count -eq 0) {
-        return 'NO POSITIVE CONTROL: Chromium without our adapter did not use the proxy that Windows names, so this shows nothing'
+        return 'NO POSITIVE CONTROL: Windows did report the proxy, but Chromium without our adapter did not use it, so this shows nothing'
     }
     if (@($Heard | Where-Object { "$_ ".StartsWith("page http://$Kind-worker.invalid/ ") }).Count -gt 0) {
         return "a job page went through the proxy that Windows names, past the firewall rules"
@@ -316,13 +477,17 @@ function Get-ProxyVerdict([string]$Kind, [string[]]$Heard) {
 function Assert-DirectConnections([string]$Release, [string]$Python, [string]$Folder, [string]$Kind, [hashtable]$Settings, [hashtable]$Proxy) {
     $pages = @{}
     $from = (Read-Shared $Proxy.Log).Length
-    Use-WindowsProxy $Settings {
-        foreach ($how in @('plain', 'worker')) {
-            $pages[$how] = (Get-ChromiumResult $Release $Python $Folder $how @("http://$Kind-$how.invalid/"))["http://$Kind-$how.invalid/"]
+    try {
+        Use-WindowsProxy $Settings {
+            foreach ($how in @('plain', 'worker')) {
+                $pages[$how] = (Get-ChromiumResult $Release $Python $Folder $how @("http://$Kind-$how.invalid/"))["http://$Kind-$how.invalid/"]
+            }
         }
+    } finally {
+        $heard = @((Read-Shared $Proxy.Log).Substring($from) -split "`r?`n" | Where-Object { $_ })
+        Write-Host "the stand-in proxy heard $($heard.Count) requests"
+        $heard | ForEach-Object { Write-Host "the stand-in proxy heard: $_" }
     }
-    $heard = @((Read-Shared $Proxy.Log).Substring($from) -split "`r?`n" | Where-Object { $_ })
-    $heard | ForEach-Object { Write-Host "the stand-in proxy heard: $_" }
     $verdict = Get-ProxyVerdict $Kind $heard
     Assert-That ($verdict -eq 'ok') "a proxy named by a $Kind setting: $verdict"
     # It did try, and by itself: the name does not exist.
@@ -475,15 +640,10 @@ function Invoke-FirewallProof {
     try {
         # Only http, and only .invalid in the script: the runner's own traffic is https.
         Invoke-Proof 'job pages connect directly: a proxy set in Windows' {
-            Assert-DirectConnections $release $python $folder 'static' @{
-                ProxyEnable = @{ Value = 1; Kind = 'DWord' }
-                ProxyServer = @{ Value = "http=127.0.0.1:$($proxy.Port)"; Kind = 'String' }
-            } $proxy
+            Assert-DirectConnections $release $python $folder 'static' @{ Proxy = "http=127.0.0.1:$($proxy.Port)" } $proxy
         }
         Invoke-Proof 'job pages connect directly: a configuration script set in Windows' {
-            Assert-DirectConnections $release $python $folder 'script' @{
-                AutoConfigURL = @{ Value = "http://127.0.0.1:$($proxy.Port)/proxy.pac"; Kind = 'String' }
-            } $proxy
+            Assert-DirectConnections $release $python $folder 'script' @{ Script = "http://127.0.0.1:$($proxy.Port)/proxy.pac" } $proxy
         }
     } finally {
         Stop-Process -Id $proxy.Process.Id -Force -ErrorAction SilentlyContinue

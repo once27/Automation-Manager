@@ -34,6 +34,10 @@ GUARDED = (
     "Read-ProxyValue",
     "Write-ProxyValue",
     "Send-ProxyChange",
+    "Read-ProxyPolicy",
+    "Read-WindowsProxy",
+    "Set-WindowsProxy",
+    "Invoke-InternetSetOption",
 )
 _UNEXPECTED = "UNEXPECTED CALL: "
 GUARD = "\n".join(
