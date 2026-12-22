@@ -1,0 +1,443 @@
+# What the alert rules (infra/prometheus-rules.yml) must do, for `promtool test rules`.
+# Run by test_phase9_alerts.py. Each check lists every alert that is firing then.
+#
+# Values: "0x20" is 0 in 21 readings, "0+15x60" rises by 15 in each of 60 more, "_" is a
+# reading that failed, "stale" a series that ended.
+rule_files: [/infra/prometheus-rules.yml]
+evaluation_interval: 15s
+
+tests:
+  - name: the exporter is stopped
+    interval: 15s
+    input_series:
+      - {series: 'up{instance="x:1",job="browserfleet"}', values: '1x20 0x40'}
+      - {series: 'browserfleet_metrics_collect_success{instance="x:1",job="browserfleet"}', values: '1x20 stale'}
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 7m
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 8m45s
+        exp_samples:
+          - labels: 'ALERTS{alertname="BrowserFleetMetricsDown",alertstate="firing",severity="critical",instance="x:1",job="browserfleet"}'
+            value: 1
+
+  # One outage: the time goes on when its kind changes.
+  - name: the exporter comes back without a database
+    interval: 15s
+    input_series:
+      - {series: 'up{instance="x:1",job="browserfleet"}', values: '0x8 1x40'}
+      - {series: 'browserfleet_metrics_collect_success{instance="x:1",job="browserfleet"}', values: '_x8 0x40'}
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 2m45s
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 3m
+        exp_samples:
+          - labels: 'ALERTS{alertname="BrowserFleetMetricsDown",alertstate="firing",severity="critical",instance="x:1",job="browserfleet"}'
+            value: 1
+
+  - name: no such target is set up
+    interval: 15s
+    input_series: []
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 2m45s
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 4m
+        exp_samples:
+          - labels: 'ALERTS{alertname="BrowserFleetMetricsDown",alertstate="firing",severity="critical",job="browserfleet"}'
+            value: 1
+
+  - name: one of two deployments is down
+    interval: 15s
+    input_series:
+      - {series: 'up{instance="a:1",job="browserfleet"}', values: '1x60'}
+      - {series: 'up{instance="b:1",job="browserfleet"}', values: '0x60'}
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 5m
+        exp_samples:
+          - labels: 'ALERTS{alertname="BrowserFleetMetricsDown",alertstate="firing",severity="critical",instance="b:1",job="browserfleet"}'
+            value: 1
+
+  - name: an exporter that is down hides the other alerts
+    interval: 15s
+    input_series:
+      - {series: 'up{instance="x:1",job="browserfleet"}', values: '1x40 0x100'}
+      - {series: 'browserfleet_api_instances_alive{instance="x:1",job="browserfleet"}', values: '0x40 stale'}
+      - {series: 'browserfleet_metrics_collect_success{instance="x:1",job="browserfleet"}', values: '1x40 stale'}
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 9m
+        exp_samples:
+          - labels: 'ALERTS{alertname="BrowserFleetNoApiAlive",alertstate="firing",severity="critical",instance="x:1",job="browserfleet"}'
+            value: 1
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 14m
+        exp_samples:
+          - labels: 'ALERTS{alertname="BrowserFleetMetricsDown",alertstate="firing",severity="critical",instance="x:1",job="browserfleet"}'
+            value: 1
+
+  - name: the API is stopped, and one reading in five fails
+    interval: 15s
+    input_series:
+      - {series: 'up{instance="x:1",job="browserfleet"}', values: '1x600'}
+      - {series: 'browserfleet_api_instances_alive{instance="x:1",job="browserfleet"}', values: '1x20 0 0 0 stale 0 0 0 0 stale 0 0 0 0 stale 0 0 0 0 stale 0 0 0 0 stale 0 0 0 0 stale 0 0 0 0 stale 0 0 0 0 stale 0 0 0 0 stale 0 0 0 0 stale 0 0 0 0 stale 0 0'}
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 7m
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 7m45s
+        exp_samples:
+          - labels: 'ALERTS{alertname="BrowserFleetNoApiAlive",alertstate="firing",severity="critical",instance="x:1",job="browserfleet"}'
+            value: 1
+
+  - name: the API restarts in 90 seconds
+    interval: 15s
+    input_series:
+      - {series: 'up{instance="x:1",job="browserfleet"}', values: '1x600'}
+      - {series: 'browserfleet_api_instances_alive{instance="x:1",job="browserfleet"}', values: '1x20 0x5 1x30'}
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 6m30s
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 8m
+
+  - name: the publisher is stopped
+    interval: 15s
+    input_series:
+      - {series: 'up{instance="x:1",job="browserfleet"}', values: '1x600'}
+      - {series: 'browserfleet_outbox_oldest_pending_seconds{instance="x:1",job="browserfleet"}', values: '0x20 0+15x60'}
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 10m
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 11m30s
+        exp_samples:
+          - labels: 'ALERTS{alertname="BrowserFleetMessagesNotPublished",alertstate="firing",severity="critical",instance="x:1",job="browserfleet"}'
+            value: 1
+
+  - name: a restarted publisher works off old messages
+    interval: 15s
+    input_series:
+      - {series: 'up{instance="x:1",job="browserfleet"}', values: '1x600'}
+      - {series: 'browserfleet_outbox_oldest_pending_seconds{instance="x:1",job="browserfleet"}', values: '4000 4000 2000 0x40'}
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 30s
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 1m15s
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 3m
+
+  - name: the scheduler is stopped
+    interval: 15s
+    input_series:
+      - {series: 'up{instance="x:1",job="browserfleet"}', values: '1x600'}
+      - {series: 'browserfleet_queue_oldest_unexplained_wait_seconds{instance="x:1",job="browserfleet"}', values: '0x20 0+15x100'}
+      - {series: 'browserfleet_outbox_oldest_pending_seconds{instance="x:1",job="browserfleet"}', values: '0x200'}
+      - {series: 'browserfleet_queue_wait_seconds_count{instance="x:1",job="browserfleet"}', values: '0+1x20 20x100'}
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 10m
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 11m30s
+        exp_samples:
+          - labels: 'ALERTS{alertname="BrowserFleetSchedulerNotPlacing",alertstate="firing",severity="critical",instance="x:1",job="browserfleet"}'
+            value: 1
+
+  - name: the scheduler is stopped and there are no counters
+    interval: 15s
+    input_series:
+      - {series: 'up{instance="x:1",job="browserfleet"}', values: '1x600'}
+      - {series: 'browserfleet_queue_oldest_unexplained_wait_seconds{instance="x:1",job="browserfleet"}', values: '0x20 0+15x100'}
+      - {series: 'browserfleet_outbox_oldest_pending_seconds{instance="x:1",job="browserfleet"}', values: '0x200'}
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 11m30s
+        exp_samples:
+          - labels: 'ALERTS{alertname="BrowserFleetSchedulerNotPlacing",alertstate="firing",severity="critical",instance="x:1",job="browserfleet"}'
+            value: 1
+
+  # A backlog above its scan leaves some jobs without a reason.
+  - name: the scheduler places jobs but not the oldest
+    interval: 15s
+    input_series:
+      - {series: 'up{instance="x:1",job="browserfleet"}', values: '1x600'}
+      - {series: 'browserfleet_queue_oldest_unexplained_wait_seconds{instance="x:1",job="browserfleet"}', values: '0x20 0+15x100'}
+      - {series: 'browserfleet_outbox_oldest_pending_seconds{instance="x:1",job="browserfleet"}', values: '0x200'}
+      - {series: 'browserfleet_queue_wait_seconds_count{instance="x:1",job="browserfleet"}', values: '0+1x200'}
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 20m
+
+  - name: the publisher and the scheduler are stopped
+    interval: 15s
+    input_series:
+      - {series: 'up{instance="x:1",job="browserfleet"}', values: '1x600'}
+      - {series: 'browserfleet_queue_oldest_unexplained_wait_seconds{instance="x:1",job="browserfleet"}', values: '0x20 0+15x100'}
+      - {series: 'browserfleet_outbox_oldest_pending_seconds{instance="x:1",job="browserfleet"}', values: '0x20 0+15x100'}
+      - {series: 'browserfleet_queue_wait_seconds_count{instance="x:1",job="browserfleet"}', values: '20x200'}
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 20m
+        exp_samples:
+          - labels: 'ALERTS{alertname="BrowserFleetMessagesNotPublished",alertstate="firing",severity="critical",instance="x:1",job="browserfleet"}'
+            value: 1
+
+  - name: an idle platform without workers
+    interval: 15s
+    input_series:
+      - {series: 'up{instance="x:1",job="browserfleet"}', values: '1x600'}
+      - {series: 'browserfleet_workers_online{instance="x:1",job="browserfleet"}', values: '0x200'}
+      - {series: 'browserfleet_queued_jobs{reason="NO_WORKER_ONLINE",instance="x:1",job="browserfleet"}', values: '0x200'}
+      - {series: 'browserfleet_api_instances_alive{instance="x:1",job="browserfleet"}', values: '1x200'}
+      - {series: 'browserfleet_queue_oldest_wait_seconds{instance="x:1",job="browserfleet"}', values: '0x200'}
+      - {series: 'browserfleet_outbox_oldest_pending_seconds{instance="x:1",job="browserfleet"}', values: '0x200'}
+      - {series: 'browserfleet_queue_oldest_unexplained_wait_seconds{instance="x:1",job="browserfleet"}', values: '0x200'}
+      - {series: 'browserfleet_metrics_history_ready{instance="x:1",job="browserfleet"}', values: '1x200'}
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 30m
+
+  - name: jobs wait and no worker is online
+    interval: 15s
+    input_series:
+      - {series: 'up{instance="x:1",job="browserfleet"}', values: '1x600'}
+      - {series: 'browserfleet_workers_online{instance="x:1",job="browserfleet"}', values: '0x200'}
+      - {series: 'browserfleet_queued_jobs{reason="NO_WORKER_ONLINE",instance="x:1",job="browserfleet"}', values: '0x20 3x100'}
+      - {series: 'browserfleet_api_instances_alive{instance="x:1",job="browserfleet"}', values: '1x200'}
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 10m
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 10m30s
+        exp_samples:
+          - labels: 'ALERTS{alertname="BrowserFleetNoWorkerOnline",alertstate="firing",severity="critical",instance="x:1",job="browserfleet"}'
+            value: 1
+
+  - name: workers are gone because the API is stopped
+    interval: 15s
+    input_series:
+      - {series: 'up{instance="x:1",job="browserfleet"}', values: '1x600'}
+      - {series: 'browserfleet_workers_online{instance="x:1",job="browserfleet"}', values: '0x200'}
+      - {series: 'browserfleet_queued_jobs{reason="NO_WORKER_ONLINE",instance="x:1",job="browserfleet"}', values: '3x200'}
+      - {series: 'browserfleet_api_instances_alive{instance="x:1",job="browserfleet"}', values: '0x200'}
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 30m
+        exp_samples:
+          - labels: 'ALERTS{alertname="BrowserFleetNoApiAlive",alertstate="firing",severity="critical",instance="x:1",job="browserfleet"}'
+            value: 1
+
+  - name: the counters are missing
+    interval: 15s
+    input_series:
+      - {series: 'up{instance="x:1",job="browserfleet"}', values: '1x600'}
+      - {series: 'browserfleet_metrics_history_ready{instance="x:1",job="browserfleet"}', values: '1x20 0x100'}
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 19m
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 20m30s
+        exp_samples:
+          - labels: 'ALERTS{alertname="BrowserFleetJobCountersMissing",alertstate="firing",severity="warning",instance="x:1",job="browserfleet"}'
+            value: 1
+
+  - name: 20 of 100 jobs waited over 5 minutes
+    interval: 15s
+    input_series:
+      - {series: 'up{instance="x:1",job="browserfleet"}', values: '1x600'}
+      - {series: 'browserfleet_queue_wait_seconds_bucket{le="300.0",instance="x:1",job="browserfleet"}', values: '0x20 0+4x20 80x100'}
+      - {series: 'browserfleet_queue_wait_seconds_count{instance="x:1",job="browserfleet"}', values: '0x20 0+5x20 100x100'}
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 16m
+        exp_samples:
+          - labels: 'ALERTS{alertname="BrowserFleetQueueWaitHigh",alertstate="firing",severity="warning",instance="x:1",job="browserfleet"}'
+            value: 1
+
+  - name: 20 of 400 jobs waited over 5 minutes
+    interval: 15s
+    input_series:
+      - {series: 'up{instance="x:1",job="browserfleet"}', values: '1x600'}
+      - {series: 'browserfleet_queue_wait_seconds_bucket{le="300.0",instance="x:1",job="browserfleet"}', values: '0x20 0+19x20 380x100'}
+      - {series: 'browserfleet_queue_wait_seconds_count{instance="x:1",job="browserfleet"}', values: '0x20 0+20x20 400x100'}
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 16m
+
+  - name: only 5 jobs were placed and all waited long
+    interval: 15s
+    input_series:
+      - {series: 'up{instance="x:1",job="browserfleet"}', values: '1x600'}
+      - {series: 'browserfleet_queue_wait_seconds_bucket{le="300.0",instance="x:1",job="browserfleet"}', values: '0x200'}
+      - {series: 'browserfleet_queue_wait_seconds_count{instance="x:1",job="browserfleet"}', values: '0x20 5x100'}
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 16m
+
+  - name: a job that no worker can take
+    interval: 15s
+    input_series:
+      - {series: 'up{instance="x:1",job="browserfleet"}', values: '1x600'}
+      - {series: 'browserfleet_queue_oldest_wait_seconds{instance="x:1",job="browserfleet"}', values: '3500+15x100'}
+      - {series: 'browserfleet_queued_jobs{reason="NO_COMPATIBLE_WORKER",instance="x:1",job="browserfleet"}', values: '1x400'}
+      - {series: 'browserfleet_queued_jobs{reason="NO_FREE_CAPACITY",instance="x:1",job="browserfleet"}', values: '0x400'}
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 6m30s
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 6m45s
+        exp_samples:
+          - labels: 'ALERTS{alertname="BrowserFleetJobWaitingLong",alertstate="firing",severity="warning",instance="x:1",job="browserfleet"}'
+            value: 1
+
+  - name: a job of a disabled workflow
+    interval: 15s
+    input_series:
+      - {series: 'up{instance="x:1",job="browserfleet"}', values: '1x600'}
+      - {series: 'browserfleet_queue_oldest_wait_seconds{instance="x:1",job="browserfleet"}', values: '3500+15x100'}
+      - {series: 'browserfleet_queued_jobs{reason="WORKFLOW_DISABLED",instance="x:1",job="browserfleet"}', values: '1x400'}
+      - {series: 'browserfleet_queued_jobs{reason="NO_FREE_CAPACITY",instance="x:1",job="browserfleet"}', values: '0x400'}
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 10m
+
+  - name: 30 of 60 jobs failed
+    interval: 15s
+    input_series:
+      - {series: 'up{instance="x:1",job="browserfleet"}', values: '1x600'}
+      - {series: 'browserfleet_jobs_failed_total{category="workflow",instance="x:1",job="browserfleet"}', values: '0x20 0+1x29 30x200'}
+      - {series: 'browserfleet_jobs_failed_total{category="timeout",instance="x:1",job="browserfleet"}', values: '0x500'}
+      - {series: 'browserfleet_jobs_completed_total{instance="x:1",job="browserfleet"}', values: '0x20 0+1x29 30x200'}
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 20m
+        exp_samples:
+          - labels: 'ALERTS{alertname="BrowserFleetFailureRateHigh",alertstate="firing",severity="warning",instance="x:1",job="browserfleet"}'
+            value: 1
+
+  - name: 12 of 60 jobs failed
+    interval: 15s
+    input_series:
+      - {series: 'up{instance="x:1",job="browserfleet"}', values: '1x600'}
+      - {series: 'browserfleet_jobs_failed_total{category="workflow",instance="x:1",job="browserfleet"}', values: '0x20 0+1x12 12x200'}
+      - {series: 'browserfleet_jobs_failed_total{category="timeout",instance="x:1",job="browserfleet"}', values: '0x500'}
+      - {series: 'browserfleet_jobs_completed_total{instance="x:1",job="browserfleet"}', values: '0x20 0+1x48 48x200'}
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 25m
+
+  - name: 3 of 3 jobs failed
+    interval: 15s
+    input_series:
+      - {series: 'up{instance="x:1",job="browserfleet"}', values: '1x600'}
+      - {series: 'browserfleet_jobs_failed_total{category="workflow",instance="x:1",job="browserfleet"}', values: '0x20 1 2 3 3x200'}
+      - {series: 'browserfleet_jobs_failed_total{category="timeout",instance="x:1",job="browserfleet"}', values: '0x500'}
+      - {series: 'browserfleet_jobs_completed_total{instance="x:1",job="browserfleet"}', values: '0x500'}
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 15m
+
+  - name: no job ended
+    interval: 15s
+    input_series:
+      - {series: 'up{instance="x:1",job="browserfleet"}', values: '1x600'}
+      - {series: 'browserfleet_jobs_failed_total{category="workflow",instance="x:1",job="browserfleet"}', values: '0x500'}
+      - {series: 'browserfleet_jobs_failed_total{category="timeout",instance="x:1",job="browserfleet"}', values: '0x500'}
+      - {series: 'browserfleet_jobs_completed_total{instance="x:1",job="browserfleet"}', values: '0x500'}
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 25m
+
+  - name: the exporter is first read after 500 failures
+    interval: 15s
+    input_series:
+      - {series: 'up{instance="x:1",job="browserfleet"}', values: '1x600'}
+      - {series: 'browserfleet_jobs_failed_total{category="workflow",instance="x:1",job="browserfleet"}', values: '500x200'}
+      - {series: 'browserfleet_jobs_failed_total{category="timeout",instance="x:1",job="browserfleet"}', values: '0x500'}
+      - {series: 'browserfleet_jobs_completed_total{instance="x:1",job="browserfleet"}', values: '100x200'}
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 30m
+
+  - name: the counters start again at 00:00 UTC
+    interval: 15s
+    input_series:
+      - {series: 'up{instance="x:1",job="browserfleet"}', values: '1x600'}
+      - {series: 'browserfleet_jobs_failed_total{category="workflow",instance="x:1",job="browserfleet"}', values: '400x20 0x200'}
+      - {series: 'browserfleet_jobs_failed_total{category="timeout",instance="x:1",job="browserfleet"}', values: '0x500'}
+      - {series: 'browserfleet_jobs_completed_total{instance="x:1",job="browserfleet"}', values: '1600x20 0x200'}
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 15m
+
+  - name: jobs fail on both sides of 00:00 UTC
+    interval: 15s
+    input_series:
+      - {series: 'up{instance="x:1",job="browserfleet"}', values: '1x600'}
+      - {series: 'browserfleet_jobs_failed_total{category="workflow",instance="x:1",job="browserfleet"}', values: '400x10 400+1x15 0 0+1x15 15x200'}
+      - {series: 'browserfleet_jobs_failed_total{category="timeout",instance="x:1",job="browserfleet"}', values: '0x500'}
+      - {series: 'browserfleet_jobs_completed_total{instance="x:1",job="browserfleet"}', values: '100x26 0x200'}
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 20m
+        exp_samples:
+          - labels: 'ALERTS{alertname="BrowserFleetFailureRateHigh",alertstate="firing",severity="warning",instance="x:1",job="browserfleet"}'
+            value: 1
+
+  - name: the counters are away for 10 minutes while jobs fail
+    interval: 15s
+    input_series:
+      - {series: 'up{instance="x:1",job="browserfleet"}', values: '1x600'}
+      - {series: 'browserfleet_jobs_failed_total{category="workflow",instance="x:1",job="browserfleet"}', values: '0x20 0+1x10 _x40 30x200'}
+      - {series: 'browserfleet_jobs_failed_total{category="timeout",instance="x:1",job="browserfleet"}', values: '0x500'}
+      - {series: 'browserfleet_jobs_completed_total{instance="x:1",job="browserfleet"}', values: '0x31 _x40 0x200'}
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 27m
+        exp_samples:
+          - labels: 'ALERTS{alertname="BrowserFleetFailureRateHigh",alertstate="firing",severity="warning",instance="x:1",job="browserfleet"}'
+            value: 1
+
+  - name: three runs are lost
+    interval: 15s
+    input_series:
+      - {series: 'up{instance="x:1",job="browserfleet"}', values: '1x600'}
+      - {series: 'browserfleet_job_duration_seconds_count{outcome="lost",instance="x:1",job="browserfleet"}', values: '0x20 1x8 3x300'}
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 6m
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="BrowserFleetRunsLost",alertstate="firing",severity="warning",outcome="lost",instance="x:1",job="browserfleet"}'
+            value: 1
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 70m
+
+  - name: two runs are lost
+    interval: 15s
+    input_series:
+      - {series: 'up{instance="x:1",job="browserfleet"}', values: '1x600'}
+      - {series: 'browserfleet_job_duration_seconds_count{outcome="lost",instance="x:1",job="browserfleet"}', values: '0x20 1x8 2x300'}
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 15m
+
+  - name: no worker accepts a job
+    interval: 15s
+    input_series:
+      - {series: 'up{instance="x:1",job="browserfleet"}', values: '1x600'}
+      - {series: 'browserfleet_jobs_failed_total{category="dispatch",instance="x:1",job="browserfleet"}', values: '0x20 1x300'}
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 4m
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="BrowserFleetDispatchesExhausted",alertstate="firing",severity="warning",category="dispatch",instance="x:1",job="browserfleet"}'
+            value: 1
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 70m
