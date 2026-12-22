@@ -13,7 +13,15 @@ from datetime import UTC, datetime
 from typing import Any, Protocol
 from uuid import UUID, uuid4
 
-from websockets.exceptions import ConnectionClosed, InvalidMessage, InvalidStatus
+from websockets.exceptions import (
+    ConnectionClosed,
+    InvalidMessage,
+    InvalidProxy,
+    InvalidProxyStatus,
+    InvalidStatus,
+    ProxyError,
+)
+from websockets.uri import get_proxy, parse_proxy, parse_uri
 
 from browserfleet_worker.agent.execution_manager import (
     ExecutionManager,
@@ -134,11 +142,42 @@ class _WebSocketAdapter:
         await self._connection.close()  # type: ignore[attr-defined]
 
 
+def _check_proxy_setting(endpoint: str) -> None:
+    """Stop on a proxy setting that ``connect`` could not use.
+
+    SOCKS is not supported: ``python-socks`` is not a dependency, and ``connect``
+    would end the worker with an ``ImportError``.
+
+    Checked apart from ``connect``, whose own error quotes the setting, password and
+    all, and whose ``ValueError`` family also holds certificate failures, to be retried.
+    """
+    uri = parse_uri(endpoint)
+    try:
+        proxy = get_proxy(uri)
+        if proxy is not None:
+            # Before parsing: ``socks://``, from the Windows system setting, does
+            # not parse, and would be reported as an invalid URL.
+            scheme, separator, _ = proxy.partition("://")
+            if separator and scheme.lower().startswith("socks"):
+                raise ConnectionRejectedError(
+                    "cannot connect: SOCKS proxies are not supported (unset "
+                    "SOCKS_PROXY and use an HTTP proxy in HTTPS_PROXY, or list "
+                    "the API host in NO_PROXY)"
+                )
+            parse_proxy(proxy)
+    except (InvalidProxy, ValueError):
+        raise ConnectionRejectedError(
+            "cannot connect: the proxy setting is not a valid proxy URL "
+            "(check HTTPS_PROXY or the system proxy)"
+        ) from None
+
+
 async def connect_websocket(config: WorkerConfig) -> WorkerTransport:
     """Open an authenticated TLS connection without exposing the credential in logs."""
 
     from websockets.asyncio.client import connect
 
+    _check_proxy_setting(config.endpoint)
     connection = await connect(
         config.endpoint,
         additional_headers={
@@ -341,14 +380,19 @@ class WorkerClient:
                 InvalidMessage,  # connection dropped during the handshake
             ):
                 await self._back_off()
-            except InvalidStatus as error:
+            except (InvalidStatus, InvalidProxyStatus) as error:
                 # 5xx and 429 come from a restarting server or proxy; the rest
                 # (such as a rejected credential) will not fix themselves.
                 status_code = error.response.status_code
                 if status_code < 500 and status_code != 429:
+                    source = (
+                        "the proxy" if isinstance(error, InvalidProxyStatus) else "server"
+                    )
                     raise ConnectionRejectedError(
-                        f"server rejected the connection with HTTP {status_code}"
+                        f"{source} rejected the connection with HTTP {status_code}"
                     ) from error
+                await self._back_off()
+            except ProxyError:  # a malformed or missing answer from the proxy
                 await self._back_off()
             except ProtocolError as error:
                 raise ConnectionRejectedError(_INVALID_MESSAGE) from error

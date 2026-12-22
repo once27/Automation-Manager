@@ -107,6 +107,14 @@ jobs:
           BROWSERFLEET_TEST_RABBITMQ_URL: amqp://browserfleet:browserfleet-ci@127.0.0.1:5672/
         run: pnpm run test:python
 
+      # The API only, no workers: jobs stay QUEUED. It keeps the load-test scripts
+      # (scripts/load/) from rotting; the real run with worker containers is by hand.
+      - name: Load-test smoke (Locust against the API)
+        env:
+          BROWSERFLEET_DATABASE_URL: postgresql+psycopg://browserfleet:browserfleet-ci@127.0.0.1:5432/browserfleet
+          BROWSERFLEET_RABBITMQ_URL: amqp://browserfleet:browserfleet-ci@127.0.0.1:5672/
+        run: uv run --all-packages python scripts/load/run.py --smoke
+
       - name: Smoke-test Chromium launch
         run: >-
           uv run --package browserfleet-worker python -c
