@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from browserfleet_worker.workflows.base import Workflow, WorkflowNotFoundError
 from browserfleet_worker.workflows.demo import DemoExtractionWorkflow
+from browserfleet_worker.workflows.side_effect import SideEffectDemoWorkflow
 
 
 class WorkflowRegistry:
@@ -40,4 +41,7 @@ def default_registry() -> WorkflowRegistry:
     registry = WorkflowRegistry()
     registry.register("demo_extraction", "1.0.0", DemoExtractionWorkflow())
     registry.register("invoice_extraction", "1.0.0", DemoExtractionWorkflow())
+    # One class, two versions: the API's retry_safe flag tells them apart (ADR-0010).
+    registry.register("side_effect_demo", "1.0.0", SideEffectDemoWorkflow())
+    registry.register("side_effect_demo", "1.1.0", SideEffectDemoWorkflow())
     return registry
