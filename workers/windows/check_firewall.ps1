@@ -409,15 +409,19 @@ function Assert-WithoutIPv6([string]$Release, [string]$Python) {
         foreach ($adapter in $bound) {
             try { $adapter | Enable-NetAdapterBinding -ErrorAction Stop } catch { [void]$Failures.Add("IPv6 of $($adapter.Name) was not switched on again: $_") }
         }
-        # Read back, for a while: an adapter can be away for a moment.
-        $still = @{ Off = $bound }
+        # Read back, for a while: an adapter can be away for a moment, and with none to
+        # list the cmdlet fails.
+        $still = @{ Off = $bound; Error = '' }
         try {
             Wait-Until 60 'IPv6 being on again' {
-                $on = @(Get-NetAdapterBinding -ComponentID ms_tcpip6 -ErrorAction Stop | Where-Object { $_.Enabled } | ForEach-Object { $_.Name })
+                $still.Error = ''
+                try {
+                    $on = @(Get-NetAdapterBinding -ComponentID ms_tcpip6 -ErrorAction Stop | Where-Object { $_.Enabled } | ForEach-Object { $_.Name })
+                } catch { $still.Error = " ($_)"; return $false }
                 $still.Off = @($bound | Where-Object { $on -notcontains $_.Name })
                 $still.Off.Count -eq 0
             }
-        } catch { [void]$Failures.Add("IPv6 of $(@($still.Off | ForEach-Object { $_.Name }) -join ', '): $_") }
+        } catch { [void]$Failures.Add("IPv6 of $(@($still.Off | ForEach-Object { $_.Name }) -join ', '): $_$($still.Error)") }
     }
     Wait-MetadataAnswer
     $measured = @($check.Said -split "`r?`n" -like '*link-local IPv6*') -join ' '

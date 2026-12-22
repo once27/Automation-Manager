@@ -983,6 +983,36 @@ try {{ Assert-WithoutIPv6 'r' 'p'; 'passed' }} catch {{ "caught $_" }}
 
 
 @windows_only
+def test_the_proof_waits_for_the_only_adapter_to_come_back(tmp_path: Path) -> None:
+    # With nothing to list, the real cmdlet does not return nothing: it fails.
+    said = run_functions(
+        tmp_path,
+        [FIREWALL.with_name("install.ps1"), FIREWALL],
+        f"""$realWait = ${{function:Wait-Until}}
+{_ADAPTERS}
+${{function:Wait-Until}} = $realWait
+$script:looks = 0
+function Get-NetAdapterBinding {{
+    [CmdletBinding()] param($ComponentID)
+    if ($script:changed) {{
+        $script:looks++
+        if ($script:looks -le 2) {{ throw 'No MSFT_NetAdapterBindingSettingData objects found' }}
+    }}
+    New-Object PSObject -Property @{{ Name = 'first'; Enabled = $script:on['first'] }}
+}}
+$script:on = [ordered]@{{ first = $true }}
+try {{ Assert-WithoutIPv6 'r' 'p'; 'passed' }} catch {{ "caught $_" }}
+"looks: $script:looks"
+"failures: $($Failures -join ' | ')"
+""",
+    ).splitlines()
+
+    assert "passed" in said
+    assert "looks: 3" in said
+    assert said[-1].strip() == "failures:"
+
+
+@windows_only
 @pytest.mark.parametrize(
     "call",
     [
