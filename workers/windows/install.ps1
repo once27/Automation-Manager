@@ -74,8 +74,11 @@ $ReadySeconds = 90
 $SettleSeconds = 20
 $ProfileListKey = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList'
 $ServiceProfiles = Join-Path $env:SystemRoot 'ServiceProfiles'
-# Profiles that could not be removed; reported at the end.
+# What could not be removed; reported at the end, with exit code 1.
 $Leftovers = New-Object Collections.ArrayList
+# Profiles that Windows still has loaded, which only a restart is sure to end; reported
+# too, and no failure of the action.
+$Warnings = New-Object Collections.ArrayList
 
 # ---- general
 
@@ -759,9 +762,14 @@ function Show-ProfileHolders([string]$Sid) {
     }
 }
 
+function Get-LoadedProfileWarning([string]$Name, [string]$Sid) {
+    return "the profile of $Name is still loaded ($Sid), so it was left. The next install or uninstall after a restart of Windows tries again to remove it."
+}
+
 # Windows makes a profile for a service account and keeps it when the service goes,
-# and can leave its hives mounted, which only an unload or a restart ends.
-# Returns what could not be removed.
+# and can leave its hives mounted, which only an unload or a restart ends. It can
+# refuse the unload too (seen in CI): that alone is a warning.
+# Returns what else could not be removed.
 function Remove-ServiceProfile([string]$Name, [int]$Tries = 10, [int]$DelaySeconds = 3) {
     Assert-That (@($ServiceName, $CheckName) -contains $Name) "$Name is not one of BrowserFleet's services"
     $sid = Get-ServiceSid $Name
@@ -788,17 +796,6 @@ function Remove-ServiceProfile([string]$Name, [int]$Tries = 10, [int]$DelaySecon
             if ($try -lt $Tries) { Start-Sleep -Seconds $DelaySeconds }
         }
     }
-    # The mounted hives say whether it is loaded: Win32_UserProfile's flag can be out
-    # of date after an unload, and what it would not delete is removed below.
-    if (@(Get-LoadedHives $sid).Count -gt 0) {
-        Show-ProfileHolders $sid
-        return "the profile of $Name is still loaded ($sid)"
-    }
-
-    # What Windows left: its record, and the folder.
-    if (Test-ProfileKey $sid) {
-        try { Remove-ProfileKey $sid } catch { "the ProfileList entry of $Name ($sid): $($_.Exception.Message)" }
-    }
     $folders = @(Join-Path $ServiceProfiles $Name)
     # Windows adds a suffix to the name if the folder was taken. Nothing outside the
     # folder of service profiles, and no other account's, whatever the record says.
@@ -808,6 +805,18 @@ function Remove-ServiceProfile([string]$Name, [int]$Tries = 10, [int]$DelaySecon
     }
     if ($image -and $folders -notcontains $image -and (Test-Path -LiteralPath $image)) {
         "the profile record of $Name named $image, which is not its folder and was left"
+    }
+    # The mounted hives say whether it is loaded: Win32_UserProfile's flag can be out
+    # of date after an unload, and what it would not delete is removed below.
+    if (@(Get-LoadedHives $sid).Count -gt 0) {
+        Show-ProfileHolders $sid
+        [void]$Warnings.Add((Get-LoadedProfileWarning $Name $sid))
+        return
+    }
+
+    # What Windows left: its record, and the folder.
+    if (Test-ProfileKey $sid) {
+        try { Remove-ProfileKey $sid } catch { "the ProfileList entry of $Name ($sid): $($_.Exception.Message)" }
     }
     foreach ($folder in $folders | Select-Object -Unique) {
         try { Remove-Tree $folder } catch { "the profile folder $folder : $($_.Exception.Message)" }
@@ -1174,12 +1183,17 @@ function Invoke-Installer([string]$Action) {
         Assert-That ([bool]$lock) 'another install.ps1 is running'
         try {
             $Leftovers.Clear()
-            switch ($Action) {
-                'Install' { Install-Worker | Out-Host }
-                'Check' { Test-Worker | Out-Host }
-                'Rollback' { Restore-Worker | Out-Host }
-                'Uninstall' { Uninstall-Worker | Out-Host }
-                default { throw "unknown action: $Action" }
+            $Warnings.Clear()
+            try {
+                switch ($Action) {
+                    'Install' { Install-Worker | Out-Host }
+                    'Check' { Test-Worker | Out-Host }
+                    'Rollback' { Restore-Worker | Out-Host }
+                    'Uninstall' { Uninstall-Worker | Out-Host }
+                    default { throw "unknown action: $Action" }
+                }
+            } finally {
+                foreach ($warning in $Warnings) { Write-Host "WARNING: $warning" }
             }
             if ($Leftovers.Count -gt 0) {
                 Write-Host "ERROR: left behind: $($Leftovers -join '; '). Run install.ps1 again (-Uninstall for an uninstall), after a restart of Windows if it happens again."

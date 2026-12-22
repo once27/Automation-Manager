@@ -459,3 +459,65 @@ try {{ Assert-WorkerToken 1 '{_SERVICE}'; 'passed' }} catch {{ $_.Exception.Mess
         assert complaint in said
     else:
         assert said == "passed"
+
+
+# --- check_native.ps1's look at the services' profiles
+
+_LOADED_WARNING = "WARNING: $(Get-LoadedProfileWarning $CheckName 'S-1-5-80-2')"
+_REMOVING = "removing the profile of $CheckName, try 1 (Loaded=False, )"
+
+
+@windows_only
+@pytest.mark.parametrize(
+    ("installer_says", "mounted", "left", "was_there", "none_left"),
+    [
+        # Removed, as it should be.
+        (_REMOVING, "", False, True, True),
+        # The one that is accepted: loaded now, and the installer said so.
+        (_LOADED_WARNING, "S-1-5-80-2", True, True, True),
+        (_LOADED_WARNING, "S-1-5-80-2_Classes", True, True, True),
+        # Loaded, but the installer did not say so.
+        (_REMOVING, "S-1-5-80-2", True, True, False),
+        ("nothing", "S-1-5-80-2", True, False, False),
+        # Said, but not loaded now, or another account's.
+        (_LOADED_WARNING, "", True, False, False),
+        (_LOADED_WARNING, "S-1-5-80-1", True, False, False),
+        (
+            "WARNING: $(Get-LoadedProfileWarning $ServiceName 'S-1-5-80-1')",
+            "S-1-5-80-2",
+            True,
+            False,
+            False,
+        ),
+        # Never there: its absence shows nothing.
+        ("nothing", "", False, False, True),
+    ],
+)
+def test_check_native_accepts_only_a_profile_that_is_loaded_and_said_to_be(
+    tmp_path: Path,
+    installer_says: str,
+    mounted: str,
+    left: bool,
+    was_there: bool,
+    none_left: bool,
+) -> None:
+    said = _powershell(
+        tmp_path,
+        f"""
+function Get-ServiceSid($Name) {{ if ($Name -eq $CheckName) {{ 'S-1-5-80-2' }} else {{ 'S-1-5-80-1' }} }}
+function Get-MountedHives {{ 'S-1-5-18', '{mounted}' }}
+function Test-ServiceProfile($Name) {{ ${str(left).lower()} }}
+function Invoke-Installer($Action) {{ Write-Host 'before'; Write-Host "{installer_says}"; return 0 }}
+Step-Installer 'Install' | Out-Null
+try {{ Assert-ProfileWasThere $CheckName; 'there=True' }} catch {{ "there=False $($_.Exception.Message)" }}
+try {{ Assert-NoServiceProfile $CheckName; 'none=True' }} catch {{ "none=False $($_.Exception.Message)" }}
+# A later step that says nothing of it does not inherit the warning.
+function Invoke-Installer($Action) {{ return 0 }}
+Step-Installer 'Uninstall'
+try {{ Assert-NoServiceProfile $CheckName; 'later=True' }} catch {{ 'later=False' }}
+""",
+    )
+
+    assert f"there={was_there}" in said
+    assert f"none={none_left}" in said
+    assert f"later={not left}" in said

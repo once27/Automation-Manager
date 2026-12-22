@@ -286,12 +286,16 @@ function Show-Diagnostics([hashtable]$Api) {
 
 # ---- what must hold
 
+# What the last action printed, line by line.
+$StepSaid = @()
+
 # Run install.ps1's action, as its command line does, and judge how it ended.
 function Step-Installer([string]$Action, [int]$Expected = 0, [string[]]$Saying = @()) {
     Write-Host "-- install.ps1 $Action"
     $said = @(Invoke-Installer $Action 6>&1)
     $code = $said[-1]
     $text = ($said | Select-Object -SkipLast 1 | ForEach-Object { "$_" }) -join "`n"
+    $script:StepSaid = $text -split "`n"
     Write-Host $text
     Assert-That ($code -eq $Expected) "$Action exited $code, not $Expected"
     foreach ($part in $Saying) {
@@ -390,7 +394,24 @@ function Test-ServiceProfile([string]$Name) {
                 Where-Object { $_.Name -eq $Name -or $_.Name -like "$Name.*" }).Count -gt 0
 }
 
+# The one case in which a profile may be left: Windows has it loaded now, and the last
+# action said so of this account.
+function Test-ProfileStillLoaded([string]$Name) {
+    $sid = Get-ServiceSid $Name
+    return $StepSaid -contains "WARNING: $(Get-LoadedProfileWarning $Name $sid)" -and
+        @(Get-LoadedHives $sid).Count -gt 0
+}
+
+# The last action found a profile to remove, or its absence would show nothing.
+function Assert-ProfileWasThere([string]$Name) {
+    Assert-That ((Test-ProfileStillLoaded $Name) -or @($StepSaid -like "removing the profile of $Name,*").Count -gt 0) "no profile of $Name was found to remove"
+}
+
 function Assert-NoServiceProfile([string]$Name) {
+    if (Test-ProfileStillLoaded $Name) {
+        Write-Host "the profile of $Name is still loaded, as the installer warned: accepted"
+        return
+    }
     Assert-That (-not (Test-ServiceProfile $Name)) "the profile of $Name is left: its folder or ProfileList entry"
 }
 
@@ -410,7 +431,8 @@ function Invoke-Checks([string]$Work, [hashtable]$Api) {
     Write-Host '== install without a worker.json: installed, not started'
     # The check service's profile and event log source are said when they are there
     # to remove, or their absence afterwards would show nothing.
-    Step-Installer 'Install' 0 "removing the profile of $CheckName,", "removing the event log source $CheckName"
+    Step-Installer 'Install' 0 "removing the event log source $CheckName"
+    Assert-ProfileWasThere $CheckName
     Assert-That ((Get-ServiceMode $ServiceName) -eq 'Manual') 'a service with no config starts at boot'
     Assert-That ((Get-ServiceState $ServiceName) -eq 'Stopped') 'a service with no config was started'
     Assert-That ((Get-ServiceState $CheckName) -eq 'Absent') 'the check service was left'
@@ -604,7 +626,7 @@ function Invoke-Checks([string]$Work, [hashtable]$Api) {
     Step-Installer 'Install'
     Assert-Worker $first $PythonVersion
 
-    Write-Host '== uninstall keeps the config, and leaves no service, process or profile'
+    Write-Host '== uninstall keeps the config, and leaves no service or process, and no profile that can be removed'
     $kept = (Get-FileHash -LiteralPath $config).Hash
     Step-Installer 'Uninstall'
     foreach ($name in @($ServiceName, $CheckName)) {

@@ -579,7 +579,7 @@ $left = @(Remove-ServiceProfile 'browserfleet-worker' -DelaySeconds 0)
     assert said.split()[-3:] == ["left=0", "folder=False", "other=True"]
 
 
-def test_a_profile_that_cannot_be_removed_is_reported(tmp_path: Path) -> None:
+def test_a_profile_that_stays_loaded_is_a_warning(tmp_path: Path) -> None:
     said = _profile(
         tmp_path,
         99,
@@ -588,15 +588,87 @@ def test_a_profile_that_cannot_be_removed_is_reported(tmp_path: Path) -> None:
 $script:loaded = $true
 $script:mounted = @('S-1-5-80-1', 'S-1-5-80-1_Classes')
 $script:refuse = $true
-@(Remove-ServiceProfile 'browserfleet-worker' -Tries 3 -DelaySeconds 0)
+$left = @(Remove-ServiceProfile 'browserfleet-worker' -Tries 3 -DelaySeconds 0)
+"left=$($left.Count) warnings=$($Warnings.Count)"
+"$Warnings"
 "folder=$(Test-Path "$ServiceProfiles\\browserfleet-worker")"
 """,
     )
 
-    assert "still loaded" in said
+    assert "left=0 warnings=1" in said
+    assert "browserfleet-worker is still loaded (S-1-5-80-1)" in said
+    assert "after a restart of Windows" in said
     assert "folder=True" in said  # not pulled from under a loaded profile
     assert "Access is denied" in said
     assert "holders of S-1-5-80-1" in said
+
+
+def test_a_loaded_profile_does_not_hide_a_record_of_another_folder(
+    tmp_path: Path,
+) -> None:
+    said = _profile(
+        tmp_path,
+        99,
+        '"$ServiceProfiles\\other"',
+        """
+$script:mounted = @('S-1-5-80-1')
+$script:refuse = $true
+$left = @(Remove-ServiceProfile 'browserfleet-worker' -Tries 1 -DelaySeconds 0)
+"left=$($left -join ';')"
+"warnings=$($Warnings.Count)"
+""",
+    )
+
+    assert "left=the profile record of browserfleet-worker named" in said
+    assert "warnings=1" in said
+
+
+@pytest.mark.parametrize(
+    ("body", "code", "warned", "error"),
+    [
+        ("[void]$Warnings.Add('still loaded')", 0, True, ""),
+        (
+            "[void]$Warnings.Add('still loaded'); [void]$Leftovers.Add('a folder')",
+            1,
+            True,
+            "ERROR: left behind: a folder.",
+        ),
+        ("[void]$Leftovers.Add('a folder')", 1, False, "ERROR: left behind: a folder."),
+        (
+            "[void]$Warnings.Add('still loaded'); throw 'it went wrong'",
+            1,
+            True,
+            "ERROR: it went wrong",
+        ),
+        ("", 0, False, ""),
+    ],
+)
+def test_only_a_warning_leaves_the_exit_code_at_0(
+    tmp_path: Path, body: str, code: int, warned: bool, error: str
+) -> None:
+    said = _run(
+        tmp_path,
+        f"""
+function Test-Elevated {{ $true }}
+function Lock-Installer {{ 'a lock' }}
+function Unlock-Installer($Mutex) {{}}
+function Uninstall-Worker {{ {body} }}
+function Test-Worker {{}}
+$said = @(Invoke-Installer 'Uninstall' 6>&1)
+"code=$($said[-1])"
+$said | Select-Object -SkipLast 1 | ForEach-Object {{ "$_" }}
+# The next action in the same process does not report them again.
+"next=$(@(Invoke-Installer 'Check' 6>&1) -join '|')"
+""",
+    )
+
+    lines = said.splitlines()
+    assert lines[0] == f"code={code}"
+    assert ("WARNING: still loaded" in lines) == warned
+    assert [line for line in lines if line.startswith("ERROR")] == [
+        line for line in lines if error and line.startswith(error)
+    ]
+    assert (error in said) and lines[-1] == "next=0"
 
 
 def test_a_profile_windows_left_loaded_is_unloaded_first(tmp_path: Path) -> None:
