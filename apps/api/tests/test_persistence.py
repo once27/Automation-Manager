@@ -1,14 +1,9 @@
 """PostgreSQL migration and constraint integration tests."""
 
-import os
-from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
-from uuid import uuid4
 
 import pytest
-from alembic import command
-from alembic.config import Config
 from browserfleet_api.db.models import (
     ApiKey,
     Artifact,
@@ -26,44 +21,16 @@ from browserfleet_api.db.models import (
     Workflow,
     WorkflowFamily,
 )
-from sqlalchemy import Engine, create_engine, inspect
+from database_support import migrated_engine
+from sqlalchemy import Engine, inspect
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+# Fixtures other test modules import from here.
+__all__ = ["migrated_engine"]
+
 API_ROOT = Path(__file__).parents[1]
 ALEMBIC_INI = API_ROOT / "alembic.ini"
-
-
-@pytest.fixture
-def migrated_engine() -> Iterator[Engine]:
-    """Apply the initial migration in an isolated temporary PostgreSQL schema."""
-    database_url = os.environ.get("BROWSERFLEET_TEST_DATABASE_URL")
-    if database_url is None:
-        pytest.skip(
-            "set BROWSERFLEET_TEST_DATABASE_URL to run PostgreSQL integration tests"
-        )
-
-    admin_engine = create_engine(database_url)
-    schema = f"test_{uuid4().hex}"
-    with admin_engine.begin() as connection:
-        connection.exec_driver_sql(f'CREATE SCHEMA "{schema}"')
-
-    config = Config(str(ALEMBIC_INI))
-    engine = create_engine(
-        database_url, connect_args={"options": f"-csearch_path={schema},public"}
-    )
-    config.attributes["version_table_schema"] = schema
-    try:
-        with engine.connect() as connection:
-            config.attributes["connection"] = connection
-            command.upgrade(config, "head")
-            command.check(config)
-        yield engine
-    finally:
-        engine.dispose()
-        with admin_engine.begin() as connection:
-            connection.exec_driver_sql(f'DROP SCHEMA "{schema}" CASCADE')
-        admin_engine.dispose()
 
 
 def test_initial_migration_creates_phase1_tables(migrated_engine: Engine) -> None:

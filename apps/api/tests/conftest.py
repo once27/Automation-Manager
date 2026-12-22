@@ -1,9 +1,17 @@
 """Shared pytest configuration for the API test suite."""
 
 import os
+from collections.abc import Iterator
 from typing import Any
 
 import pytest
+from database_support import (
+    SchemaState,
+    drop_schema,
+    migrate,
+    new_schema_name,
+    require_database_url,
+)
 from sqlalchemy import create_engine, make_url, text
 
 _FALSE_VALUES = frozenset({"", "0", "false", "no", "off"})
@@ -78,3 +86,20 @@ def _administer(url: str, statement: str) -> None:
             connection.execute(text(statement))
     finally:
         engine.dispose()
+
+
+@pytest.fixture(scope="session")
+def _migrated_schema() -> Iterator[SchemaState]:
+    """One migrated schema for the whole process (one per xdist worker database).
+
+    It lives here, not in ``database_support``: a fixture imported into test
+    modules is registered once per module, and then it is built once per module.
+    ``migrated_engine`` keeps it empty between tests; see ``database_support``.
+    """
+    database_url = require_database_url()
+    schema = new_schema_name()
+    migrate(database_url, schema)
+    try:
+        yield SchemaState(database_url, schema)
+    finally:
+        drop_schema(database_url, schema)

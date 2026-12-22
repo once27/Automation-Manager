@@ -49,6 +49,7 @@ from browserfleet_api.metrics.main import (
     serve,
 )
 from browserfleet_api.scheduler.dispatch import run_dispatch_pass
+from database_support import fresh_migrated_engine
 from prometheus_client.core import GaugeMetricFamily, Metric
 from prometheus_client.parser import text_string_to_metric_families
 from scheduling_support import (
@@ -62,7 +63,7 @@ from sqlalchemy import Engine, make_url, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
-__all__ = ["migrated_engine"]
+__all__ = ["fresh_migrated_engine", "migrated_engine"]
 
 Samples = dict[tuple[str, tuple[tuple[str, str], ...]], float]
 
@@ -780,11 +781,13 @@ def test_exporter_reports_a_taken_port(
 
 
 def test_exporter_refuses_a_schema_that_is_not_current(
-    migrated_engine: Engine,
+    fresh_migrated_engine: Engine,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    # It sets the version by hand, so it has a schema of its own.
+    migrated_engine = fresh_migrated_engine
     with migrated_engine.begin() as connection:
         connection.execute(text("UPDATE alembic_version SET version_num = 'older'"))
     monkeypatch.setattr("browserfleet_api.metrics.main.serve", _must_not_serve)
