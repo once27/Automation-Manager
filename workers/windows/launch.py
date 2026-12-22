@@ -14,10 +14,21 @@ import sys
 from pathlib import Path
 
 RELEASE = Path(__file__).resolve().parents[2]
-# Each makes Playwright or its Node driver print, or open, what the logs and the
-# machine must not have: "pw:api" prints URLs with their tokens. A service gets the
-# machine's variables, so they are removed here.
-_DEBUG_VARIABLES = ("DEBUG", "PWDEBUG", "NODE_OPTIONS")
+# A service gets the machine's variables, so these are removed here.
+_REMOVED_VARIABLES = (
+    # These make Playwright or its Node driver print, or open, what the logs and the
+    # machine must not have: "pw:api" prints URLs with their tokens.
+    "DEBUG",
+    "PWDEBUG",
+    "npm_config_pwdebug",  # Playwright reads these two when PWDEBUG is not set
+    "npm_package_config_pwdebug",
+    "NODE_OPTIONS",
+    # These make it start another Node, look for another system's browser, or use a
+    # browser on another machine: none is a program the firewall rules name.
+    "PLAYWRIGHT_NODEJS_PATH",
+    "PLAYWRIGHT_HOST_PLATFORM_OVERRIDE",
+    "SELENIUM_REMOTE_URL",
+)
 
 
 def _source(release: Path) -> Path:
@@ -30,7 +41,7 @@ def _packages(release: Path) -> Path:
 
 def prepare(release: Path) -> None:
     """Make the release importable. Before anything of the worker's is imported."""
-    for name in _DEBUG_VARIABLES:
+    for name in _REMOVED_VARIABLES:
         os.environ.pop(name, None)
     sys.path.insert(0, str(_source(release)))
     site.addsitedir(str(_packages(release)))

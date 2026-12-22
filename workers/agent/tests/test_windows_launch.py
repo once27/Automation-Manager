@@ -18,13 +18,22 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[3]
 LAUNCHER = ROOT / "workers" / "windows" / "launch.py"
-_DEBUG_VARIABLES = ("DEBUG", "PWDEBUG", "NODE_OPTIONS")
+_REMOVED = {
+    "DEBUG": "pw:api",
+    "PWDEBUG": "1",
+    "npm_config_pwdebug": "1",
+    "npm_package_config_pwdebug": "1",
+    "NODE_OPTIONS": "--inspect",
+    "PLAYWRIGHT_NODEJS_PATH": "C:\\elsewhere\\node.exe",
+    "PLAYWRIGHT_HOST_PLATFORM_OVERRIDE": "ubuntu24.04-x64",
+    "SELENIUM_REMOTE_URL": "http://hub.invalid:4444",
+}
 
 # Stands for Playwright: what it can see is what the real driver would inherit.
-_FAKE_PLAYWRIGHT = """
+_FAKE_PLAYWRIGHT = f"""
 import os
 
-SEEN = {name: os.environ.get(name) for name in ("DEBUG", "PWDEBUG", "NODE_OPTIONS")}
+SEEN = {{name: os.environ.get(name) for name in {tuple(_REMOVED)!r}}}
 """
 _FAKE_MAIN = """
 import json
@@ -73,7 +82,9 @@ def _launch(
     )
 
 
-def test_launcher_removes_debug_variables_before_playwright(tmp_path: Path) -> None:
+def test_launcher_removes_variables_that_change_what_playwright_does(
+    tmp_path: Path,
+) -> None:
     release = _release(tmp_path)
 
     result = _launch(
@@ -82,16 +93,14 @@ def test_launcher_removes_debug_variables_before_playwright(tmp_path: Path) -> N
         "--config",
         "C:\\a folder\\worker.json",
         "--log-timestamps",
-        DEBUG="pw:api",
-        PWDEBUG="1",
-        NODE_OPTIONS="--inspect",
         BROWSERFLEET_KEPT="kept",
         PYTHONPATH=str(tmp_path / "elsewhere"),
+        **_REMOVED,
     )
 
     assert result.returncode == 7, result.stderr
     seen: dict[str, Any] = json.loads(result.stdout)
-    assert seen["seen"] == dict.fromkeys(_DEBUG_VARIABLES)
+    assert seen["seen"] == dict.fromkeys(_REMOVED)
     assert seen["argv"] == ["--config", "C:\\a folder\\worker.json", "--log-timestamps"]
     assert seen["kept"] == "kept"
     assert Path(seen["playwright"]).is_relative_to(release / ".venv")
