@@ -4,17 +4,21 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import ctypes
 import logging
 import os
 import signal
 import socket
 import sys
 import threading
-from collections.abc import Coroutine
+import time
+from collections.abc import Callable, Coroutine
 from contextlib import suppress
 from pathlib import Path
 from types import FrameType
 from typing import Any
+
+import psutil
 
 from browserfleet_worker.agent.execution_manager import ExecutionManager
 from browserfleet_worker.client import WorkerClient
@@ -45,6 +49,11 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--log-level", default="INFO", choices=("DEBUG", "INFO", "WARNING", "ERROR")
     )
+    parser.add_argument(
+        "--log-timestamps",
+        action="store_true",
+        help="for a log that nothing else puts the time on, such as a file",
+    )
     return parser
 
 
@@ -53,6 +62,65 @@ _SHUTDOWN_DEADLINE_SECONDS = 8
 # For stopping the browser runtime of a startup check that is given up. The client
 # gives its own the same.
 _ENVIRONMENT_STOP_SECONDS = 1
+# Windows ends the process about 5 seconds after a window close, so give up sooner.
+_CONSOLE_DEADLINE_SECONDS = 4
+# After cleanup, how long a console event's handler holds Windows back so that the
+# main thread can leave first, with its own exit code.
+_CONSOLE_EXIT_SECONDS = 0.5
+# Console events that no signal handler sees. Ctrl+C and Ctrl+Break are not here.
+_CTRL_CLOSE_EVENT = 2
+_CTRL_LOGOFF_EVENT = 5
+_CTRL_SHUTDOWN_EVENT = 6
+
+if sys.platform == "win32":
+    from ctypes import wintypes
+
+    _HandlerRoutine = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)
+    # Never emptied: Windows can still be inside one while the process ends.
+    _console_callbacks: list[object] = []
+
+    def _kernel32() -> ctypes.WinDLL:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.SetConsoleCtrlHandler.argtypes = [ctypes.c_void_p, wintypes.BOOL]
+        kernel32.SetConsoleCtrlHandler.restype = wintypes.BOOL
+        kernel32.ProcessIdToSessionId.argtypes = [
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        kernel32.ProcessIdToSessionId.restype = wintypes.BOOL
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel32.WaitForSingleObject.restype = wintypes.DWORD
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        return kernel32
+
+
+def _in_session_0() -> bool:
+    """Whether this is a Windows service's session, which nobody signs out of."""
+    if sys.platform != "win32":
+        return False
+    session = wintypes.DWORD()
+    found = _kernel32().ProcessIdToSessionId(os.getpid(), ctypes.byref(session))
+    return bool(found) and session.value == 0
+
+
+def _handle_console_events(handle: Callable[[int], bool]) -> Callable[[], None]:
+    """Have Windows call ``handle`` for console events; returns how to stop that."""
+    if sys.platform != "win32":
+        return lambda: None
+    kernel32 = _kernel32()
+    # A parent may have started us with Ctrl+C ignored, which is inherited.
+    kernel32.SetConsoleCtrlHandler(None, False)
+    callback = _HandlerRoutine(handle)
+    _console_callbacks.append(callback)
+    kernel32.SetConsoleCtrlHandler(callback, True)
+
+    def remove() -> None:
+        kernel32.SetConsoleCtrlHandler(callback, False)
+
+    return remove
 
 
 class _Shutdown:
@@ -60,10 +128,19 @@ class _Shutdown:
 
     ``signal.signal`` rather than ``loop.add_signal_handler``, which Windows
     does not have. As PID 1 in a container, an unhandled SIGTERM is ignored.
+
+    On Windows also a window close, sign-out and shutdown, and if asked to, the
+    death of the parent process. Those arrive on other threads.
     """
 
     def __init__(self) -> None:
         self._requested = False
+        # The stop was for a parent that has gone, which nobody asked for.
+        self.parent_lost = False
+        # Reentrant: a second signal can interrupt the handling of the first.
+        self._lock = threading.RLock()
+        self._finished = threading.Event()  # cleanup has ended
+        self._console_event_held = False  # a handler is waiting for the process
         self._loop: asyncio.AbstractEventLoop | None = None
         self._client: WorkerClient | None = None
         self._task: asyncio.Task[Any] | None = None
@@ -75,25 +152,97 @@ class _Shutdown:
         self._previous = {
             number: signal.signal(number, self._handle) for number in numbers
         }
+        # After the signal handlers: Windows calls the last one added first.
+        self._remove_console_handler = _handle_console_events(self.console_event)
 
     def _handle(self, signum: int, frame: FrameType | None) -> None:
-        if self._requested:
-            return
-        self._requested = True
+        self.request_stop()
+
+    def request_stop(self, *, parent_lost: bool = False) -> None:
+        """Ask for a clean stop, once. Safe from any thread."""
+        with self._lock:
+            if self._requested:
+                return
+            self._requested = True
+            self.parent_lost = parent_lost
         self._deadline = threading.Timer(_SHUTDOWN_DEADLINE_SECONDS, self._force_exit)
         self._deadline.daemon = True
         self._deadline.start()
         if self._loop is not None:
             with suppress(RuntimeError):  # the loop has already closed
-                if self._client is not None:
-                    self._loop.call_soon_threadsafe(self._client.request_shutdown)
-                if self._task is not None:
-                    self._loop.call_soon_threadsafe(self._task.cancel)
+                self._loop.call_soon_threadsafe(self._stop_on_loop)
+
+    def _stop_on_loop(self) -> None:
+        # Read here, on the loop: another thread could miss a task just being made.
+        if self._client is not None:
+            self._client.request_shutdown()
+        if self._task is not None:
+            self._task.cancel()
+
+    def console_event(self, event: int) -> bool:
+        """For a window close, sign-out or shutdown. True means handled.
+
+        Windows ends the process once this returns, so it waits for cleanup.
+        """
+        if event not in (_CTRL_CLOSE_EVENT, _CTRL_LOGOFF_EVENT, _CTRL_SHUTDOWN_EVENT):
+            return False  # the signal handlers have Ctrl+C and Ctrl+Break
+        if event == _CTRL_LOGOFF_EVENT and _in_session_0():
+            return True  # someone else's sign-out: a service stays
+        self._console_event_held = True
+        self.request_stop()
+        # Its own limit: an earlier stop may still have the longer one running.
+        if self._finished.wait(_CONSOLE_DEADLINE_SECONDS):
+            time.sleep(_CONSOLE_EXIT_SECONDS)
+        else:
+            self._force_exit()
+        return True
+
+    def stop_with_parent(self) -> None:
+        """Stop when the process that started this one dies. Windows only.
+
+        A service wrapper that is killed would otherwise leave this worker
+        running beside the one that replaces it.
+        """
+        if sys.platform != "win32":
+            return
+        parent = os.getppid()
+        kernel32 = _kernel32()
+        # SYNCHRONIZE. The handle, unlike the ID, cannot come to mean another process.
+        handle = kernel32.OpenProcess(0x00100000, False, parent)
+        if not handle:
+            error = ctypes.get_last_error()
+            if error != 87:  # ERROR_INVALID_PARAMETER: there is no such process
+                reason = ctypes.FormatError(error)
+                raise OSError(f"cannot watch parent process {parent}: {reason}")
+        else:
+            with suppress(psutil.Error):
+                # A process made after this one has only taken the parent's ID.
+                if (
+                    psutil.Process(parent).create_time()
+                    > psutil.Process().create_time()
+                ):
+                    kernel32.CloseHandle(handle)
+                    handle = None
+        if not handle:
+            self._parent_gone()
+            return
+
+        def watch() -> None:
+            # 0 is WAIT_OBJECT_0 and 0xFFFFFFFF is INFINITE: returns when it ends.
+            if kernel32.WaitForSingleObject(handle, 0xFFFFFFFF) == 0:
+                self._parent_gone()
+
+        threading.Thread(target=watch, name="parent-watch", daemon=True).start()
+
+    def _parent_gone(self) -> None:
+        logging.getLogger(__name__).warning("the parent process has gone; stopping")
+        self.request_stop(parent_lost=True)
 
     def _force_exit(self) -> None:
-        # Something would not stop. Non-zero only if the client was still busy.
+        # Something would not stop. 0 only for a stop that was asked for, with the
+        # client no longer busy.
         logging.getLogger(__name__).error("shutdown deadline passed; exiting now")
-        os._exit(0 if self._client_finished else 1)
+        os._exit(0 if self._client_finished and not self.parent_lost else 1)
 
     async def until_stopped(self, work: Coroutine[Any, Any, None]) -> bool:
         """Run ``work``. False if a stop was requested before it finished: it is then
@@ -131,6 +280,12 @@ class _Shutdown:
         self._client_finished = True
 
     def restore(self) -> None:
+        # First: a console event's handler is waiting for this.
+        self._finished.set()
+        # Removing it would block until it returns, and Windows ends the process
+        # when it does: keep it, and leave by ourselves.
+        if not self._console_event_held:
+            self._remove_console_handler()
         if self._deadline is not None:
             self._deadline.cancel()
         for number, handler in self._previous.items():
@@ -150,6 +305,20 @@ def _tell_systemd_started() -> None:
         address = "\0" + address[1:]
     with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as systemd:
         systemd.sendto(b"READY=1", address)
+
+
+def _write_ready_file() -> None:
+    """For the Windows installer: the worker has started, its browser check passed.
+
+    Does nothing unless BROWSERFLEET_READY_FILE names a file.
+    """
+    path = os.environ.get("BROWSERFLEET_READY_FILE")
+    if not path:
+        return
+    # Moved into place, so that a reader never sees a part of the number.
+    staging = Path(f"{path}.tmp")
+    staging.write_text(str(os.getpid()), encoding="ascii")
+    os.replace(staging, path)
 
 
 _NO_DISPLAYS_TO_SHOW = (
@@ -242,10 +411,15 @@ async def _startup_check(
 
 async def _run_windows(config: WorkerConfig, shutdown: _Shutdown) -> None:
     environment = WindowsNativeEnvironment()
+
     # Before the client exists, as for a headed worker. No image guarantees that
     # the browser is installed here, or that this user can start its sandbox.
-    check = check_browsers(environment, config.capabilities.browsers)
-    if not await _startup_check(check, environment, shutdown):
+    async def check() -> None:
+        await check_browsers(environment, config.capabilities.browsers)
+        # Inside the check: if it cannot be written, the runtime is stopped too.
+        _write_ready_file()
+
+    if not await _startup_check(check(), environment, shutdown):
         return
     logging.getLogger(__name__).info("sandboxed headless Chromium can be opened")
     await shutdown.run(
@@ -254,12 +428,13 @@ async def _run_windows(config: WorkerConfig, shutdown: _Shutdown) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Run until the server, SIGTERM, Ctrl+C or Ctrl+Break asks the worker to stop."""
+    """Run until the server, a signal or a Windows console event stops the worker."""
 
     args = _parser().parse_args(argv)
+    line = "%(levelname)s %(name)s: %(message)s"
     logging.basicConfig(
         level=getattr(logging, args.log_level),
-        format="%(levelname)s %(name)s: %(message)s",
+        format=f"%(asctime)s {line}" if args.log_timestamps else line,
     )
     # At DEBUG, websockets logs the handshake headers, which carry the worker's
     # credential, and both ends of each message, which can carry a signed upload URL.
@@ -268,13 +443,18 @@ def main(argv: list[str] | None = None) -> int:
     )
     shutdown = _Shutdown()
     try:
+        # Set by the Windows service definition only.
+        if os.environ.get("BROWSERFLEET_STOP_WITH_PARENT") == "1":
+            shutdown.stop_with_parent()
         asyncio.run(_run(args.config, shutdown))
     except (OSError, ValueError, RuntimeError) as error:
         logging.getLogger(__name__).error("worker stopped: %s", error)
         return 1
     finally:
         shutdown.restore()
-    return 0
+    # A failure to a service wrapper that is still there, which then restarts us: a
+    # live parent can be judged gone, by a clock step. Exit 0 would stay stopped.
+    return 1 if shutdown.parent_lost else 0
 
 
 if __name__ == "__main__":

@@ -229,6 +229,37 @@ jobs:
       - name: Run a job in a sandboxed Chromium
         run: uv run --directory workers/agent python ../windows/smoke.py
 
+  # The same worker as a Windows service under its own account, which the job above
+  # does not show. The script installs and removes it, so only on a throwaway machine.
+  windows-native-worker:
+    name: Worker as a Windows service
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.12"
+
+      - uses: astral-sh/setup-uv@v10.3.3
+        with:
+          version: "0.13.7"
+          enable-cache: true
+
+      # For the stand-in server only: the script builds the release it installs.
+      - name: Install locked Python dependencies
+        run: uv sync --locked --all-packages
+
+      # The Linux job's type check leaves this folder out: its code is Windows only.
+      - name: Type-check the Windows worker scripts
+        run: uv run --all-packages pyright workers/windows
+
+      # Windows PowerShell 5.1, which a server has without installing anything.
+      - name: Run the worker as a service, stop it, crash it and remove it
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File workers/windows/check_native.ps1
+
   dashboard:
     name: Dashboard quality and build
     runs-on: ubuntu-latest
