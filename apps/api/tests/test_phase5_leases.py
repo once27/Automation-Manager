@@ -24,6 +24,7 @@ from browserfleet_api.db.models import (
     JobEvent,
     Tenant,
     Worker,
+    WorkerCredential,
     Workflow,
     WorkflowFamily,
 )
@@ -51,10 +52,12 @@ from browserfleet_api.workers.protocol import (
 )
 from browserfleet_api.workers.service import (
     WORKER_LEASE_DURATION_SECONDS,
+    WorkerAuthenticationError,
     WorkerConnectionError,
     WorkerPrincipal,
     authenticate_worker,
     expire_worker_leases,
+    mark_worker_draining,
     record_heartbeat,
     record_worker_job_accepted,
     register_worker,
@@ -1272,6 +1275,107 @@ def test_job_lease_is_full_length_after_a_wait_for_the_attempt_row(
     assert _lease_ends(migrated_engine, seed.job_id) >= (
         database_time - TOLERANCE + timedelta(seconds=job_lease_seconds())
     )
+
+
+@pytest.mark.parametrize(
+    "path", ["authentication", "registration", "heartbeat", "drain"]
+)
+def test_the_worker_row_is_locked_before_its_credential(
+    seed: Seed, migrated_engine: Engine, path: str
+) -> None:
+    """One order on every path: a reconnect and the old socket must not deadlock."""
+    factory = create_session_factory(migrated_engine)
+    principal = _principal(migrated_engine)
+    connection_id = register_worker(factory, principal, REGISTRATION).connection_id
+    heartbeat = HeartbeatPayload(status="ONLINE", free_concurrency=1)
+    work: dict[str, Callable[[], object]] = {
+        "authentication": lambda: authenticate_worker(factory, WORKER_CREDENTIAL),
+        "registration": lambda: register_worker(factory, principal, REGISTRATION),
+        "heartbeat": lambda: record_heartbeat(
+            factory, principal, connection_id, heartbeat
+        ),
+        "drain": lambda: mark_worker_draining(factory, principal, connection_id),
+    }
+
+    def credential_is_free() -> None:
+        with Session(migrated_engine) as session:
+            session.execute(
+                select(WorkerCredential.id)
+                .where(WorkerCredential.worker_id == seed.worker_id)
+                .with_for_update(nowait=True)
+            ).one()
+
+    failures = _behind_the_worker_row(
+        migrated_engine, seed, work[path], lambda _: credential_is_free()
+    )
+
+    assert failures == []
+
+
+@pytest.mark.parametrize("change", ["revoked", "expired", "suspended", "disabled"])
+def test_a_credential_that_stops_working_during_the_wait_is_refused(
+    seed: Seed, migrated_engine: Engine, change: str
+) -> None:
+    """Authentication finds the worker without a lock, so it must check again."""
+    factory = create_session_factory(migrated_engine)
+    past = datetime.now(UTC) - timedelta(minutes=1)
+
+    def stop_working(holder: Session) -> None:
+        credential = update(WorkerCredential).where(
+            WorkerCredential.worker_id == seed.worker_id
+        )
+        holder.execute(
+            {
+                "revoked": credential.values(revoked_at=func.now()),
+                "expired": credential.values(expires_at=past),
+                "suspended": update(Tenant).values(status="suspended"),
+                "disabled": update(Worker)
+                .where(Worker.id == seed.worker_id)
+                .values(status="DISABLED"),
+            }[change]
+        )
+
+    failures = _behind_the_worker_row(
+        migrated_engine,
+        seed,
+        lambda: authenticate_worker(factory, WORKER_CREDENTIAL),
+        stop_working,
+    )
+
+    assert [type(failure) for failure in failures] == [WorkerAuthenticationError]
+    with Session(migrated_engine) as session:
+        assert session.scalars(select(WorkerCredential.last_used_at)).one() is None
+
+
+def _behind_the_worker_row(
+    engine: Engine,
+    seed: Seed,
+    work: Callable[[], object],
+    meanwhile: Callable[[Session], None],
+) -> list[BaseException]:
+    """Run ``meanwhile`` while ``work`` waits for the worker row; what ``work`` raised.
+
+    ``meanwhile`` gets the session that holds the row, which then commits.
+    """
+    failures: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            work()
+        except BaseException as error:  # noqa: BLE001
+            failures.append(error)
+
+    waiting = threading.Thread(target=run, daemon=True)
+    with Session(engine) as holder:
+        holder.execute(select(Worker).where(Worker.id == seed.worker_id).with_for_update())
+        blocker = _backend_pid(holder)
+        waiting.start()
+        _wait_until(engine, lambda _: _lock_waiters(engine, blocker) == 1)
+        meanwhile(holder)
+        holder.commit()
+    waiting.join(10)
+    assert not waiting.is_alive()
+    return failures
 
 
 def _row_to_hold(seed: Seed, row: str) -> Any:
