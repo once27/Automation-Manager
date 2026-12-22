@@ -145,6 +145,8 @@ def _job(name: str) -> str:
         ("worker-image", "workers"),
         ("native-worker", "workers"),
         ("windows-worker", "workers"),
+        ("windows-firewall", "workers"),
+        ("windows-native-worker", "workers"),
         ("dashboard", "dashboard"),
     ],
 )
@@ -159,15 +161,12 @@ def test_the_python_job_always_runs_and_the_summary_judges_the_rest() -> None:
     assert "if:" not in _job("python").split("steps:")[0]
     summary = _job("ci-ok")
     assert "if: always()" in summary
-    for name in (
-        "changes",
-        "python",
-        "worker-image",
-        "native-worker",
-        "windows-worker",
-        "dashboard",
-    ):
-        assert name in summary.split("steps:")[0]
+    # Every other job: one that is left out can fail while the summary is green.
+    jobs = CI.read_text(encoding="utf-8").split("\njobs:\n")[1]
+    names = re.findall(r"^  ([\w-]+):$", jobs, re.MULTILINE)
+    needed = re.findall(r"^      - ([\w-]+)$", summary.split("steps:")[0], re.MULTILINE)
+    assert "windows-native-worker" in names
+    assert sorted(needed) == sorted(set(names) - {"ci-ok"})
     # Never filter the whole workflow by path: a skipped required check waits forever.
     assert not re.search(
         r"^\s+paths(-ignore)?:", CI.read_text(encoding="utf-8"), re.MULTILINE

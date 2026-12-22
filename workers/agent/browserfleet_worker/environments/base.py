@@ -79,6 +79,14 @@ class BrowserEnvironment(ABC):
         """
         return
 
+    def public_error(self, error: BaseException) -> str:
+        """The text of an error from before the workflow began, as the tenant may
+        read it: without what only the host's operator may know.
+
+        Optional: by default the whole text.
+        """
+        return str(error)
+
     @abstractmethod
     async def capture_screenshot(self, page: Any) -> bytes | None:
         """Capture screenshot bytes from the active page if available."""

@@ -922,9 +922,13 @@ def test_the_broker_connection_does_not_keep_the_ids_of_a_row(
 
         reader: asyncio.Task[None] | None = None
 
+        def __init__(self) -> None:
+            super().__init__()
+            self.closed = asyncio.Event()
+
         async def publish(self, *args: Any, **kwargs: Any) -> bool:
             async def read() -> None:
-                await asyncio.sleep(0.05)
+                await self.closed.wait()
                 lines.logger.warning("the connection was closed")
 
             self.reader = asyncio.create_task(read())
@@ -934,6 +938,7 @@ def test_the_broker_connection_does_not_keep_the_ids_of_a_row(
         broker = Broker()
         assert await publish_pass(factory, broker) == 1
         assert broker.reader is not None
+        broker.closed.set()  # after the pass, however long its commit took
         await broker.reader
 
     asyncio.run(scenario())

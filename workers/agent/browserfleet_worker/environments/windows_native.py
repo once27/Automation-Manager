@@ -2,11 +2,18 @@
 
 Playwright and its browser run as the worker's own user, with no container around
 them, so the Chromium sandbox is always on. Headless Chromium only.
+
+Job pages go through an HTTP proxy only when PROXY_URL_VARIABLE names one:
+Chromium reads none of the HTTPS_PROXY variables that the worker's own connection
+and uploads use.
 """
 
 from __future__ import annotations
 
 import asyncio
+import os
+import re
+from typing import Any
 
 from playwright.async_api import Browser
 
@@ -20,6 +27,71 @@ from browserfleet_worker.environments.headed_check import close_checked_browser
 # How long one browser may take to open a page at startup, its launch included.
 _CHECK_SECONDS = 60
 
+# Neither name may end in "_PROXY": urllib, and so the worker's connection, would
+# take it for a proxy in the environment and no longer read the system's.
+PROXY_URL_VARIABLE = "BROWSERFLEET_BROWSER_PROXY_URL"
+PROXY_BYPASS_VARIABLE = "BROWSERFLEET_BROWSER_PROXY_BYPASS"
+
+_PROXY_URL = re.compile(
+    r"http://(\[[0-9a-f:.]+\]|[a-z0-9._-]+):([0-9]{1,5})/?", re.IGNORECASE
+)
+# No "<", which would let "<-loopback>" in, and no ";", which separates rules.
+_BYPASS_ENTRY = re.compile(r"[A-Za-z0-9._*:/\[\]-]+")
+# As Playwright writes them into a command line, which its errors quote.
+_PROXY_SWITCH = re.compile(r"(--proxy-(?:server|bypass-list)=)\S*")
+_REDACTED = "[redacted]"
+
+
+def _browser_proxy() -> dict[str, str] | None:
+    """Playwright's ``proxy`` option from the environment, or None without one.
+
+    No error quotes a setting: it can hold a password.
+    """
+    value = os.environ.get(PROXY_URL_VARIABLE)
+    if not value:
+        return None
+    match = _PROXY_URL.fullmatch(value)
+    if match is None or not 0 < int(match[2]) < 65536:
+        raise ValueError(
+            f"{PROXY_URL_VARIABLE} must be http://host:port, "
+            "with no user name or password"
+        )
+    # Unless a loopback name is bypassed, Playwright adds "<-loopback>", which
+    # sends loopback and link-local requests to the proxy, past the host firewall.
+    bypass = ["localhost"]
+    for entry in os.environ.get(PROXY_BYPASS_VARIABLE, "").split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        if _BYPASS_ENTRY.fullmatch(entry) is None:
+            raise ValueError(
+                f"{PROXY_BYPASS_VARIABLE} must be a comma-separated list of host "
+                "names, addresses or networks"
+            )
+        # A name covers its subdomains, as in NO_PROXY. To Chromium it is one host.
+        name = entry.lstrip(".")
+        if re.search("[A-Za-z]", name) and not set(name) & set("*/:[]"):
+            bypass += [name, f".{name}"]
+        else:
+            bypass.append(entry)
+    return {
+        "server": f"http://{match[1]}:{match[2]}",
+        "bypass": ",".join(dict.fromkeys(bypass)),
+    }
+
+
+def _private_names(proxy: dict[str, str]) -> list[str]:
+    """The proxy's host and the bypassed ones, bare, the longest first."""
+    server = proxy["server"].removeprefix("http://").rsplit(":", 1)[0]
+    names = {server.strip("[]")}
+    for entry in proxy["bypass"].split(","):
+        if entry == "localhost":  # ours, and no secret
+            continue
+        name = entry.split("://")[-1]
+        name = re.sub(r"^([^:]+|\[.*\]):[0-9]+$", r"\1", name)  # without a port
+        names.add(name.strip("[]").lstrip("*."))
+    return sorted(filter(None, names), key=len, reverse=True)
+
 
 class BrowserCheckError(RuntimeError):
     """An advertised browser cannot be used on this host."""
@@ -27,6 +99,10 @@ class BrowserCheckError(RuntimeError):
 
 class WindowsNativeEnvironment(DockerLinuxEnvironment):
     """The container adapter's driver and launch, for a Windows host."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._proxy = _browser_proxy()  # a bad setting stops the worker at startup
 
     async def launch_browser(
         self,
@@ -51,6 +127,34 @@ class WindowsNativeEnvironment(DockerLinuxEnvironment):
                     f"a windows_native worker keeps the sandbox on: {argument} refused"
                 )
         return await super().launch_browser(browser_name, headless, extra_args)
+
+    async def _launch(
+        self,
+        browser_name: str,
+        headless: bool,
+        extra_args: list[str] | None = None,
+        **options: Any,
+    ) -> Browser:
+        if self._proxy is not None:
+            options["proxy"] = self._proxy
+        return await super()._launch(browser_name, headless, extra_args, **options)
+
+    def public_error(self, error: BaseException) -> str:
+        """Without the proxy and the bypassed names: a launch error quotes the
+        command line, and Chromium's own lines. The worker's log keeps them."""
+        text = str(error)
+        if self._proxy is None:
+            return text
+        text = _PROXY_SWITCH.sub(rf"\1{_REDACTED}", text)
+        for name in _private_names(self._proxy):
+            # A whole name: a proxy called "proxy" is not cut out of "proxy-server".
+            text = re.sub(
+                rf"(?<![\w-]){re.escape(name)}(?![\w-])",
+                _REDACTED,
+                text,
+                flags=re.IGNORECASE,
+            )
+        return text
 
     def _sandbox_enabled(self) -> bool:
         return True  # whatever BROWSERFLEET_CHROMIUM_SANDBOX says
