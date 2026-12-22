@@ -316,9 +316,10 @@ class ExecutionManager:
                 )
             else:
                 logger.exception("job %s failed unexpectedly", dispatch.job_id)
+                text = self._environment.public_error(error)
                 failure = (
                     "EXECUTION_ERROR",
-                    f"unexpected browser execution error: {error}",
+                    f"unexpected browser execution error: {text}",
                 )
             screenshot = None
             if policy != "never" and failure[0] != "WORKER_SHUTDOWN":

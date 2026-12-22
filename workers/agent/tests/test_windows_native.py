@@ -14,8 +14,9 @@ import signal
 import subprocess
 import sys
 import textwrap
-from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager, suppress
+import urllib.request
+from collections.abc import AsyncGenerator, Generator
+from contextlib import asynccontextmanager, contextmanager, suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
@@ -59,6 +60,16 @@ if sys.platform == "win32":
     SEND_BREAK = signal.CTRL_BREAK_EVENT
 else:
     BREAK = SEND_BREAK = signal.SIGTERM
+
+
+_PROXY_URL = "BROWSERFLEET_BROWSER_PROXY_URL"
+_PROXY_BYPASS = "BROWSERFLEET_BROWSER_PROXY_BYPASS"
+
+
+@pytest.fixture(autouse=True)
+def _no_browser_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(_PROXY_URL, raising=False)
+    monkeypatch.delenv(_PROXY_BYPASS, raising=False)
 
 
 def _unavailable(what: str) -> None:
@@ -238,6 +249,350 @@ def test_a_headed_dispatch_fails_without_a_browser() -> None:
 
     assert result.error_code == "DISPLAY_UNAVAILABLE"
     assert environment._playwright is None
+
+
+# ------------------------------------------------------------- the browser proxy
+
+
+def _launched_with() -> dict[str, Any]:
+    environment = WindowsNativeEnvironment()
+    launches = _Launches()
+    environment._playwright = launches  # type: ignore[assignment]
+    asyncio.run(environment.launch_browser())
+    [options] = launches.options
+    return options
+
+
+@pytest.mark.parametrize("value", [None, ""])
+def test_without_the_setting_no_proxy_reaches_the_launch(
+    value: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # What a hand-run worker may have for its own connection says nothing here.
+    for name in ("HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "ALL_PROXY"):
+        monkeypatch.setenv(name, "http://other.invalid:3128")
+    if value is not None:
+        monkeypatch.setenv(_PROXY_URL, value)
+        monkeypatch.setenv(_PROXY_BYPASS, "corp.example")
+
+    assert "proxy" not in _launched_with()
+
+
+@pytest.mark.parametrize(
+    ("value", "server"),
+    [
+        ("http://proxy.corp.example:3128", "http://proxy.corp.example:3128"),
+        ("http://10.0.0.5:8080/", "http://10.0.0.5:8080"),
+        ("HTTP://[fd00::5]:8080", "http://[fd00::5]:8080"),
+    ],
+)
+def test_the_configured_proxy_reaches_the_browser_launch(
+    value: str, server: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(_PROXY_URL, value)
+
+    options = _launched_with()
+
+    # Without a loopback name Playwright adds "<-loopback>", which sends loopback
+    # and link-local requests to the proxy.
+    assert options["proxy"] == {"server": server, "bypass": "localhost"}
+    assert options["chromium_sandbox"] is True
+
+
+def test_a_bypassed_domain_covers_its_subdomains_as_no_proxy_does(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(_PROXY_URL, "http://proxy.corp.example:3128")
+    monkeypatch.setenv(
+        _PROXY_BYPASS,
+        " corp.example, .lab.test ,,intranet,10.1.2.3,10.0.0.0/8,*.a.test,"
+        "b.test:8443,localhost",
+    )
+
+    assert _launched_with()["proxy"]["bypass"].split(",") == [
+        "localhost",
+        "corp.example",
+        ".corp.example",
+        "lab.test",
+        ".lab.test",
+        "intranet",
+        ".intranet",
+        "10.1.2.3",
+        "10.0.0.0/8",
+        "*.a.test",
+        "b.test:8443",
+        ".localhost",
+    ]
+
+
+_SECRET = "s3cret-MARKER"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        f"http://user:{_SECRET}@proxy:3128",
+        f"http://{_SECRET}@proxy:3128",
+        f"user:{_SECRET}@proxy:3128",
+        f"http://user:pa/{_SECRET}@proxy:3128",
+        f"http://user:{_SECRET}",  # the "@host" left off: read as a port
+        f"https://{_SECRET}:3128",
+        f"socks5://{_SECRET}:1080",
+        f"{_SECRET}:3128",
+        f"http://{_SECRET}",
+        f"http://{_SECRET}:0",
+        f"http://{_SECRET}:65536",
+        f"http://{_SECRET}:3128/path",
+        f"http://{_SECRET}:3128?q",
+        f"http://{_SECRET}:3128#f",
+        f"http://{_SECRET} :3128",
+        f"http://[{_SECRET}:3128",
+    ],
+)
+def test_a_proxy_setting_that_cannot_be_used_is_refused_without_quoting_it(
+    value: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(_PROXY_URL, value)
+
+    with pytest.raises(ValueError, match=_PROXY_URL) as refused:
+        WindowsNativeEnvironment()
+
+    assert _SECRET not in str(refused.value)
+    assert refused.value.__cause__ is None
+    assert refused.value.__context__ is None
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        "<-loopback>",
+        "<local>",
+        f"a.test;<-loopback>{_SECRET}",
+        f"a.test {_SECRET}",
+        f"user@{_SECRET}",
+    ],
+)
+def test_a_bypass_entry_cannot_bring_back_proxied_loopback(
+    entry: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(_PROXY_URL, "http://proxy.corp.example:3128")
+    monkeypatch.setenv(_PROXY_BYPASS, f"corp.example,{entry}")
+
+    with pytest.raises(ValueError, match=_PROXY_BYPASS) as refused:
+        WindowsNativeEnvironment()
+
+    assert _SECRET not in str(refused.value)
+
+
+def test_a_bad_proxy_setting_stops_the_worker_without_logging_it(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv(_PROXY_URL, f"http://user:{_SECRET}@proxy:3128")
+
+    with caplog.at_level(logging.DEBUG):
+        code, recorder = _command(monkeypatch)
+
+    assert code == 1
+    assert recorder.built == []
+    assert f"worker stopped: {_PROXY_URL}" in caplog.text
+    assert _SECRET not in caplog.text
+
+
+def test_the_browser_settings_are_not_proxy_variables_to_the_worker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """urllib, and so the worker's own connection, takes any ``*_PROXY`` variable
+    for a proxy in the environment, and then ignores the system's."""
+    for name in list(os.environ):
+        if name.lower().endswith("_proxy"):
+            monkeypatch.delenv(name)
+    monkeypatch.setenv(_PROXY_URL, "http://proxy.corp.example:3128")
+    monkeypatch.setenv(_PROXY_BYPASS, "corp.example")
+
+    assert urllib.request.getproxies_environment() == {}
+
+
+class _FailsToLaunch(WindowsNativeEnvironment):
+    """Has Playwright start a program that rejects Chromium's arguments, so that the
+    launch fails for real, with the whole command line in the error."""
+
+    async def _launch(
+        self,
+        browser_name: str,
+        headless: bool,
+        extra_args: list[str] | None = None,
+        **options: Any,
+    ) -> Any:
+        return await super()._launch(
+            browser_name,
+            headless,
+            extra_args,
+            executable_path=sys.executable,
+            **options,
+        )
+
+
+def test_a_failed_launch_does_not_tell_the_tenant_the_proxy(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Playwright lowercases the host and drops the default port.
+    monkeypatch.setenv(_PROXY_URL, "http://Egress.Corp.Example:80")
+    monkeypatch.setenv(_PROXY_BYPASS, "Hidden-Intranet.example,10.20.0.0/16")
+
+    async def run() -> Any:
+        manager = ExecutionManager(environment=_FailsToLaunch())
+        try:
+            return await manager.execute_job(dispatch_payload_for())
+        finally:
+            await manager.close()
+
+    result = asyncio.run(run())
+
+    assert result.error_code == "EXECUTION_ERROR"
+    message = result.error_message or ""
+    assert "BrowserType.launch: " in message
+    assert "--proxy-server=[redacted]" in message
+    assert "--proxy-bypass-list=[redacted]" in message
+    for private in ("egress.corp.example", "hidden-intranet.example", "10.20.0.0"):
+        assert private not in message.lower()
+        assert private in caplog.text.lower()  # the operator's own log keeps it
+
+
+class _DiesAfterLaunch(FakeEnvironment, WindowsNativeEnvironment):
+    """A browser that dies once launched: Playwright then adds its logs, the command
+    line and Chromium's own lines, to whatever call fails."""
+
+    text = (
+        "Browser.new_context: Target page, context or browser has been closed\n"
+        "Browser logs:\n<launching> chrome.exe --headless "
+        "--proxy-server=http://proxy:3128 "
+        "--proxy-bypass-list=localhost;intra;*.intra --no-sandbox-here\n"
+        "[pid=1][err] cannot resolve PROXY while asking intra and www.intra\n"
+        "[pid=1][err] proxying through a proxy-like intranet"
+    )
+
+    def __init__(self) -> None:
+        WindowsNativeEnvironment.__init__(self)
+        FakeEnvironment.__init__(self)
+
+    async def create_context(self, browser: Any, options: Any = None) -> Any:
+        raise PlaywrightError(self.text)
+
+
+def _message_of(environment: BrowserEnvironment) -> str:
+    result = asyncio.run(
+        ExecutionManager(environment=environment).execute_job(dispatch_payload_for())
+    )
+    return result.error_message or ""
+
+
+def test_a_browser_that_dies_after_launch_does_not_tell_the_proxy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(_PROXY_URL, "http://proxy:3128")
+    monkeypatch.setenv(_PROXY_BYPASS, ".intra:8080")
+
+    message = _message_of(_DiesAfterLaunch())
+
+    assert "--proxy-server=[redacted] " in message
+    assert "--proxy-bypass-list=[redacted] --no-sandbox-here" in message
+    assert "cannot resolve [redacted] while asking [redacted] and" in message
+    assert "www.intra" not in message
+    # A short name is not cut out of other words.
+    assert "proxying through a proxy-like intranet" in message
+    assert "localhost" not in message
+
+
+def test_without_a_proxy_a_launch_error_is_reported_whole() -> None:
+    environment = _DiesAfterLaunch()
+
+    assert _message_of(environment) == (
+        f"unexpected browser execution error: {environment.text}"
+    )
+
+
+class _RecordingProxy(BaseHTTPRequestHandler):
+    """Answers every page itself, and records which hosts were asked of it."""
+
+    seen: list[str]
+
+    def do_GET(self) -> None:
+        self.seen.append(self.path)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html")
+        self.send_header("Content-Length", "22")
+        self.end_headers()
+        self.wfile.write(b"<title>proxied</title>")
+
+    def do_CONNECT(self) -> None:
+        self.seen.append(f"CONNECT {self.path}")
+        self.send_error(502)
+
+    def log_message(self, format: str, *args: Any) -> None:
+        pass
+
+
+@contextmanager
+def _serving(
+    handler: type[BaseHTTPRequestHandler],
+) -> Generator[int]:
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    server.daemon_threads = True
+    Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield server.server_port
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_chromium_proxies_job_pages_but_not_loopback_or_link_local(
+    windows_chromium: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[str] = []
+    proxy = type("Proxy", (_RecordingProxy,), {"seen": seen})
+
+    async def visit(urls: list[str]) -> dict[str, str]:
+        environment = WindowsNativeEnvironment()
+        results: dict[str, str] = {}
+        try:
+            browser = await environment.launch_browser()
+            page = await (await environment.create_context(browser)).new_page()
+            for url in urls:
+                try:
+                    await page.goto(url, timeout=5000)
+                    results[url] = await page.title()
+                except PlaywrightError as error:
+                    results[url] = f"failed: {error}"
+            await environment.close_browser(browser)
+        finally:
+            await environment.stop()
+        return results
+
+    with _serving(proxy) as proxy_port, _serving(_Page) as page_port:
+        monkeypatch.setenv(_PROXY_URL, f"http://127.0.0.1:{proxy_port}")
+        monkeypatch.setenv(_PROXY_BYPASS, "skipped.invalid")
+        proxied = "http://job-page.invalid/"
+        local = [f"http://127.0.0.1:{page_port}/", f"http://localhost:{page_port}/"]
+        skipped = ["http://skipped.invalid/", "http://sub.skipped.invalid/"]
+        link_local = ["http://169.254.77.77/", "http://[fe80::77]/"]
+        secure = "https://secure-page.invalid/"
+
+        results = asyncio.run(visit([proxied, *local, *skipped, *link_local, secure]))
+
+    assert results[proxied] == "proxied"
+    assert proxied in seen
+    assert "CONNECT secure-page.invalid:443" in seen
+    assert [results[url] for url in local] == ["windows", "windows"]
+    for url in [*skipped, *link_local]:
+        assert results[url].startswith("failed:"), url
+    for host in (
+        "127.0.0.1:" + str(page_port),
+        "localhost",
+        "skipped",
+        "169.254.",
+        "fe80",
+    ):
+        assert [request for request in seen if host in request] == [], host
 
 
 # -------------------------------------------------------------- the startup check

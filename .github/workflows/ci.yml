@@ -276,6 +276,25 @@ jobs:
       - name: Run a job in a sandboxed Chromium
         run: uv run --directory workers/agent python ../windows/smoke.py
 
+  # The firewall rules that keep job pages off cloud metadata services, made,
+  # tried and removed on a throwaway machine. A job of its own, so that a failure
+  # of the service check below does not hide it.
+  windows-firewall:
+    name: Windows firewall rules for job pages
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: astral-sh/setup-uv@v10.3.3
+        with:
+          version: "0.13.7"
+          enable-cache: true
+
+      - name: Prove the rules block metadata addresses, and remove them
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File workers/windows/check_firewall.ps1
+
   # The same worker as a Windows service under its own account, which the job above
   # does not show. The script installs and removes it, so only on a throwaway machine.
   windows-native-worker:
