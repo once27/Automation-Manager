@@ -10,6 +10,7 @@ from uuid import UUID
 
 from sqlalchemy import select
 
+from browserfleet_api.artifacts.cli import add_artifact_commands
 from browserfleet_api.db.config import get_database_url
 from browserfleet_api.db.models import ApiKey, Tenant
 from browserfleet_api.db.session import create_engine, create_session_factory
@@ -105,6 +106,7 @@ def _parser() -> argparse.ArgumentParser:
     add_pool_commands(
         commands, tenant_slug=_tenant_slug, positive_int=_positive_int
     )
+    add_artifact_commands(commands, tenant_slug=_tenant_slug)
     tenant_limit = commands.add_parser(
         "set-tenant-limit",
         help="limit how many of a tenant's jobs may be on workers at once",

@@ -11,6 +11,11 @@ from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from browserfleet_api.artifacts.retention import (
+    CleanUpThread,
+    default_retention_days,
+    log_retention_default,
+)
 from browserfleet_api.artifacts.router import router as artifacts_router
 from browserfleet_api.artifacts.storage import load_artifact_store
 from browserfleet_api.broker.config import load_broker_settings
@@ -38,6 +43,7 @@ from browserfleet_api.workers.service import expire_worker_leases
 from browserfleet_api.workflows import router as workflows_router
 
 _WORKER_LEASE_SWEEP_INTERVAL_SECONDS = 15
+ARTIFACT_CLEAN_UP_INTERVAL_SECONDS = 300
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +70,7 @@ async def lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
     """
     configure_request_logging()
     job_lease_seconds()  # a bad setting stops the start, not the first dispatch
+    default_retention_days()
     # A missing or unsafe broker setting stops the start (D17): a forgotten variable
     # must not give workers that never receive jobs. A broker that is merely down
     # does not: REST is served and delivery resumes when it is back (D16).
@@ -99,9 +106,20 @@ async def lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
             interval_seconds=_WORKER_LEASE_SWEEP_INTERVAL_SECONDS,
         )
     )
+    artifact_clean_up: CleanUpThread | None = None
+    if application.state.artifact_store is not None:
+        log_retention_default()
+        artifact_clean_up = CleanUpThread(
+            application.state.session_factory,
+            application.state.artifact_store,
+            interval_seconds=ARTIFACT_CLEAN_UP_INTERVAL_SECONDS,
+        )
+        artifact_clean_up.start()
     try:
         yield
     finally:
+        if artifact_clean_up is not None:
+            artifact_clean_up.stop()
         await delivery.stop()
         liveness_task.cancel()
         with suppress(asyncio.CancelledError):

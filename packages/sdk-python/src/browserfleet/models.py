@@ -108,6 +108,8 @@ class Artifact(_Model):
     #: ``sha256:<hex>`` of the stored bytes.
     checksum: str
     created_at: datetime
+    #: When it stops being available. ``None`` if it is kept, or the API is older.
+    retention_until: datetime | None = None
 
 
 class ArtifactList(_Model):
