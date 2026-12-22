@@ -129,6 +129,88 @@ services:
           create_host_path: false
     logging: *default-logging
 
+  # Off unless asked for, and not part of the profile "metrics":
+  # docker compose --profile metrics --profile grafana up -d prometheus grafana
+  grafana:
+    image: grafana/grafana:13.4.1
+    profiles: ["grafana"]
+    restart: unless-stopped
+    # User "admin", with the password from the user's file: without one Grafana does
+    # not start (its own default is admin/admin). $$ is a literal $ for the shell.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        # UTF-16, which ">" in Windows PowerShell 5.1 writes, or a byte order mark:
+        # Grafana would take the extra bytes as part of the password.
+        not_plain() {
+          od -An -tx1 "$$1" 2>/dev/null | tr -d '\n' | grep -Eq '^ (ff fe|fe ff|ef bb bf)| 00'
+        }
+        rewrite="is not plain text (UTF-16, or a byte order mark). Write it again with Set-Content -Encoding ascii (LOCAL_DEVELOPMENT.md)."
+        if not_plain /etc/grafana/admin-password; then
+          echo "Grafana not started: the file of BROWSERFLEET_GRAFANA_PASSWORD_FILE $$rewrite" >&2
+          exit 1
+        fi
+        password=$$(tr -d '\r' < /etc/grafana/admin-password)
+        case "$$password" in
+          '' | *[[:space:]]*)
+            echo "Grafana not started: BROWSERFLEET_GRAFANA_PASSWORD_FILE must name a readable file holding one password, in ASCII or UTF-8 and without spaces (LOCAL_DEVELOPMENT.md)." >&2
+            exit 1
+            ;;
+        esac
+        if not_plain /etc/grafana/prometheus-password; then
+          echo "Panels will show an error (401): the file of BROWSERFLEET_PROMETHEUS_PASSWORD_FILE $$rewrite" >&2
+        fi
+        unset password
+        exec /run.sh
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      # Read by Grafana itself, so that the password is not in the environment.
+      GF_SECURITY_ADMIN_PASSWORD: $$__file{/etc/grafana/admin-password}
+      # Without a login nothing of BrowserFleet can be read: no anonymous or public pages,
+      # snapshots or sign-up. Open are only the sign-in page, the health checks and the
+      # API description, which tell what version this is.
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_PUBLIC_DASHBOARDS_ENABLED: "false"
+      GF_SNAPSHOTS_ENABLED: "false"
+      GF_METRICS_ENABLED: "false"
+      # No calls to the internet.
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"
+      GF_PLUGINS_PREINSTALL_AUTO_UPDATE: "false"
+      GF_PLUGINS_PLUGIN_ADMIN_ENABLED: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+      GF_SECURITY_DISABLE_GRAVATAR: "true"
+    ports:
+      # 3000 is the BrowserFleet dashboard's.
+      - "127.0.0.1:${GRAFANA_PORT:-3001}:3000"
+    # In memory: the dashboards come from files, and no password is kept on disk.
+    tmpfs:
+      - /var/lib/grafana:uid=472,gid=0,mode=0700,size=256m
+    volumes:
+      - ./infra/grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./infra/grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./infra/grafana/dashboards:/etc/grafana/dashboards:ro
+      # Without the variable, a placeholder that is no password.
+      - type: bind
+        source: ${BROWSERFLEET_GRAFANA_PASSWORD_FILE:-./infra/grafana-password.unset}
+        target: /etc/grafana/admin-password
+        read_only: true
+        bind:
+          create_host_path: false
+      # The text of the Prometheus password. Without the variable, a placeholder that
+      # is no password: the panels then show an error.
+      - type: bind
+        source: ${BROWSERFLEET_PROMETHEUS_PASSWORD_FILE:-./infra/prometheus-password-text.unset}
+        target: /etc/grafana/prometheus-password
+        read_only: true
+        bind:
+          create_host_path: false
+    logging: *default-logging
+
 volumes:
   postgres_data:
   rabbitmq_data:

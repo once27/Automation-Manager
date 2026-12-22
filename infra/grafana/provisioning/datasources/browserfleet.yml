@@ -1,0 +1,17 @@
+# The local Prometheus of compose.yaml. Grafana reads the password from the mounted
+# file and drops the line ending, so nothing secret is written here.
+apiVersion: 1
+datasources:
+  - name: BrowserFleet Prometheus
+    uid: browserfleet-prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: false
+    basicAuth: true
+    basicAuthUser: admin
+    secureJsonData:
+      basicAuthPassword: $__file{/etc/grafana/prometheus-password}
+    jsonData:
+      timeInterval: 15s # scrape_interval of infra/prometheus.yml
