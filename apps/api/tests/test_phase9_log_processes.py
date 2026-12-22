@@ -230,6 +230,8 @@ def test_every_process_writes_json_lines(
         assert accepted.status_code == 202, accepted.text
         failed = client.post("/api/v1/jobs", json={**job, "priority": 7})
         assert failed.status_code == 500
+        # uvicorn closes it after this: the next request must not be sent on it.
+        assert failed.headers["Connection"] == "close"
         assert client.get(f"/api/v1/jobs/{KEY}").status_code == 422
         address = f"ws://127.0.0.1:{port}/api/v1/workers/connect?token={SECRET}"
         with connect(

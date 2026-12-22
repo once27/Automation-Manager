@@ -326,6 +326,27 @@ def test_fake_api_ignores_a_command_until_its_line_is_complete(tmp_path: Path) -
     assert fake.complete_lines(tmp_path / "none.txt") == []
 
 
+# --- what the installer pins
+
+
+def test_installer_pins_uv_and_an_exact_python() -> None:
+    installer = (WINDOWS / "install.ps1").read_text(encoding="utf-8")
+    pins = dict(
+        re.findall(
+            r"(?m)^\$(UvVersion|PythonVersion|WrapperSha256) = '([^']+)'", installer
+        )
+    )
+    ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+
+    assert re.fullmatch(r"3\.12\.\d+", pins["PythonVersion"])
+    assert f'version: "{pins["UvVersion"]}"' in ci
+    assert re.fullmatch(r"[0-9a-f]{64}", pins["WrapperSha256"])
+    assert "/releases/download/v2.15.0/WinSW.NET462.exe" in installer
+    # One copy of the pins and of the list of files a release holds.
+    check = (WINDOWS / "check_native.ps1").read_text(encoding="utf-8")
+    assert not re.search(r"(?m)^\$(UvVersion|WrapperSha256|ReleaseFiles) =", check)
+
+
 # --- check_native.ps1's look at the running worker's token
 
 CHECK_SCRIPT = WINDOWS / "check_native.ps1"
@@ -438,3 +459,65 @@ try {{ Assert-WorkerToken 1 '{_SERVICE}'; 'passed' }} catch {{ $_.Exception.Mess
         assert complaint in said
     else:
         assert said == "passed"
+
+
+# --- check_native.ps1's look at the services' profiles
+
+_LOADED_WARNING = "WARNING: $(Get-LoadedProfileWarning $CheckName 'S-1-5-80-2')"
+_REMOVING = "removing the profile of $CheckName, try 1 (Loaded=False, )"
+
+
+@windows_only
+@pytest.mark.parametrize(
+    ("installer_says", "mounted", "left", "was_there", "none_left"),
+    [
+        # Removed, as it should be.
+        (_REMOVING, "", False, True, True),
+        # The one that is accepted: loaded now, and the installer said so.
+        (_LOADED_WARNING, "S-1-5-80-2", True, True, True),
+        (_LOADED_WARNING, "S-1-5-80-2_Classes", True, True, True),
+        # Loaded, but the installer did not say so.
+        (_REMOVING, "S-1-5-80-2", True, True, False),
+        ("nothing", "S-1-5-80-2", True, False, False),
+        # Said, but not loaded now, or another account's.
+        (_LOADED_WARNING, "", True, False, False),
+        (_LOADED_WARNING, "S-1-5-80-1", True, False, False),
+        (
+            "WARNING: $(Get-LoadedProfileWarning $ServiceName 'S-1-5-80-1')",
+            "S-1-5-80-2",
+            True,
+            False,
+            False,
+        ),
+        # Never there: its absence shows nothing.
+        ("nothing", "", False, False, True),
+    ],
+)
+def test_check_native_accepts_only_a_profile_that_is_loaded_and_said_to_be(
+    tmp_path: Path,
+    installer_says: str,
+    mounted: str,
+    left: bool,
+    was_there: bool,
+    none_left: bool,
+) -> None:
+    said = _powershell(
+        tmp_path,
+        f"""
+function Get-ServiceSid($Name) {{ if ($Name -eq $CheckName) {{ 'S-1-5-80-2' }} else {{ 'S-1-5-80-1' }} }}
+function Get-MountedHives {{ 'S-1-5-18', '{mounted}' }}
+function Test-ServiceProfile($Name) {{ ${str(left).lower()} }}
+function Invoke-Installer($Action) {{ Write-Host 'before'; Write-Host "{installer_says}"; return 0 }}
+Step-Installer 'Install' | Out-Null
+try {{ Assert-ProfileWasThere $CheckName; 'there=True' }} catch {{ "there=False $($_.Exception.Message)" }}
+try {{ Assert-NoServiceProfile $CheckName; 'none=True' }} catch {{ "none=False $($_.Exception.Message)" }}
+# A later step that says nothing of it does not inherit the warning.
+function Invoke-Installer($Action) {{ return 0 }}
+Step-Installer 'Uninstall'
+try {{ Assert-NoServiceProfile $CheckName; 'later=True' }} catch {{ 'later=False' }}
+""",
+    )
+
+    assert f"there={was_there}" in said
+    assert f"none={none_left}" in said
+    assert f"later={not left}" in said

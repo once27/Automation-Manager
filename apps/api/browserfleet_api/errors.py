@@ -130,5 +130,7 @@ async def unhandled_error_handler(request: Request, _error: Exception) -> JSONRe
                 "details": None,
             }
         },
-        headers={"X-Request-ID": request_id},
+        # uvicorn closes the connection after an unhandled error. Unless told, a
+        # client sends its next request on it, and loses that request.
+        headers={"X-Request-ID": request_id, "Connection": "close"},
     )
