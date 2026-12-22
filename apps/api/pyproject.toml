@@ -10,6 +10,7 @@ dependencies = [
     "fastapi==0.136.1",
     "httpx2==2.16.2",
     "minio==7.2.20",
+    "prometheus-client==0.27.0",
     "psycopg[binary]==3.2.12",
     "sqlalchemy==2.0.44",
     "uvicorn==0.46.0",

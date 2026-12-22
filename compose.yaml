@@ -82,8 +82,56 @@ services:
       start_period: 10s
     logging: *default-logging
 
+  # Off unless asked for: docker compose --profile metrics up -d prometheus
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    profiles: ["metrics"]
+    restart: unless-stopped
+    # Local containers can reach the published port, so it always asks for a password
+    # (user "admin"). The web config is written here from the user's bcrypt hash:
+    # without one Prometheus does not start. $$ is a literal $ for the shell.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        hash=$$(tr -d ' \r\n' < /etc/prometheus/password-hash)
+        case "$$hash" in
+          '$$2'[aby]'$$'*) ;;
+          *)
+            echo "Prometheus not started: BROWSERFLEET_PROMETHEUS_PASSWORD_HASH_FILE must name a file holding a bcrypt hash (LOCAL_DEVELOPMENT.md)." >&2
+            exit 1
+            ;;
+        esac
+        printf 'basic_auth_users:\n  admin: "%s"\n' "$$hash" > /tmp/web.yml || exit 1
+        exec /bin/prometheus --config.file=/etc/prometheus/prometheus.yml --storage.tsdb.path=/prometheus --web.config.file=/tmp/web.yml
+    ports:
+      - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./infra/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+      # The exporter's token. Without the variable, a placeholder that is no token:
+      # the target then shows 401. A variable naming a missing file is not caught
+      # by Docker Desktop, which makes a directory there.
+      - type: bind
+        source: ${BROWSERFLEET_METRICS_TOKEN_FILE:-./infra/metrics-token.unset}
+        target: /etc/prometheus/metrics-token
+        read_only: true
+        bind:
+          create_host_path: false
+      # Without the variable, a placeholder that is no hash.
+      - type: bind
+        source: ${BROWSERFLEET_PROMETHEUS_PASSWORD_HASH_FILE:-./infra/prometheus-password.unset}
+        target: /etc/prometheus/password-hash
+        read_only: true
+        bind:
+          create_host_path: false
+    logging: *default-logging
+
 volumes:
   postgres_data:
   rabbitmq_data:
   redis_data:
   minio_data:
+  prometheus_data:
