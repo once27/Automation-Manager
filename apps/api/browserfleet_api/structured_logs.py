@@ -23,7 +23,7 @@ import sys
 import threading
 import time
 import traceback
-from collections.abc import Generator, Mapping
+from collections.abc import Callable, Generator
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from datetime import UTC, datetime
@@ -39,6 +39,7 @@ FIELDS = (
     "tenant_id",
     "api_key_id",
     "job_id",
+    "trace_id",
     "attempt_id",
     "worker_id",
     "execution_id",
@@ -109,6 +110,19 @@ def as_uuid(value: object) -> UUID | None:
         return UUID(value)
     except ValueError:
         return None
+
+
+# Set by ``tracing``, which imports this module, while traces are made.
+_trace_lookup: Callable[[UUID], str | None] | None = None
+
+
+def set_trace_lookup(lookup: Callable[[UUID], str | None] | None) -> None:
+    """How to find the trace ID of a line that names a job; ``None``: no traces.
+
+    Asked in one place, so no log call has to give it.
+    """
+    global _trace_lookup
+    _trace_lookup = lookup
 
 
 # ------------------------------------------------------------------------ secrets
@@ -368,7 +382,8 @@ def _message(record: logging.LogRecord) -> str:
     return text
 
 
-def _field(value: object) -> str | int | float | bool | None:
+def safe_field(value: object) -> str | int | float | bool | None:
+    """What a log line or a span may show of one value, or ``None``."""
     if isinstance(value, UUID):
         return str(value)
     if isinstance(value, str):
@@ -410,9 +425,12 @@ def _entry(record: logging.LogRecord, service: str) -> dict[str, object]:
         # reports a lost task when it is freed, in whatever context runs then.
         context.clear()
     # What the call itself says goes before the context.
-    known: Mapping[str, object] = {**context, **record.__dict__}
+    known: dict[str, object] = {**context, **record.__dict__, "trace_id": None}
+    job_id = as_uuid(known.get("job_id"))
+    if _trace_lookup is not None and job_id is not None:
+        known["trace_id"] = _trace_lookup(job_id)
     for name in FIELDS:
-        value = _field(known.get(name))
+        value = safe_field(known.get(name))
         if value is not None:
             entry[name] = value
     if errors:

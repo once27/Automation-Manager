@@ -36,7 +36,9 @@ class RequestIdMiddleware:
         # Never taken back: the server logs an unhandled error after this returns, and
         # needs the IDs. The next request starts its own.
         start_log_context(request_id=request_id)
-        scope.setdefault("state", {})["request_id"] = request_id
+        state: dict[str, Any] = scope.setdefault("state", {})
+        state["request_id"] = request_id
+        state["started_ns"] = time.time_ns()
         status = 500
 
         async def send_with_request_id(message: Message) -> None:

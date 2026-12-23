@@ -11,6 +11,7 @@ Delivery is at-least-once, so everything here is safe to repeat (ADR-0004).
 import asyncio
 import logging
 import math
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -52,6 +53,7 @@ from browserfleet_api.jobs.dispatch_message import (
 )
 from browserfleet_api.jobs.service import seconds_until_deadline
 from browserfleet_api.structured_logs import bind_log_context, log_context
+from browserfleet_api.tracing import record_span
 from browserfleet_api.workers.connections import WorkerConnectionRegistry
 from browserfleet_api.workers.disabling import disconnect_disabled_worker
 from browserfleet_api.workers.protocol import (
@@ -269,6 +271,22 @@ def cancel_applies(
         return worker is not None and declares_feature(worker, FEATURE_JOB_CANCEL)
 
 
+def _record_delivery(
+    message: DispatchMessage | CancelMessage, started: int, sent: bool | None
+) -> None:
+    """The span of one message, in the process that holds the worker's socket."""
+    if sent is None:
+        return
+    what = "dispatch" if isinstance(message, DispatchMessage) else "cancel"
+    record_span(
+        "job.deliver",
+        message.job_id,
+        started=started,
+        dispatch_id=message.dispatch_id,
+        event=f"{what}.{'sent' if sent else 'dropped'}",
+    )
+
+
 class DeliveryHandler:
     """Decide what a message from the broker means, and settle it."""
 
@@ -305,11 +323,12 @@ class DeliveryHandler:
         message: DispatchMessage | CancelMessage | ControlMessage,
         delivery: Delivery,
     ) -> None:
+        started = time.time_ns()
         try:
             if isinstance(message, DispatchMessage):
-                await self._dispatch(message)
+                _record_delivery(message, started, await self._dispatch(message))
             elif isinstance(message, CancelMessage):
-                await self._cancel(message)
+                _record_delivery(message, started, await self._cancel(message))
             else:
                 await self._control(message)
         except _TRANSIENT:
@@ -332,7 +351,8 @@ class DeliveryHandler:
         except Exception:  # noqa: BLE001  (the channel closed: the broker redelivers)
             logger.debug("could not settle a broker message", exc_info=False)
 
-    async def _dispatch(self, message: DispatchMessage) -> None:
+    async def _dispatch(self, message: DispatchMessage) -> bool | None:
+        """Whether it was sent; ``None`` if the socket is not held here."""
         connection_id = self._registry.connection_id_of(message.worker_id)
         if connection_id is None:
             logger.info(
@@ -340,7 +360,7 @@ class DeliveryHandler:
                 message.dispatch_id,
                 message.worker_id,
             )
-            return
+            return None
         plan = await asyncio.to_thread(
             plan_dispatch, self._session_factory, message, connection_id=connection_id
         )
@@ -351,7 +371,7 @@ class DeliveryHandler:
                 message.job_id,
                 plan,
             )
-            return
+            return False
         bind_log_context(attempt_id=plan.attempt_id)
         try:
             text = await asyncio.to_thread(build_message, plan, self._store())
@@ -364,7 +384,7 @@ class DeliveryHandler:
                 message.job_id,
                 type(error).__name__,
             )
-            return
+            return False
         sent = await self._registry.send_if_current(
             message.worker_id, connection_id, text, timeout=self._send_timeout
         )
@@ -374,7 +394,7 @@ class DeliveryHandler:
                 message.dispatch_id,
                 message.job_id,
             )
-            return
+            return False
         await asyncio.to_thread(
             stamp_delivered,
             self._session_factory,
@@ -388,12 +408,16 @@ class DeliveryHandler:
             message.worker_id,
             extra={"event": "dispatch.sent"},
         )
+        return True
 
-    async def _cancel(self, message: CancelMessage) -> None:
-        """If it is not sent, the worker's next heartbeat finds the request again."""
+    async def _cancel(self, message: CancelMessage) -> bool | None:
+        """If it is not sent, the worker's next heartbeat finds the request again.
+
+        Returns what ``_dispatch`` does.
+        """
         connection_id = self._registry.connection_id_of(message.worker_id)
         if connection_id is None:
-            return
+            return None
         applies = await asyncio.to_thread(
             cancel_applies, self._session_factory, message, connection_id=connection_id
         )
@@ -404,7 +428,7 @@ class DeliveryHandler:
                 message.job_id,
                 message.worker_id,
             )
-            return
+            return False
         text = job_cancel_envelope(
             message.worker_id,
             JobCancelPayload(
@@ -414,7 +438,7 @@ class DeliveryHandler:
                 reason=CANCEL_REQUESTED_REASON,
             ),
         ).model_dump_json()
-        await self._registry.send_if_current(
+        return await self._registry.send_if_current(
             message.worker_id, connection_id, text, timeout=self._send_timeout
         )
 

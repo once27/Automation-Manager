@@ -8,6 +8,7 @@ confirm and before the commit publishes the row again: consumers are idempotent
 
 import asyncio
 import logging
+import time
 from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any, Literal, cast
@@ -20,6 +21,7 @@ from browserfleet_api.broker.messages import classify
 from browserfleet_api.broker.transport import BrokerUnavailable, Publisher
 from browserfleet_api.db.models import OutboxEvent
 from browserfleet_api.structured_logs import as_uuid
+from browserfleet_api.tracing import record_span
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +52,28 @@ def _log_fields(row: ClaimedRow) -> dict[str, object]:
     """
     names = ("tenant_id", "job_id", "worker_id", "dispatch_id")
     return {"outbox_id": row.id, **{n: as_uuid(row.payload.get(n)) for n in names}}
+
+
+def _record_publish(row: ClaimedRow, kind: str, started: int, *, routed: bool) -> None:
+    """The span of a message about one run. Other rows are events nobody waits for."""
+    ids = _log_fields(row)
+    job_id, dispatch_id = ids["job_id"], ids["dispatch_id"]
+    if kind == "event" or not (
+        isinstance(job_id, UUID) and isinstance(dispatch_id, UUID)
+    ):
+        return
+    what = "dispatch" if kind == "dispatch" else "cancel"
+    record_span(
+        "job.publish",
+        job_id,
+        started=started,
+        dispatch_id=dispatch_id,
+        failed=not routed,
+        event=f"{what}.{'published' if routed else 'unroutable'}",
+        outbox_id=row.id,
+        tenant_id=ids["tenant_id"],
+        worker_id=ids["worker_id"],
+    )
 
 
 class ClaimedBatch:
@@ -163,6 +187,7 @@ async def publish_pass(
                 event_type=row.event_type,
                 payload=row.payload,
             )
+            started = time.time_ns()
             routed = await publisher.publish(
                 outgoing.target,
                 outgoing.routing_key,
@@ -172,6 +197,7 @@ async def publish_pass(
             )
             if routed:
                 decisions[row.id] = "published"
+                _record_publish(row, outgoing.kind, started, routed=True)
                 if outgoing.kind == "dispatch":
                     dispatches.append(row)
             elif outgoing.kind == "control":
@@ -187,6 +213,7 @@ async def publish_pass(
                     extra=_log_fields(row),
                 )
                 decisions[row.id] = "failed"
+                _record_publish(row, outgoing.kind, started, routed=False)
             # else: left pending, tried again on the next pass
     except BaseException:
         await asyncio.to_thread(batch.abandon)

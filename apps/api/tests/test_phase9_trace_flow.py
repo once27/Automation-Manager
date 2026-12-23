@@ -1,0 +1,648 @@
+# ruff: noqa: F811
+# pyright: reportUnusedImport=false
+"""The spans of real jobs: one trace each, with the right parents and IDs."""
+
+import time
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from functools import partial
+from typing import Any
+from uuid import UUID, uuid4
+
+import pytest
+from broker_support import FakeBroker
+from browserfleet_api import tracing
+from browserfleet_api.broker.publisher import publish_pass
+from browserfleet_api.db.models import ApiInstance, Job, JobAttempt, OutboxEvent
+from browserfleet_api.db.session import create_session_factory
+from browserfleet_api.jobs import router, service
+from browserfleet_api.jobs.leases import MAX_DISPATCH_FAILURES
+from browserfleet_api.scheduler.dispatch import Outcome
+from browserfleet_api.tracing import span_id_for
+from fastapi.testclient import TestClient
+from log_support import (
+    SECRET,
+    Lines,
+    clean_logging,  # noqa: F401  (fixture)
+    lines,  # noqa: F401  (fixture)
+)
+from scheduling_support import (
+    assign,
+    make_job,
+    make_tenant,
+    make_worker,
+    make_workflow,
+    migrated_engine,  # noqa: F401  (fixture)
+    run_dispatch_pass,
+)
+from sqlalchemy import Engine, select, update
+from sqlalchemy.orm import Session, sessionmaker
+from test_phase9_log_correlation import (
+    Worker,
+    _api,  # pyright: ignore[reportPrivateUsage]
+    _connect,  # pyright: ignore[reportPrivateUsage]
+    _submit,  # pyright: ignore[reportPrivateUsage]
+    _tenant,  # pyright: ignore[reportPrivateUsage]
+    _wait,  # pyright: ignore[reportPrivateUsage]
+)
+from trace_support import (
+    Spans,
+    spans,  # noqa: F401  (fixture)
+)
+
+JOBS = "/api/v1/jobs"
+Factory = sessionmaker[Session]
+# The database in a container can be a little ahead of or behind this machine.
+SLACK = 5_000_000_000
+
+
+@pytest.fixture
+def factory(migrated_engine: Engine) -> Factory:
+    return create_session_factory(migrated_engine)
+
+
+@pytest.fixture
+def client(factory: Factory, lines: Lines, spans: Spans) -> Iterator[TestClient]:
+    with _api(factory) as client:
+        yield client
+
+
+# --------------------------------------------------------------- the whole journey
+
+
+def test_spans_name_request_job_attempt_and_worker(
+    client: TestClient, factory: Factory, spans: Spans, lines: Lines
+) -> None:
+    before = time.time_ns()
+    tenant = _tenant(factory)
+    job_id, request_id = _submit(client, tenant)
+    with _connect(client, tenant) as socket:
+        worker = Worker(socket, tenant)
+        worker.register()
+        assert run_dispatch_pass(factory) == 1
+        run = worker.accept()
+        worker.complete(run)
+        _wait(lambda: len(spans.all) >= 5, "the spans")
+
+    with factory() as session:
+        attempt = session.scalars(select(JobAttempt)).one()
+    root, of_run = span_id_for(job_id), span_id_for(attempt.dispatch_id)
+    assert {span.trace_id for span in spans.all} == {job_id.int}
+    parents = {span.name: (span.span_id, span.parent_id) for span in spans.all}
+    assert parents == {
+        "job.submit": (root, None),
+        "job.place": (None, root),
+        "job.publish": (None, of_run),
+        "job.deliver": (None, of_run),
+        "job.attempt": (of_run, root),
+    }
+    assert not any(span.failed for span in spans.all)
+    for span in spans.all:
+        assert before - SLACK <= span.started <= span.ended <= time.time_ns() + SLACK
+        assert span.attributes["tenant_id"] == str(tenant.id)
+        assert span.attributes["job_id"] == str(job_id)
+    submit = spans.one("job.submit")
+    assert submit.attributes["request_id"] == request_id
+    assert submit.attributes["api_key_id"]
+    for name in ("job.place", "job.publish", "job.deliver", "job.attempt"):
+        attributes = spans.one(name).attributes
+        assert attributes["worker_id"] == str(tenant.worker_id), name
+        assert attributes["dispatch_id"] == str(attempt.dispatch_id), name
+        if name != "job.publish":
+            assert attributes["attempt_id"] == str(attempt.id), name
+    done = spans.one("job.attempt").attributes
+    assert done["execution_id"] == run["execution_id"]
+    assert (done["attempt_number"], done["attempt_status"]) == (1, "SUCCEEDED")
+    assert done["outcome_unknown"] is False and "error_code" not in done
+    # A log line of the job leads to the trace.
+    mine = [line for line in lines.all() if line.get("job_id") == str(job_id)]
+    assert mine and {line["trace_id"] for line in mine} == {job_id.hex}
+    assert SECRET not in str(spans.all) and SECRET not in lines.text
+
+
+def test_a_replayed_submission_makes_no_span(
+    client: TestClient, factory: Factory, spans: Spans
+) -> None:
+    tenant = _tenant(factory)
+    first, _ = _submit(client, tenant, **{"Idempotency-Key": "once"})
+    again, _ = _submit(client, tenant, **{"Idempotency-Key": "once"})
+    assert first == again
+    assert len(spans.named("job.submit")) == 1
+
+
+def test_the_loser_of_a_submission_race_makes_no_span(
+    client: TestClient,
+    factory: Factory,
+    spans: Spans,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The same request is stored by another one between the look-up and the insert."""
+    tenant = _tenant(factory)
+    look_up = router._job_by_idempotency_key  # pyright: ignore[reportPrivateUsage]
+    answers: list[Any] = []
+    winner: list[tuple[UUID, str]] = []
+
+    def beaten(session: Session, **asked: Any) -> Any:
+        found = look_up(session, **asked)
+        answers.append(found)
+        if len(answers) == 1:
+            winner.append(_submit(client, tenant, **{"Idempotency-Key": "once"}))
+        return found
+
+    monkeypatch.setattr(router, "_job_by_idempotency_key", beaten)
+    job_id, request_id = _submit(client, tenant, **{"Idempotency-Key": "once"})
+    # Neither found the job at first; the loser was refused by the index and looked again.
+    assert [found is None for found in answers] == [True, True, False]
+    [(first_id, first_request)] = winner
+    assert job_id == first_id and request_id != first_request
+    assert spans.one("job.submit").attributes["request_id"] == first_request
+
+
+def test_a_cancel_and_a_retry_are_spans_of_the_job(
+    client: TestClient, factory: Factory, spans: Spans
+) -> None:
+    tenant = _tenant(factory)
+    job_id, _ = _submit(client, tenant)
+
+    def ask(what: str, version: int) -> Any:
+        return client.post(
+            f"{JOBS}/{job_id}/{what}",
+            headers={**tenant.auth, "If-Match": f'"{version}"'},
+        )
+
+    assert ask("cancel", 9).status_code == 412
+    cancelled = ask("cancel", 1)
+    assert cancelled.status_code == 202
+    assert ask("cancel", 2).status_code in (202, 409)  # nothing is left to cancel
+    with factory.begin() as session:
+        session.execute(update(Job).values(status="FAILED"))
+    retried = ask("retry", 2)
+    assert retried.status_code == 202, retried.text
+    assert ask("retry", 2).status_code == 412
+    for name, reply in (("job.cancel", cancelled), ("job.retry", retried)):
+        span = spans.one(name)
+        assert span.parent_id == span_id_for(job_id)
+        assert span.attributes["request_id"] == reply.headers["X-Request-ID"]
+
+
+def test_a_cancel_of_a_run_is_followed_to_the_worker(
+    client: TestClient, factory: Factory, spans: Spans
+) -> None:
+    tenant = _tenant(factory)
+    job_id, _ = _submit(client, tenant)
+    with _connect(client, tenant) as socket:
+        worker = Worker(socket, tenant)
+        worker.register()
+        run_dispatch_pass(factory)
+        run = worker.accept()
+        with factory() as session:
+            version = session.scalars(select(Job.version)).one()
+        reply = client.post(
+            f"{JOBS}/{job_id}/cancel",
+            headers={**tenant.auth, "If-Match": f'"{version}"'},
+        )
+        assert reply.status_code == 202, reply.text
+        _wait(lambda: len(spans.named("job.deliver")) == 2, "the cancel")
+    events = [span.attributes["event"] for span in spans.named("job.publish")]
+    assert events == ["dispatch.published", "cancel.published"]
+    # This worker did not declare that it can be interrupted.
+    events = [span.attributes["event"] for span in spans.named("job.deliver")]
+    assert events == ["dispatch.sent", "cancel.dropped"]
+    of_run = span_id_for(UUID(run["dispatch_id"]))
+    for name in ("job.publish", "job.deliver"):
+        assert {span.parent_id for span in spans.named(name)} == {of_run}
+
+
+def test_a_repeat_is_shown_as_a_repeat(
+    client: TestClient, factory: Factory, spans: Spans
+) -> None:
+    tenant = _tenant(factory)
+    _submit(client, tenant)
+    with _connect(client, tenant) as socket:
+        worker = Worker(socket, tenant)
+        worker.register()
+        run_dispatch_pass(factory)
+        run = worker.accept()
+        with factory.begin() as session:  # a crash after the confirm, before the commit
+            session.execute(
+                update(OutboxEvent)
+                .where(OutboxEvent.event_type == "job.dispatched")
+                .values(status="pending")
+            )
+        _wait(lambda: len(spans.named("job.deliver")) == 2, "the second delivery")
+    assert len(spans.named("job.publish")) == 2
+    of_run = span_id_for(UUID(run["dispatch_id"]))
+    for name in ("job.publish", "job.deliver"):
+        assert {span.parent_id for span in spans.named(name)} == {of_run}
+    events = [span.attributes["event"] for span in spans.named("job.deliver")]
+    assert events == ["dispatch.sent", "dispatch.dropped"]
+
+
+def test_tenants_do_not_mix(client: TestClient, factory: Factory, spans: Spans) -> None:
+    tenants = [_tenant(factory) for _ in range(2)]
+    with ThreadPoolExecutor(6) as pool:
+        replies = list(pool.map(partial(_submit, client), tenants * 8))
+    made = [job_id for job_id, _ in replies]
+    owner = {job_id: tenants[number % 2] for number, job_id in enumerate(made)}
+    with _connect(client, tenants[0]) as one, _connect(client, tenants[1]) as two:
+        workers = [Worker(one, tenants[0]), Worker(two, tenants[1])]
+        for worker in workers:
+            worker.register()
+        assert run_dispatch_pass(factory) == 16
+
+        def work(worker: Worker) -> None:
+            for _ in range(8):
+                worker.complete(worker.accept())
+
+        with ThreadPoolExecutor(2) as pool:
+            list(pool.map(work, workers))
+        _wait(lambda: len(spans.all) >= 16 * 5, "the spans")
+    assert len(spans.all) == 16 * 5
+    for span in spans.all:
+        tenant = owner[UUID(int=span.trace_id)]
+        assert span.attributes["job_id"] == str(UUID(int=span.trace_id))
+        assert span.attributes["tenant_id"] == str(tenant.id)
+        if "worker_id" in span.attributes:
+            assert span.attributes["worker_id"] == str(tenant.worker_id)
+
+
+def test_an_unroutable_dispatch_is_an_error(
+    factory: Factory, spans: Spans, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    from browserfleet_api.broker import publisher
+
+    run = _dispatched(factory)
+    broker = FakeBroker()  # nobody is bound
+    assert asyncio.run(publish_pass(factory, broker)) == 1  # the job.queued event
+    assert spans.named("job.publish") == []  # left for another try
+    monkeypatch.setattr(publisher, "UNROUTABLE_RETRY_SECONDS", 0.0)
+    assert asyncio.run(publish_pass(factory, broker)) == 1
+    span = spans.one("job.publish")
+    assert span.failed and span.attributes["event"] == "dispatch.unroutable"
+    assert span.parent_id == span_id_for(run.dispatch_id)
+
+
+# ------------------------------------------------------------------ how a run ends
+
+
+@dataclass(frozen=True, slots=True)
+class Run:
+    tenant_id: UUID
+    job_id: UUID
+    worker_id: UUID
+    attempt_id: UUID
+    dispatch_id: UUID
+    lease_id: UUID
+    execution_id: UUID
+
+    @property
+    def ids(self) -> dict[str, Any]:
+        names = ("tenant_id", "job_id", "worker_id", "dispatch_id", "lease_id")
+        return {name: getattr(self, name) for name in names}
+
+
+def _run_of(factory: Factory, job_id: UUID) -> Run:
+    with factory() as session:
+        attempt = session.scalars(
+            select(JobAttempt)
+            .where(JobAttempt.job_id == job_id)
+            .order_by(JobAttempt.attempt_number.desc())
+            .limit(1)
+        ).one()
+        assert attempt.worker_id is not None
+        return Run(
+            attempt.tenant_id,
+            job_id,
+            attempt.worker_id,
+            attempt.id,
+            attempt.dispatch_id,
+            attempt.lease_id,
+            uuid4(),
+        )
+
+
+def _dispatched(factory: Factory, *, retry_safe: bool = False) -> Run:
+    with factory.begin() as session:
+        tenant = make_tenant(session)
+        _, workflow = make_workflow(session, tenant)
+        workflow.retry_safe = retry_safe
+        make_worker(session, tenant)
+        job = make_job(session, tenant, workflow, input_payload={"note": SECRET})
+        job.max_attempts = 3
+        service.create_queued_job(session, job)
+    assert assign(factory, job.id) is Outcome.PLACED
+    return _run_of(factory, job.id)
+
+
+def _granted(factory: Factory, *, retry_safe: bool = False) -> Run:
+    run = _dispatched(factory, retry_safe=retry_safe)
+    with factory.begin() as session:
+        decision = service.record_job_accepted(
+            session, **run.ids, execution_id=run.execution_id
+        )
+    assert decision.granted, decision.reason
+    return run
+
+
+def _change(factory: Factory, model: Any, **values: Any) -> None:
+    with factory.begin() as session:
+        session.execute(update(model).values(**values))
+
+
+def _past() -> datetime:
+    return datetime.now(UTC) - timedelta(minutes=1)
+
+
+def _complete(factory: Factory, run: Run) -> None:
+    with factory.begin() as session:
+        service.record_job_completed(
+            session,
+            **run.ids,
+            execution_id=run.execution_id,
+            # A worker whose clock is an hour ahead.
+            started_at=datetime.now(UTC) + timedelta(hours=1),
+            finished_at=datetime.now(UTC) + timedelta(hours=1),
+            result={"page": SECRET},
+            duration_ms=1,
+        )
+
+
+def _fail(factory: Factory, run: Run, code: str) -> None:
+    with factory.begin() as session:
+        service.record_job_failed(
+            session,
+            **run.ids,
+            execution_id=run.execution_id,
+            started_at=None,
+            finished_at=datetime.now(UTC),
+            error_code=code,
+            error_message=SECRET,
+        )
+
+
+def _reject(factory: Factory, run: Run) -> None:
+    with factory.begin() as session:
+        assert service.record_job_rejected(session, **run.ids, reason=SECRET)
+
+
+def _lose(factory: Factory, run: Run) -> None:
+    _change(factory, JobAttempt, lease_expires_at=_past())
+    with factory.begin() as session:
+        if session.scalar(select(ApiInstance.instance_id)) is None:
+            session.add(
+                ApiInstance(
+                    instance_id=uuid4(),
+                    alive_since=datetime.now(UTC) - timedelta(hours=1),
+                    last_seen_at=datetime.now(UTC) + timedelta(minutes=1),
+                )
+            )
+    with factory.begin() as session:
+        assert service.record_run_lost(
+            session,
+            tenant_id=run.tenant_id,
+            job_id=run.job_id,
+            attempt_id=run.attempt_id,
+        )
+
+
+def _expire(factory: Factory, run: Run) -> None:
+    _change(factory, JobAttempt, lease_expires_at=_past())
+    with factory.begin() as session:
+        assert service.expire_dispatch(
+            session,
+            tenant_id=run.tenant_id,
+            job_id=run.job_id,
+            attempt_id=run.attempt_id,
+        )
+
+
+def _succeeded(factory: Factory) -> Run:
+    run = _granted(factory)
+    _complete(factory, run)
+    return run
+
+
+def _failed(factory: Factory) -> Run:
+    run = _granted(factory)
+    _fail(factory, run, SECRET)
+    return run
+
+
+def _failed_to_be_retried(factory: Factory) -> Run:
+    run = _granted(factory, retry_safe=True)
+    _fail(factory, run, "EXECUTION_ERROR")
+    with factory() as session:
+        assert session.scalars(select(Job.status)).one() == "RETRY_PENDING"
+    return run
+
+
+def _timed_out(factory: Factory) -> Run:
+    run = _granted(factory)
+    _fail(factory, run, "JOB_TIMEOUT")
+    return run
+
+
+def _stopped(factory: Factory) -> Run:
+    run = _granted(factory)
+    _change(factory, Job, status="CANCEL_REQUESTED")
+    with factory.begin() as session:
+        service.record_job_cancelled(
+            session,
+            **run.ids,
+            execution_id=run.execution_id,
+            finished_at=datetime.now(UTC),
+            workflow_started=True,
+        )
+    return run
+
+
+def _rejected(factory: Factory) -> Run:
+    run = _dispatched(factory)
+    _reject(factory, run)
+    return run
+
+
+def _cancelled_unstarted(factory: Factory) -> Run:
+    run = _dispatched(factory)
+    _change(factory, Job, status="CANCEL_REQUESTED")
+    _reject(factory, run)
+    return run
+
+
+def _expired(factory: Factory) -> Run:
+    run = _dispatched(factory)
+    _expire(factory, run)
+    return run
+
+
+def _exhausted(factory: Factory) -> Run:
+    """Two job changes in one transaction."""
+    run = _dispatched(factory)
+    _change(factory, Job, dispatch_failures=MAX_DISPATCH_FAILURES - 1)
+    _change(factory, JobAttempt, delivered_at=datetime.now(UTC))
+    _expire(factory, run)
+    with factory() as session:
+        assert session.scalars(select(Job.status)).one() == "FAILED"
+    return run
+
+
+def _dispatch_not_current(factory: Factory) -> Run:
+    run = _dispatched(factory)
+    _change(factory, Job, current_lease_id=uuid4())
+    _expire(factory, run)
+    return run
+
+
+def _overdue(factory: Factory) -> Run:
+    run = _dispatched(factory)
+    _change(factory, Job, deadline_at=_past())
+    with factory.begin() as session:
+        assert service.expire_deadline(
+            session, tenant_id=run.tenant_id, job_id=run.job_id
+        )
+    return run
+
+
+def _lost(factory: Factory) -> Run:
+    run = _granted(factory)
+    _lose(factory, run)
+    return run
+
+
+def _lost_not_current(factory: Factory) -> Run:
+    """The job itself does not change."""
+    run = _granted(factory)
+    _change(factory, Job, current_lease_id=uuid4())
+    _lose(factory, run)
+    return run
+
+
+ENDINGS: dict[Callable[[Factory], Run], tuple[str, str | None]] = {
+    _succeeded: ("SUCCEEDED", None),
+    _failed: ("FAILED", "unknown"),
+    _failed_to_be_retried: ("FAILED", "EXECUTION_ERROR"),
+    _timed_out: ("TIMED_OUT", "JOB_TIMEOUT"),
+    _stopped: ("CANCELLED", "CANCELLED_DURING_RUN"),
+    _rejected: ("REJECTED", "DISPATCH_REJECTED"),
+    _cancelled_unstarted: ("CANCELLED", "CANCELLED_BEFORE_START"),
+    _expired: ("EXPIRED", "DISPATCH_EXPIRED"),
+    _exhausted: ("EXPIRED", "DISPATCH_EXHAUSTED"),
+    _dispatch_not_current: ("EXPIRED", "DISPATCH_EXPIRED"),
+    _overdue: ("EXPIRED", "DEADLINE_PASSED"),
+    _lost: ("LOST", "WORKER_LOST"),
+    _lost_not_current: ("LOST", "WORKER_LOST"),
+}
+
+
+@pytest.mark.parametrize("end", ENDINGS, ids=lambda end: end.__name__.strip("_"))
+def test_every_ending_makes_one_attempt_span(
+    factory: Factory, spans: Spans, end: Callable[[Factory], Run]
+) -> None:
+    before = time.time_ns()
+    run = end(factory)
+    status, code = ENDINGS[end]
+    span = spans.one("job.attempt")
+    assert span.trace_id == run.job_id.int
+    assert span.span_id == span_id_for(run.dispatch_id)
+    assert span.parent_id == span_id_for(run.job_id)
+    assert span.attributes["attempt_status"] == status
+    assert span.attributes.get("error_code") == code
+    assert span.failed == (status not in ("SUCCEEDED", "CANCELLED"))
+    assert span.attributes["attempt_id"] == str(run.attempt_id)
+    assert span.attributes["worker_id"] == str(run.worker_id)
+    # On the database clock, whatever the worker's says.
+    assert before - SLACK <= span.started < span.ended <= time.time_ns() + SLACK
+    with factory() as session:
+        attempt = session.scalars(select(JobAttempt)).one()
+    assert attempt.status == status and attempt.finished_at is not None
+    assert SECRET not in str(spans.all)
+
+
+def test_retries_are_attempts_of_one_trace(factory: Factory, spans: Spans) -> None:
+    run = _failed_to_be_retried(factory)
+    _change(factory, Job, status="QUEUED", available_at=None)
+    assert assign(factory, run.job_id) is Outcome.PLACED
+    second = _run_of(factory, run.job_id)
+    with factory.begin() as session:
+        assert service.record_job_accepted(
+            session, **second.ids, execution_id=second.execution_id
+        ).granted
+    _complete(factory, second)
+    found = spans.named("job.attempt")
+    assert [span.attributes["attempt_number"] for span in found] == [1, 2]
+    assert len({span.trace_id for span in found}) == 1
+    assert len({span.span_id for span in found}) == 2
+
+
+def test_a_late_result_makes_no_second_span(factory: Factory, spans: Spans) -> None:
+    run = _lost(factory)
+    _complete(factory, run)
+    with factory() as session:
+        assert session.scalars(select(JobAttempt.status)).one() == "SUCCEEDED"
+    assert spans.one("job.attempt").attributes["attempt_status"] == "LOST"
+
+
+def test_a_repeated_report_makes_no_second_span(factory: Factory, spans: Spans) -> None:
+    run = _succeeded(factory)
+    with pytest.raises(service.InvalidJobTransitionError):
+        _complete(factory, run)
+    assert len(spans.named("job.attempt")) == 1
+
+
+def test_a_rolled_back_change_makes_no_span(factory: Factory, spans: Spans) -> None:
+    run = _granted(factory)
+    count = len(spans.all)
+    with pytest.raises(ZeroDivisionError), factory.begin() as session:
+        service.record_job_rejected(session, **run.ids, reason="busy")
+        raise ZeroDivisionError
+    assert len(spans.all) == count
+    _reject(factory, run)
+    assert len(spans.named("job.attempt")) == 1
+
+
+def test_a_placement_that_fails_makes_no_span(
+    factory: Factory, spans: Spans, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from browserfleet_api.scheduler import dispatch
+
+    run = _dispatched(factory)
+    spans.all.clear()
+    _change(factory, Job, status="QUEUED", current_lease_id=None)
+    real = dispatch.run_after_commit
+
+    def fail(*args: Any) -> None:
+        real(*args)
+        raise ZeroDivisionError
+
+    monkeypatch.setattr(dispatch, "run_after_commit", fail)
+    with pytest.raises(ZeroDivisionError):
+        assign(factory, run.job_id)
+    assert spans.all == []
+
+
+def test_a_job_from_before_has_no_root(factory: Factory) -> None:
+    tracing.use_sender(None)
+    run = _granted(factory)
+    kept = Spans()
+    tracing.use_sender(kept)
+    try:
+        _complete(factory, run)
+    finally:
+        tracing.use_sender(None)
+    [span] = kept.all
+    assert span.name == "job.attempt"
+    assert span.parent_id == span_id_for(run.job_id)
+
+
+def test_nothing_is_asked_of_the_database_when_off(
+    factory: Factory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = _granted(factory)
+    asked: list[object] = []
+    monkeypatch.setattr(service, "database_clock", asked.append)
+    _complete(factory, run)
+    assert asked == []

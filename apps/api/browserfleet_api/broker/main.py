@@ -25,6 +25,7 @@ from browserfleet_api.db.schema_version import verify_schema_is_current
 from browserfleet_api.db.session import create_engine, create_session_factory
 from browserfleet_api.process_signals import install_stop_handlers
 from browserfleet_api.structured_logs import configure_logging
+from browserfleet_api.tracing import start_tracing, stop_tracing
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +54,7 @@ async def _serve() -> int:
         interval = publisher_poll_seconds()
         days = outbox_retention_days()
         engine = create_engine(get_database_url())
+        start_tracing("publisher")
     except (ValueError, RuntimeError) as error:  # BrokerConfigError is a ValueError
         logger.error("publisher not started: %s", str(error))  # our own fixed texts
         return 2
@@ -85,6 +87,7 @@ async def _serve() -> int:
         restore()
         await publisher.close()
         engine.dispose()
+        await asyncio.to_thread(stop_tracing)
     logger.info("publisher stopped")
     return 0
 
