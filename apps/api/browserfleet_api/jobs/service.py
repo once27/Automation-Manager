@@ -3,6 +3,7 @@
 import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from typing import Any, NoReturn, cast
 from uuid import UUID
 
@@ -57,6 +58,7 @@ from browserfleet_api.jobs.state_machine import (
 )
 from browserfleet_api.liveness import an_api_has_been_alive
 from browserfleet_api.structured_logs import current_log_context
+from browserfleet_api.tracing import is_traced, record_span
 from browserfleet_api.workflow_locks import lock_family_shared
 
 logger = logging.getLogger(__name__)
@@ -630,6 +632,7 @@ def record_job_completed(
     attempt.finished_at = finished_at
     attempt.execution_id = execution_id
     attempt.metrics = {"duration_ms": duration_ms}
+    _trace_attempt_end(session, attempt)
 
     _apply_transition(
         session,
@@ -732,6 +735,7 @@ def record_job_failed(
     attempt.execution_id = execution_id
     attempt.error_code = error_code
     attempt.error_message = error_message
+    _trace_attempt_end(session, attempt)
 
     delay = _automatic_retry_delay(session, job, error_code)
     if delay is not None:
@@ -822,6 +826,7 @@ def record_job_cancelled(
     else:
         attempt.error_code = "CANCELLED_BEFORE_START"
         attempt.error_message = "Cancellation was requested before the workflow started."
+    _trace_attempt_end(session, attempt)
 
     _apply_transition(
         session,
@@ -922,6 +927,7 @@ def expire_dispatch(
     attempt.finished_at = now
     attempt.error_code = "DISPATCH_EXPIRED"
     attempt.error_message = "The dispatch was no longer current."
+    _trace_attempt_end(session, attempt)
     return True
 
 
@@ -1005,6 +1011,7 @@ def record_run_lost(
     )
     attempt.outcome_unknown = True
     session.flush()
+    _trace_attempt_end(session, attempt)
     if not current:
         logger.warning(
             "closing attempt %s of job %s, which is not current", attempt.id, job_id
@@ -1300,6 +1307,7 @@ def expire_deadline(session: Session, *, tenant_id: UUID, job_id: UUID) -> bool:
         attempt.error_code = DEADLINE_PASSED_CODE
         attempt.error_message = "The job's deadline passed before the run started."
         session.flush()
+        _trace_attempt_end(session, attempt)
     _apply_transition(
         session,
         job,
@@ -1419,6 +1427,7 @@ def _requeue(
                 "dispatch_failures": failures,
             },
         )
+    _trace_attempt_end(session, attempt)
 
 
 def _consecutive_requeues(session: Session, job: Job) -> int:
@@ -1451,6 +1460,7 @@ def _cancel_unstarted(
     attempt.error_code = "CANCELLED_BEFORE_START"
     attempt.error_message = "Cancellation was requested before the job started."
     session.flush()
+    _trace_attempt_end(session, attempt)
     _apply_transition(
         session,
         job,
@@ -1738,6 +1748,37 @@ def _run_ids(session: Session, attempt_id: object) -> dict[str, object]:
         for name in ("worker_id", "dispatch_id", "execution_id")
         if loaded.get(name) is not None
     }
+
+
+def _trace_attempt_end(session: Session, attempt: JobAttempt) -> None:
+    """The span of a run, from its placement to now, once this has committed.
+
+    Called once wherever an attempt ends, after its last field is set. Not for a late
+    report: the lost run has its span. The end is on the database clock, as the start
+    is; the attempt's own ``finished_at`` can be on the worker's.
+    """
+    if not is_traced(attempt.job_id):
+        return
+    run_after_commit(
+        session,
+        partial(
+            record_span,
+            "job.attempt",
+            attempt.job_id,
+            started=attempt.created_at,
+            ended=database_clock(session),
+            dispatch_id=attempt.dispatch_id,
+            failed=attempt.status not in ("SUCCEEDED", "CANCELLED"),
+            tenant_id=attempt.tenant_id,
+            attempt_id=attempt.id,
+            attempt_number=attempt.attempt_number,
+            attempt_status=attempt.status,
+            worker_id=attempt.worker_id,
+            execution_id=attempt.execution_id,
+            outcome_unknown=attempt.outcome_unknown,
+            error_code=attempt.error_code,
+        ),
+    )
 
 
 def _get_job(session: Session, *, tenant_id: UUID, job_id: UUID) -> Job:

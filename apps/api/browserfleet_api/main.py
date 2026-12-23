@@ -37,6 +37,7 @@ from browserfleet_api.jobs.leases import job_lease_seconds
 from browserfleet_api.jobs.router import router as jobs_router
 from browserfleet_api.liveness import record_alive, run_liveness
 from browserfleet_api.request_id import RequestIdMiddleware, configure_request_logging
+from browserfleet_api.tracing import start_tracing, stop_tracing
 from browserfleet_api.workers.connections import WorkerConnectionRegistry
 from browserfleet_api.workers.pools_router import router as worker_pools_router
 from browserfleet_api.workers.router import router as workers_router
@@ -79,8 +80,10 @@ async def lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
     broker_settings = load_broker_settings()
     engine = create_engine(get_database_url())
     try:
+        start_tracing("api")
         await asyncio.to_thread(verify_schema_is_current, engine)
     except BaseException:
+        stop_tracing()
         engine.dispose()
         raise
     application.state.session_factory = create_session_factory(engine)
@@ -131,6 +134,7 @@ async def lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
             await expiry_task
         await application.state.screenshot_checks.close()
         engine.dispose()
+        await asyncio.to_thread(stop_tracing)
 
 
 app = FastAPI(

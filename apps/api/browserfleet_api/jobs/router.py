@@ -1,5 +1,6 @@
 """Tenant-scoped job submission and lifecycle API."""
 
+import time
 from collections.abc import Generator
 from functools import partial
 from typing import Annotated, Any, Literal, NoReturn, Protocol
@@ -60,6 +61,7 @@ from browserfleet_api.jobs.stats import read_job_stats
 from browserfleet_api.request_body import is_storable
 from browserfleet_api.scheduler.capacity import counts_as_active
 from browserfleet_api.structured_logs import bind_log_context
+from browserfleet_api.tracing import SpanName, record_span
 from browserfleet_api.workers.pools import PoolNotFoundError, find_pool
 from browserfleet_api.workflow_locks import lock_family_shared
 
@@ -419,6 +421,18 @@ def _parse_if_match(value: str | None) -> int:
     return version
 
 
+def _trace_request(
+    request: Request, name: SpanName, principal: APIKeyPrincipal, job_id: UUID
+) -> None:
+    """The span of a request that changed a job, from its arrival to its commit."""
+    record_span(
+        name,
+        job_id,
+        started=getattr(request.state, "started_ns", None) or time.time_ns(),
+        tenant_id=principal.tenant_id,
+    )
+
+
 def _set_etag(response: Response, version: int) -> None:
     response.headers["ETag"] = f'"{version}"'
 
@@ -437,6 +451,7 @@ def submit_job(
     execution, timeout_seconds, retry_policy, max_attempts = _normalize_submission(body)
     request_id: str | None = getattr(request.state, "request_id", None)
     result: JobAccepted
+    created = False
 
     try:
         with session.begin():
@@ -471,6 +486,7 @@ def submit_job(
                         max_attempts=max_attempts,
                         request_id=request_id,
                     )
+                    created = True
             else:
                 result = _create_job(
                     session,
@@ -483,6 +499,7 @@ def submit_job(
                     max_attempts=max_attempts,
                     request_id=request_id,
                 )
+                created = True
     except IntegrityError as error:
         if (
             idempotency_key is None
@@ -509,8 +526,11 @@ def submit_job(
             ):
                 _raise_idempotency_conflict()
             result = _accepted(job)
+            created = False
 
     bind_log_context(job_id=result.id)
+    if created:  # not for a replay
+        _trace_request(request, "job.submit", principal, result.id)
     _set_etag(response, result.version)
     return result
 
@@ -850,6 +870,7 @@ def _mutate_job(
     status_code=status.HTTP_202_ACCEPTED,
 )
 def cancel_job_route(
+    request: Request,
     job_id: UUID,
     principal: JobWriter,
     session: Annotated[Session, Depends(_session)],
@@ -865,6 +886,8 @@ def cancel_job_route(
         expected_version=_parse_if_match(if_match),
         action=Action.JOB_CANCEL_REQUESTED,
     )
+    if result.version != _parse_if_match(if_match):  # not for a repeat
+        _trace_request(request, "job.cancel", principal, job_id)
     _set_etag(response, result.version)
     return result
 
@@ -875,6 +898,7 @@ def cancel_job_route(
     status_code=status.HTTP_202_ACCEPTED,
 )
 def retry_job_route(
+    request: Request,
     job_id: UUID,
     principal: JobWriter,
     session: Annotated[Session, Depends(_session)],
@@ -895,5 +919,6 @@ def retry_job_route(
         action=Action.JOB_RETRY_REQUESTED,
         confirmed_unknown_outcome=confirm_unknown_outcome,
     )
+    _trace_request(request, "job.retry", principal, job_id)
     _set_etag(response, result.version)
     return result

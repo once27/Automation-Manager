@@ -20,6 +20,7 @@ import time
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from enum import Enum
+from functools import partial
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -38,6 +39,7 @@ from browserfleet_api.db.models import (
     Workflow,
     WorkflowFamily,
 )
+from browserfleet_api.db.session import run_after_commit
 from browserfleet_api.jobs.dispatch_message import NotDispatchable, check_sendable
 from browserfleet_api.jobs.leases import lease_length
 from browserfleet_api.jobs.requirements import parse_requirements
@@ -70,6 +72,7 @@ from browserfleet_api.scheduler.eligibility import (
     view_of,
 )
 from browserfleet_api.structured_logs import log_context
+from browserfleet_api.tracing import record_span
 from browserfleet_api.workflow_locks import (
     lock_family_shared,
     lock_pool,
@@ -375,10 +378,13 @@ def attempt_placement(
     refused once it is locked, its view is corrected there, so that the pass does not offer it
     again to a job it cannot take. A lock held by someone else corrects nothing.
     """
+    started = time.time_ns()
     try:
         with session_factory.begin() as session:
             session.execute(text(f"SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'"))
-            return _place_locked(session, candidate, needs, worker_id, views)
+            return _place_locked(
+                session, candidate, needs, worker_id, views, started
+            )
     except _TenantLockTimeout:
         logger.info("tenant %s is locked by someone else; left for later", candidate.tenant_id)
         return Outcome.TENANT_LOCKED
@@ -520,6 +526,7 @@ def _place_locked(
     needs: JobNeeds,
     worker_id: UUID,
     views: list[WorkerView] | None,
+    started: int,
 ) -> Outcome:
     claimed = _claim(session, candidate)
     if isinstance(claimed, Outcome):
@@ -569,7 +576,7 @@ def _place_locked(
         return Outcome.WORKER_FULL if full else Outcome.WORKER_UNFIT
 
     worker.last_assigned_at = now
-    dispatch_queued_job(
+    _, attempt = dispatch_queued_job(
         session,
         tenant_id=candidate.tenant_id,
         job_id=candidate.job_id,
@@ -577,6 +584,20 @@ def _place_locked(
         dispatch_id=uuid4(),
         lease_id=uuid4(),
         lease_expires_at=now + lease_length(),
+    )
+    run_after_commit(
+        session,
+        partial(
+            record_span,
+            "job.place",
+            candidate.job_id,
+            started=started,
+            dispatch_id=attempt.dispatch_id,
+            tenant_id=candidate.tenant_id,
+            attempt_id=attempt.id,
+            attempt_number=attempt.attempt_number,
+            worker_id=worker_id,
+        ),
     )
     return Outcome.PLACED
 

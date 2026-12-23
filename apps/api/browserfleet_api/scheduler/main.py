@@ -27,6 +27,7 @@ from browserfleet_api.scheduler.expiry import PASS_LIMIT, expire_dispatches
 from browserfleet_api.scheduler.loss import LossPass
 from browserfleet_api.scheduler.promotion import promote_due_retries
 from browserfleet_api.structured_logs import configure_logging
+from browserfleet_api.tracing import start_tracing, stop_tracing
 
 logger = logging.getLogger(__name__)
 
@@ -93,6 +94,7 @@ def main() -> int:
         interval = poll_seconds()
         lease = job_lease_seconds()
         engine = create_engine(get_database_url())
+        start_tracing("scheduler")
     except (ValueError, RuntimeError) as error:
         logger.error("scheduler not started: %s", str(error))  # our own fixed texts
         return 2
@@ -110,6 +112,7 @@ def main() -> int:
     finally:
         restore()
         engine.dispose()
+        stop_tracing()
     logger.info("scheduler stopped")
     return 0
 
