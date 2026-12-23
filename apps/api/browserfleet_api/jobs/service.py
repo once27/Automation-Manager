@@ -59,6 +59,7 @@ from browserfleet_api.jobs.state_machine import (
 from browserfleet_api.liveness import an_api_has_been_alive
 from browserfleet_api.structured_logs import current_log_context
 from browserfleet_api.tracing import is_traced, record_span
+from browserfleet_api.workers.provisioning import credential_works
 from browserfleet_api.workflow_locks import lock_family_shared
 
 logger = logging.getLogger(__name__)
@@ -306,6 +307,7 @@ def record_job_accepted(
     *,
     tenant_id: UUID,
     worker_id: UUID,
+    credential_id: UUID,
     job_id: UUID,
     dispatch_id: UUID,
     lease_id: UUID,
@@ -314,10 +316,12 @@ def record_job_accepted(
     """Decide whether a worker that accepted a dispatch may run it.
 
     Granted only when the dispatch is still the job's current one, its lease has
-    not run out, the job's deadline has not passed, its tenant is active and its
-    workflow is enabled. A grant makes
-    the job ``RUNNING`` and renews the lease. A refusal changes nothing, except
-    that a job with a cancel request, which provably never ran, is cancelled.
+    not run out, the job's deadline has not passed, its tenant is active, the worker
+    is not disabled, the credential its connection was opened with still works, and
+    the workflow is enabled. A grant makes the job ``RUNNING`` and renews the lease.
+    A repeat of a granted accept gets the same answer, whatever ended since. A refusal
+    changes nothing, except that a job with a cancel request, which provably never
+    ran, is cancelled.
     Lock order is job, then attempt, then workflow, as everywhere else.
     """
     _require_transaction(session)
@@ -363,6 +367,12 @@ def record_job_accepted(
         _require_workflow_enabled(session, tenant_id=tenant_id, job=job, shared=True)
     except WorkflowDisabledError:
         return _refused("the workflow is disabled")
+    # After the last wait for a lock, and without one of its own: whoever ends the
+    # credential holds the worker row, which comes after the job (ADR-0008).
+    if not credential_works(
+        session, tenant_id=tenant_id, worker_id=worker_id, credential_id=credential_id
+    ):
+        return _refused("the worker's credential has ended")
 
     # Every lock is held: no wait can be taken off the lease, or hide that it ran out.
     now = database_clock(session)

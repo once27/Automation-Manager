@@ -64,7 +64,12 @@ from browserfleet_api.workers.service import (
 )
 from browserfleet_api.workflow_locks import FAMILY_LOCK_NAMESPACE
 from fastapi.testclient import TestClient
-from scheduling_support import assign, full_capabilities, run_dispatch_pass
+from scheduling_support import (
+    assign,
+    credential_of,
+    full_capabilities,
+    run_dispatch_pass,
+)
 from sqlalchemy import Engine, String, func, select, text, update
 from sqlalchemy import cast as cast_sql
 from sqlalchemy.orm import Session
@@ -447,6 +452,7 @@ def test_another_tenants_worker_cannot_be_granted_the_job(
             session,
             tenant_id=other.tenant_id,
             worker_id=other.id,
+            credential_id=credential_of(session, other.id),
             job_id=seed.job_id,
             dispatch_id=UUID(dispatch["dispatch_id"]),
             lease_id=UUID(dispatch["lease_id"]),

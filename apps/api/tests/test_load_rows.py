@@ -20,6 +20,7 @@ from checks import AttemptRow, check_limits
 from report import load_rows
 from scheduling_support import (
     assign,
+    credential_of,
     make_job,
     make_tenant,
     make_worker,
@@ -75,7 +76,10 @@ class World:
         execution = uuid4()
         with self.factory.begin() as session:
             decision = service.record_job_accepted(
-                session, **self.ids(attempt), execution_id=execution
+                session,
+                **self.ids(attempt),
+                credential_id=credential_of(session, self.worker_id),
+                execution_id=execution,
             )
             assert decision.granted
             service.record_job_started(

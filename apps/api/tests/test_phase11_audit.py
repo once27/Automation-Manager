@@ -40,6 +40,7 @@ from browserfleet_api.db.models import (
 from browserfleet_api.db.session import create_session_factory
 from browserfleet_api.main import app
 from browserfleet_api.workers import pools_cli
+from browserfleet_api.workers.provisioning import add_credential
 from database_support import (  # noqa: F401  (fixtures)
     ALEMBIC_INI,
     fresh_migrated_engine,
@@ -336,7 +337,38 @@ def _http_link(world: World) -> tuple[UUID, dict[str, Any]]:
     return run.artifact_id, {"job_id": str(run.job_id)}
 
 
+def _credentials(world: World, worker_id: UUID) -> list[str]:
+    page = world.http("GET", f"/workers/{worker_id}/credentials", 200).json()
+    return [item["id"] for item in page["items"]]
+
+
+def _http_rotate_credential(world: World) -> tuple[UUID, dict[str, Any]]:
+    worker_id = world.worker()
+    path = f"/workers/{worker_id}/credentials/rotate"
+    made = world.http("POST", path, 201, json={"overlap_seconds": 60}).json()
+    new_id = made["worker_credential"]["id"]
+    return worker_id, {"new_credential_id": new_id, "overlap_seconds": 60}
+
+
+def _with_credential(world: World) -> tuple[UUID, str]:
+    """A worker with one, made behind the API's back."""
+    worker_id = world.worker()
+    with world.factory.begin() as session:
+        add_credential(session, session.get_one(Worker, worker_id))
+    [credential_id] = _credentials(world, worker_id)
+    return worker_id, credential_id
+
+
+def _http_revoke_credential(world: World) -> tuple[UUID, dict[str, Any]]:
+    worker_id, credential_id = _with_credential(world)
+    path = f"/workers/{worker_id}/credentials/{credential_id}/revoke"
+    world.http("POST", path, 204)
+    return worker_id, {"credential_id": credential_id}
+
+
 HTTP_CASES: dict[Action, Case] = {
+    Action.WORKER_CREDENTIAL_ROTATED: _http_rotate_credential,
+    Action.WORKER_CREDENTIAL_REVOKED: _http_revoke_credential,
     Action.API_KEY_CREATED: _http_create_key,
     Action.API_KEY_ROTATED: _http_rotate_key,
     Action.API_KEY_REVOKED: _http_revoke_key,
@@ -441,7 +473,22 @@ def _cli_revoke_key(world: World) -> tuple[UUID, dict[str, Any]]:
     return key_id, {}
 
 
+def _cli_rotate_credential(world: World) -> tuple[UUID, dict[str, Any]]:
+    worker_id = world.worker()
+    world.cli("rotate-worker-credential", "--worker-id", str(worker_id), "--now")
+    [new_id] = _credentials(world, worker_id)
+    return worker_id, {"new_credential_id": new_id, "overlap_seconds": 0}
+
+
+def _cli_revoke_credential(world: World) -> tuple[UUID, dict[str, Any]]:
+    worker_id, credential_id = _with_credential(world)
+    world.cli("revoke-worker-credential", "--worker-id", str(worker_id), "--all")
+    return worker_id, {"credential_id": credential_id}
+
+
 CLI_CASES: dict[Action, Case] = {
+    Action.WORKER_CREDENTIAL_ROTATED: _cli_rotate_credential,
+    Action.WORKER_CREDENTIAL_REVOKED: _cli_revoke_credential,
     Action.API_KEY_ROTATED: _cli_rotate_key,
     Action.API_KEY_REVOKED: _cli_revoke_key,
     Action.TENANT_JOB_LIMIT_CHANGED: _cli_limit,

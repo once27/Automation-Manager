@@ -16,6 +16,7 @@ from browserfleet_api.db.models import (
     JobAttempt,
     Tenant,
     Worker,
+    WorkerCredential,
     Workflow,
     WorkflowFamily,
 )
@@ -32,7 +33,7 @@ from browserfleet_api.scheduler import main as scheduler_main
 from browserfleet_api.scheduler.deadline import time_out_overdue_jobs
 from database_support import fresh_migrated_engine  # noqa: F401  (fixture)
 from fastapi.testclient import TestClient
-from scheduling_support import run_dispatch_pass
+from scheduling_support import credential_of, run_dispatch_pass
 from sqlalchemy import Engine, event, select, update
 from sqlalchemy.orm import Session, sessionmaker
 from test_phase4_dispatch import (  # noqa: F401  (fixtures)
@@ -343,6 +344,7 @@ def test_grant_and_deadline_race(
             session,
             tenant_id=attempt.tenant_id,
             worker_id=seed.worker_id,
+            credential_id=credential_of(session, seed.worker_id),
             job_id=seed.job_id,
             dispatch_id=attempt.dispatch_id,
             lease_id=attempt.lease_id,
@@ -439,6 +441,7 @@ def test_the_consumer_drops_a_dispatch_past_the_deadline(
         worker = session.get_one(Worker, seed.worker_id)
         connection_id = worker.connection_id
         worker.capabilities = {**worker.capabilities, "features": FEATURES}
+        credential_id = session.scalars(select(WorkerCredential.id)).one()
     assert connection_id is not None
     message = DispatchMessage(
         tenant_id=attempt.tenant_id,
@@ -448,11 +451,15 @@ def test_the_consumer_drops_a_dispatch_past_the_deadline(
         lease_id=attempt.lease_id,
     )
     factory = create_session_factory(migrated_engine)
-    planned = plan_dispatch(factory, message, connection_id=connection_id)
+    planned = plan_dispatch(
+        factory, message, connection_id=connection_id, credential_id=credential_id
+    )
     assert not isinstance(planned, str), planned
 
     _set_deadline(migrated_engine, seed.job_id, -1)
-    dropped = plan_dispatch(factory, message, connection_id=connection_id)
+    dropped = plan_dispatch(
+        factory, message, connection_id=connection_id, credential_id=credential_id
+    )
 
     assert dropped == "the job's deadline has passed"
 

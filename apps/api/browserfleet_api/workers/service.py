@@ -354,9 +354,13 @@ def find_lost_runs_held(
 
 
 def find_runs_to_stop(
-    session_factory: sessionmaker[Session], *, tenant_id: UUID, worker_id: UUID
+    session_factory: sessionmaker[Session],
+    *,
+    tenant_id: UUID,
+    worker_id: UUID,
+    reason: str = WORKER_DISABLED_REASON,
 ) -> list[JobCancelPayload]:
-    """The granted runs a worker being disabled should stop, if it knows how."""
+    """The granted runs a worker being cut off should stop, if it knows how."""
     with session_factory() as session:
         worker = session.scalar(
             select(Worker).where(Worker.tenant_id == tenant_id, Worker.id == worker_id)
@@ -383,7 +387,7 @@ def find_runs_to_stop(
             job_id=job_id,
             dispatch_id=dispatch_id,
             lease_id=lease_id,
-            reason=WORKER_DISABLED_REASON,
+            reason=reason,
         )
         for job_id, dispatch_id, lease_id in rows
     ]
@@ -491,7 +495,7 @@ def set_worker_enabled(
         if not enabled:
             # Written with the change, so the process that holds the socket hears
             # about it even when this one does not (D19). Enabling needs no message.
-            _append_worker_outbox(session, worker, "worker.disabled")
+            append_worker_outbox(session, worker, "worker.disabled")
         record(
             session,
             actor,
@@ -521,7 +525,7 @@ def request_worker_drain(
             raise WorkerConnectionError
         previous = worker.status
         worker.status = "DRAINING"
-        _append_worker_outbox(session, worker, "worker.drain_requested")
+        append_worker_outbox(session, worker, "worker.drain_requested")
         record(
             session,
             actor,
@@ -533,7 +537,8 @@ def request_worker_drain(
         return worker
 
 
-def _append_worker_outbox(session: Session, worker: Worker, event_type: str) -> None:
+def append_worker_outbox(session: Session, worker: Worker, event_type: str) -> None:
+    """Tell the API process that holds the worker's socket, once this has committed."""
     session.add(
         OutboxEvent(
             aggregate_type="worker",
@@ -599,6 +604,7 @@ def record_worker_job_accepted(
             session,
             tenant_id=principal.tenant_id,
             worker_id=principal.worker_id,
+            credential_id=principal.credential_id,
             job_id=payload.job_id,
             dispatch_id=payload.dispatch_id,
             lease_id=payload.lease_id,

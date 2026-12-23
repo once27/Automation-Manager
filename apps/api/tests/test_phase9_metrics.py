@@ -33,7 +33,12 @@ from browserfleet_api.metrics.history import (
 from browserfleet_api.metrics.main import create_exporter_engine, read_metrics
 from browserfleet_api.metrics.outbox import OutboxAge
 from prometheus_client.core import Metric
-from scheduling_support import make_tenant, make_worker, make_workflow
+from scheduling_support import (
+    credential_of,
+    make_tenant,
+    make_worker,
+    make_workflow,
+)
 from sqlalchemy import Engine, event, func, select, text, update
 from sqlalchemy.orm import Session, sessionmaker
 from test_phase6_metrics import (  # noqa: F401  (fixtures)
@@ -148,7 +153,11 @@ class _Fleet:
     def grant(self, run: dict[str, Any], seconds: float) -> dict[str, Any]:
         granted = {**run, "execution_id": uuid4()}
         with self.at(seconds) as session:
-            assert service.record_job_accepted(session, **granted).granted
+            assert service.record_job_accepted(
+                session,
+                **granted,
+                credential_id=credential_of(session, self.worker_id),
+            ).granted
         return granted
 
     def run(

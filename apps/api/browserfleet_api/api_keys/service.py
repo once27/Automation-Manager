@@ -248,6 +248,38 @@ def revoke_key(
     return True
 
 
+def require_active_caller(session: Session, actor: Actor, *, tenant_id: UUID) -> None:
+    """Check the key that asks once more, for a change that hands out another secret.
+
+    The key was accepted in an earlier transaction. It is locked until this one ends:
+    either the change commits before the key is revoked, and the audit log names the key,
+    or this raises ``CallerInactiveError``. Shared, so that one key can change several
+    things at once. Nothing to check for the CLI.
+    """
+    if actor.type != "api_key":
+        return
+    caller = session.scalar(
+        select(ApiKey)
+        .where(ApiKey.tenant_id == tenant_id, ApiKey.id == actor.api_key_id)
+        .with_for_update(read=True)
+        .execution_options(populate_existing=True)
+    )
+    _require_active(session, caller, tenant_id=tenant_id)
+
+
+def _require_active(
+    session: Session, caller: ApiKey | None, *, tenant_id: UUID
+) -> ApiKey:
+    if caller is None or key_status(caller, datetime.now(UTC)) != "active":
+        raise CallerInactiveError
+    # Read after the wait, and without a lock: a suspension that commits later stops
+    # the new secret too, because authentication checks the tenant each time.
+    tenant_status = session.scalar(select(Tenant.status).where(Tenant.id == tenant_id))
+    if tenant_status != "active":
+        raise CallerInactiveError
+    return caller
+
+
 def _lock(
     session: Session, actor: Actor, *, tenant_id: UUID, key_id: UUID | None = None
 ) -> tuple[ApiKey | None, ApiKey | None]:
@@ -270,16 +302,8 @@ def _lock(
     locked = {row.id: row for row in rows}
     caller = None
     if by_key:
-        caller = locked.get(actor.api_key_id) if actor.api_key_id else None
-        if caller is None or key_status(caller, datetime.now(UTC)) != "active":
-            raise CallerInactiveError
-        # Read after the wait, and without a lock: a suspension that commits later
-        # stops the new key too, because authentication checks the tenant each time.
-        tenant_status = session.scalar(
-            select(Tenant.status).where(Tenant.id == tenant_id)
-        )
-        if tenant_status != "active":
-            raise CallerInactiveError
+        found = locked.get(actor.api_key_id) if actor.api_key_id else None
+        caller = _require_active(session, found, tenant_id=tenant_id)
         if caller.replaced_by_id is not None:
             raise CallerReplacedError
     return caller, locked.get(key_id) if key_id else None

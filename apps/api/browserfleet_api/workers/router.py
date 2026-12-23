@@ -23,10 +23,14 @@ from sqlalchemy.orm import Session, sessionmaker
 from starlette.concurrency import run_in_threadpool
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
+from browserfleet_api.api_keys.service import (
+    CallerInactiveError,
+    require_active_caller,
+)
 from browserfleet_api.artifacts.storage import ArtifactStore
 from browserfleet_api.audit.actions import Action
 from browserfleet_api.audit.log import record
-from browserfleet_api.auth import APIKeyPrincipal, require_api_key
+from browserfleet_api.auth import APIKeyPrincipal, invalid_api_key, require_api_key
 from browserfleet_api.db.models import Worker
 from browserfleet_api.errors import APIError
 from browserfleet_api.jobs.service import GrantDecision
@@ -178,7 +182,7 @@ def _session(request: Request) -> Generator[Session, None, None]:
         yield session
 
 
-def _registry(application: Any) -> WorkerConnectionRegistry:
+def connection_registry(application: Any) -> WorkerConnectionRegistry:
     registry = getattr(application.state, "worker_connections", None)
     if registry is None:
         registry = WorkerConnectionRegistry()
@@ -435,7 +439,7 @@ async def connect_worker(websocket: WebSocket) -> None:
     start_log_context(**log_ids)
     failed_ids: dict[str, object] | None = None
     connection_id: UUID | None = None
-    registry = _registry(websocket.app)
+    registry = connection_registry(websocket.app)
     closing = asyncio.Event()
     try:
         first_message = await _next_message(websocket, closing)
@@ -476,6 +480,7 @@ async def connect_worker(websocket: WebSocket) -> None:
         await registry.register(
             worker_id=principal.worker_id,
             connection_id=connection_id,
+            credential_id=principal.credential_id,
             send=lambda message: websocket.send_text(message),
             disconnect=closing.set,
         )
@@ -501,7 +506,8 @@ async def connect_worker(websocket: WebSocket) -> None:
                 await _close(
                     websocket,
                     principal.worker_id,
-                    # The worker was disabled, or a message could not be sent to it.
+                    # The worker was disabled, its credential ended, or a message
+                    # could not be sent to it.
                     "this server ended the connection"
                     if closing.is_set()
                     else "no heartbeat in time",
@@ -699,6 +705,11 @@ def register_worker_identity(
 ) -> WorkerRegistrationResponse:
     """Provision a worker and return its credential once."""
     with session.begin():
+        # The answer holds a secret, so the key must not have been revoked meanwhile.
+        try:
+            require_active_caller(session, principal.actor, tenant_id=principal.tenant_id)
+        except CallerInactiveError:
+            raise invalid_api_key() from None
         worker, credential = create_worker(
             session,
             tenant_id=principal.tenant_id,
@@ -821,7 +832,7 @@ async def disable_worker(
         request=request, principal=principal, worker_id=worker_id, enabled=False
     )
     await disconnect_disabled_worker(
-        _registry(request.app),
+        connection_registry(request.app),
         request.app.state.session_factory,
         tenant_id=principal.tenant_id,
         worker_id=worker_id,

@@ -89,16 +89,7 @@ def add_api_key_commands(
     )
     rotate.add_argument("--tenant-slug", required=True, type=tenant_slug)
     rotate.add_argument("--key-id", required=True, type=UUID)
-    overlap = rotate.add_mutually_exclusive_group(required=True)
-    overlap.add_argument(
-        "--overlap-hours",
-        type=_whole_number(_MAX_OVERLAP_HOURS),
-        metavar="N",
-        help=f"the old key works for N more hours (1 to {_MAX_OVERLAP_HOURS})",
-    )
-    overlap.add_argument(
-        "--now", action="store_true", help="the old key stops working at once"
-    )
+    add_overlap(rotate, what="old key")
     _add_expiry(rotate, required=False)
     rotate.set_defaults(run=_rotate_api_key)
 
@@ -106,6 +97,22 @@ def add_api_key_commands(
     revoke.add_argument("--tenant-slug", required=True, type=tenant_slug)
     revoke.add_argument("--key-id", required=True, type=UUID)
     revoke.set_defaults(run=_revoke_api_key)
+
+
+def add_overlap(parser: argparse.ArgumentParser, *, what: str) -> None:
+    """Make the caller say how long ``what`` goes on working after a rotation."""
+    overlap = parser.add_mutually_exclusive_group(required=True)
+    overlap.add_argument(
+        "--overlap-hours",
+        type=_whole_number(_MAX_OVERLAP_HOURS),
+        metavar="N",
+        help=f"end the {what} after N more hours (1 to {_MAX_OVERLAP_HOURS})",
+    )
+    overlap.add_argument("--now", action="store_true", help=f"end the {what} at once")
+
+
+def overlap_seconds(args: argparse.Namespace) -> int:
+    return 0 if args.now else args.overlap_hours * 3600
 
 
 def _add_expiry(parser: argparse.ArgumentParser, *, required: bool) -> None:
@@ -129,7 +136,7 @@ def _expiry(args: argparse.Namespace) -> datetime | None:
 
 
 @contextmanager
-def _tenant_transaction(
+def tenant_transaction(
     tenant_slug: str, *, active_only: bool
 ) -> Generator[tuple[Session, UUID]]:
     """One transaction for a tenant, committed when the block ends."""
@@ -141,7 +148,7 @@ def _tenant_transaction(
                 raise ValueError(f"Tenant '{tenant_slug}' does not exist")
             if active_only and tenant.status != "active":
                 raise ValueError(
-                    f"Tenant '{tenant_slug}' is not active; refusing to issue a key"
+                    f"Tenant '{tenant_slug}' is not active; refusing to issue a secret"
                 )
             yield session, tenant.id
     except ApiKeyError as error:
@@ -152,7 +159,7 @@ def _tenant_transaction(
 
 def _list_api_keys(args: argparse.Namespace) -> str:
     # Also of a suspended tenant: what could still be used once it is resumed?
-    with _tenant_transaction(args.tenant_slug, active_only=False) as (session, tenant):
+    with tenant_transaction(args.tenant_slug, active_only=False) as (session, tenant):
         keys = list_keys(session, tenant_id=tenant)
     return "\n".join(map(_line, keys)) or "no API keys"
 
@@ -160,7 +167,7 @@ def _list_api_keys(args: argparse.Namespace) -> str:
 def _create_api_key(args: argparse.Namespace) -> str:
     if len(args.scopes) != len(set(args.scopes)):
         raise ValueError("scope values must not be repeated")
-    with _tenant_transaction(args.tenant_slug, active_only=True) as (session, tenant):
+    with tenant_transaction(args.tenant_slug, active_only=True) as (session, tenant):
         issued = create_key(
             session,
             cli_actor(),
@@ -173,13 +180,13 @@ def _create_api_key(args: argparse.Namespace) -> str:
 
 
 def _rotate_api_key(args: argparse.Namespace) -> str:
-    with _tenant_transaction(args.tenant_slug, active_only=True) as (session, tenant):
+    with tenant_transaction(args.tenant_slug, active_only=True) as (session, tenant):
         issued = rotate_key(
             session,
             cli_actor(),
             tenant_id=tenant,
             key_id=args.key_id,
-            overlap_seconds=0 if args.now else args.overlap_hours * 3600,
+            overlap_seconds=overlap_seconds(args),
             new_expiry=args.no_expiry or args.expires_in_days is not None,
             expires_at=_expiry(args),
         )
@@ -188,7 +195,7 @@ def _rotate_api_key(args: argparse.Namespace) -> str:
 
 def _revoke_api_key(args: argparse.Namespace) -> str:
     # Also of a suspended tenant, whose keys work again when it is resumed.
-    with _tenant_transaction(args.tenant_slug, active_only=False) as (session, tenant):
+    with tenant_transaction(args.tenant_slug, active_only=False) as (session, tenant):
         changed = revoke_key(session, cli_actor(), tenant_id=tenant, key_id=args.key_id)
         left = active_successors(session, tenant_id=tenant, key_id=args.key_id)
         successors = [key.id for key in left]
@@ -207,13 +214,13 @@ def _issued_lines(issued: IssuedKey) -> str:
     """Only for a key whose transaction has committed."""
     return (
         f"API key ID: {issued.key.id}\n"
-        f"Expires: {_time(issued.key.expires_at)}\n"
+        f"Expires: {time_text(issued.key.expires_at)}\n"
         "API key (shown once; store it securely):\n"
         f"{issued.secret}"
     )
 
 
-def _time(value: datetime | None) -> str:
+def time_text(value: datetime | None) -> str:
     if value is None:
         return "never"
     return value.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -226,12 +233,12 @@ def _line(key: ApiKey) -> str:
         str(key.id),
         key.key_prefix,
         key_status(key, datetime.now(UTC)),
-        f"created {_time(key.created_at)}",
-        f"used {_time(key.last_used_at)}",
-        f"expires {_time(key.expires_at)}",
+        f"created {time_text(key.created_at)}",
+        f"used {time_text(key.last_used_at)}",
+        f"expires {time_text(key.expires_at)}",
     ]
     if key.revoked_at is not None:
-        parts.append(f"revoked {_time(key.revoked_at)}")
+        parts.append(f"revoked {time_text(key.revoked_at)}")
     if key.replaced_by_id is not None:
         parts.append(f"replaced by {key.replaced_by_id}")
     return "  ".join([*parts, ",".join(key.scopes), name])

@@ -232,10 +232,12 @@ class WorkerCredential(UUIDPrimaryKey, CreatedAt, Base):
 
 Index("ix_worker_credentials_prefix", WorkerCredential.key_prefix)
 Index(
-    "uq_worker_credentials_active_worker",
+    # One without an end; older ones may overlap with it until ``expires_at``.
+    "uq_worker_credentials_current_worker",
     WorkerCredential.worker_id,
     unique=True,
-    postgresql_where=WorkerCredential.revoked_at.is_(None),
+    postgresql_where=WorkerCredential.revoked_at.is_(None)
+    & WorkerCredential.expires_at.is_(None),
 )
 
 

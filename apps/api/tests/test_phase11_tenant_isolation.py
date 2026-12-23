@@ -67,6 +67,7 @@ from browserfleet_api.workers.service import (
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from scheduling_support import (  # noqa: F401  (fixture)
+    credential_of,
     make_tenant,
     make_worker,
     make_workflow,
@@ -192,6 +193,11 @@ CASES: dict[str, Case] = {
     "POST /api/v1/workers/{worker_id}/disable": Hidden(),
     "POST /api/v1/workers/{worker_id}/enable": Hidden(),
     "POST /api/v1/workers/{worker_id}/drain": Hidden(),
+    "GET /api/v1/workers/{worker_id}/credentials": Hidden(),
+    "POST /api/v1/workers/{worker_id}/credentials/rotate": Hidden(
+        json={"overlap_seconds": 0}
+    ),
+    "POST /api/v1/workers/{worker_id}/credentials/{credential_id}/revoke": Hidden(),
     "PUT /api/v1/workers/{worker_id}/pool": Hidden(body_ids=("pool_id",)),
     "GET /api/v1/worker-pools": Listed(),
     "POST /api/v1/worker-pools": Created(
@@ -388,6 +394,7 @@ def _run(
             session,
             tenant_id=tenant_id,
             worker_id=worker_id,
+            credential_id=credential_of(session, worker_id),
             job_id=job_id,
             dispatch_id=dispatch_id,
             lease_id=lease_id,
@@ -427,15 +434,10 @@ def _seed(engine: Engine, name: str, *, extra_jobs: int = 0) -> Side:
             scopes=["job:read"],
             **_digest(f"bf_{uuid4().hex}"),
         )
-        session.add_all(
-            [
-                api_key,
-                other_key,
-                WorkerCredential(
-                    tenant_id=tenant.id, worker_id=worker.id, **_digest(credential)
-                ),
-            ]
+        worker_credential = WorkerCredential(
+            tenant_id=tenant.id, worker_id=worker.id, **_digest(credential)
         )
+        session.add_all([api_key, other_key, worker_credential])
         session.flush()
         record(
             session,
@@ -527,6 +529,7 @@ def _seed(engine: Engine, name: str, *, extra_jobs: int = 0) -> Side:
                 "failed_job_id": jobs["failed"].id,
                 "artifact_id": artifact.id,
                 "worker_id": worker.id,
+                "credential_id": worker_credential.id,
                 "pool_id": pool.id,
                 "api_key_id": api_key.id,
                 "other_api_key_id": other_key.id,

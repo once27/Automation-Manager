@@ -32,6 +32,7 @@ from browserfleet_api.scheduler.promotion import promote_due_retries
 from fastapi.testclient import TestClient
 from scheduling_support import (
     assign,
+    credential_of,
     full_capabilities,
     make_job,
     make_tenant,
@@ -93,7 +94,11 @@ def _current_run(session: Session, job_id: UUID) -> dict[str, Any]:
 def _start(factory: Factory, job_id: UUID, worker_id: UUID) -> None:
     _place(factory, job_id, worker_id)
     with factory.begin() as session:
-        assert record_job_accepted(session, **_current_run(session, job_id)).granted
+        assert record_job_accepted(
+            session,
+            **_current_run(session, job_id),
+            credential_id=credential_of(session, worker_id),
+        ).granted
 
 
 def _fail(factory: Factory, job_id: UUID) -> None:
