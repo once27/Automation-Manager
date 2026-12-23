@@ -1,0 +1,611 @@
+"""A dump of every table can be restored (scripts/backup/check_restore.py), and the
+check notices when it was not: each comparison is given a fault it must report.
+
+``pg_dump`` runs in the container behind the test database's port. Where there is a
+database but no such container these tests fail; they do not skip.
+"""
+
+import os
+from collections.abc import Iterator
+from dataclasses import dataclass
+from pathlib import Path
+from uuid import uuid4
+
+import check_restore
+import pytest
+from browserfleet_api.db.session import create_engine
+from check_restore import CheckFailed, Credentials, Server, TemporaryDatabases
+from database_support import require_database_url
+from sqlalchemy import Connection, Engine, make_url
+from sqlalchemy.exc import OperationalError
+
+
+@dataclass(frozen=True, slots=True)
+class Restored:
+    server: Server
+    databases: TemporaryDatabases
+    source: Engine
+    target: Engine
+    source_name: str
+    target_name: str
+    dump: Path
+    credentials: Credentials
+
+
+@pytest.fixture(scope="module")
+def restored(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Restored]:
+    """One seeded database, its dump, and the copy made from it."""
+    server = Server(require_database_url())
+    path = tmp_path_factory.mktemp("dump") / "check.dump"
+    with TemporaryDatabases(server) as databases:
+        source_name, target_name = (
+            databases.create("source"),
+            databases.create("target"),
+        )
+        source, target = server.engine(source_name), server.engine(target_name)
+        try:
+            check_restore.migrate(source)
+            credentials = check_restore.seed(source)
+            check_restore.dump(server, source_name, path)
+            check_restore.restore(server, target_name, path)
+            yield Restored(
+                server, databases, source, target,
+                source_name, target_name, path, credentials,
+            )  # fmt: skip
+        finally:
+            source.dispose()
+            target.dispose()
+
+
+def _differences(source: Connection, target: Connection) -> list[str]:
+    return check_restore.differences(
+        check_restore.take_snapshot(source), check_restore.take_snapshot(target)
+    )
+
+
+def test_every_table_has_a_row_and_the_copy_is_the_same(restored: Restored) -> None:
+    with restored.source.connect() as source, restored.target.connect() as target:
+        assert check_restore.empty_tables(source) == []
+        assert _differences(source, target) == []
+
+
+def test_a_table_the_seed_forgets_is_named(restored: Restored) -> None:
+    with restored.source.connect() as source:
+        source.exec_driver_sql("CREATE TABLE added_later (id integer)")
+        assert check_restore.empty_tables(source) == ["added_later"]
+
+
+@pytest.mark.parametrize(
+    ("fault", "reported"),
+    [
+        ("DELETE FROM outbox_events", "table outbox_events has 0 rows, not 1"),
+        (
+            "UPDATE jobs SET input_payload = jsonb_set(input_payload, '{number}', '1.6')",
+            "table jobs has other content in its 1 rows",
+        ),
+        # An empty string in place of NULL, which many exports cannot tell apart.
+        (
+            "UPDATE jobs SET idempotency_key = ''",
+            "table jobs has other content in its 1 rows",
+        ),
+        ("DROP TABLE api_instances", "table api_instances is missing"),
+        ("CREATE TABLE extra ()", "table extra is only in the restored database"),
+        ("DROP INDEX ix_jobs_tenant_created", "missing: index CREATE INDEX ix_jobs_"),
+        (
+            "ALTER TABLE jobs DROP CONSTRAINT ck_jobs_max_attempts",
+            "missing: constraint jobs.ck_jobs_max_attempts",
+        ),
+        (
+            """ALTER TABLE workers DROP CONSTRAINT ck_workers_status,
+            ADD CONSTRAINT ck_workers_status CHECK (status IN ('ONLINE', 'OFFLINE'))""",
+            "missing: constraint workers.ck_workers_status",
+        ),
+        (
+            "ALTER TABLE jobs ALTER COLUMN priority DROP DEFAULT",
+            "missing: column jobs.priority smallint NOT NULL DEFAULT '0'",
+        ),
+    ],
+)
+def test_a_fault_in_the_copy_is_reported(
+    restored: Restored, fault: str, reported: str
+) -> None:
+    # The change is never committed: closing the connection takes it back.
+    with restored.source.connect() as source, restored.target.connect() as target:
+        target.exec_driver_sql(fault)
+        found = _differences(source, target)
+    assert any(line.startswith(reported) for line in found), found
+
+
+def test_a_sequence_that_fell_behind_is_reported(restored: Restored) -> None:
+    # The schema has no sequence today; one that restarts would reuse numbers.
+    with restored.source.connect() as source, restored.target.connect() as target:
+        for connection in (source, target):
+            connection.exec_driver_sql("CREATE SEQUENCE numbers")
+        assert _differences(source, target) == []
+        source.exec_driver_sql("SELECT setval('numbers', 7)")
+        assert _differences(source, target) == [
+            "missing: sequence numbers at 7",
+            "new: sequence numbers at its start",
+        ]
+
+
+_TRIGGER = """CREATE FUNCTION note() RETURNS trigger LANGUAGE plpgsql
+    AS 'BEGIN RETURN NEW; END'; CREATE TRIGGER noted BEFORE UPDATE ON jobs
+    FOR EACH ROW EXECUTE FUNCTION note()"""
+
+
+@pytest.mark.parametrize(
+    ("made", "fault", "reported"),
+    [
+        (
+            _TRIGGER,
+            "DROP TRIGGER noted ON jobs",
+            "missing: trigger CREATE TRIGGER noted",
+        ),
+        (
+            _TRIGGER,
+            "ALTER TABLE jobs DISABLE TRIGGER noted",
+            "missing: trigger CREATE TRIGGER noted",
+        ),
+        (
+            "CREATE FUNCTION one() RETURNS integer LANGUAGE sql AS 'SELECT 1'",
+            """CREATE OR REPLACE FUNCTION one() RETURNS integer LANGUAGE sql
+            AS 'SELECT 2'""",
+            "missing: function CREATE OR REPLACE FUNCTION public.one()",
+        ),
+        (
+            "CREATE VIEW waiting AS SELECT id FROM jobs WHERE status = 'QUEUED'",
+            "CREATE OR REPLACE VIEW waiting AS SELECT id FROM jobs",
+            "missing: view waiting",
+        ),
+        (
+            "CREATE TYPE mood AS ENUM ('good', 'bad')",
+            "ALTER TYPE mood RENAME VALUE 'bad' TO 'sad'",
+            "missing: type mood",
+        ),
+        (
+            "CREATE DOMAIN small AS integer CHECK (VALUE < 10)",
+            "ALTER DOMAIN small DROP CONSTRAINT small_check",
+            "missing: constraint small.small_check",
+        ),
+        ("CREATE SCHEMA other", "DROP SCHEMA other", "missing: schema other"),
+        (
+            "CREATE SCHEMA other; CREATE TABLE other.kept AS SELECT 1 AS id",
+            "UPDATE other.kept SET id = 2",
+            "table other.kept has other content in its 1 rows",
+        ),
+    ],
+)
+def test_a_fault_in_what_the_schema_does_not_use_yet_is_reported(
+    restored: Restored, made: str, fault: str, reported: str
+) -> None:
+    with restored.source.connect() as source, restored.target.connect() as target:
+        for connection in (source, target):
+            connection.exec_driver_sql(made)
+        assert _differences(source, target) == []
+        target.exec_driver_sql(fault)
+        found = _differences(source, target)
+    assert any(line.startswith(reported) for line in found), found
+
+
+def test_the_restored_credentials_work_and_a_revoked_key_does_not(
+    restored: Restored,
+) -> None:
+    assert check_restore.sign_in_problems(restored.target, restored.credentials) == []
+    swapped = Credentials(
+        api_key=restored.credentials.revoked_api_key,
+        revoked_api_key=restored.credentials.api_key,
+        worker_credential="bfw_unknown",
+    )
+    assert check_restore.sign_in_problems(restored.target, swapped) == [
+        "the API key got 401, not 200",
+        "a revoked API key got 200, not 401",
+        "the worker credential was refused",
+    ]
+
+
+@pytest.mark.parametrize("kept", [0.5, 0.95])
+def test_a_truncated_dump_fails_and_leaves_nothing(
+    restored: Restored, tmp_path: Path, kept: float
+) -> None:
+    whole = restored.dump.read_bytes()
+    cut = tmp_path / "cut.dump"
+    cut.write_bytes(whole[: int(len(whole) * kept)])
+    name = restored.databases.create(f"cut{int(kept * 100)}")
+    with pytest.raises(CheckFailed, match="pg_restore failed"):
+        check_restore.restore(restored.server, name, cut)
+    engine = restored.server.engine(name)
+    try:
+        assert check_restore.snapshot_of(engine).tables == {}
+    finally:
+        engine.dispose()
+
+
+def test_a_failed_dump_is_an_error(restored: Restored, tmp_path: Path) -> None:
+    with pytest.raises(CheckFailed, match=r"pg_dump failed \(exit 1\)"):
+        check_restore.dump(
+            restored.server, f"{restored.source_name}_not_there", tmp_path / "x.dump"
+        )
+
+
+def test_a_database_with_tables_is_not_restored_over(restored: Restored) -> None:
+    with pytest.raises(CheckFailed, match="is not empty"):
+        check_restore.restore(restored.server, restored.target_name, restored.dump)
+
+
+def _databases_left(url: str, printed: str) -> int:
+    """How many databases of the run that printed this still exist."""
+    name = printed.split("tables with rows in ")[1].split()[0]
+    engine = Server(url).engine("postgres")
+    try:
+        with engine.connect() as connection:
+            return connection.exec_driver_sql(
+                "SELECT count(*) FROM pg_database WHERE starts_with(datname, %s)",
+                (name.removesuffix("_source"),),
+            ).scalar_one()
+    finally:
+        engine.dispose()
+
+
+def test_the_whole_script_passes_and_drops_its_databases(
+    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    url = require_database_url()
+    monkeypatch.setenv("BROWSERFLEET_DATABASE_URL", url)
+    assert check_restore.main([]) == 0
+    printed = "".join(capfd.readouterr())
+    assert "PASS" in printed
+    password = make_url(url).password
+    assert password and password not in printed
+    assert _databases_left(url, printed) == 0
+
+
+def test_the_whole_script_fails_when_the_copy_lacks_a_row(
+    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    url = require_database_url()
+    monkeypatch.setenv("BROWSERFLEET_DATABASE_URL", url)
+    restore = check_restore.restore
+
+    def restore_and_lose_a_row(server: Server, database: str, path: Path) -> None:
+        restore(server, database, path)
+        engine = server.engine(database)
+        try:
+            with engine.begin() as connection:
+                connection.exec_driver_sql("DELETE FROM job_events")
+        finally:
+            engine.dispose()
+
+    monkeypatch.setattr(check_restore, "restore", restore_and_lose_a_row)
+    assert check_restore.main([]) == 1
+    printed = "".join(capfd.readouterr())
+    assert "table job_events has 0 rows, not 1" in printed and "PASS" not in printed
+    assert _databases_left(url, printed) == 0
+
+
+def test_a_wrong_password_is_not_printed(
+    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    url = make_url(require_database_url()).set(password="not-the-password")
+    monkeypatch.setitem(
+        os.environ,
+        "BROWSERFLEET_DATABASE_URL",
+        url.render_as_string(hide_password=False),
+    )
+    assert check_restore.main([]) == 1
+    printed = "".join(capfd.readouterr())
+    assert "FAIL: PostgreSQL:" in printed and "not-the-password" not in printed
+
+
+@pytest.fixture(scope="module")
+def victim(restored: Restored) -> Iterator[tuple[str, Engine]]:
+    """An empty database that the check has no business in."""
+    name = restored.databases.create("victim")
+    engine = restored.server.engine(name)
+    yield name, engine
+    engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("option", "variables"),
+    [
+        ("dbname={victim}", {}),
+        ("service=elsewhere", {}),
+        ("options=-csearch_path%3Dpg_temp", {}),
+        ("conninfo=dbname%3D{victim}", {}),
+        ("hostaddr=127.0.0.1", {}),
+        ("sslmode=prefer&dbname={victim}", {}),
+        ("", {"PGSERVICE": "elsewhere"}),
+        ("", {"PGHOSTADDR": "127.0.0.1"}),
+        ("", {"PGOPTIONS": "-csearch_path=pg_temp"}),
+    ],
+)
+def test_a_setting_that_leads_elsewhere_is_refused_before_anything_is_made(
+    victim: tuple[str, Engine],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capfd: pytest.CaptureFixture[str],
+    option: str,
+    variables: dict[str, str],
+) -> None:
+    name, engine = victim
+    services = tmp_path / "services.conf"
+    services.write_text(f"[elsewhere]\ndbname={name}\n", encoding="utf-8")
+    monkeypatch.setenv("PGSERVICEFILE", str(services))
+    for variable, value in variables.items():
+        monkeypatch.setenv(variable, value)
+    url = f"{require_database_url()}?{option.format(victim=name)}"
+    monkeypatch.setenv("BROWSERFLEET_DATABASE_URL", url)
+
+    assert check_restore.main([]) == 1
+
+    printed = "".join(capfd.readouterr())
+    for variable in variables:
+        monkeypatch.delenv(variable)
+    assert check_restore.snapshot_of(engine).tables == {}
+    assert "FAIL: " in printed and "tables with rows in" not in printed
+    # An unescaped "?" in a password makes its rest look like an option.
+    assert name not in printed
+
+
+def test_a_url_without_a_host_is_refused() -> None:
+    with pytest.raises(CheckFailed, match="host"):
+        Server("postgresql+psycopg:///browserfleet", "container")
+
+
+def test_variables_that_only_fill_gaps_change_nothing(
+    victim: tuple[str, Engine], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PGDATABASE", victim[0])
+    monkeypatch.setenv("PGPORT", "1")
+    engine = Server(require_database_url()).engine("postgres")
+    with engine.connect() as connection:
+        found = connection.exec_driver_sql("SELECT current_database()").scalar_one()
+    engine.dispose()
+    assert found == "postgres"
+
+
+def test_no_statement_runs_in_another_database_than_the_one_asked_for(
+    victim: tuple[str, Engine],
+) -> None:
+    name, engine = victim
+    url = make_url(require_database_url()).set(database=name)
+    astray = check_restore.only_in(
+        create_engine(url.render_as_string(hide_password=False)),
+        "bf_restore_check_mine",
+    )
+    with pytest.raises(CheckFailed, match=f"connected to {name}, not to"):
+        check_restore.migrate(astray)
+    astray.dispose()
+    assert check_restore.snapshot_of(engine).tables == {}
+
+
+def _first_drop_fails(monkeypatch: pytest.MonkeyPatch, server: Server) -> list[str]:
+    """Refuse the first DROP that is tried; returns every one that was tried."""
+    tried: list[str] = []
+    administer = server.administer
+
+    def refuse_the_first(statement: str) -> None:
+        if statement.startswith("DROP"):
+            tried.append(statement)
+            if len(tried) == 1:
+                raise OperationalError(statement, None, Exception("no connection"))
+        administer(statement)
+
+    monkeypatch.setattr(server, "administer", refuse_the_first)
+    return tried
+
+
+@pytest.mark.parametrize("fails_inside", [False, True])
+def test_a_drop_that_fails_stops_no_other_and_hides_no_error(
+    monkeypatch: pytest.MonkeyPatch, fails_inside: bool
+) -> None:
+    server = Server(require_database_url())
+    names: list[str] = []
+    try:
+        with monkeypatch.context() as patch:
+            tried = _first_drop_fails(patch, server)
+            with (
+                pytest.raises(CheckFailed) as caught,
+                TemporaryDatabases(server) as databases,
+            ):
+                names += [databases.create("one"), databases.create("two")]
+                if fails_inside:
+                    raise CheckFailed("the real error")
+        shown = check_restore.explain(caught.value)
+        assert len(tried) == 2
+        assert names[0] in shown and names[1] not in shown
+        assert ("the real error" in shown) is fails_inside
+    finally:
+        for name in names:
+            server.administer(f'DROP DATABASE IF EXISTS "{name}"')
+
+
+SCRIPTS = Path(check_restore.__file__).parent
+REVOKED_LATER = 1000
+
+
+@dataclass(frozen=True, slots=True)
+class Restoring:
+    """The state of a restore just before go_live.sql: the names are its own."""
+
+    server: Server
+    live: str
+    databases: TemporaryDatabases
+    dump: Path
+
+    def put_back(self, suffix: str) -> None:
+        name = self.databases.create(f"live{self.live[-6:]}_{suffix}")
+        check_restore.restore(self.server, name, self.dump)
+
+    def execute(self, database: str, *statements: str) -> None:
+        engine = self.server.engine(database)
+        try:
+            with engine.begin() as connection:
+                for statement in statements:
+                    connection.exec_driver_sql(statement)
+        finally:
+            engine.dispose()
+
+    def read(self, database: str, query: str) -> list[object]:
+        engine = self.server.engine(database)
+        try:
+            with engine.connect() as connection:
+                return list(connection.exec_driver_sql(query).scalars())
+        finally:
+            engine.dispose()
+
+    def psql(self, script: str, database: str, *arguments: str) -> str:
+        with (SCRIPTS / script).open("rb") as file:
+            return self.server.client(
+                "psql", "-U", self.server.user, "-w", "-d", database, *arguments,
+                "-f", "-", stdin=file,
+            )  # fmt: skip
+
+    def go_live(self, *arguments: str) -> str:
+        return self.psql(
+            "go_live.sql", "postgres", "-v", f"live={self.live}", *arguments
+        )
+
+    def exists(self, database: str) -> bool:
+        names = self.read("postgres", "SELECT datname FROM pg_database")
+        return database in names
+
+
+@pytest.fixture
+def restoring(restored: Restored) -> Iterator[Restoring]:
+    token = uuid4().hex[:6]
+    live = f"{restored.source_name.removesuffix('_source')}_live{token}"
+    yield Restoring(restored.server, live, restored.databases, restored.dump)
+    # Its name since go_live.sql, which the list of created databases does not have.
+    restored.server.administer(f'DROP DATABASE IF EXISTS "{live}" WITH (FORCE)')
+
+
+# What the operator did after the backup, in the database that is replaced.
+_DONE_SINCE = (
+    "UPDATE api_keys SET revoked_at = now() WHERE name LIKE 'later%%'",
+    "UPDATE api_keys SET expires_at = '2026-01-01Z' WHERE name = 'works'",
+    "UPDATE worker_credentials SET revoked_at = now()",
+    "UPDATE tenants SET artifact_retention_days = 0, max_concurrent_jobs = 3",
+    "UPDATE artifacts SET retention_until = NULL",
+)
+_KEYS = f"""INSERT INTO api_keys (id, tenant_id, name, key_prefix, secret_hash, scopes)
+    SELECT md5('later' || n)::uuid, t.id, 'later ' || n, 'bf_later', 'hash ' || n, '{{}}'::text[]
+    FROM tenants t, generate_series(1, {REVOKED_LATER}) AS n"""
+_DUE = "UPDATE artifacts SET retention_until = now() - interval '1 day'"
+_ACCEPTED = """SELECT name FROM api_keys WHERE revoked_at IS NULL
+    AND coalesce(expires_at, 'infinity') > now()"""
+
+
+def test_go_live_takes_over_revocations_and_retention_or_does_nothing(
+    restoring: Restoring,
+) -> None:
+    old, new = f"{restoring.live}_before_restore", f"{restoring.live}_restored"
+    restoring.put_back("restored")
+    restoring.execute(new, _KEYS, _DUE)
+
+    # The old database cannot be read: no guess that nothing was revoked.
+    with pytest.raises(CheckFailed, match="psql failed"):
+        restoring.go_live()
+    assert not restoring.exists(restoring.live)
+    assert len(restoring.read(new, _ACCEPTED)) == REVOKED_LATER + 1
+
+    restoring.put_back("before_restore")
+    restoring.execute(old, _KEYS, *_DONE_SINCE)
+
+    # Something undoes a revocation: the check at the end sees it.
+    restoring.execute(
+        new,
+        "CREATE FUNCTION undo() RETURNS trigger LANGUAGE plpgsql "
+        "AS 'BEGIN NEW.revoked_at := NULL; RETURN NEW; END'",
+        "CREATE TRIGGER undo BEFORE UPDATE ON worker_credentials "
+        "FOR EACH ROW EXECUTE FUNCTION undo()",
+    )
+    with pytest.raises(CheckFailed, match=r"not put into service: 1 secret\(s\)"):
+        restoring.go_live()
+    assert not restoring.exists(restoring.live)
+    assert len(restoring.read(new, _ACCEPTED)) == REVOKED_LATER + 1
+    restoring.execute(new, "DROP FUNCTION undo() CASCADE")
+    # The same for retention.
+    restoring.execute(
+        new,
+        "CREATE FUNCTION undo() RETURNS trigger LANGUAGE plpgsql "
+        "AS 'BEGIN RETURN OLD; END'",
+        "CREATE TRIGGER undo BEFORE UPDATE ON artifacts "
+        "FOR EACH ROW EXECUTE FUNCTION undo()",
+    )
+    with pytest.raises(CheckFailed, match=r"0 secret\(s\).*1 retention\(s\) differ"):
+        restoring.go_live()
+    restoring.execute(new, "DROP FUNCTION undo() CASCADE")
+
+    printed = restoring.go_live()
+
+    live = restoring.live
+    assert f"IN SERVICE: {live}" in printed
+    assert not restoring.exists(new)
+    assert restoring.read(live, _ACCEPTED) == []
+    assert restoring.read(
+        live, "SELECT id FROM worker_credentials WHERE revoked_at IS NULL"
+    ) == []  # fmt: skip
+    assert restoring.read(live, "SELECT retention_until FROM artifacts") == [None]
+    assert restoring.read(live, "SELECT artifact_retention_days FROM tenants") == [0]
+    # The old one is only read.
+    assert len(restoring.read(old, "SELECT id FROM api_keys")) == REVOKED_LATER + 2
+
+    # The rest is for the operator, who sees it in the comparison.
+    settings = [
+        set(restoring.psql("settings.sql", name, "-At").splitlines())
+        for name in (old, live)
+    ]
+    assert [line.split()[-1] for line in settings[0] - settings[1]] == [
+        "max_concurrent_jobs=3"
+    ]
+
+
+def test_go_live_with_rows_that_only_one_database_has(restoring: Restoring) -> None:
+    old, new = f"{restoring.live}_before_restore", f"{restoring.live}_restored"
+    restoring.put_back("restored")
+    restoring.put_back("before_restore")
+    key = """INSERT INTO api_keys (id, tenant_id, name, key_prefix, secret_hash, scopes)
+        SELECT gen_random_uuid(), id, '{0}', 'bf_{0}', '{0}', '{{}}'::text[] FROM tenants"""
+    artifact = """INSERT INTO artifacts (id, tenant_id, job_id, artifact_type,
+        object_key, content_type, size_bytes, checksum, retention_until)
+        SELECT gen_random_uuid(), tenant_id, id, 'screenshot', '{0}', 'image/png', 1,
+        '', '2030-01-01Z' FROM jobs"""
+    # The clean-up deleted the artifact since the backup. The key is gone too.
+    restoring.execute(new, key.format("gone"), artifact.format("gone"))
+    restoring.execute(new, "INSERT INTO tenants (id, name, slug) VALUES "
+                      "('00000000-0000-4000-8000-000000000001', 'x', 'x')")  # fmt: skip
+    restoring.execute(old, key.format("made"), artifact.format("made"))
+
+    # Tenants are never deleted: this is not the database the backup was made of, and
+    # what it does not say about revocations must not pass for "none".
+    with pytest.raises(CheckFailed, match="lacks 1 tenant"):
+        restoring.go_live()
+    assert not restoring.exists(restoring.live)
+    assert "gone" in restoring.read(new, _ACCEPTED)
+
+    restoring.execute(new, "DELETE FROM tenants WHERE slug = 'x'")
+    restoring.go_live()
+    # A key the old database does not know is one it refuses.
+    assert restoring.read(restoring.live, _ACCEPTED) == ["works"]
+    assert restoring.read(
+        restoring.live,
+        "SELECT object_key || ' ' || coalesce(retention_until::date::text, 'kept') "
+        "FROM artifacts WHERE object_key IN ('gone', 'made')",
+    ) == ["gone 2030-01-01"]
+
+
+def test_go_live_without_the_old_database_accepts_nobody_and_deletes_nothing(
+    restoring: Restoring,
+) -> None:
+    restoring.put_back("restored")
+    restoring.execute(f"{restoring.live}_restored", _DUE)
+    restoring.go_live("-v", "old_is_lost=yes")
+    live = restoring.live
+    assert restoring.read(live, _ACCEPTED) == []
+    assert restoring.read(
+        live, "SELECT id FROM worker_credentials WHERE revoked_at IS NULL"
+    ) == []  # fmt: skip
+    assert restoring.read(live, "SELECT retention_until FROM artifacts") == [None]
+    assert restoring.read(live, "SELECT artifact_retention_days FROM tenants") == [0]
