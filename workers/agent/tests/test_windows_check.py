@@ -65,6 +65,9 @@ class _Environment:
     def __init__(self) -> None:
         self.closed = self.stopped = False
 
+    def public_error(self, error: BaseException) -> str:
+        return str(error)
+
     async def start(self) -> None:
         pass
 
@@ -580,6 +583,52 @@ def test_a_bad_proxy_setting_is_a_failed_line_without_its_value(
     assert SECRET not in result.stdout + result.stderr
 
 
+@pytest.mark.parametrize("mode", [None, "--blocked"])
+def test_a_browser_that_does_not_start_does_not_tell_the_proxy(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    mode: str | None,
+) -> None:
+    # Playwright's error quotes Chromium's command line, and install.ps1 shows this.
+    monkeypatch.setenv("BROWSERFLEET_BROWSER_PROXY_URL", "http://egress.example:3128")
+    monkeypatch.setenv("BROWSERFLEET_BROWSER_PROXY_BYPASS", "intranet.example")
+
+    async def start(self: Any) -> None:
+        raise PlaywrightError(
+            "launch failed: chrome --proxy-server=http://egress.example:3128 "
+            "--proxy-bypass-list=localhost;intranet.example --headless"
+        )
+
+    monkeypatch.setattr(WindowsNativeEnvironment, "start", start)
+
+    assert _load().main([mode] if mode else []) == 1
+
+    said = capsys.readouterr().out
+    assert "--proxy-server=[redacted]" in said and "--headless" in said
+    assert "egress" not in said and "intranet" not in said
+
+
+@windows_only
+@pytest.mark.parametrize("alive", [True, False])
+def test_the_block_check_does_not_ask_the_proxy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, alive: bool
+) -> None:
+    """So a proxy can neither pass it nor fail it, and one that is down is not noticed.
+    Without rules, as here, it fails with what the machine itself answers."""
+    with _fake_proxy() as (port, heard):
+        if not alive:
+            with socket.create_server(("127.0.0.1", 0)) as free:
+                port = free.getsockname()[1]
+        monkeypatch.setenv("BROWSERFLEET_BROWSER_PROXY_URL", f"http://127.0.0.1:{port}")
+        monkeypatch.setenv("BROWSERFLEET_BROWSER_PROXY_BYPASS", "localhost")
+        result = _run("--all", cwd=tmp_path)
+
+    assert "ok: headless Chromium opens" in result.stdout
+    assert "ERR_PROXY" not in result.stdout and "answered" not in result.stdout
+    assert result.stdout.count("link-local IPv") == 2
+    assert [line for line in heard if "169.254" in line or "fe80" in line] == []
+
+
 # ---- check_firewall.ps1; nothing here changes the firewall
 
 
@@ -764,10 +813,13 @@ def test_the_proofs_chromium_says_what_each_address_gave(
 
 
 @contextmanager
-def _fake_proxy() -> Generator[tuple[int, list[str]]]:
+def _fake_proxy(*mode: str) -> Generator[tuple[int, list[str]]]:
     """The stand-in proxy as CI runs it, and what it heard, once it has ended."""
     process = subprocess.Popen(
-        [sys.executable, "-I", "-S", "-B", str(FIREWALL.with_name("fake_proxy.py"))],
+        [
+            *(sys.executable, "-I", "-S", "-B"),
+            *(str(FIREWALL.with_name("fake_proxy.py")), *mode),
+        ],
         stdout=subprocess.PIPE,
         text=True,
     )
@@ -804,6 +856,53 @@ def test_the_stand_in_proxy_says_what_it_is_asked_for() -> None:
     assert heard[0] == "page http://asked.invalid/ the test"
     assert heard[1].startswith("script /proxy.pac ")
     assert heard[2] == "connect secure.invalid:443 -"
+
+
+def _answer(port: int, request: bytes) -> bytes:
+    with socket.create_connection(("127.0.0.1", port), timeout=20) as connection:
+        connection.sendall(request)
+        return connection.recv(100)
+
+
+def test_the_stand_in_proxy_tunnels_to_this_machine_only_if_told() -> None:
+    with (
+        socket.create_server(("127.0.0.1", 0)) as server,
+        _fake_proxy("--tunnel") as (
+            port,
+            heard,
+        ),
+    ):
+        server.settimeout(20)
+        target = f"127.0.0.1:{server.getsockname()[1]}"
+        with socket.create_connection(("127.0.0.1", port), timeout=20) as worker:
+            worker.sendall(f"CONNECT {target} HTTP/1.1\r\n\r\n".encode())
+            assert worker.recv(200).startswith(b"HTTP/1.1 200 ")
+            api, _ = server.accept()
+            with api:
+                api.settimeout(20)
+                worker.sendall(b"from the worker")
+                assert api.recv(100) == b"from the worker"
+                api.sendall(b"from the server")
+                assert worker.recv(100) == b"from the server"
+            assert worker.recv(100) == b""  # one side closed: so is the other
+        other = _answer(port, b"CONNECT secure.invalid:443 HTTP/1.1\r\n\r\n")
+        page = _answer(port, b"GET http://asked.invalid/ HTTP/1.1\r\n\r\n")
+
+    assert b" 502 " in other and b" 200 " in page
+    assert [line.rsplit(" ", 1)[0] for line in heard] == [
+        f"connect {target}",
+        "connect secure.invalid:443",
+        "page http://asked.invalid/",
+    ]
+
+
+def test_the_stand_in_proxy_asks_for_a_login_if_told() -> None:
+    with _fake_proxy("--login") as (port, heard):
+        tunnel = _answer(port, b"CONNECT 127.0.0.1:1 HTTP/1.1\r\n\r\n")
+        page = _answer(port, b"GET http://asked.invalid/ HTTP/1.1\r\n\r\n")
+
+    assert tunnel.startswith(b"HTTP/1.1 407 ") and b" 407 " in page
+    assert len(heard) == 2 and heard[0].startswith("connect 127.0.0.1:1 ")
 
 
 @windows_only

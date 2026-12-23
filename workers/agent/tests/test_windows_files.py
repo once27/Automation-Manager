@@ -27,7 +27,7 @@ from browserfleet_worker.client import (
     WorkerTransport,
 )
 from browserfleet_worker.config import WorkerConfig
-from windows_scripts import run_functions
+from windows_scripts import FIREWALL, quoted, run_functions
 
 ROOT = Path(__file__).resolve().parents[3]
 WINDOWS = ROOT / "workers" / "windows"
@@ -185,9 +185,10 @@ class _Executions:
 
     def __init__(self) -> None:
         self.urls: list[str] = []
+        self.workflows: list[str] = []
 
     def approved_workflows(self) -> list[tuple[str, str]]:
-        return [("side_effect_demo", "1.0.0")]
+        return [("demo_extraction", "1.0.0"), ("side_effect_demo", "1.0.0")]
 
     async def execute_job(
         self,
@@ -201,6 +202,7 @@ class _Executions:
         from browserfleet_worker.agent.execution_manager import ExecutionResult
 
         self.urls.append(dispatch.input["url"])
+        self.workflows.append(dispatch.workflow.name)
         await shutdown.wait()
         now = datetime.now(UTC)
         return ExecutionResult(
@@ -298,6 +300,30 @@ def test_fake_api_tells_the_worker_to_shut_down(tmp_path: Path) -> None:
     asyncio.run(scenario())
 
     assert "draining" in events
+
+
+def test_fake_api_has_a_job_open_a_page_elsewhere(tmp_path: Path) -> None:
+    events: list[str] = []
+    commands = tmp_path / "commands.txt"
+    commands.write_text("page\npage http://job.invalid/a\n", encoding="utf-8")
+    executions = _Executions()
+
+    async def scenario() -> None:
+        api = _fake_api().FakeApi(CREDENTIAL, commands, events.append)
+        async with api.serving("127.0.0.1", 0, None) as port:
+            client = _client(f"ws://127.0.0.1:{port}/", _config(), executions)
+            running = asyncio.create_task(client.run())
+            await _until(lambda: bool(executions.urls))
+            client.request_shutdown()
+            await running
+
+    asyncio.run(scenario())
+
+    assert executions.urls == ["http://job.invalid/a"]
+    # It ends with the page, unlike the one that waits for an answer.
+    assert executions.workflows == ["demo_extraction"]
+    assert events.count("dispatched") == 1
+    assert "unknown command page" in events
 
 
 def test_fake_api_rejects_another_credential(tmp_path: Path) -> None:
@@ -502,3 +528,299 @@ try {{ Assert-NoServiceProfile $CheckName; 'later=True' }} catch {{ 'later=False
     assert f"there={was_there}" in said
     assert f"none={none_left}" in said
     assert f"later={not left}" in said
+
+
+# --- check_native.ps1's look at what went through the stand-in proxy
+
+_WORKER = "connect 127.0.0.1:7 Python/3.12 websockets/15"
+_PAGE = "page http://a.invalid/ HeadlessChrome"
+
+
+@windows_only
+@pytest.mark.parametrize(
+    ("heard", "ended", "complaint"),
+    [
+        ([_WORKER, _PAGE], "completed", ""),
+        # Nothing, or only from before: the proxy was not used.
+        ([], "completed", "connection did not go through"),
+        ([_PAGE], "completed", "connection did not go through"),
+        (["connect 127.0.0.1:77 x", _PAGE], "completed", "connection did not go"),
+        ([_WORKER], "completed", "page did not go through"),
+        ([_WORKER, "page http://b.invalid/ x"], "completed", "page did not go"),
+        ([_WORKER, _PAGE], "failed error_code=X", "ended with failed"),
+        ([_WORKER, _PAGE, "page http://169.254.169.254/ x"], "completed", "link-local"),
+        ([_WORKER, _PAGE, "connect [fe80::a9fe:a9fe]:80 x"], "completed", "link-local"),
+    ],
+)
+def test_check_native_shows_that_the_proxy_was_used(
+    tmp_path: Path, heard: list[str], ended: str, complaint: str
+) -> None:
+    said = _judge(tmp_path, "Assert-ProxyUsed", [_WORKER, _PAGE], heard, ended)
+
+    assert (complaint in said) if complaint else said == "passed"
+
+
+@windows_only
+@pytest.mark.parametrize(
+    ("heard", "ended", "control", "complaint"),
+    [
+        ([], "failed error_code=WORKFLOW_ERROR", True, ""),
+        ([_PAGE], "failed error_code=X", True, "went through the proxy"),
+        ([_WORKER], "failed error_code=X", True, "went through the proxy"),
+        # The name does not exist: a job that opened it went some other way.
+        ([], "completed", True, "ended with completed"),
+        # A proxy that hears nothing at all shows nothing.
+        ([], "failed error_code=X", False, "NO POSITIVE CONTROL"),
+    ],
+)
+def test_check_native_shows_that_the_proxy_was_not_used(
+    tmp_path: Path, heard: list[str], ended: str, control: bool, complaint: str
+) -> None:
+    said = _judge(tmp_path, "Assert-ProxyUnused", [_PAGE], heard, ended, control)
+
+    assert (complaint in said) if complaint else said == "passed"
+
+
+def _judge(
+    folder: Path,
+    judge: str,
+    before: list[str],
+    heard: list[str],
+    ended: str,
+    control: bool = True,
+) -> str:
+    """What the function says of ``heard``, after what the log held ``before``."""
+    log = folder / "proxy.log"
+    log.write_text("".join(f"{line}\n" for line in before), encoding="utf-8")
+    added = folder / "heard.txt"
+    added.write_text("".join(f"{line}\n" for line in heard), encoding="utf-8")
+    return _powershell(
+        folder,
+        f"""
+$stand = @{{ Log = '{log}'; Port = 9 }}
+function Add-Line($Text) {{ [IO.File]::AppendAllText($stand.Log, $Text) }}
+function Open-Page($Api, $Url) {{ Add-Line ([IO.File]::ReadAllText('{added}')); '{ended}' }}
+function Invoke-WebRequest {{
+    param($Uri, $Proxy, [switch]$UseBasicParsing, $TimeoutSec)
+    if (${str(control).lower()}) {{ Add-Line "page $Uri PowerShell`n" }}
+}}
+try {{ {judge} @{{ Port = 7 }} $stand {len(before)} 'http://a.invalid/' 6>$null; 'passed' }} catch {{ $_.Exception.Message }}
+""",
+    ).strip()
+
+
+@windows_only
+def test_check_native_notices_a_proxy_that_the_installer_tells(tmp_path: Path) -> None:
+    said = _powershell(
+        tmp_path,
+        """
+$ProxyValues = @('127.0.0.1:4711')
+$script:text = 'proxy: the one stored'
+function Invoke-Installer($Action, $Options) { Write-Host "$script:text $($Options['Proxy'])"; return 0 }
+Step-Installer 'Install' 0 'the one stored' @{ Proxy = 'given' } | Out-Null
+"given=$($StepSaid -join '|')"
+$script:text = 'using http://127.0.0.1:4711/'
+try { Step-Installer 'Install' | Out-Null; 'passed' } catch { $_.Exception.Message }
+""",
+    )
+
+    assert "given=proxy: the one stored given" in said
+    assert "told a proxy setting" in said and "passed" not in said.split()
+
+
+# --- the whole of check_native.ps1's order of steps
+
+# Its Invoke-Checks and the installer's own decisions, around a service, a build and a
+# proxy that are only pretended. The CI job takes 13 minutes to find a step that expects
+# the wrong release.
+_PRETENDED = r"""
+$sim = @{ State = 'Absent'; Mode = 'Absent'; Pid = 9000001; Settings = ''; Release = ''; Locked = $false; Added = '' }
+foreach ($program in @('sc.exe', 'icacls.exe', 'reg.exe', 'taskkill.exe', 'Invoke-WebRequest', 'Start-Process', 'Get-WinEvent')) {
+    Set-Item "function:$program" ([scriptblock]::Create("Stop-UnexpectedCall '$program'"))
+}
+function powershell.exe {
+    $global:LASTEXITCODE = 1
+    if ($sim.Locked) { 'ERROR: another install.ps1 is running' }
+}
+function Start-Pretended {
+    $sim.Pid++
+    $sim.Release = Get-CurrentRelease
+    $launcher = [IO.File]::ReadAllText((Join-Path (Get-ReleasePath $sim.Release) 'workers\windows\launch.py'))
+    $stays = -not $launcher.Contains('raise SystemExit(1)') -and -not (Get-AppliedProxy).Url.EndsWith(':2222') -and
+        -not (Read-Shared (Join-Path $DataRoot 'config\worker.json')).Contains($WrongCredential)
+    [IO.File]::AppendAllText((Join-Path $DataRoot "logs\$ServiceName.err.log"), "2026-12-23 10:00:00 started`n")
+    $sim.State = if ($stays) { 'Running' } else { 'Stopped' }
+}
+function Invoke-Native($Program, $Arguments) {
+    if ($Program -ne 'sc.exe') { return }
+    switch ($Arguments[0]) {
+        'start' { Assert-That ($sim.Mode -ne 'Disabled') 'started a disabled service'; Start-Pretended }
+        'stop' { $sim.State = 'Stopped' }
+        'config' { if ($Arguments[2] -eq 'start=') { $sim.Mode = @{ auto = 'Auto'; demand = 'Manual'; disabled = 'Disabled' }[$Arguments[3]] } }
+    }
+}
+function Get-NativeOutput($Program, $Arguments) { Stop-UnexpectedCall $Program }
+function Start-Sleep {}
+function Stop-Process { param($Id, [switch]$Force) $sim.Pid++ }
+function Get-CimInstance($Class, $Filter) { New-Object PSObject -Property @{ ProcessId = 8000001 } }
+function Wait-Until($Seconds, $What, $Condition) { Assert-That (& $Condition) "$What did not happen" }
+function Test-Elevated { $true }
+function Lock-Installer { $sim.Locked = $true; 'lock' }
+function Unlock-Installer($Mutex) { $sim.Locked = $false }
+function Get-ServiceSid($Name) { if ($Name -eq $CheckName) { 'S-1-5-80-2' } else { 'S-1-5-80-1' } }
+function Get-ServiceState($Name) { if ($Name -eq $ServiceName) { $sim.State } else { 'Absent' } }
+function Get-ServiceMode($Name) { $sim.Mode }
+function Get-ReadyPid($ReadyFile) { if ($sim.State -eq 'Running') { $sim.Pid } else { 0 } }
+function Get-ProcessesUnder($Folder) {
+    if ($sim.State -ne 'Running') { return }
+    $python = Get-ReleasePython $sim.Release
+    New-Object PSObject -Property @{
+        ProcessId = $sim.Pid; Name = 'python.exe'; ExecutablePath = $python; CreationDate = (Get-Date).AddSeconds(-60)
+        CommandLine = "$python $(Get-ReleasePath $sim.Release)\workers\windows\launch.py"
+    }
+}
+function Get-WorkerProcesses($Python) { Get-ProcessesUnder | Where-Object { $_.ExecutablePath -eq $Python } }
+function Get-ProcessHandle($Id) { New-Object PSObject | Add-Member -PassThru ScriptMethod WaitForExit { $true } }
+function Assert-ExitedCleanly {}
+function Assert-WorkerToken {}
+function Stop-WorkerService { if ($sim.State -ne 'Absent') { $sim.State = 'Stopped' } }
+function Remove-ServiceByName($Name) { $sim.State = $sim.Mode = 'Absent' }
+function Register-WorkerService($Definition) {
+    if ($sim.State -eq 'Absent') { $sim.State = 'Stopped'; $sim.Mode = 'Auto' }
+    $reset = ConvertTo-Seconds $Definition.DocumentElement.SelectSingleNode('resetfailure').InnerText
+    $sim.Settings = "RESET_PERIOD (in seconds)    : $reset`n$('RESTART ' * 5)SeChangeNotifyPrivilege Dnscache,Tcpip"
+}
+function Get-Registration { $sim.Settings }
+function Test-StaysRunning { Invoke-Native 'sc.exe' @('start'); $sim.State -eq 'Running' }
+# Folders and who may use them.
+function Get-FolderOwner { 'S-1-5-32-544' }
+function Get-AccessRules {}
+function Assert-Access {}
+function Protect-File {}
+function Remove-Access {}
+function Grant-WorkerAccess {}
+function Grant-Folder($Folder, $Sid) { $sim.Added = $Sid }
+function Initialize-DataFolders {
+    New-Item -ItemType Directory -Force $DataRoot, "$DataRoot\config", "$DataRoot\logs", "$DataRoot\temp" | Out-Null
+    Assert-SafeFolders
+    if ($sim.Added) { Write-Host "removed access to it: $($sim.Added)"; $sim.Added = '' }
+}
+# The build and the check.
+function Get-MachineVariable {}
+function Get-Uv { 'uv' }
+function New-Program($Path) { New-Item -ItemType Directory -Force (Split-Path $Path) | Out-Null; Write-Utf8 $Path '' }
+function Install-Python($Uv) {
+    $python = Join-Path $InstallRoot "python\cpython-$PythonVersion-windows-x86_64-none\python.exe"
+    New-Program $python
+    $python
+}
+function Install-Dependencies($Uv, $Python, $Release) {
+    if ([IO.File]::ReadAllText("$Release\workers\agent\pyproject.toml").Contains('psutil==7.2.1')) { throw 'uv sync --directory exited 1' }
+    New-Program "$Release\.venv\Lib\site-packages\playwright\driver\node.exe"
+    New-Program "$Release\browsers\shell\chrome-headless-shell.exe"
+}
+function Invoke-CheckService {
+    Write-Host "removing the event log source $CheckName`nremoving the profile of $CheckName, try 1"
+    Write-Host "ok: link-local IPv4 (169.254.169.254) is blocked`nok: link-local IPv6 (fe80::a9fe:a9fe) is blocked`n$AllChecksPassed"
+}
+function Remove-CheckService {}
+function Add-ProfileLeftovers {}
+function Remove-EventSource {}
+function Get-MountedHives {}
+function Test-ServiceProfile($Name) { $Name -eq $ServiceName -and $sim.State -ne 'Absent' }
+function Test-EventSource($Name) { $Name -eq $ServiceName -and $sim.State -ne 'Absent' }
+function Set-NetFirewallProfile {
+    [CmdletBinding()] param($Name, $Enabled)
+    ($script:profiles | Where-Object { $_.Name -eq $Name }).Enabled = "$Enabled"
+}
+# The server and the proxies: a worker uses the one that its definition names.
+function Send-Command($Api, $Command) { if ($Command -eq 'shutdown') { $sim.State = 'Stopped' } }
+function Get-FakeApiEvents {}
+function Wait-FakeApiEvent {}
+function Find-FakeApiEvent($Path, $From, $Pattern) {
+    if ($Pattern -eq 'rejected') { 1..6 } elseif ($Pattern -like 'connect *') { 'connect' }
+}
+function Start-StandInProxy($Folder, $Mode) {
+    $port = if ($Mode -eq '--login') { 2222 } else { 1111 }
+    $script:ProxyValues += "127.0.0.1:$port"
+    @{ Port = $port; Log = '' }
+}
+function Open-Page { 'failed ' }
+function Assert-ProxyUsed($Api, $Stand) {
+    Assert-That ((Get-AppliedProxy).Url -eq "http://127.0.0.1:$($Stand.Port)" -and $sim.State -eq 'Running') 'the proxy was not used'
+}
+function Assert-ProxyUnused { Assert-That (-not (Get-AppliedProxy).Url) 'the proxy was used' }
+
+$names = @{}
+function Get-ShortName($Id) {
+    if (-not $Id) { return '-' }
+    if (-not $names.ContainsKey($Id)) { $names[$Id] = [string][char](65 + $names.Count) }
+    $names[$Id]
+}
+$table = New-Object Collections.ArrayList
+$realStep = ${function:Step-Installer}
+function Step-Installer {
+    & $realStep @args
+    $current = Get-ShortName (Get-CurrentRelease)
+    $previous = Get-ShortName (Get-PreviousRelease)
+    $there = @(Get-ChildItem (Join-Path $InstallRoot 'releases') -Force -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -ne '.staging' } | ForEach-Object { Get-ShortName $_.Name } | Sort-Object) -join ''
+    [void]$table.Add("$($args[0]) $current $previous $there")
+}
+$checks = ${function:Invoke-Checks}.ToString().Replace('[Diagnostics.EventLog]::SourceExists(', '(Test-EventSource ')
+Set-Item function:Invoke-Checks ([scriptblock]::Create($checks))
+"""
+
+
+@windows_only
+def test_check_native_expects_the_releases_that_the_installer_leaves(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "work").mkdir()
+    (tmp_path / "work" / "cert.pem").write_text("", encoding="utf-8")
+    said = run_functions(
+        tmp_path,
+        [CHECK_SCRIPT],
+        f"""{FIREWALL}
+$InstallRoot = {quoted(tmp_path / "install")}
+$DataRoot = {quoted(tmp_path / "data")}
+{_PRETENDED}
+try {{ Invoke-Checks {quoted(tmp_path / "work")} @{{ Port = 1; Events = ''; Commands = ''; Proxies = @() }}; 'ALL PASSED' }}
+catch {{ "STOPPED: $($_.Exception.Message)`n$($_.ScriptStackTrace)" }}
+'TABLE'
+$table
+""",
+    )
+
+    checks, _, table = said.partition("\nTABLE\n")
+    assert checks.rstrip().endswith("ALL PASSED"), said[-3000:]
+    # The action, then the current release, the one before it, and those on disk: A is the
+    # checkout's, B cannot be built, C is the newer one with the other Python, and D does
+    # not start. What failed stays on disk until the next switch that succeeds.
+    assert table.splitlines() == [
+        "Install A - A",  # no worker.json
+        "Install A - A",
+        "Check A - A",  # access added by hand
+        "Check A - A",  # rules taken away
+        "Install A - A",  # a junction
+        "Install A - A",  # the firewall is off
+        "Check A - A",
+        "Install A - AB",  # the build fails
+        "Install C A AC",  # the update
+        "Rollback A C AC",
+        "Install A C ACD",  # went back
+        "Rollback A C ACD",  # refused: from before the firewall check
+        "Rollback A C ACD",  # went back
+        "Install A - ACD",  # a cut-off switch: went back
+        "Install C A ACD",  # disabled
+        "Install C A ACD",  # refused: disabled and running
+        "Install A C AC",
+        "Install A C AC",  # with a proxy
+        "Rollback C A AC",  # keeps it
+        "Install C A AC",  # a proxy that wants a login: went back
+        "Uninstall - - ",
+        "Uninstall - - ",
+        "Uninstall - - ",
+        "Install A - A",
+        "Install A - A",  # -ClearProxy
+    ]

@@ -1,3 +1,4 @@
+# pyright: reportPrivateUsage=false
 """The decisions of ``workers/windows/install.ps1``, tried without administrator rights.
 
 Everything that goes through the service manager is checked by
@@ -19,6 +20,9 @@ from typing import Any
 from xml.etree import ElementTree
 
 import pytest
+from browserfleet_worker.client import _check_proxy_setting
+from browserfleet_worker.environments.windows_native import _browser_proxy
+from proxy_cases import BYPASSES, PROXIES, SECRET
 from windows_scripts import FIREWALL, GUARDED, quoted, run_functions
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -96,6 +100,43 @@ $names = foreach ($script in $scripts) {{
 # --- the PowerShell it was started from
 
 
+def test_nothing_of_one_script_reaches_the_next(tmp_path: Path) -> None:
+    # They share a process.
+    look = r"""
+"process=$PID"
+"left=$((Test-Path function:Get-Left), (Test-Path alias:left), (Test-Path variable:left), (Test-Path variable:own), [bool]$env:BF_LEFT, [bool]$env:OS, (Test-Path variable:LASTEXITCODE))"
+"folder=$((Get-Location).Path)"
+"""
+    before = _run(tmp_path, look)
+    _run(
+        tmp_path,
+        look
+        + """
+function global:Get-Left {}
+Set-Alias -Scope Global left Get-Item
+$global:left = $own = 1
+$env:BF_LEFT = 'x'; $env:OS = $null
+Set-Location C:\\
+cmd.exe /c exit 3
+""",
+    )
+    after = _run(tmp_path, look)
+
+    assert after == before
+    assert "left=False False False False False True False" in after
+
+    # One that fails, or ends the process, says so and is not the next one's trouble.
+    with pytest.raises(AssertionError, match="on purpose"):
+        _run(tmp_path, "'half'; throw 'on purpose'")
+    with pytest.raises(AssertionError):
+        _run(tmp_path, "[Environment]::Exit(3)")
+    # "exit" ends only the script there, whatever its code: the rest did not run.
+    for code in (0, 1):
+        with pytest.raises(AssertionError, match="ended before its last line"):
+            _run(tmp_path, f"'half'; exit {code}")
+    assert "left=False False False False False True False" in _run(tmp_path, look)
+
+
 def _other_edition_modules(folder: Path) -> Path:
     """Modules of PowerShell 7's names that Windows PowerShell cannot load, as its
     own on the path of a process that PowerShell 7 started."""
@@ -139,22 +180,29 @@ def test_a_restart_in_windows_powershell_keeps_arguments_and_exit_code(
     other = tmp_path / "a folder" / "probe.ps1"
     other.parent.mkdir()
     other.write_text(
-        "param([switch]$Check, [switch]$Rollback, [string]$UvPath)\n"
+        "param([switch]$Check, [switch]$Rollback, [string]$UvPath, [string]$Proxy, "
+        "[string[]]$NoProxy, [switch]$ClearProxy)\n"
         '"edition=$($PSVersionTable.PSEdition) check=$Check rollback=$Rollback"\n'
         '"uv=$UvPath"\n'
+        "\"proxy=$Proxy list=$($NoProxy -join '|') clear=$ClearProxy\"\n"
         "exit 7\n",
         encoding="utf-8-sig",
     )
     said = _run(
         tmp_path,
         f"""
-$bound = @{{ Check = [switch]$true; Rollback = [switch]$false; UvPath = 'C:\\a b\\uv & co.exe' }}
+$bound = @{{ Check = [switch]$true; Rollback = [switch]$false; UvPath = 'C:\\a b\\uv & co.exe'
+    Proxy = 'http://[fd00::5]:3128'; NoProxy = [string[]]@('a.example', 'b.example:8443'); ClearProxy = [switch]$true }}
 "exit=$(Invoke-InWindowsPowerShell {_quoted(other)} $bound)"
 """,
     )
 
     assert "edition=Desktop check=True rollback=False" in said
     assert "uv=C:\\a b\\uv & co.exe" in said
+    # As one text, which is how "-File" gives a list to the installer.
+    assert (
+        "proxy=http://[fd00::5]:3128 list=a.example,b.example:8443 clear=True" in said
+    )
     assert "exit=7" in said
 
 
@@ -180,6 +228,23 @@ def test_started_in_powershell_7_it_runs_in_windows_powershell() -> None:
     assert done.returncode == 1, f"{done.stdout}\n{done.stderr}"
     assert "running it in Windows PowerShell" in done.stdout
     assert "one of -Check, -Rollback and -Uninstall" in done.stdout
+
+
+@pytest.mark.skipif(shutil.which("pwsh") is None, reason="needs PowerShell 7")
+def test_started_in_powershell_7_it_keeps_the_proxy_options() -> None:
+    # -Check does not go with them, so this ends before anything is looked at.
+    command = f"& {_quoted(INSTALLER)} -Check -Proxy http://proxy:3128 -NoProxy a.b,c.d"
+    done = subprocess.run(
+        ["pwsh", "-NoProfile", "-NonInteractive", "-Command", command],
+        capture_output=True,
+        text=True,
+        timeout=90,
+        check=False,
+    )
+
+    assert "running it in Windows PowerShell" in done.stdout
+    assert "-Proxy, -NoProxy" in done.stdout and "not with -Check" in done.stdout
+    assert done.returncode == 1
 
 
 # --- what a release is
@@ -437,14 +502,22 @@ foreach ($pair in @(@('a', '3.12.14'), @('b', '3.12.15'), @('c', '3.12.16'), @('
 foreach ($version in @('3.12.14', '3.12.15', '3.12.16')) {
     New-Item -ItemType Directory -Force (Join-Path $InstallRoot "python\\cpython-$version-windows-x86_64-none") | Out-Null
 }
+# One that is kept and does not say its Python: which one to keep is not known.
+$marker = Join-Path $InstallRoot 'releases\\c\\.complete'
+$held = [IO.File]::Open($marker, 'Open', 'Read', 'None')
+$refused = try { Remove-OldReleases 'c' 'b' } catch { $_.Exception.Message }
+$held.Dispose()
+$untouched = @(Get-ChildItem -Force (Join-Path $InstallRoot 'releases'), (Join-Path $InstallRoot 'python')).Count
 Remove-OldReleases 'c' 'b'
 """
         + _result(
-            "@{ releases = @(Get-ChildItem -Force (Join-Path $InstallRoot 'releases') | ForEach-Object { $_.Name }); "
+            "@{ refused = [string]$refused; untouched = $untouched; "
+            "releases = @(Get-ChildItem -Force (Join-Path $InstallRoot 'releases') | ForEach-Object { $_.Name }); "
             "pythons = @(Get-ChildItem -Force (Join-Path $InstallRoot 'python') | ForEach-Object { $_.Name }) }"
         ),
     )
 
+    assert "does not say its Python" in found["refused"] and found["untouched"] == 7
     assert sorted(found["releases"]) == ["b", "c"]
     assert sorted(found["pythons"]) == [
         "cpython-3.12.15-windows-x86_64-none",
@@ -841,7 +914,7 @@ function New-Process($Id, $Name, $Path, $Session = 0) {
     }
 }
 function Get-CimInstance {
-    New-Process 11 'python.exe' "$InstallRoot\python\python.exe"
+    New-Process 11 'python.exe' "$InstallRoot\python\python.exe --proxy-server=http://p:1 --proxy-bypass-list=q asks Egress.Example"
     New-Process 12 'other.exe' 'C:\other.exe'
     New-Process 13 'Registry' $null
     New-Process 14 'conhost.exe' 'C:\Windows\System32\conhost.exe'
@@ -859,6 +932,7 @@ function Get-WinEvent {
     if ($FilterHashtable.LogName -ne 'Application') { throw 'No events were found' }
     New-Object PSObject -Property @{ TimeCreated = Get-Date; Id = 1530; Message = "handles`r`nleft open" }
 }
+[void]$ProxyNames.Add('egress.example')
 "returned=$(@(Show-ProfileHolders 'S-1-5-80-1').Count)"
 """,
     )
@@ -867,6 +941,9 @@ function Get-WinEvent {
     asked = [line for line in said.splitlines() if line.startswith("asked ")]
     assert asked == ["asked 11", "asked 14", "asked 16"]
     assert "running as the account: 11 python.exe" in said
+    # A browser's command line has the proxy in it.
+    hidden = "--proxy-server=[redacted] --proxy-bypass-list=[redacted] asks [redacted]"
+    assert hidden in said
     assert "running as the account: 14 conhost.exe" in said
     # Nothing in the first log does not keep the second from being read.
     assert "1530 handles left open" in said
@@ -975,16 +1052,26 @@ def _switch(
     unsettled: bool = False,
     guarded: tuple[str, ...] | None = None,
     old_check: tuple[str, ...] = (),
+    stored: str | None = None,
+    applied: str = "",
+    bad: tuple[str, ...] = (),
+    machine: dict[str, str] | None = None,
+    again: bool = False,
     then: str = "Set-Release $new",
 ) -> Any:
-    """``throws`` is how many times the stand-in for "rules", "stop", "register",
-    "grant" or "start" throws before it works. ``stop_does`` is run by the stand-in for the stop,
+    """``throws`` is how many times the stand-in for "rules", "stop", "store",
+    "register", "grant" or "start" throws before it works. ``stop_does`` is run by the stand-in for the stop,
     as something the service does before it goes. With ``unsettled`` a service that does
     not stay up is still Running when that is said.
 
     ``guarded`` are the releases that have their firewall rules before; by default the
     new and the old one, as after a check. ``old_check`` are releases from before
     check.py had --all. ``then`` is the action.
+
+    ``stored`` is the text of proxy.json before and ``applied`` the proxy in the old
+    release's definition; a worker does not stay up with a proxy in ``bad``. ``machine``
+    are the machine's variables. With ``again`` the folders are as the run before in the
+    same ``tmp_path`` left them, and ``old`` and ``previous`` are only built.
 
     Whatever the test is about: when the service is stopped, the release that its
     definition names has all its rules, and so has each release that is started."""
@@ -1021,8 +1108,17 @@ foreach ($id in @($new, $old, $previous) | Where-Object {{ $_ }} | Sort-Object -
 }}
 New-Item -ItemType Directory -Force (Join-Path $InstallRoot 'service'), (Join-Path $DataRoot 'config'), (Join-Path $DataRoot 'logs'), (Join-Path $DataRoot 'temp') | Out-Null
 if (${str(config).lower()}) {{ Write-Utf8 (Join-Path $DataRoot 'config\\worker.json') '{{}}' }}
-if ($old) {{ Write-Definition (New-Definition (Get-ReleasePython $old) (Get-ReleasePath $old) $DataRoot @{{}}) }}
-if ($previous) {{ Set-PreviousRelease $previous }}
+$again = ${str(again).lower()}
+$applied = {_quoted(applied)}
+$bad = {array(bad)}
+$extra = if ($applied) {{ Get-ProxyEnvironment (New-ProxySetting $applied) }} else {{ @{{}} }}
+if ($old -and -not $again) {{ Write-Definition (New-Definition (Get-ReleasePython $old) (Get-ReleasePath $old) $DataRoot $extra) }}
+if ($previous -and -not $again) {{ Set-PreviousRelease $previous }}
+$proxyFile = Join-Path $DataRoot 'proxy.json'
+{f"Write-Utf8 $proxyFile {_quoted(stored)}" if stored is not None else ""}
+$machine = @{{ {"; ".join(f"{k} = {_quoted(v)}" for k, v in (machine or {}).items())} }}
+function Get-MachineVariable($Name) {{ $machine[$Name] }}
+function Protect-File($Path) {{}}
 Write-Utf8 (Join-Path $DataRoot 'logs\\browserfleet-worker.wrapper.log') 'old'
 Write-Utf8 (Join-Path $DataRoot 'temp\\worker.ready') '1'
 
@@ -1035,6 +1131,23 @@ foreach ($id in {array(guarded)}) {{ Add-BrowserFleetFirewallRules $id | Out-Nul
 $script:steps = New-Object Collections.ArrayList
 $script:unguarded = New-Object Collections.ArrayList
 function Note($What) {{ [void]$script:steps.Add($What) }}
+# The proxy in proxy.json, the one it takes the place of, and the definition's.
+function Get-Proxies {{
+    $text = if (Test-Path $proxyFile) {{ [IO.File]::ReadAllText($proxyFile) }} else {{ '{{"url":""}}' }}
+    $data = try {{ ConvertFrom-Json $text }} catch {{ New-Object PSObject -Property @{{ url = 'damaged' }} }}
+    $before = if ($data.PSObject.Properties['before']) {{ " before=$($data.before.url)" }}
+    "file=$($data.url)$before service=$((Get-AppliedProxy).Url)"
+}}
+$script:proxies = New-Object Collections.ArrayList
+$write = ${{function:Write-ProxyFile}}
+function Write-ProxyFile($Text) {{ Note 'store'; Fail 'store'; & $write $Text }}
+# The run ends here, as if it was killed.
+function Stop-Here {{
+    $state = @{{ calls = @($script:steps); proxies = (Get-Proxies); current = (Get-CurrentRelease)
+        owed = (Test-Path (Join-Path $InstallRoot 'restart-owed.txt')) }}
+    [Console]::Out.WriteLine("RESULT $(ConvertTo-Json -Compress $state)"); [Console]::Out.Flush()
+    [Environment]::Exit(0)
+}}
 $add = ${{function:Add-BrowserFleetFirewallRules}}
 function Add-BrowserFleetFirewallRules($Id, [switch]$Present) {{
     Note "rules $Id"
@@ -1063,9 +1176,11 @@ function Test-StaysRunning {{
     $current = Get-CurrentRelease
     Note "start $current ready=$(Test-Path (Join-Path $DataRoot 'temp\\worker.ready'))"
     if (-not (Test-Guarded $current)) {{ [void]$script:unguarded.Add("starting $current") }}
+    [void]$script:proxies.Add("$current $(Get-Proxies)")
     Fail 'start'
-    $script:state = if (${str(unsettled).lower()} -or $failing -notcontains $current) {{ 'Running' }} else {{ 'Stopped' }}
-    return $failing -notcontains $current
+    $stays = $failing -notcontains $current -and $bad -notcontains (Get-AppliedProxy).Url
+    $script:state = if (${str(unsettled).lower()} -or $stays) {{ 'Running' }} else {{ 'Stopped' }}
+    return $stays
 }}
 function Show-WorkerLog {{}}
 $message = ''
@@ -1080,7 +1195,8 @@ try {{ {then} }} catch {{ $message = $_.Exception.Message }}
             "proven = @(Get-ProvenReleases); "
             "leftovers = ($Leftovers -join ';'); "
             "marker = (Test-Path (Join-Path $InstallRoot 'not-started.txt')); "
-            "owed = (Test-Path (Join-Path $InstallRoot 'restart-owed.txt')) }"
+            "owed = (Test-Path (Join-Path $InstallRoot 'restart-owed.txt')); "
+            "starts = @($script:proxies); proxies = (Get-Proxies) }"
         ),
     )
     assert found.get("unguarded", []) == []
@@ -1256,7 +1372,7 @@ def test_a_release_that_cannot_be_deleted_keeps_its_rules(tmp_path: Path) -> Non
         previous="a",
         proven=("a", "b"),
         guarded=("a", "b", "c"),
-        stop_does="function global:Remove-OldReleases { throw 'a file is in use' }",
+        stop_does="function script:Remove-OldReleases { throw 'a file is in use' }",
     )
 
     assert "a file is in use" in found["leftovers"]
@@ -1485,6 +1601,138 @@ def test_a_registered_release_that_does_not_name_its_python_stops_the_run(
     assert "install.ps1 -Uninstall" in found["error"]  # the way out
     assert "stop" not in found["calls"]
     assert found["current"] == "b"
+
+
+# The real New-Release, with only the downloads replaced.
+_REAL_BUILD = f"""
+$realBuild = ${{function:New-Release}}
+{_ACTIONS}
+${{function:New-Release}} = $realBuild
+function Get-ReleaseId($Folder) {{ $new }}
+function Install-Python($Uv) {{ Note 'python'; Get-ReleasePython $new }}
+function Install-Dependencies($Uv, $Python, $Release) {{
+    Note 'build'
+    foreach ($program in @('.venv\\Lib\\site-packages\\playwright\\driver\\node.exe', 'browsers\\shell\\chrome-headless-shell.exe')) {{
+        New-Item -ItemType Directory -Force (Split-Path (Join-Path $Release $program)) | Out-Null
+        Write-Utf8 (Join-Path $Release $program) 'rebuilt'
+    }}
+}}
+function Get-FileList($Id) {{
+    @(Get-ChildItem -LiteralPath (Get-ReleasePath $Id) -Recurse -File -Force -ErrorAction SilentlyContinue |
+            ForEach-Object {{ "$($_.FullName) $($_.Length)" }} | Sort-Object) -join ';'
+}}
+"""
+
+
+# A disk that was full, or a file that something keeps for itself.
+_MARKERS = {
+    "gone": "Remove-Item $marker",
+    "empty": "Write-Utf8 $marker ''",
+    "no version": "Write-Utf8 $marker 'x'",
+    "locked": "$held = [IO.File]::Open($marker, 'Open', 'Read', 'None')",
+}
+
+
+@pytest.mark.parametrize("lost", [*_MARKERS, "release"])
+@pytest.mark.parametrize("state", ["Running", "Stopped"])
+def test_a_release_that_the_service_names_is_never_built_again(
+    tmp_path: Path, state: str, lost: str
+) -> None:
+    # The same checkout again. Windows does not delete a program that runs, so it would
+    # go half way; and Windows can start the service while the release is being built.
+    found = _switch(
+        tmp_path,
+        new="a",
+        old="a",
+        proven=("a",),
+        state=state,
+        then=_REAL_BUILD
+        + f"""
+$marker = Join-Path (Get-ReleasePath 'a') '.complete'
+{_MARKERS.get(lost, "Remove-Tree (Get-ReleasePath 'a')")}
+$before = Get-FileList 'a'
+$node = Join-Path (Get-ReleasePath 'a') '.venv\\Lib\\site-packages\\playwright\\driver\\node.exe'
+$used = if ($script:state -eq 'Running' -and (Test-Path -LiteralPath $node)) {{ [IO.File]::Open($node, 'Open', 'Read', 'Read') }}
+try {{ Install-Worker }} finally {{
+    if ($used) {{ $used.Dispose() }}
+    Note "untouched=$($before -ceq (Get-FileList 'a'))"
+}}""",
+    )
+
+    assert found["calls"] == ["folders", "untouched=True"]
+    assert "has no .complete file" in found["error"]
+    assert "othing was built or switched" in found["error"]
+    assert "install.ps1 -Uninstall" in found["error"]  # the way out
+    assert found["current"] == "a"
+    assert ".staging" not in found["releases"]
+
+
+def test_what_an_uninstall_left_of_the_same_release_is_built_again(
+    tmp_path: Path,
+) -> None:
+    found = _switch(
+        tmp_path,
+        new="a",
+        old="a",
+        mode="Absent",
+        guarded=(),
+        then=f"{_REAL_BUILD}{_UNFINISHED}Install-Worker",
+    )
+
+    assert found["error"] == ""
+    assert _steps(found)[:5] == [
+        "folders",
+        "python",
+        "build",
+        "rules a",
+        "check a guarded=True",
+    ]
+    assert "start a" in _steps(found)
+
+
+@pytest.mark.parametrize("marker", ["gone", "empty", "no version"])
+def test_a_build_that_was_cut_off_is_built_again(tmp_path: Path, marker: str) -> None:
+    found = _switch(
+        tmp_path,
+        new="b",
+        old="a",
+        proven=("a",),
+        guarded=("a",),
+        then=_REAL_BUILD
+        + f"""
+$marker = Join-Path (Get-ReleasePath 'b') '.complete'
+{_MARKERS[marker]}
+"""
+        + """
+Write-Utf8 (Join-Path (Get-ReleasePath 'b') 'half.txt') ''
+Install-Worker
+Note "half=$(Test-Path (Join-Path (Get-ReleasePath 'b') 'half.txt'))"
+""",
+    )
+
+    assert found["error"] == ""
+    assert "build" in found["calls"] and found["calls"][-1] == "half=False"
+    assert (found["current"], found["previous"]) == ("b", "a")
+
+
+@pytest.mark.parametrize("mode", ["Auto", "Absent"])
+def test_checking_a_release_without_its_complete_file_names_the_way_out(
+    tmp_path: Path, mode: str
+) -> None:
+    found = _switch(
+        tmp_path,
+        new="",
+        old="a",
+        proven=("a",),
+        mode=mode,
+        guarded=(),
+        then=f"{_ACTIONS}{_UNFINISHED}Test-Worker",
+    )
+
+    assert "no .complete file" in found["error"]
+    # Without the service nothing can start it, and a plain install is enough.
+    assert ("install.ps1 -Uninstall" in found["error"]) == (mode == "Auto")
+    assert found["calls"] == ["folders", "rules a"]
 
 
 def test_rules_that_windows_refuses_are_not_answered_with_an_uninstall(
@@ -1818,7 +2066,7 @@ def test_old_releases_that_cannot_be_removed_are_a_leftover(tmp_path: Path) -> N
         new="b",
         old="a",
         proven=("a",),
-        stop_does="function global:Remove-OldReleases { throw 'a file is in use' }",
+        stop_does="function script:Remove-OldReleases { throw 'a file is in use' }",
     )
 
     assert found["error"] == ""
@@ -1901,7 +2149,7 @@ def test_a_go_back_that_does_not_settle_does_not_deny_a_running_worker(
     assert "no worker is running" not in found["error"].lower()
 
 
-_DISK_FULL = "function global:Set-Proven($Id) { throw 'disk full' }"
+_DISK_FULL = "function script:Set-Proven($Id) { throw 'disk full' }"
 
 
 def test_a_switch_that_cannot_be_recorded_says_what_runs(tmp_path: Path) -> None:
@@ -2067,6 +2315,26 @@ try {
     assert "left: still held" in said
 
 
+@pytest.mark.parametrize("marker", ["gone", "empty"])
+def test_an_unfinished_release_is_none_to_go_back_to(
+    tmp_path: Path, marker: str
+) -> None:
+    found = _switch(
+        tmp_path,
+        new="",
+        old="b",
+        previous="a",
+        proven=("a", "b"),
+        then=f"""{_ACTIONS}
+$marker = Join-Path (Get-ReleasePath 'a') '.complete'
+{_MARKERS[marker]}
+Restore-Worker""",
+    )
+
+    assert "no earlier release" in found["error"]
+    assert found["calls"] == [] and found["current"] == "b"
+
+
 def test_rollback_to_the_release_that_is_running_is_refused(tmp_path: Path) -> None:
     # An install killed between recording "previous" and naming the new release.
     said = _run(
@@ -2147,7 +2415,10 @@ function Invoke-Native($Program, $Arguments) {{
     }}
 }}
 function Get-Wrapper {{ Join-Path $SourceRoot 'uv.lock' }}
-function Register-Wrapper($Executable) {{}}
+function Register-Wrapper($Executable) {{
+    [IO.File]::ReadAllText([IO.Path]::ChangeExtension($Executable, '.xml')) -match 'PROXY_URL" value="([^"]*)' | Out-Null
+    "given the proxy $($Matches[1])"
+}}
 function Grant-Listing {{}}
 function Grant-Folder {{}}
 function Wait-Until {{}}
@@ -2157,12 +2428,13 @@ New-Item -ItemType Directory -Force $InstallRoot, $DataRoot | Out-Null
 $release = Get-ReleasePath 'a'
 New-Item -ItemType Directory -Force (Join-Path $release 'workers\\windows') | Out-Null
 Copy-Item (Join-Path $SourceRoot 'workers\\windows\\browserfleet-worker.xml') (Join-Path $release 'workers\\windows')
-try {{ Invoke-CheckService 'a'; 'accepted' }} catch {{ "error: $($_.Exception.Message)" }}
+try {{ Invoke-CheckService 'a' (New-ProxySetting 'http://p:1'); 'accepted' }} catch {{ "error: $($_.Exception.Message)" }}
 "temp=$(Test-Path (Join-Path $DataRoot 'check-temp'))"
 "folder=$(Test-Path (Join-Path $InstallRoot 'check-service'))"
 """,
     )
 
+    assert "given the proxy http://p:1" in said
     assert "temp=False" in said and "folder=False" in said
     assert "profile of browserfleet-check" in said
     assert "event source of browserfleet-check" in said
@@ -2605,3 +2877,1050 @@ $after = @($removed | Where-Object {{ [Environment]::GetEnvironmentVariable($_) 
     assert sorted(found["after"]) == sorted(removed)
     assert found["mode"] == "before"
     assert "rel" not in found["browsers"]
+
+
+# --- the proxy: what is accepted, and how it is stored
+
+_GOOD = "http://good.example:3128"
+_NEW = "http://new.example:3128"
+_BAD = "http://bad.example:3128"
+_GOOD_FILE = json.dumps({"url": _GOOD, "bypass": ""})
+
+
+def _asked(proxy: str) -> str:
+    return f"(New-ProxySetting {_quoted(proxy)})"
+
+
+def _powershell_json(value: object) -> str:
+    """An expression for a value whose text PowerShell must not read as its own."""
+    text = json.dumps(value)  # ASCII only
+    return f"(ConvertFrom-Json {_quoted(text)})"
+
+
+def _worker_takes(
+    monkeypatch: pytest.MonkeyPatch, url: str, bypass: str = ""
+) -> tuple[bool, bool]:
+    """Whether the browser takes the setting, and the worker's own connection."""
+    for name in list(os.environ):
+        if name.lower().endswith("_proxy"):
+            monkeypatch.delenv(name)
+    monkeypatch.setenv("BROWSERFLEET_BROWSER_PROXY_URL", url)
+    monkeypatch.setenv("BROWSERFLEET_BROWSER_PROXY_BYPASS", bypass)
+    monkeypatch.setenv("HTTPS_PROXY", url)
+    try:
+        browser = bool(_browser_proxy())
+    except ValueError:
+        browser = False
+    try:
+        _check_proxy_setting("wss://api.example/api/v1/workers/connect")
+    except Exception:  # noqa: BLE001
+        return browser, False
+    return browser, True
+
+
+def test_whatever_proxy_the_installer_accepts_the_worker_accepts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    found = _json(
+        tmp_path,
+        f"""
+$results = foreach ($url in {_powershell_json([url for url, _, _ in PROXIES])}) {{
+    try {{ $setting = ConvertTo-ProxySetting $url ''; @{{ url = $setting.Url; error = '' }} }}
+    catch {{ @{{ url = ''; error = $_.Exception.Message }} }}
+}}
+"""
+        + _result("@($results)"),
+    )
+
+    assert [result["url"] for result in found] == [stored for _, stored, _ in PROXIES]
+    for (url, stored, _), result in zip(PROXIES, found, strict=True):
+        assert bool(result["error"]) == (not stored), url
+        assert SECRET not in result["error"]
+        if stored:
+            # As it is stored, and as it was typed: a hand-run worker gets the latter.
+            assert _worker_takes(monkeypatch, stored) == (True, True), stored
+            assert _worker_takes(monkeypatch, url)[0], url
+    # Nothing but the form is said of what was refused.
+    assert {result["error"] for result in found if result["error"]} == {
+        (
+            "-Proxy must be http://host:port, with no user name or password. The host is "
+            "a name, an IPv4 address written as a.b.c.d, or an IPv6 address in brackets"
+        )
+    }
+
+
+def test_whatever_list_the_installer_accepts_the_worker_accepts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    found = _json(
+        tmp_path,
+        f"""
+$results = foreach ($list in {_powershell_json([value for value, _, _ in BYPASSES])}) {{
+    try {{ (ConvertTo-ProxySetting 'http://proxy:1' $list).Bypass }} catch {{ "refused $($_.Exception.Message)" }}
+}}
+"""
+        + _result("@($results)"),
+    )
+
+    assert [result.split()[0] if result else "" for result in found] == [
+        stored for _, stored, _ in BYPASSES
+    ]
+    for (_, stored, worker), result in zip(BYPASSES, found, strict=True):
+        assert SECRET not in result
+        if result.startswith("refused"):
+            assert "-NoProxy" in result and stored == "refused"
+        else:
+            assert worker
+            environment = f"localhost,{stored}".rstrip(",")
+            assert _worker_takes(monkeypatch, _GOOD, environment) == (True, True)
+
+
+@pytest.mark.parametrize(
+    ("action", "options", "complaint"),
+    [
+        ("Install", "", ""),
+        ("Install", "Proxy = 'http://proxy:1'", ""),
+        ("Install", "Proxy = 'http://proxy:1'; NoProxy = @('a.example', 'b')", ""),
+        ("Install", "ClearProxy = [switch]$true", ""),
+        ("Uninstall", "UvPath = 'x'; ClearProxy = [switch]$false", ""),
+        ("Check", "Proxy = 'http://proxy:1'", "not with -Check"),
+        ("Rollback", "ClearProxy = [switch]$true", "not with -Rollback"),
+        ("Uninstall", "NoProxy = @('a.example')", "not with -Uninstall"),
+        ("Install", "NoProxy = @('a.example')", "-NoProxy goes with -Proxy"),
+        (
+            "Install",
+            "Proxy = 'http://proxy:1'; ClearProxy = [switch]$true",
+            "-ClearProxy goes with neither",
+        ),
+        (
+            "Install",
+            "NoProxy = @('a'); ClearProxy = [switch]$true",
+            "-ClearProxy goes with neither",
+        ),
+        ("Install", "Proxy = ''", "-Proxy must be"),
+        ("Install", "Proxy = 'http://proxy:1'; NoProxy = @('')", "-NoProxy"),
+        ("Install", "Proxy = 'http://proxy:1'; NoProxy = @(' ,', '')", "-NoProxy"),
+        ("Install", f"Proxy = 'http://u:{SECRET}@proxy:1'", "-Proxy must be"),
+        (
+            "Install",
+            f"Proxy = 'http://proxy:1'; NoProxy = @('a', '{SECRET}@b')",
+            "-NoProxy",
+        ),
+    ],
+)
+def test_proxy_options_are_looked_at_before_anything_else(
+    tmp_path: Path, action: str, options: str, complaint: str
+) -> None:
+    said = _run(
+        tmp_path,
+        f"""
+function Test-Elevated {{ $true }}
+function Lock-Installer {{ Write-Host 'locked'; 'a lock' }}
+function Unlock-Installer($Mutex) {{}}
+foreach ($name in @('Install', 'Test', 'Restore', 'Uninstall')) {{
+    Set-Item "function:$name-Worker" {{ param($Asked) "acted: $(if ($Asked) {{ "'$($Asked.Url)' '$($Asked.Bypass)'" }} else {{ 'kept' }})" }}
+}}
+"exit=$(Invoke-Installer '{action}' @{{ {options} }})"
+""",
+    )
+
+    assert SECRET not in said
+    if complaint:
+        assert complaint in said and "exit=1" in said and "locked" not in said
+        return
+    assert "exit=0" in said
+    expected = "kept"
+    if "Proxy = 'http" in options:
+        expected = f"'http://proxy:1' '{'a.example,b' if 'NoProxy' in options else ''}'"
+    elif "$true" in options:
+        expected = "'' ''"
+    assert f"acted: {expected}" in said
+
+
+@pytest.mark.parametrize(
+    ("arguments", "said"),
+    [
+        (["-Proxy", f"http://user:{SECRET}@proxy:3128"], "not with -Check"),
+        (["-NoProxy", "a.example,b.example"], "not with -Check"),
+        (["-ClearProxy"], "not with -Check"),
+        # A list with a space after the comma is two arguments. The second must not
+        # be taken for -UvPath.
+        (["-Proxy", "http://p:1", "-NoProxy", "a.example,", "b.example"], "positional"),
+    ],
+)
+def test_the_script_refuses_proxy_options_with_another_action(
+    arguments: list[str], said: str
+) -> None:
+    # With -Check, which changes no setting if this refusal were missing.
+    done = subprocess.run(
+        [
+            *("powershell.exe", "-NoProfile", "-NonInteractive"),
+            *("-ExecutionPolicy", "Bypass", "-File", str(INSTALLER), "-Check"),
+            *arguments,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+
+    assert done.returncode == 1
+    assert said in " ".join((done.stdout + done.stderr).split())
+    assert SECRET not in done.stdout + done.stderr
+
+
+_PLAIN_FILES = """
+function Protect-File($Path) { Write-Host "protected $(Split-Path -Leaf $Path)" }
+New-Item -ItemType Directory -Force $DataRoot | Out-Null
+$file = Join-Path $DataRoot 'proxy.json'
+"""
+
+
+def test_the_proxy_file_holds_what_was_stored(tmp_path: Path) -> None:
+    said = _run(
+        tmp_path,
+        _PLAIN_FILES
+        + f"""
+function Show-File {{
+    if (-not (Test-Path $file)) {{ return 'none' }}
+    $read = Read-ProxyFile
+    "now=$($read.Now.Url)|$($read.Now.Bypass) before=$($read.Before.Url)|$($read.Before.Bypass)"
+}}
+$one = New-ProxySetting {_quoted(_GOOD)} 'a.example,b.example:1'
+$two = New-ProxySetting {_quoted(_NEW)}
+$none = New-ProxySetting
+"absent=$($null -eq (Read-ProxyFile))"
+Save-ProxyFile $none; Show-File
+Save-ProxyFile $one; Show-File
+$written = (Get-Item $file).LastWriteTimeUtc
+Save-ProxyFile $one  # the same again is not written
+Save-ProxyFile $two $one; Show-File
+Save-ProxyFile $none $one; Show-File
+Save-ProxyFile $none; Show-File
+"left=$(@(Get-ChildItem $DataRoot).Count)"
+""",
+    )
+
+    lines = [line for line in said.splitlines() if not line.startswith("protected")]
+    assert lines == [
+        "absent=True",
+        "none",
+        f"now={_GOOD}|a.example,b.example:1 before={_GOOD}|a.example,b.example:1",
+        f"now={_NEW}| before={_GOOD}|a.example,b.example:1",
+        f"now=| before={_GOOD}|a.example,b.example:1",
+        "none",
+        "left=0",
+    ]
+    # Before it takes its place, and after: that keeps the access of the file it replaced.
+    assert said.count("protected proxy.json.new") == 3
+    assert said.count("protected proxy.json\n") == 3
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "",
+        f'{{"url": "{SECRET}',
+        SECRET,
+        "[]",
+        "null",
+        '{"url": "http://proxy:1"}',
+        '{"url": 7, "bypass": ""}',
+        '{"url": ["http://proxy:1"], "bypass": ""}',
+        f'{{"url": "http://u:{SECRET}@proxy:1", "bypass": ""}}',
+        f'{{"url": "http://proxy:1", "bypass": "{SECRET}@a"}}',
+        '{"url": "", "bypass": "a.example"}',
+        f'{{"url": "http://proxy:1", "bypass": "", "before": "{SECRET}"}}',
+        '{"url": "http://proxy:1", "bypass": "", "before": null}',
+    ],
+)
+def test_a_proxy_file_that_cannot_be_used_is_named_and_not_quoted(
+    tmp_path: Path, text: str
+) -> None:
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "proxy.json").write_text(text, encoding="utf-8")
+
+    said = _run(
+        tmp_path, "try { Read-ProxyFile; 'read' } catch { $_.Exception.Message }"
+    )
+
+    assert "proxy.json cannot be used" in said and "read" not in said.split()
+    assert "-ClearProxy" in said  # the way out
+    assert SECRET not in said and "http://proxy" not in said
+
+
+def test_a_proxy_file_that_someone_else_put_there_is_refused(tmp_path: Path) -> None:
+    said = _run(
+        tmp_path,
+        """
+New-Item -ItemType Directory -Force $DataRoot | Out-Null
+$file = Join-Path $DataRoot 'proxy.json'
+function Get-FolderOwner($Path) { if ($Path -eq $file) { 'S-1-5-21-1-2-3-1001' } else { 'S-1-5-18' } }
+try { Assert-SafeFolders; 'nothing there: passed' } catch { $_.Exception.Message }
+Write-Utf8 $file '{}'
+try { Assert-SafeFolders; 'passed' } catch { $_.Exception.Message }
+# A link to a file needs a right that a test has not got. This one is to a folder.
+Remove-Item $file
+New-Item -ItemType Junction -Path $file -Target $DataRoot | Out-Null
+try { Assert-SafeFolders; 'passed' } catch { $_.Exception.Message }
+""",
+    )
+
+    first, owner, link = said.splitlines()[:3]
+    assert first == "nothing there: passed"
+    assert "proxy.json is owned by S-1-5-21-1-2-3-1001" in owner
+    assert "proxy.json is a link or junction" in link
+
+
+def test_no_test_can_reach_this_machines_proxy_file(tmp_path: Path) -> None:
+    with pytest.raises(AssertionError, match="UNEXPECTED CALL: Write-ProxyFile"):
+        run_functions(
+            tmp_path,
+            [INSTALLER],
+            "Invoke-Cleanup @({ Save-ProxyFile (New-ProxySetting 'http://p:1') })",
+        )
+
+
+def _environment(xml: str) -> dict[str, str]:
+    service = ElementTree.fromstring(xml)
+    return {e.attrib["name"]: e.attrib["value"] for e in service.iter("env")}
+
+
+@pytest.mark.parametrize(
+    ("bypass", "listed"),
+    [("a.example,b.example:1", "localhost,a.example,b.example:1"), ("", "localhost")],
+)
+def test_what_the_two_services_get_of_a_proxy(
+    tmp_path: Path, bypass: str, listed: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    said = _run(
+        tmp_path,
+        f"""
+$setting = New-ProxySetting {_quoted(_GOOD)} {_quoted(bypass)}
+$ExtraEnvironment = @{{ SSL_CERT_FILE = 'C:\\c.pem' }}
+$definition = New-Definition 'C:\\py.exe' $SourceRoot $DataRoot (Get-WorkerEnvironment $setting)
+$definition.OuterXml -replace '\\s+', ' '
+(ConvertTo-CheckDefinition $definition 'C:\\rel' 'C:\\chk' $setting).OuterXml -replace '\\s+', ' '
+(New-Definition 'C:\\py.exe' $SourceRoot $DataRoot (Get-WorkerEnvironment (New-ProxySetting))).OuterXml -replace '\\s+', ' '
+""",
+    )
+    worker, check, direct = map(_environment, said.strip().splitlines())
+
+    browser = {
+        "BROWSERFLEET_BROWSER_PROXY_URL": _GOOD,
+        # Always there: a machine-wide one would add exceptions nobody gave here.
+        "BROWSERFLEET_BROWSER_PROXY_BYPASS": listed,
+    }
+    own = {"HTTPS_PROXY": _GOOD, "HTTP_PROXY": _GOOD, "NO_PROXY": listed}
+    assert {n: v for n, v in worker.items() if "PROXY" in n} == browser | own
+    assert worker["SSL_CERT_FILE"] == "C:\\c.pem"
+    assert {n: v for n, v in check.items() if "PROXY" in n} == browser
+    assert "SSL_CERT_FILE" not in check
+    assert not [name for name in direct if "PROXY" in name]
+
+    # And the worker reads it as it was meant.
+    for name, value in browser.items():
+        monkeypatch.setenv(name, value)
+    read = _browser_proxy()
+    assert read is not None and read["server"] == _GOOD
+    assert ("a.example" in read["bypass"].split(",")) == bool(bypass)
+
+
+# --- the proxy at a switch
+
+
+def _said_and(action: str) -> str:
+    """``action``, with what it prints and warns kept as its last call."""
+    return f"""
+$said = @(& {{ {action} }} 6>&1 | ForEach-Object {{ "$_" }})
+Note ("said " + (($said + $Warnings) -join ' / '))"""
+
+
+def _said(found: Any) -> str:
+    [said] = [call for call in found["calls"] if call.startswith("said ")]
+    return said
+
+
+_UPDATE: dict[str, Any] = {"new": "b", "old": "a", "proven": ("a",)}
+_AGAIN: dict[str, Any] = {"new": "a", "old": "a", "proven": ("a",)}
+
+
+def test_the_proxy_is_stored_only_after_the_check(tmp_path: Path) -> None:
+    for run in ("1", "2"):
+        (tmp_path / run).mkdir()
+    found = _switch(
+        tmp_path / "1", **_UPDATE, then=f"{_ACTIONS}Install-Worker {_asked(_NEW)}"
+    )
+    assert found["error"] == ""
+    steps = _steps(found)
+    order = ["build", "check b guarded=True", "stop", "store"]
+    assert sorted(order, key=steps.index) == order
+    assert steps.index("store") < steps.index("register wrapperlog=False")
+    assert found["starts"] == [f"b file={_NEW} before= service={_NEW}"]
+    assert found["proxies"] == f"file={_NEW} service={_NEW}"
+
+    failed = _switch(
+        tmp_path / "2",
+        **_UPDATE,
+        stored=_GOOD_FILE,
+        applied=_GOOD,
+        throws={"check": 1},
+        then=f"{_ACTIONS}Install-Worker {_asked(_NEW)}",
+    )
+    assert "nothing was switched" in failed["error"]
+    assert not {"stop", "store"} & set(failed["calls"])
+    assert failed["proxies"] == f"file={_GOOD} service={_GOOD}"
+
+
+@pytest.mark.parametrize(
+    ("action", "given", "proxy"),
+    [
+        ("Install-Worker", "", _GOOD),
+        ("Install-Worker", _asked(_NEW), _NEW),
+        ("Install-Worker", _asked(""), ""),
+        ("Restore-Worker", "", _GOOD),
+    ],
+)
+def test_the_check_and_the_worker_get_the_proxy_that_applies(
+    tmp_path: Path, action: str, given: str, proxy: str
+) -> None:
+    found = _switch(
+        tmp_path,
+        new="c" if action == "Install-Worker" else "",
+        old="b",
+        previous="a",
+        proven=("a", "b"),
+        stored=_GOOD_FILE,
+        applied=_GOOD,
+        then=_ACTIONS
+        + 'function Invoke-CheckService($Id, $Setting) { Note "checked=$($Setting.Url)" }\n'
+        + _said_and(f"{action} {given}"),
+    )
+
+    assert found["error"] == ""
+    assert f"checked={proxy}" in found["calls"]
+    [start] = found["starts"]
+    assert start.endswith(f" service={proxy}")
+    assert found["proxies"] == f"file={proxy} service={proxy}"
+    # Whether one is used is said, and not which.
+    said = _said(found)
+    assert ("proxy: none" in said) == (not proxy)
+    assert ("block cloud metadata" in said) == bool(proxy)
+    assert "example:3128" not in said
+
+
+def test_a_given_proxy_replaces_the_stored_one_with_its_list(tmp_path: Path) -> None:
+    stored = json.dumps({"url": _GOOD, "bypass": "a.example"})
+    found = _switch(
+        tmp_path,
+        **_AGAIN,
+        stored=stored,
+        then=f"{_ACTIONS}Install-Worker {_asked(_NEW)}\n"
+        "Note ([IO.File]::ReadAllText($proxyFile))",
+    )
+
+    assert json.loads(found["calls"][-1]) == {"url": _NEW, "bypass": ""}
+
+
+@pytest.mark.parametrize("new", ["a", "b"])
+@pytest.mark.parametrize("before", [_GOOD, ""])
+@pytest.mark.parametrize("fails", ["", "stop", "store", "register", "grant", "start"])
+def test_a_changed_proxy_that_does_not_stay_up_is_put_back(
+    tmp_path: Path, new: str, before: str, fails: str
+) -> None:
+    found = _switch(
+        tmp_path,
+        new=new,
+        old="a",
+        proven=("a",),
+        stored=_GOOD_FILE if before else None,
+        applied=before,
+        bad=(_BAD,),
+        throws={fails: 1} if fails else None,
+        then=f"{_ACTIONS}Install-Worker {_asked(_BAD)}",
+    )
+
+    assert "Went back: release a is running again" in found["error"]
+    assert "with the proxy setting from before" in found["error"]
+    assert "bad.example" not in found["error"]
+    assert found["starts"][-1] == f"a file={before} service={before}"
+    assert found["proxies"] == f"file={before} service={before}"
+    assert found["current"] == "a" and found["owed"] is False
+
+
+@pytest.mark.parametrize("fails", ["rules", "stop", "register", "grant", "start"])
+def test_a_go_back_that_fails_too_still_restores_the_stored_proxy(
+    tmp_path: Path, fails: str
+) -> None:
+    # After the new one was tried, whatever step of the going back is refused.
+    then = f"""{_ACTIONS}
+$tried = ${{function:Test-StaysRunning}}
+function Test-StaysRunning {{ $stays = & $tried; if (-not $stays) {{ $script:throws['{fails}'] = 1 }}; $stays }}
+Install-Worker {_asked(_BAD)}"""
+    found = _switch(
+        tmp_path, **_AGAIN, stored=_GOOD_FILE, applied=_GOOD, bad=(_BAD,), then=then
+    )
+
+    assert "Going back to release a failed too" in found["error"]
+    assert found["proxies"].startswith(f"file={_GOOD} service=")
+    assert found["owed"] is True
+
+    # What the two then say differently, the next run puts right.
+    again = _switch(
+        tmp_path,
+        **_AGAIN,
+        again=True,
+        mode="Manual",
+        state="Stopped",
+        bad=(_BAD,),
+        then=_ACTIONS + "Install-Worker",
+    )
+    assert again["error"] == ""
+    assert again["starts"] == [f"a file={_GOOD} service={_GOOD}"]
+
+
+def test_a_proxy_file_that_cannot_be_written_does_not_stop_the_going_back(
+    tmp_path: Path,
+) -> None:
+    # The new one was stored; the old one then cannot be. The worker still gets it.
+    found = _switch(
+        tmp_path,
+        **_AGAIN,
+        stored=_GOOD_FILE,
+        applied=_GOOD,
+        bad=(_BAD,),
+        then=f"""{_ACTIONS}
+$tried = ${{function:Test-StaysRunning}}
+function Test-StaysRunning {{ $stays = & $tried; if (-not $stays) {{ $script:throws['store'] = 9 }}; $stays }}
+Install-Worker {_asked(_BAD)}""",
+    )
+    assert "store refused" in found["error"]
+    assert found["starts"][-1] == f"a file={_BAD} before={_GOOD} service={_GOOD}"
+    assert "A worker is running" in found["error"]
+
+    # The file still says what to go back to: the next run tries, and does.
+    again = _switch(
+        tmp_path, **_AGAIN, again=True, bad=(_BAD,), then=_ACTIONS + "Install-Worker"
+    )
+    assert "Went back" in again["error"]
+    assert again["proxies"] == f"file={_GOOD} service={_GOOD}"
+
+
+# --- a run that is killed while it changes the proxy
+
+_KILLS = {
+    # Nothing is stored yet.
+    "stopped": ("$write = $write", "stop", f"file={_GOOD} service={_GOOD}"),
+    "stored": (
+        (
+            "$store = ${function:Write-ProxyFile}\n"
+            "function Write-ProxyFile($Text) { & $store $Text; Stop-Here }"
+        ),
+        "",
+        f"file=NEW before={_GOOD} service={_GOOD}",
+    ),
+    "defined": (
+        "function Register-WorkerService($Definition) { Stop-Here }",
+        "",
+        f"file=NEW before={_GOOD} service=NEW",
+    ),
+}
+
+
+@pytest.mark.parametrize("new", ["a", "b"])
+@pytest.mark.parametrize("proxy", [_NEW, _BAD])
+@pytest.mark.parametrize("when", list(_KILLS))
+def test_a_run_killed_while_it_changes_the_proxy_is_repaired_by_the_next(
+    tmp_path: Path, new: str, proxy: str, when: str
+) -> None:
+    change, stop, left = _KILLS[when]
+    common: dict[str, Any] = {"new": new, "old": "a", "proven": ("a",), "bad": (_BAD,)}
+    killed = _switch(
+        tmp_path,
+        **common,
+        stored=_GOOD_FILE,
+        applied=_GOOD,
+        stop_does="Stop-Here" if stop else "",
+        then=f"{_ACTIONS}{change}\nInstall-Worker {_asked(proxy)}",
+    )
+    assert killed["proxies"] == left.replace("NEW", proxy)
+    assert killed["owed"] is True
+
+    # Without options, as an operator would run it.
+    found = _switch(
+        tmp_path,
+        **common,
+        again=True,
+        mode="Manual",
+        state="Stopped",
+        then=_ACTIONS + "Install-Worker",
+    )
+
+    kept = _GOOD if when == "stopped" or proxy == _BAD else proxy
+    assert found["proxies"] == f"file={kept} service={kept}"
+    assert ("Went back" in found["error"]) == (when != "stopped" and proxy == _BAD)
+    assert found["starts"][-1].endswith(f"file={kept} service={kept}") or (
+        found["starts"][-1].endswith(f"service={kept}") and proxy == _NEW
+    )
+    assert found["owed"] is False
+
+
+def test_a_run_killed_while_going_back_is_repaired_by_the_next(tmp_path: Path) -> None:
+    killed = _switch(
+        tmp_path,
+        **_AGAIN,
+        stored=_GOOD_FILE,
+        applied=_GOOD,
+        bad=(_BAD,),
+        then=f"""{_ACTIONS}
+$store = ${{function:Write-ProxyFile}}
+$script:stores = 0
+function Write-ProxyFile($Text) {{ & $store $Text; if (++$script:stores -eq 2) {{ Stop-Here }} }}
+Install-Worker {_asked(_BAD)}""",
+    )
+    assert killed["proxies"] == f"file={_GOOD} service={_BAD}"
+
+    found = _switch(
+        tmp_path,
+        **_AGAIN,
+        again=True,
+        state="Stopped",
+        bad=(_BAD,),
+        then=_ACTIONS + "Install-Worker",
+    )
+    assert found["error"] == ""
+    assert found["proxies"] == f"file={_GOOD} service={_GOOD}"
+
+
+@pytest.mark.parametrize("proxy", [_NEW, _BAD])
+def test_a_rollback_after_a_killed_run_goes_back_to_the_proxy_before(
+    tmp_path: Path, proxy: str
+) -> None:
+    common: dict[str, Any] = {
+        "new": "",
+        "old": "b",
+        "previous": "a",
+        "proven": ("a", "b"),
+        "bad": (_BAD,),
+    }
+    update: dict[str, Any] = {**common, "new": "b"}
+    _switch(
+        tmp_path,
+        **update,
+        stored=_GOOD_FILE,
+        applied=_GOOD,
+        then=f"{_ACTIONS}{_KILLS['defined'][0]}\nInstall-Worker {_asked(proxy)}",
+    )
+
+    found = _switch(
+        tmp_path,
+        **common,
+        again=True,
+        state="Stopped",
+        then=_ACTIONS + "Restore-Worker",
+    )
+
+    assert found["starts"][0].endswith(f"service={proxy}")
+    if proxy == _NEW:
+        assert (found["error"], found["current"]) == ("", "a")
+        assert found["proxies"] == f"file={_NEW} service={_NEW}"
+    else:
+        assert "Went back: release b is running again" in found["error"]
+        assert found["proxies"] == f"file={_GOOD} service={_GOOD}"
+
+
+@pytest.mark.parametrize(("runs", "back"), [(True, _NEW), (False, _GOOD)])
+def test_a_proxy_that_the_worker_has_run_with_is_the_one_to_go_back_to(
+    tmp_path: Path, runs: bool, back: str
+) -> None:
+    # A killed run stored it, and the worker was started by Windows or by hand.
+    found = _switch(
+        tmp_path,
+        **_AGAIN,
+        stored=json.dumps(
+            {"url": _NEW, "bypass": "", "before": {"url": _GOOD, "bypass": ""}}
+        ),
+        applied=_NEW,
+        bad=(_BAD,),
+        then=f"""{_ACTIONS}
+function Get-ProcessesUnder($Folder) {{
+    New-Object PSObject -Property @{{
+        CommandLine = "python.exe $InstallRoot\\releases\\a\\workers\\windows\\launch.py"
+        CreationDate = (Get-Date).AddSeconds({-300 if runs else -3})
+    }}
+}}
+Install-Worker {_asked(_BAD)}""",
+    )
+
+    assert "Went back" in found["error"]
+    assert found["proxies"] == f"file={back} service={back}"
+
+
+# --- a proxy where no worker has run yet, or none is to be started
+
+
+@pytest.mark.parametrize("fails", ["", "grant"])
+@pytest.mark.parametrize("kept", [_GOOD, ""])
+def test_a_first_install_with_a_bad_proxy_is_left_stopped_with_the_one_before(
+    tmp_path: Path, kept: str, fails: str
+) -> None:
+    found = _switch(
+        tmp_path,
+        new="a",
+        mode="Absent",
+        stored=_GOOD_FILE if kept else None,  # what an uninstall kept
+        bad=(_BAD,),
+        throws={fails: 1} if fails else None,
+        then=f"{_ACTIONS}Install-Worker {_asked(_BAD)}",
+    )
+
+    assert "left stopped" in found["error"]
+    assert "with the proxy setting from before" in found["error"]
+    # Not started with a setting that nobody asked for.
+    assert not [start for start in found["starts"] if f"service={_BAD}" not in start]
+    assert found["proxies"] == f"file={kept} service={kept}"
+    assert found["calls"][-1] == "mode Manual" and found["marker"] is True
+
+
+@pytest.mark.parametrize(
+    ("new", "mode", "state", "markers"),
+    [
+        # Started by hand after a first install that failed or was not finished.
+        ("a", "Manual", "Running", ("not-started",)),
+        ("b", "Auto", "Running", ("not-started",)),
+        # Stopped by an earlier run that did not bring it back.
+        ("a", "Manual", "Stopped", ("not-started", "restart-owed")),
+        ("a", "Manual", "Stopped", ("restart-owed",)),
+    ],
+)
+def test_a_worker_comes_back_after_a_bad_proxy_whatever_markers_exist(
+    tmp_path: Path, new: str, mode: str, state: str, markers: tuple[str, ...]
+) -> None:
+    marks = "\n".join(
+        f"Write-Utf8 (Join-Path $InstallRoot '{name}.txt') ''" for name in markers
+    )
+    found = _switch(
+        tmp_path,
+        new=new,
+        old="a",
+        proven=("a",),
+        mode=mode,
+        state=state,
+        stored=_GOOD_FILE,
+        applied=_GOOD,
+        bad=(_BAD,),
+        then=f"{_ACTIONS}{marks}\nInstall-Worker {_asked(_BAD)}",
+    )
+
+    assert "Went back: release a is running again" in found["error"]
+    assert found["starts"][-1] == f"a file={_GOOD} service={_GOOD}"
+    assert found["marker"] is False and found["owed"] is False
+    assert found["calls"][-1] != "mode Manual"
+
+
+def test_a_proxy_given_before_the_config_is_kept_when_the_first_start_fails(
+    tmp_path: Path,
+) -> None:
+    first = _switch(
+        tmp_path,
+        new="a",
+        mode="Absent",
+        config=False,
+        then=f"{_ACTIONS}Install-Worker {_asked(_NEW)}",
+    )
+    assert first["error"] == ""
+    assert first["proxies"] == f"file={_NEW} service={_NEW}"
+
+    # A wrong credential, say: no fault of the proxy, which this run did not change.
+    failed = _switch(
+        tmp_path,
+        new="a",
+        old="a",
+        again=True,
+        mode="Manual",
+        state="Stopped",
+        failing=("a",),
+        then=_ACTIONS + "Install-Worker",
+    )
+    assert "did not stay running" in failed["error"]
+    assert failed["proxies"] == f"file={_NEW} service={_NEW}"
+
+
+def test_a_proxy_that_was_never_run_with_remembers_the_one_before(
+    tmp_path: Path,
+) -> None:
+    stopped = _switch(
+        tmp_path,
+        **_AGAIN,
+        mode="Disabled",
+        state="Stopped",
+        stored=_GOOD_FILE,
+        applied=_GOOD,
+        then=f"{_ACTIONS}Install-Worker {_asked(_BAD)}",
+    )
+    assert stopped["error"] == "" and stopped["starts"] == []
+    assert stopped["proxies"] == f"file={_BAD} before={_GOOD} service={_BAD}"
+
+    enabled = _switch(
+        tmp_path,
+        **_AGAIN,
+        again=True,
+        state="Stopped",
+        bad=(_BAD,),
+        then=_ACTIONS + "Install-Worker",
+    )
+    assert "Went back" in enabled["error"]
+    assert enabled["proxies"] == f"file={_GOOD} service={_GOOD}"
+
+
+# --- a proxy file that is damaged, gone, or not what the service has
+
+
+@pytest.mark.parametrize("action", ["Install-Worker", "Restore-Worker"])
+def test_a_damaged_proxy_file_stops_the_run_before_the_build(
+    tmp_path: Path, action: str
+) -> None:
+    found = _switch(
+        tmp_path,
+        new="c" if action == "Install-Worker" else "",
+        old="b",
+        previous="a",
+        proven=("a", "b"),
+        stored=SECRET,
+        applied=_GOOD,
+        then=_ACTIONS + action,
+    )
+
+    assert "proxy.json cannot be used" in found["error"]
+    assert SECRET not in found["error"]
+    assert not {"build", "stop", "store"} & set(found["calls"])
+
+
+@pytest.mark.parametrize("stored", [SECRET, None])
+def test_a_given_proxy_replaces_a_file_that_is_damaged_or_gone(
+    tmp_path: Path, stored: str | None
+) -> None:
+    for run in ("1", "2"):
+        (tmp_path / run).mkdir()
+    common: dict[str, Any] = {**_AGAIN, "stored": stored, "applied": _GOOD}
+    found = _switch(
+        tmp_path / "1", **common, then=f"{_ACTIONS}Install-Worker {_asked(_NEW)}"
+    )
+    assert found["proxies"] == f"file={_NEW} service={_NEW}"
+
+    # The service's own definition says what to go back to.
+    failed = _switch(
+        tmp_path / "2",
+        **common,
+        bad=(_BAD,),
+        then=f"{_ACTIONS}Install-Worker {_asked(_BAD)}",
+    )
+    assert "Went back" in failed["error"]
+    assert failed["proxies"] == f"file={_GOOD} service={_GOOD}"
+
+
+@pytest.mark.parametrize(
+    ("stored", "complaint"),
+    [
+        (_GOOD_FILE, ""),
+        (json.dumps({"url": _NEW, "bypass": ""}), "not the proxy setting in"),
+        (json.dumps({"url": _GOOD, "bypass": "a.b"}), "not the proxy setting in"),
+        (None, "not the proxy setting in"),
+        (SECRET, "cannot be used"),
+    ],
+)
+def test_check_tries_the_services_proxy_and_says_if_another_is_stored(
+    tmp_path: Path, stored: str | None, complaint: str
+) -> None:
+    found = _switch(
+        tmp_path,
+        new="",
+        old="a",
+        proven=("a",),
+        stored=stored,
+        applied=_GOOD,
+        then=_ACTIONS
+        + 'function Invoke-CheckService($Id, $Setting) { Note "checked=$($Setting.Url)" }\n'
+        + "Test-Worker",
+    )
+
+    assert f"checked={_GOOD}" in found["calls"]
+    assert not {"stop", "store"} & set(found["calls"])
+    assert (complaint in found["error"]) if complaint else found["error"] == ""
+    assert "example" not in found["error"] and SECRET not in found["error"]
+
+
+def test_check_settles_a_proxy_that_the_worker_has_stayed_up_with(
+    tmp_path: Path,
+) -> None:
+    def unproven(url: str) -> str:
+        before = {"url": _GOOD, "bypass": ""}
+        return json.dumps({"url": url, "bypass": "", "before": before})
+
+    # what is stored, the seconds a worker has run, whether the check passes
+    #   -> whether the file is written
+    cases = [
+        (unproven(_NEW), 300, True, True),
+        (unproven(_NEW), 3, True, False),
+        (unproven(_NEW), 0, True, False),  # none runs
+        (unproven(_NEW), 300, False, False),
+        (unproven(_BAD), 300, True, False),  # not the one that the service has
+        (json.dumps({"url": _NEW, "bypass": ""}), 300, True, False),
+    ]
+    found = _switch(
+        tmp_path,
+        new="",
+        old="a",
+        proven=("a",),
+        applied=_NEW,
+        then=_ACTIONS
+        + """
+function Get-ProcessesUnder($Folder) {
+    if (-not $case[1]) { return }
+    New-Object PSObject -Property @{
+        CommandLine = "python.exe $InstallRoot\\releases\\a\\workers\\windows\\launch.py"
+        CreationDate = (Get-Date).AddSeconds(-$case[1])
+    }
+}
+"""
+        + f"foreach ($case in {_powershell_json(cases)}) {{"
+        + """
+    Write-Utf8 $proxyFile $case[0]
+    if (-not $case[2]) { $script:throws['check'] = 1 }
+    $script:steps.Clear()
+    $wrong = ''
+    try { Test-Worker } catch { $wrong = 'failed' }
+    $line = "stored=$($script:steps -contains 'store') stop=$($script:steps -contains 'stop') $wrong $(Get-Proxies)"
+    [void]$script:proxies.Add($line)
+}""",
+    )
+
+    assert found["starts"] == [
+        f"stored=True stop=False  file={_NEW} service={_NEW}",
+        f"stored=False stop=False  file={_NEW} before={_GOOD} service={_NEW}",
+        f"stored=False stop=False  file={_NEW} before={_GOOD} service={_NEW}",
+        f"stored=False stop=False failed file={_NEW} before={_GOOD} service={_NEW}",
+        f"stored=False stop=False failed file={_BAD} before={_GOOD} service={_NEW}",
+        f"stored=False stop=False  file={_NEW} service={_NEW}",
+    ]
+
+
+# --- the machine's own variables
+
+
+@pytest.mark.parametrize("name", ["WSS_PROXY", "SOCKS_PROXY"])
+@pytest.mark.parametrize("action", ["Install-Worker", "Restore-Worker"])
+def test_a_machine_wide_variable_that_beats_the_proxy_is_refused(
+    tmp_path: Path, name: str, action: str
+) -> None:
+    found = _switch(
+        tmp_path,
+        new="c" if action == "Install-Worker" else "",
+        old="b",
+        previous="a",
+        proven=("a", "b"),
+        stored=_GOOD_FILE,
+        applied=_GOOD,
+        machine={name: f"http://{SECRET}:1"},
+        then=_ACTIONS + action,
+    )
+
+    assert name in found["error"] and SECRET not in found["error"]
+    assert not {"build", "stop"} & set(found["calls"])
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "WSS_PROXY",
+        "SOCKS_PROXY",
+        "BROWSERFLEET_BROWSER_PROXY_URL",
+        "BROWSERFLEET_BROWSER_PROXY_BYPASS",
+    ],
+)
+def test_a_machine_wide_variable_without_a_proxy_is_a_warning(
+    tmp_path: Path, name: str
+) -> None:
+    for run in ("1", "2", "3"):
+        (tmp_path / run).mkdir()
+    machine = {name: f"http://{SECRET}:1"}
+    clear = _ACTIONS + _said_and(f"Install-Worker {_asked('')}")
+    found = _switch(
+        tmp_path / "1", **_AGAIN, stored=_GOOD_FILE, machine=machine, then=clear
+    )
+    assert found["error"] == ""
+    # The worker reads the list only with a proxy, so alone it changes nothing.
+    alone = name == "BROWSERFLEET_BROWSER_PROXY_BYPASS"
+    assert (name in found["warnings"]) != alone and SECRET not in found["warnings"]
+    followed = name == "BROWSERFLEET_BROWSER_PROXY_URL"
+    assert ("Job pages connect directly" in _said(found)) != followed
+    assert ("Job pages follow the machine-wide variable" in _said(found)) == followed
+
+    # -Check switches nothing, so it does not refuse either.
+    checked = _switch(
+        tmp_path / "2",
+        new="",
+        old="a",
+        proven=("a",),
+        stored=_GOOD_FILE,
+        applied=_GOOD,
+        machine=machine,
+        then=_ACTIONS + "Test-Worker",
+    )
+    assert checked["error"] == ""
+    # The service's own value of the last two takes the place of the machine's.
+    assert (name in checked["warnings"]) == (not name.startswith("BROWSERFLEET"))
+
+    without = _switch(tmp_path / "3", **_AGAIN, then=clear)
+    assert without["warnings"] == ""
+
+
+# --- what is kept, and what is shown
+
+
+@pytest.mark.parametrize("stored", [_GOOD_FILE, SECRET, None])
+def test_uninstall_keeps_the_proxy_without_reading_it(
+    tmp_path: Path, stored: str | None
+) -> None:
+    file = tmp_path / "data" / "proxy.json"
+    file.parent.mkdir()
+    if stored is not None:
+        file.write_text(stored, encoding="utf-8")
+
+    said = _run(tmp_path, f"{FIREWALL}{_UNINSTALL}Uninstall-Worker")
+
+    assert (file.read_text(encoding="utf-8") if file.exists() else None) == stored
+    assert "removed. Kept:" in said
+    assert ("proxy.json" in said) == (stored is not None)
+    assert "good.example" not in said and SECRET not in said
+
+
+def test_a_log_that_is_shown_does_not_tell_the_proxy(tmp_path: Path) -> None:
+    said = _run(
+        tmp_path,
+        """
+ConvertTo-ProxySetting 'http://Egress.Corp.Example:3128' 'intra,.hidden.example:81' | Out-Null
+ConvertTo-ProxySetting 'http://[FD00:0:0::5]:3128' '10.1.2.3' | Out-Null
+$logs = Join-Path $DataRoot 'logs'
+New-Item -ItemType Directory -Force $logs | Out-Null
+$text = "chrome --proxy-server=http://x:1 --proxy-bypass-list=localhost;y --no-first-run`n" +
+    "cannot reach egress.corp.example:3128, [fd00::5]:3128 or 10.1.2.3`n" +
+    "asked www.hidden.example and INTRA, not an intranet page"
+Write-Utf8 (Join-Path $logs 'browserfleet-worker.err.log') $text
+Write-Utf8 (Join-Path $logs 'browserfleet-check.out.log') $text
+Show-WorkerLog
+function sc.exe {}
+Show-CheckFailure $logs
+""",
+    )
+
+    lines = [line for line in said.splitlines() if line and "----" not in line]
+    assert (
+        lines
+        == [
+            "chrome --proxy-server=[redacted] --proxy-bypass-list=[redacted] --no-first-run",
+            "cannot reach [redacted]:3128, [[redacted]]:3128 or [redacted]",
+            "asked www.[redacted] and [redacted], not an intranet page",
+        ]
+        * 2
+    )

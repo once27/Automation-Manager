@@ -96,6 +96,11 @@ async def _read_sandbox(environment: BrowserEnvironment) -> list[int]:
             await close_checked_browser(environment, browser)
 
 
+def _reason(environment: BrowserEnvironment, error: Exception) -> str:
+    """Without a proxy's address: Playwright's errors quote the command line."""
+    return " ".join(environment.public_error(error).split())[:_REASON_CHARACTERS]
+
+
 async def check_browser(environment: BrowserEnvironment) -> bool:
     """True if Chromium draws a page, with every renderer at the untrusted level."""
     try:
@@ -111,7 +116,7 @@ async def check_browser(environment: BrowserEnvironment) -> bool:
                 f"Chromium's renderer is not sandboxed: integrity {found}"
             )
     except Exception as error:  # noqa: BLE001
-        reason = " ".join(str(error).split())[:_REASON_CHARACTERS]
+        reason = _reason(environment, error)
         print(
             f"FAILED: headless Chromium: {reason or type(error).__name__}", flush=True
         )
@@ -166,7 +171,7 @@ async def check_blocked(environment: BrowserEnvironment) -> bool:
         finally:
             await environment.stop()
     except Exception as error:  # noqa: BLE001
-        reason = " ".join(str(error).split())[:_REASON_CHARACTERS]
+        reason = _reason(environment, error)
         print(f"FAILED: link-local block: {reason or type(error).__name__}", flush=True)
         return False
     # One rule holds both addresses, so the refusal of one shows that it is there.

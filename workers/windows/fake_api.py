@@ -13,6 +13,7 @@ ends the worker with exit 1.
 Append one command a line, ending in a newline, to the --commands file (lines it
 has read are not read again, so never rewrite the file):
     job       dispatch a job that opens a page this server never answers
+    page <url>  dispatch a job that opens that page and ends with it
     shutdown  tell the worker to shut down; it then exits 0
 
 It prints one line for each event, on stdout:
@@ -188,9 +189,18 @@ class FakeApi:
     async def _obey(
         self, command: str, connection: ServerConnection, worker_id: str
     ) -> None:
+        # The approved workflow that waits longest for its page: 120 s.
+        workflow, url = "side_effect_demo", self._page_url
+        name, _, argument = command.partition(" ")
+        if name == "page" and argument:
+            workflow, url = "demo_extraction", argument
+        elif command not in ("job", "shutdown"):
+            if command:
+                self._emit(f"unknown command {command}")
+            return
         if command == "shutdown":
             message_type, payload = MessageType.WORKER_SHUTDOWN, {}
-        elif command == "job":
+        else:
             message_type = MessageType.JOB_DISPATCH
             payload = JobDispatchPayload(
                 job_id=uuid4(),
@@ -198,20 +208,15 @@ class FakeApi:
                 dispatch_id=uuid4(),
                 lease_id=uuid4(),
                 lease_expires_at=datetime.now(UTC) + timedelta(seconds=_LEASE_SECONDS),
-                # The approved workflow that waits longest for its page: 120 s.
-                workflow=WorkflowRef(name="side_effect_demo", version="1.0.0"),
-                input={"url": self._page_url},
+                workflow=WorkflowRef(name=workflow, version="1.0.0"),
+                input={"url": url},
                 artifact_policy=ArtifactPolicySpec(screenshots="never"),
             ).model_dump(mode="json")
-        else:
-            if command:
-                self._emit(f"unknown command {command}")
-            return
         envelope = make_envelope(
             message_type=message_type, worker_id=UUID(worker_id), payload=payload
         )
         await connection.send(encode_message(envelope))
-        if command == "job":
+        if command != "shutdown":
             self._emit("dispatched")
 
     async def _hold_page(
