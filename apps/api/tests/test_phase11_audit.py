@@ -29,6 +29,7 @@ from browserfleet_api.db.models import (
     ApiKey,
     Artifact,
     AuditLog,
+    Job,
     OutboxEvent,
     Tenant,
     Worker,
@@ -157,6 +158,7 @@ def _world(engine: Engine, monkeypatch: pytest.MonkeyPatch) -> World:
     monkeypatch.setattr(socket, "gethostname", lambda: host)
     factory = create_session_factory(engine)
     monkeypatch.setattr(app.state, "session_factory", factory, raising=False)
+    monkeypatch.setattr(app.state, "artifact_store", RecordingStore(), raising=False)
     tenant_id, key, key_id = _add_tenant(factory, SLUG, *cli._AVAILABLE_SCOPES)
     # Not entered: the lifespan needs a broker.
     client = TestClient(app, raise_server_exceptions=False)
@@ -307,6 +309,33 @@ def _http_revoke_key(world: World) -> tuple[UUID, dict[str, Any]]:
     return key_id, {}
 
 
+def _job(world: World, status: str) -> UUID:
+    run = make_run(world.factory, world.tenant_id)
+    with world.factory.begin() as session:
+        job = session.get_one(Job, run.job_id)
+        job.status, job.input_payload = status, {f"{MARK}k": f"{MARK}v"}
+    return run.job_id
+
+
+def _http_cancel_job(world: World) -> tuple[UUID, dict[str, Any]]:
+    job_id = _job(world, "QUEUED")
+    world.http("POST", f"/jobs/{job_id}/cancel", 202, headers={"If-Match": '"1"'})
+    return job_id, {}
+
+
+def _http_retry_job(world: World) -> tuple[UUID, dict[str, Any]]:
+    job_id = _job(world, "FAILED")
+    world.http("POST", f"/jobs/{job_id}/retry", 202, headers={"If-Match": '"1"'})
+    return job_id, {"confirmed_unknown_outcome": False}
+
+
+def _http_link(world: World) -> tuple[UUID, dict[str, Any]]:
+    run = make_run(world.factory, world.tenant_id)
+    run.record(world.factory, RecordingStore())
+    world.http("GET", f"/artifacts/{run.artifact_id}/download-url", 200)
+    return run.artifact_id, {"job_id": str(run.job_id)}
+
+
 HTTP_CASES: dict[Action, Case] = {
     Action.API_KEY_CREATED: _http_create_key,
     Action.API_KEY_ROTATED: _http_rotate_key,
@@ -321,6 +350,9 @@ HTTP_CASES: dict[Action, Case] = {
     Action.WORKFLOW_CREATED: _http_create_workflow,
     Action.WORKFLOW_VERSION_CREATED: _http_add_version,
     Action.WORKFLOW_DISABLED: _http_disable_workflow,
+    Action.JOB_CANCEL_REQUESTED: _http_cancel_job,
+    Action.JOB_RETRY_REQUESTED: _http_retry_job,
+    Action.ARTIFACT_LINK_ISSUED: _http_link,
 }
 
 

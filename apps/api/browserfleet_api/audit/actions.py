@@ -2,7 +2,7 @@
 
 A detail is an ID, a number, a yes or no, a time or a word from a fixed list. Text
 that somebody typed is refused, so there is nothing to redact later: a name or a
-label is read from the row that ``target_id`` names.
+label is read from the row that ``target_id`` names, while there is one.
 """
 
 from collections.abc import Callable, Mapping
@@ -49,6 +49,9 @@ class Action(StrEnum):
     WORKFLOW_CREATED = "workflow.created"
     WORKFLOW_VERSION_CREATED = "workflow.version_created"
     WORKFLOW_DISABLED = "workflow.disabled"
+    JOB_CANCEL_REQUESTED = "job.cancel_requested"
+    JOB_RETRY_REQUESTED = "job.retry_requested"
+    ARTIFACT_LINK_ISSUED = "artifact.link_issued"
 
 
 class TargetType(StrEnum):
@@ -57,6 +60,8 @@ class TargetType(StrEnum):
     WORKER = "worker"
     WORKER_POOL = "worker_pool"
     WORKFLOW = "workflow"
+    JOB = "job"
+    ARTIFACT = "artifact"
 
 
 class AuditDetailError(TypeError):
@@ -185,6 +190,15 @@ SPECS: Mapping[Action, ActionSpec] = {
     Action.WORKFLOW_CREATED: ActionSpec(TargetType.WORKFLOW, _WORKFLOW_VERSION),
     Action.WORKFLOW_VERSION_CREATED: ActionSpec(TargetType.WORKFLOW, _WORKFLOW_VERSION),
     Action.WORKFLOW_DISABLED: ActionSpec(TargetType.WORKFLOW, {}),
+    # Also of a job that no worker had, which is cancelled at once.
+    Action.JOB_CANCEL_REQUESTED: ActionSpec(TargetType.JOB, {}),
+    # What the caller sent, whether or not the retry needed it.
+    Action.JOB_RETRY_REQUESTED: ActionSpec(
+        TargetType.JOB, {"confirmed_unknown_outcome": _flag}
+    ),
+    # The job, because an artifact's row is deleted when it expires. Nothing of the
+    # link: whoever has it can fetch the file.
+    Action.ARTIFACT_LINK_ISSUED: ActionSpec(TargetType.ARTIFACT, {"job_id": _id}),
 }
 
 
