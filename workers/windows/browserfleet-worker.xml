@@ -11,7 +11,7 @@
     DATA     C:\ProgramData\BrowserFleet
   WinSW applies the account, privileges, dependencies and failure actions only when
   the service is registered, so install.ps1 reapplies them on every switch.
-  A proxy, if one is given, is added as env elements.
+  A proxy given with -Proxy is added as env elements, from proxy.json in DATA.
 -->
 <service>
   <id>browserfleet-worker</id>

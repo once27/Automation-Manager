@@ -11,8 +11,11 @@
 # Whether the firewall rules block is check_firewall.ps1's to show; this one shows that
 # they are there whenever the worker can start.
 #
-# It does not check window close, sign-out, shutdown, reboot, log rotation, a
-# connection through a proxy, or Windows 11 (the runner is Windows Server).
+# The proxy is fake_proxy.py on this machine: what a real one does with the worker's
+# traffic is not shown, nor what it can reach itself.
+#
+# It does not check window close, sign-out, shutdown, reboot, log rotation, or Windows 11
+# (the runner is Windows Server).
 #
 # Dot-sourcing it defines the functions and runs nothing.
 
@@ -98,7 +101,7 @@ function Start-FakeApi([string]$Folder, [hashtable]$Tls) {
         ForEach-Object { '"' + $_ + '"' }
     $process = Start-Process -FilePath $python -ArgumentList $quoted -PassThru -WindowStyle Hidden `
         -RedirectStandardOutput $events -RedirectStandardError (Join-Path $Folder 'api-errors.log')
-    $api = @{ Process = $process; Events = $events; Commands = $commands; Port = 0 }
+    $api = @{ Process = $process; Events = $events; Commands = $commands; Port = 0; Proxies = @() }
     try {
         Wait-Until 30 'the stand-in server listening' {
             Assert-That (-not $process.HasExited) "fake_api.py ended: $(Read-Shared (Join-Path $Folder 'api-errors.log'))"
@@ -120,6 +123,79 @@ function Wait-FakeApiEvent([hashtable]$Api, [int]$From, [string]$Pattern, [int]$
     Wait-Until $Seconds "the server hearing '$Pattern'" {
         @(Find-FakeApiEvent $Api.Events $From $Pattern).Count -gt 0
     }
+}
+
+# ---- the stand-in proxy
+
+# host:port of each one, which no output of the installer and no log may hold.
+$ProxyValues = @()
+
+# $Mode is '--tunnel', or '--login' for one that wants a user name.
+function Start-StandInProxy([string]$Folder, [string]$Mode) {
+    $python = Join-Path $Checkout '.venv\Scripts\python.exe'
+    $log = Join-Path $Folder "proxy$Mode.log"
+    $errors = Join-Path $Folder "proxy$Mode-errors.log"
+    $process = Start-Process -FilePath $python -PassThru -WindowStyle Hidden `
+        -ArgumentList @('-I', '-S', '-B', "`"$(Join-Path $Checkout 'workers\windows\fake_proxy.py')`"", $Mode) `
+        -RedirectStandardOutput $log -RedirectStandardError $errors
+    $stand = @{ Process = $process; Log = $log; Port = 0 }
+    try {
+        Wait-Until 30 'the stand-in proxy listening' {
+            Assert-That (-not $process.HasExited) "fake_proxy.py ended: $(Read-Shared $errors)"
+            @(Find-FakeApiEvent $log 0 'listening port=*').Count -gt 0
+        }
+        $stand.Port = [int](@(Find-FakeApiEvent $log 0 'listening port=*')[0] -replace '^listening port=', '')
+    } catch {
+        Stop-Tree $process.Id
+        throw
+    }
+    $script:ProxyValues += "127.0.0.1:$($stand.Port)"
+    return $stand
+}
+
+# Have the worker open $Url in a job. Returns how the job ended.
+function Open-Page([hashtable]$Api, [string]$Url) {
+    $from = @(Get-FakeApiEvents $Api.Events).Count
+    Send-Command $Api "page $Url"
+    $ends = '^(completed|failed .*|refused|cancelled)$'
+    Wait-Until 90 "the job that opens $Url ending" {
+        @(Find-FakeApiEvent $Api.Events $from '*' | Where-Object { $_ -match $ends }).Count -gt 0
+    }
+    return @(Find-FakeApiEvent $Api.Events $from '*' | Where-Object { $_ -match $ends })[0]
+}
+
+# What the proxy heard after its first $From lines: the worker's own connection to the
+# server, and the page of a job, which nothing else than the proxy can answer. $Url must
+# be of a name that no other step uses.
+function Assert-ProxyUsed([hashtable]$Api, [hashtable]$Stand, [int]$From, [string]$Url) {
+    $ended = Open-Page $Api $Url
+    $heard = @(Get-FakeApiEvents $Stand.Log | Select-Object -Skip $From)
+    $heard | ForEach-Object { Write-Host "the proxy heard: $_" }
+    Assert-That (@($heard | Where-Object { $_.StartsWith("connect 127.0.0.1:$($Api.Port) ") }).Count -gt 0) "the worker's connection did not go through the proxy"
+    Assert-That (@($heard | Where-Object { $_.StartsWith("page $Url ") }).Count -gt 0) 'the job page did not go through the proxy'
+    Assert-That ($ended -eq 'completed') "the job that opened a page through the proxy ended with $ended"
+    Assert-That (@($heard | Where-Object { $_ -like '*169.254.*' -or $_ -like '*fe80:*' }).Count -eq 0) 'the proxy was asked for a link-local address'
+}
+
+# The same worker without the proxy: the page's name does not exist, so the job fails.
+function Assert-ProxyUnused([hashtable]$Api, [hashtable]$Stand, [int]$From, [string]$Url) {
+    $ended = Open-Page $Api $Url
+    $heard = @(Get-FakeApiEvents $Stand.Log | Select-Object -Skip $From)
+    Assert-That ($heard.Count -eq 0) "something went through the proxy: $($heard -join '; ')"
+    Assert-That ($ended -like 'failed *') "the job that opened a page with no proxy ended with $ended"
+    # One that is down would have heard nothing either.
+    $control = "http://control-$([guid]::NewGuid().ToString('N')).invalid/"
+    Invoke-WebRequest -Uri $control -Proxy "http://127.0.0.1:$($Stand.Port)" -UseBasicParsing -TimeoutSec 30 | Out-Null
+    $heard = @(Get-FakeApiEvents $Stand.Log | Select-Object -Skip $From)
+    Assert-That (@($heard | Where-Object { $_.StartsWith("page $control ") }).Count -gt 0) 'NO POSITIVE CONTROL: the proxy hears nothing at all, so this shows nothing'
+}
+
+function Assert-ProxyFile([string]$Expected) {
+    $path = Get-ProxyFile
+    Assert-That ((Read-Shared $path) -ceq $Expected) "$path changed"
+    $others = @(Get-AccessRules $path | Where-Object { $ServiceSids -notcontains $_.IdentityReference.Value })
+    Assert-That ($others.Count -eq 0) "$path is open to $(@($others | ForEach-Object { $_.IdentityReference.Value }) -join ', ')"
+    Assert-That ($ServiceSids -contains (Get-FolderOwner $path)) "$path has another owner"
 }
 
 # ---- the services
@@ -273,7 +349,7 @@ function Show-Diagnostics([hashtable]$Api) {
     $files = @(Get-ChildItem -Path "$DataRoot\logs", "$DataRoot\check-temp", "$InstallRoot\service",
             "$InstallRoot\check-service" -Filter '*.log' -ErrorAction SilentlyContinue |
             ForEach-Object { $_.FullName })
-    if ($Api) { $files += $Api.Events }
+    if ($Api) { $files += @($Api.Events) + @($Api.Proxies | ForEach-Object { $_.Log }) }
     foreach ($file in $files) {
         Write-Host "---- $file"
         (Read-Shared $file) -split "`n" | Select-Object -Last 80 | Out-Host
@@ -295,13 +371,16 @@ function Show-Diagnostics([hashtable]$Api) {
 $StepSaid = @()
 
 # Run install.ps1's action, as its command line does, and judge how it ended.
-function Step-Installer([string]$Action, [int]$Expected = 0, [string[]]$Saying = @()) {
-    Write-Host "-- install.ps1 $Action"
-    $said = @(Invoke-Installer $Action 6>&1)
+function Step-Installer([string]$Action, [int]$Expected = 0, [string[]]$Saying = @(), [hashtable]$Options = @{}) {
+    Write-Host "-- install.ps1 $Action $(@($Options.Keys | Sort-Object) -join ' ')"
+    $said = @(Invoke-Installer $Action $Options 6>&1)
     $code = $said[-1]
     $text = ($said | Select-Object -SkipLast 1 | ForEach-Object { "$_" }) -join "`n"
     $script:StepSaid = $text -split "`n"
     Write-Host $text
+    foreach ($value in $ProxyValues) {
+        Assert-That (-not $text.Contains($value)) "$Action told a proxy setting"
+    }
     Assert-That ($code -eq $Expected) "$Action exited $code, not $Expected"
     foreach ($part in $Saying) {
         Assert-That ($text -like "*$part*") "$Action did not say '$part'"
@@ -690,14 +769,18 @@ function Invoke-Checks([string]$Work, [hashtable]$Api) {
     Assert-Registration $registration
     Write-Utf8 $launcher $text
 
+    # With the other Python too, or this would be a third release: the rollback behind the
+    # proxy, below, goes back to this one and across Python versions.
     Write-Host '== a disabled service is updated and stays disabled'
     Stop-WorkerService
     Invoke-Native 'sc.exe' @('config', $ServiceName, 'start=', 'disabled')
     $script:SourceRoot = Join-Path $Work 'newer'
+    $script:PythonVersion = $OtherPythonVersion
     Step-Installer 'Install'
+    $script:PythonVersion = $usual
     Assert-That ((Get-ServiceMode $ServiceName) -eq 'Disabled') 'the service is no longer disabled'
     Assert-That ((Get-ServiceState $ServiceName) -eq 'Stopped') 'a disabled service was started'
-    Assert-That ((Get-CurrentRelease) -ne $first) 'the disabled service was not updated'
+    Assert-That ((Get-CurrentRelease) -eq $newer) 'the disabled service was not updated'
 
     Write-Host '== disabled while running is refused'
     Invoke-Native 'sc.exe' @('config', $ServiceName, 'start=', 'auto')
@@ -711,9 +794,49 @@ function Invoke-Checks([string]$Work, [hashtable]$Api) {
     Assert-Worker $first $PythonVersion
     Assert-Rules  # and none of the releases that were pruned
 
+    Write-Host '== an update with a proxy: the connection and the pages go through it'
+    $proxy = Start-StandInProxy $Work '--tunnel'
+    $Api.Proxies += $proxy
+    $options = @{ Proxy = "http://127.0.0.1:$($proxy.Port)"; NoProxy = @('skipped.invalid') }
+    $from = @(Get-FakeApiEvents $Api.Events).Count
+    $heardFrom = @(Get-FakeApiEvents $proxy.Log).Count
+    Step-Installer 'Install' 0 @('must itself block cloud metadata', 'ok: link-local IPv4 (169.254.169.254) is blocked', 'ok: link-local IPv6 (fe80::a9fe:a9fe) is blocked') $options
+    Wait-FakeApiEvent $Api $from 'registered *' 60
+    Assert-Worker $first $PythonVersion
+    Assert-ProxyUsed $Api $proxy $heardFrom 'http://installed.invalid/'
+    $ended = Open-Page $Api 'http://skipped.invalid/'
+    Assert-That ($ended -like 'failed *') "a page of a -NoProxy host ended with $ended"
+    Assert-That (@(Find-FakeApiEvent $proxy.Log 0 '*skipped.invalid*').Count -eq 0) 'a -NoProxy host was asked of the proxy'
+    $stored = Read-Shared (Get-ProxyFile)
+    Assert-That $stored.Contains($options.Proxy) 'the proxy setting is not stored'
+    Assert-That (-not $stored.Contains('before')) 'the proxy setting is still stored as unproven'
+    Assert-ProxyFile $stored
+
+    Write-Host '== a rollback keeps the proxy'
+    Assert-That ((Get-PreviousRelease) -eq $newer) "the release before is $(Get-PreviousRelease), not $newer"
+    $from = @(Get-FakeApiEvents $Api.Events).Count
+    $heardFrom = @(Get-FakeApiEvents $proxy.Log).Count
+    Step-Installer 'Rollback'
+    Wait-FakeApiEvent $Api $from 'registered *' 60
+    Assert-Worker $newer $OtherPythonVersion
+    Assert-ProxyUsed $Api $proxy $heardFrom 'http://rolled-back.invalid/'
+
+    Write-Host '== a proxy that wants a login is taken back, with the release'
+    $login = Start-StandInProxy $Work '--login'
+    $Api.Proxies += $login
+    $from = @(Get-FakeApiEvents $Api.Events).Count
+    $heardFrom = @(Get-FakeApiEvents $proxy.Log).Count
+    Step-Installer 'Install' 1 @("release $first did not stay running", "release $newer is running again, with the proxy setting from before") @{ Proxy = "http://127.0.0.1:$($login.Port)" }
+    Assert-That (@(Find-FakeApiEvent $login.Log 0 "connect 127.0.0.1:$($Api.Port) *").Count -gt 0) 'the worker never asked the proxy that wants a login'
+    Wait-FakeApiEvent $Api $from 'registered *' 60
+    Assert-Worker $newer $OtherPythonVersion
+    Assert-ProxyUsed $Api $proxy $heardFrom 'http://went-back.invalid/'
+    Assert-ProxyFile $stored
+
     Write-Host '== uninstall keeps the config, and leaves no service or process, and no profile that can be removed'
     $kept = (Get-FileHash -LiteralPath $config).Hash
-    Step-Installer 'Uninstall'
+    Step-Installer 'Uninstall' 0 'which the next install uses'
+    Assert-ProxyFile $stored
     foreach ($name in @($ServiceName, $CheckName)) {
         Assert-That ((Get-ServiceState $name) -eq 'Absent') "the service $name is left"
         Assert-That (-not [Diagnostics.EventLog]::SourceExists($name)) "the event log source $name is left"
@@ -734,11 +857,26 @@ function Invoke-Checks([string]$Work, [hashtable]$Api) {
     Assert-That (@(Get-RulesOfGroup $OtherRuleGroup).Count -eq 1) 'a firewall rule that is not of the install is gone'
     Step-Installer 'Uninstall'  # and once more: nothing left to do, and no error
 
-    Write-Host '== install again, straight after'
+    Write-Host '== install again, straight after, with the proxy that was kept'
+    $from = @(Get-FakeApiEvents $Api.Events).Count
+    $heardFrom = @(Get-FakeApiEvents $proxy.Log).Count
     Step-Installer 'Install'
+    Wait-FakeApiEvent $Api $from 'registered *' 60
     Assert-Worker $first $PythonVersion
+    Assert-ProxyUsed $Api $proxy $heardFrom 'http://installed-again.invalid/'
+    Assert-ProxyFile $stored
     Assert-Access
     Assert-Rules
+
+    Write-Host '== -ClearProxy: the same worker connects directly'
+    $from = @(Get-FakeApiEvents $Api.Events).Count
+    # The old worker's connection ends with it, and says nothing more to the proxy.
+    $heardFrom = @(Get-FakeApiEvents $proxy.Log).Count
+    Step-Installer 'Install' 0 'Job pages connect directly' @{ ClearProxy = $true }
+    Wait-FakeApiEvent $Api $from 'registered *' 60
+    Assert-Worker $first $PythonVersion
+    Assert-ProxyUnused $Api $proxy $heardFrom 'http://cleared.invalid/'
+    Assert-That (-not (Test-Path -LiteralPath (Get-ProxyFile))) 'the proxy setting is still stored'
 
     Write-Host '== exit 1 is restarted five times, then given up'
     # The service is new again, so no earlier failure is counted.
@@ -761,6 +899,9 @@ function Invoke-Checks([string]$Work, [hashtable]$Api) {
         $text = Read-Shared $file.FullName
         foreach ($secret in @($Credential, $WrongCredential)) {
             Assert-That (-not $text.Contains($secret)) "a credential is in $($file.FullName)"
+        }
+        foreach ($value in $ProxyValues) {
+            Assert-That (-not $text.Contains($value)) "a proxy setting is in $($file.FullName)"
         }
     }
 }
@@ -800,7 +941,9 @@ function Invoke-Main {
         foreach ($name in @($CheckName, $ServiceName)) {
             if ((Get-ServiceState $name) -ne 'Absent') { & sc.exe delete $name | Out-Host }
         }
-        if ($api) { Stop-Tree $api.Process.Id }
+        if ($api) {
+            foreach ($helper in @($api) + $api.Proxies) { Stop-Tree $helper.Process.Id }
+        }
         foreach ($process in @(Get-ProcessesUnder $InstallRoot)) {
             Stop-Process -Id $process.ProcessId -Force -ErrorAction SilentlyContinue
         }

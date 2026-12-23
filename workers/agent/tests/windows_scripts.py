@@ -4,13 +4,19 @@ CI's runners are elevated, so a test that forgot a stand-in would change the rea
 firewall there. Every script run through here has all commands that read or change it
 replaced by ones that end the run: throwing is not enough, because the installer
 catches and goes on. A test that needs the firewall defines ``FIREWALL``, or its own
-stand-ins, over them.
+stand-ins, over them. The proxy setting can be written only below a ``$DataRoot`` of the
+test's own.
 """
 
 from __future__ import annotations
 
-import os
+import atexit
+import json
+import queue
 import subprocess
+import tempfile
+import threading
+import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
@@ -47,6 +53,15 @@ GUARD = "\n".join(
         "    [Environment]::Exit(97)",
         "}",
         *(f"function {name} {{ Stop-UnexpectedCall '{name}' }}" for name in GUARDED),
+        # install.ps1's one function that writes or removes proxy.json: allowed in a
+        # folder of the test's own only.
+        "$script:realWriteProxyFile = ${function:Write-ProxyFile}",
+        "function Write-ProxyFile($Text) {",
+        "    if ($DataRoot -eq (Join-Path $env:ProgramData 'BrowserFleet')) {",
+        "        Stop-UnexpectedCall 'Write-ProxyFile'",
+        "    }",
+        "    & $script:realWriteProxyFile $Text",
+        "}",
         "",
     ]
 )
@@ -110,6 +125,138 @@ def quoted(value: object) -> str:
     return "'" + str(value).replace("'", "''") + "'"
 
 
+_POWERSHELL = (
+    *("powershell.exe", "-NoProfile", "-NonInteractive"),
+    *("-ExecutionPolicy", "Bypass", "-File"),
+)
+_ENDED = "PROBE ENDED "
+_FINISHED = "$global:bfHostFinished = $true\n"
+
+# Runs one script after another, as starting PowerShell takes longer than most of them.
+# Each has a script scope of its own, so its functions and variables end with it. The
+# environment and the folder are put back, and new global names are removed; the values
+# of global names that were there before, and .NET's own settings, are not. A script
+# that ends the process (a guard, a "killed" run) ends this one, and the next gets a
+# new one.
+_HOST = r"""
+$bfHostFolder = (Get-Location).Path
+$bfHostGlobals = $null
+function Get-BfHostGlobals {
+    Get-ChildItem function: | Where-Object { -not $_.Source } | ForEach-Object { "function:$($_.Name)" }
+    Get-ChildItem alias: | Where-Object { -not $_.Source } | ForEach-Object { "alias:$($_.Name)" }
+    Get-Variable -Scope Global | ForEach-Object { "variable:$($_.Name)" }
+}
+function Reset-BfHost($Environment) {
+    foreach ($name in @([Environment]::GetEnvironmentVariables().Keys)) {
+        if (-not $Environment.Contains($name)) { [Environment]::SetEnvironmentVariable($name, $null) }
+    }
+    foreach ($name in @($Environment.Keys)) { [Environment]::SetEnvironmentVariable($name, $Environment[$name]) }
+    Set-Location -LiteralPath $bfHostFolder
+    foreach ($name in @(Get-BfHostGlobals | Where-Object { $bfHostGlobals -notcontains $_ })) {
+        Remove-Item -LiteralPath $name -Force -ErrorAction SilentlyContinue
+    }
+}
+$bfHostEnvironment = [Environment]::GetEnvironmentVariables()
+$bfHostPath = $bfHostLine = $bfHostCode = $global:bfHostFinished = $null
+$bfHostGlobals = @(Get-BfHostGlobals) + 'variable:Error' + 'variable:Matches'
+while ($null -ne ($bfHostLine = [Console]::In.ReadLine())) {
+    $bfHostPath = ConvertFrom-Json $bfHostLine
+    $bfHostCode = 0
+    $global:bfHostFinished = $false
+    try {
+        & $bfHostPath | Out-Default
+        # "exit" ends only the script here, and its code cannot be told from a program's.
+        if (-not $global:bfHostFinished) { throw "$bfHostPath ended before its last line" }
+    } catch {
+        $bfHostCode = 1
+        [Console]::Error.WriteLine("$_`n$($_.InvocationInfo.PositionMessage)`n$($_.ScriptStackTrace)")
+    }
+    Reset-BfHost $bfHostEnvironment
+    [Console]::Out.WriteLine("`nPROBE ENDED $bfHostCode")
+    [Console]::Out.Flush()
+}
+"""
+
+
+class _Host:
+    def __init__(self) -> None:
+        self._folder = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        script = Path(self._folder.name) / "host.ps1"
+        script.write_text(_HOST, encoding="utf-8-sig")
+        self._errors = Path(self._folder.name) / "errors.log"
+        with self._errors.open("w") as errors:
+            self._process = subprocess.Popen(
+                [*_POWERSHELL, str(script)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=errors,
+                text=True,
+            )
+        self._lines: queue.Queue[str | None] = queue.Queue()
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self) -> None:
+        assert self._process.stdout is not None
+        for line in self._process.stdout:
+            self._lines.put(line)
+        self._lines.put(None)
+
+    def alive(self) -> bool:
+        return self._process.poll() is None
+
+    def run(self, script: Path, timeout: float) -> tuple[int, str, str]:
+        """The exit code and what was written to each stream."""
+        assert self._process.stdin is not None
+        seen = self._errors.stat().st_size
+        self._process.stdin.write(json.dumps(str(script)) + "\n")  # ASCII
+        self._process.stdin.flush()
+        said: list[str] = []
+        end = time.monotonic() + timeout
+        while True:
+            try:
+                line = self._lines.get(timeout=max(0.0, end - time.monotonic()))
+            except queue.Empty:
+                self.close()
+                raise subprocess.TimeoutExpired(
+                    str(script), timeout, "".join(said)
+                ) from None
+            if line is None:  # the script ended the process
+                code = self._process.wait(timeout=30)
+                break
+            if line.startswith(_ENDED):
+                code = int(line.removeprefix(_ENDED))
+                break
+            said.append(line)
+        with self._errors.open("rb") as errors:
+            errors.seek(seen)
+            wrong = errors.read().decode(errors="replace")
+        # Without the line break that the host puts before its own line.
+        output = "".join(said)
+        return code, output if line is None else output.removesuffix("\n"), wrong
+
+    def close(self) -> None:
+        self._process.kill()
+        self._process.wait(timeout=30)
+        self._folder.cleanup()
+
+
+_hosts: list[_Host] = []
+
+
+@atexit.register
+def _close_hosts() -> None:
+    while _hosts:
+        _hosts.pop().close()
+
+
+def _run_script(script: Path, timeout: float) -> tuple[int, str, str]:
+    if _hosts and not _hosts[0].alive():
+        _close_hosts()
+    if not _hosts:
+        _hosts.append(_Host())
+    return _hosts[0].run(script, timeout)
+
+
 def run_functions(
     folder: Path,
     scripts: Sequence[Path],
@@ -119,27 +266,24 @@ def run_functions(
 ) -> str:
     """What ``body`` prints, with the functions of ``scripts`` defined and guarded.
 
-    Nothing of the scripts themselves runs: they are dot-sourced.
+    Nothing of the scripts themselves runs: they are dot-sourced. With ``env`` it runs
+    in a PowerShell of its own.
     """
     script = folder / "probe.ps1"
     sources = "".join(f". {quoted(path)}\n" for path in scripts)
-    script.write_text(f"{sources}{GUARD}{body}\n", encoding="utf-8-sig")
-    done = subprocess.run(
-        [
-            "powershell.exe",
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            str(script),
-        ],
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        check=False,
-        env=dict(os.environ if env is None else env),
-    )
-    assert _UNEXPECTED not in done.stdout, done.stdout
-    assert done.returncode == 0, f"{done.stdout}\n{done.stderr}"
-    return done.stdout
+    script.write_text(f"{sources}{GUARD}{body}\n{_FINISHED}", encoding="utf-8-sig")
+    if env is None:
+        code, said, wrong = _run_script(script, timeout)
+    else:
+        done = subprocess.run(
+            [*_POWERSHELL, str(script)],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+            env=dict(env),
+        )
+        code, said, wrong = done.returncode, done.stdout, done.stderr
+    assert _UNEXPECTED not in said, said
+    assert code == 0, f"{said}\n{wrong}"
+    return said

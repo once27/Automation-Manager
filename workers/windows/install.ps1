@@ -5,7 +5,13 @@
 #   powershell -NoProfile -ExecutionPolicy Bypass -File workers\windows\install.ps1              install or update
 #   ...\install.ps1 -Check       check the current release
 #   ...\install.ps1 -Rollback    back to the release before
-#   ...\install.ps1 -Uninstall   remove; keeps the config and the logs
+#   ...\install.ps1 -Uninstall   remove; keeps the config, the proxy setting and the logs
+#
+# With an install or update:
+#   -Proxy http://host:port      the worker and its job pages go through this proxy
+#   -NoProxy a.example,b.example except to these; replaced together with -Proxy
+#   -ClearProxy                  connect directly again
+# Without them the stored setting stays, also at a rollback.
 #
 # Started in PowerShell 7, it runs itself in Windows PowerShell 5.1.
 #
@@ -25,13 +31,16 @@
 # Dot-sourcing it defines the functions and runs nothing (check_native.ps1 and
 # check_firewall.ps1 do).
 
-[CmdletBinding()]
+[CmdletBinding(PositionalBinding = $false)]
 param(
     [switch]$Check,
     [switch]$Rollback,
     [switch]$Uninstall,
     [string]$UvPath,
-    [string]$WrapperPath
+    [string]$WrapperPath,
+    [string]$Proxy,
+    [string[]]$NoProxy,
+    [switch]$ClearProxy
 )
 
 Set-StrictMode -Version 2.0
@@ -90,6 +99,8 @@ $Leftovers = New-Object Collections.ArrayList
 # Reported too, and no failure of the action: profiles that Windows still has loaded,
 # which only a restart is sure to end, and a release from before the firewall check.
 $Warnings = New-Object Collections.ArrayList
+# The hosts of every proxy setting that this run has seen, for Hide-ProxyValue.
+$ProxyNames = New-Object Collections.ArrayList
 
 # ---- general
 
@@ -124,6 +135,15 @@ function Wait-Until([int]$Seconds, [string]$What, [scriptblock]$Condition) {
 # Without a byte order mark, which check.py and the worker refuse in worker.json.
 function Write-Utf8([string]$Path, [string]$Text) {
     [IO.File]::WriteAllText($Path, $Text, (New-Object Text.UTF8Encoding($false)))
+}
+
+# In one step: the path has the old file or the whole new one.
+function Move-IntoPlace([string]$New, [string]$Path) {
+    if (Test-Path -LiteralPath $Path) {
+        [IO.File]::Replace($New, $Path, [NullString]::Value)
+    } else {
+        [IO.File]::Move($New, $Path)
+    }
 }
 
 # A file that another process is still writing.
@@ -224,6 +244,12 @@ function Assert-SafeFolders {
         }
     }
     Assert-NoLink (Join-Path $DataRoot 'config\worker.json')
+    $proxyFile = Get-ProxyFile
+    Assert-NoLink $proxyFile
+    if (Test-Path -LiteralPath $proxyFile) {
+        $owner = Get-FolderOwner $proxyFile
+        Assert-That ($ServiceSids -contains $owner) "$proxyFile is owned by $owner, not by Administrators or SYSTEM. It was not made by this installer: look at what is in it, move it away and run this again."
+    }
 }
 
 # Explicit entries for anyone else, which "icacls /inheritance:r /grant:r" leaves.
@@ -268,12 +294,16 @@ function Initialize-DataFolders {
     }
 }
 
+# Owned by Administrators, with the access that its folder gives and no other.
+function Protect-File([string]$Path) {
+    Invoke-Native 'icacls.exe' @($Path, '/setowner', '*S-1-5-32-544', '/q')
+    Invoke-Native 'icacls.exe' @($Path, '/reset', '/q')
+}
+
 # A file that was moved in keeps its old owner and permissions; a copied one does not.
 function Protect-ConfigFile {
     $config = Join-Path $DataRoot 'config\worker.json'
-    if (-not (Test-Path -LiteralPath $config)) { return }
-    Invoke-Native 'icacls.exe' @($config, '/setowner', '*S-1-5-32-544', '/q')
-    Invoke-Native 'icacls.exe' @($config, '/reset', '/q')
+    if (Test-Path -LiteralPath $config) { Protect-File $config }
 }
 
 # Not icacls /remove: it refuses the SID of a service that is not registered.
@@ -291,9 +321,17 @@ function Remove-Access([string]$Folder, [string]$Sid) {
 
 function Get-ReleasePath([string]$Id) { return Join-Path $InstallRoot "releases\$Id" }
 
-# The interpreter a release was built with: its .complete file names the version.
+# The Python that a release was built with, from its .complete file, which is written
+# last. Nothing if the file is not there, is empty or cannot be read: such a release is
+# unfinished.
+function Get-ReleaseVersion([string]$Id) {
+    try { $version = (Read-Shared (Join-Path (Get-ReleasePath $Id) '.complete')).Trim() } catch { return '' }
+    if ($version -notmatch '^\d+\.\d+\.\d+$') { return '' }
+    return $version
+}
+
 function Get-ReleasePython([string]$Id) {
-    $version = (Read-Shared (Join-Path (Get-ReleasePath $Id) '.complete')).Trim()
+    $version = Get-ReleaseVersion $Id
     return Join-Path $InstallRoot "python\cpython-$version-windows-x86_64-none\python.exe"
 }
 
@@ -313,10 +351,20 @@ function Get-CurrentRelease {
     return ''
 }
 
+# The release that Windows can start at any time, or is running: the one that the
+# definition of a registered service names; else nothing.
+function Get-RegisteredRelease {
+    if ((Get-ServiceState $ServiceName) -eq 'Absent') { return '' }
+    return Get-CurrentRelease
+}
+
+# Added to an error about that release: an uninstall takes the service away first.
+$WayOut = ". The service $ServiceName can still start that release. Remove it and install again: install.ps1 -Uninstall (it keeps the config and the logs), then install.ps1"
+
 function Get-PreviousRelease {
     $id = (Read-Shared (Join-Path $InstallRoot 'previous.txt')).Trim()
     if ($id -notmatch '^[0-9A-Za-z.-]+$') { return '' }
-    if (-not (Test-Path -LiteralPath (Join-Path (Get-ReleasePath $id) '.complete'))) { return '' }
+    if (-not (Get-ReleaseVersion $id)) { return '' }
     return $id
 }
 
@@ -407,6 +455,8 @@ function Install-Dependencies([string]$Uv, [string]$Python, [string]$Release) {
 }
 
 # Built where it stays, beside the running one. Returns its id.
+# Never in the place of the release that the service names, damaged or gone: a worker may
+# have its files open, and Windows could start it half built, or before it has its rules.
 function New-Release([string]$Uv) {
     $releases = Join-Path $InstallRoot 'releases'
     $staging = Join-Path $releases '.staging'
@@ -415,8 +465,13 @@ function New-Release([string]$Uv) {
     Copy-ReleaseFiles $staging
     $id = Get-ReleaseId $staging
     $release = Get-ReleasePath $id
+    $complete = [bool](Get-ReleaseVersion $id)
+    if (-not $complete -and (Get-RegisteredRelease) -eq $id) {
+        Remove-Tree $staging
+        throw "incomplete release: $release is gone or has no .complete file that names its Python. Nothing was built or switched$WayOut"
+    }
     $python = Install-Python $Uv
-    if (Test-Path -LiteralPath (Join-Path $release '.complete')) {
+    if ($complete) {
         Remove-Tree $staging
         return $id
     }
@@ -435,7 +490,10 @@ function Remove-OldReleases([string]$Current, [string]$Previous) {
     $releases = Join-Path $InstallRoot 'releases'
     $versions = @()
     foreach ($id in @($Current, $Previous) | Where-Object { $_ }) {
-        $versions += (Read-Shared (Join-Path (Get-ReleasePath $id) '.complete')).Trim()
+        $version = Get-ReleaseVersion $id
+        # Or its Python would be removed with the others.
+        Assert-That ([bool]$version) "release $id does not say its Python, so no old release was removed"
+        $versions += $version
     }
     foreach ($folder in @(Get-ChildItem -LiteralPath $releases -Directory -Force -ErrorAction SilentlyContinue)) {
         if (@($Current, $Previous) -notcontains $folder.Name) { Remove-Tree $folder.FullName }
@@ -514,8 +572,7 @@ function Get-RuleGroup([string]$Id) {
 # -Present, only what is there.
 function Get-ReleaseProgram([string]$Id, [switch]$Present) {
     $release = Get-ReleasePath $Id
-    $version = (Read-Shared (Join-Path $release '.complete')).Trim()
-    Assert-That ($version -match '^\d+\.\d+\.\d+$') "incomplete release, no rules made: $release has no .complete file that names its Python"
+    Assert-That ([bool](Get-ReleaseVersion $Id)) "incomplete release, no rules made: $release has no .complete file that names its Python"
     $single = @((Get-ReleasePython $Id), (Join-Path $release '.venv\Lib\site-packages\playwright\driver\node.exe'))
     $folder = Join-Path $release 'browsers'
     $browsers = @(if (Test-Path -LiteralPath $folder) {
@@ -634,6 +691,233 @@ function Remove-OrphanFirewallRules {
     if ($orphans.Count) { Write-Host "removed $($orphans.Count) firewall rules of releases that are gone" }
 }
 
+# ---- the proxy
+
+# One setting for the worker's own connection, its uploads and job pages: @{ Url; Bypass },
+# where no Url is no proxy and Bypass is a list for "localhost" to go before.
+#
+# proxy.json is the only record of it. It says "before", too, from when the service gets
+# another setting until a worker has stayed up with it: whatever ends a run in between,
+# the next one still knows what to go back to.
+#
+# No message has a value in it, nor one that was refused: it can hold a password.
+function New-ProxySetting([string]$Url = '', [string]$Bypass = '') {
+    return @{ Url = $Url; Bypass = $Bypass }
+}
+
+function Test-SameProxy([hashtable]$One, [hashtable]$Other) {
+    return $One.Url -ceq $Other.Url -and $One.Bypass -ceq $Other.Bypass
+}
+
+# A name, or an IPv4 address as a.b.c.d. A last part that is a number makes a browser read
+# an address in any of its forms (10.5, 0x0a000005) and write it in another way than it
+# was given, so that it is not recognized in what a job's error must not tell.
+function Test-HostName([string]$Name) {
+    $label = '[A-Za-z0-9_]([A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?'
+    if ($Name.Length -gt 253 -or $Name -cnotmatch "\A$label(\.$label)*\z") { return $false }
+    if ($Name.Split('.')[-1] -cnotmatch '\A([0-9]+|0[xX][0-9A-Fa-f]*)\z') { return $true }
+    $byte = '(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])'
+    return $Name -cmatch "\A$byte(\.$byte){3}\z"
+}
+
+# The setting as it is stored, or an error. The worker refuses nothing of what this
+# accepts (workers/agent/tests/proxy_cases.py holds the cases for both).
+function ConvertTo-ProxySetting([string]$Url, [string]$Bypass) {
+    $server = $null
+    if ($Url -cmatch '\A[Hh][Tt][Tt][Pp]://(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._-]+):([0-9]{1,5})/?\z') {
+        $name = $Matches[1]
+        $port = [int]$Matches[2]
+        $address = $null
+        if ($name.StartsWith('[')) {
+            $valid = [Net.IPAddress]::TryParse($name.Trim('[', ']'), [ref]$address) -and
+                $address.AddressFamily -eq 'InterNetworkV6'  # it reads [10] as IPv4
+            $name = if ($valid) { "[$address]" } else { '' }
+        } elseif (-not (Test-HostName $name)) { $name = '' }
+        if ($name -and $port -gt 0 -and $port -lt 65536) { $server = "http://${name}:$port" }
+    }
+    Assert-That ([bool]$server) '-Proxy must be http://host:port, with no user name or password. The host is a name, an IPv4 address written as a.b.c.d, or an IPv6 address in brackets'
+    $names = @($name.Trim('[', ']'))
+    $entries = @(foreach ($entry in $Bypass.Split(',')) {
+            $entry = $entry.Trim()
+            if (-not $entry -or $entry -eq 'localhost') { continue }
+            $good = $entry -cmatch '\A(\.?)([A-Za-z0-9._-]+)(:([0-9]{1,5}))?\z'
+            if ($good) {
+                $dot, $name, $hasPort, $port = $Matches[1], $Matches[2], $Matches[3], $Matches[4]
+                $good = (Test-HostName $name) -and (-not $hasPort -or ([int]$port -gt 0 -and [int]$port -lt 65536)) -and
+                    -not ($dot -and $name -cmatch '\A[0-9.]+\z')
+            }
+            Assert-That $good "-NoProxy must be a comma-separated list of host names (each covers its subdomains) and IPv4 addresses written as a.b.c.d, each with a port if wanted (a.example,b.example:8443). Networks (10.0.0.0/8), patterns (*.a.example) and IPv6 addresses do not work for the worker's own connection"
+            $names += $name
+            $entry
+        })
+    foreach ($name in $names) {
+        if ($ProxyNames -notcontains $name) { [void]$ProxyNames.Add($name) }
+    }
+    return New-ProxySetting $server (@($entries | Select-Object -Unique) -join ',')
+}
+
+# What the options ask for, or nothing: then the stored setting stays.
+function Get-AskedProxy([string]$Action, [Collections.IDictionary]$Options) {
+    $given = @('Proxy', 'NoProxy', 'ClearProxy' | Where-Object { $Options.Keys -contains $_ })
+    if ($given -contains 'ClearProxy' -and -not $Options['ClearProxy']) {
+        $given = @($given | Where-Object { $_ -ne 'ClearProxy' })
+    }
+    if ($given.Count -eq 0) { return $null }
+    Assert-That ($Action -eq 'Install') "-Proxy, -NoProxy and -ClearProxy go with an install or update, not with -${Action}: another setting needs a check and a restart"
+    if ($given -contains 'ClearProxy') {
+        Assert-That ($given.Count -eq 1) '-ClearProxy goes with neither -Proxy nor -NoProxy'
+        return New-ProxySetting
+    }
+    Assert-That ($given -contains 'Proxy') '-NoProxy goes with -Proxy: the two are stored together'
+    $list = @($Options['NoProxy']) -join ','
+    Assert-That ($given -notcontains 'NoProxy' -or $list.Trim(',', ' ')) '-NoProxy names no host. Leave it out if every host goes through the proxy'
+    return ConvertTo-ProxySetting $Options['Proxy'] $list
+}
+
+function Get-ProxyFile { return Join-Path $DataRoot 'proxy.json' }
+
+function ConvertFrom-StoredProxy($Data) {
+    Assert-That ($Data.url -is [string] -and $Data.bypass -is [string]) 'not text'
+    if ($Data.url) { return ConvertTo-ProxySetting $Data.url $Data.bypass }
+    Assert-That (-not $Data.bypass) 'a list and no proxy'
+    return New-ProxySetting
+}
+
+# @{ Now; Before }, the same if no change is under way, or nothing if there is no file.
+function Read-ProxyFile {
+    $path = Get-ProxyFile
+    if (-not (Test-Path -LiteralPath $path)) { return $null }
+    try {
+        $data = ConvertFrom-Json ([IO.File]::ReadAllText($path))
+        $now = ConvertFrom-StoredProxy $data
+        $before = if ($data.PSObject.Properties['before']) { ConvertFrom-StoredProxy $data.before } else { $now }
+        return @{ Now = $now; Before = $before }
+    } catch {
+        # Not the error's own text, which quotes the file.
+        throw "$path cannot be used: it is damaged or was edited. Replace the setting with -Proxy http://host:port, or remove it with -ClearProxy"
+    }
+}
+
+# In one step, like the definition. Without a text the file goes.
+function Write-ProxyFile([string]$Text) {
+    $path = Get-ProxyFile
+    if (-not $Text) { Remove-Tree $path; return }
+    $new = "$path.new"
+    Remove-Tree $new
+    Write-Utf8 $new $Text
+    Protect-File $new
+    Move-IntoPlace $new $path
+    # A file that is replaced leaves its access to the new one.
+    Protect-File $path
+}
+
+function Save-ProxyFile([hashtable]$Now, [hashtable]$Before = $Now) {
+    $data = [ordered]@{ url = $Now.Url; bypass = $Now.Bypass }
+    $settled = Test-SameProxy $Now $Before
+    if (-not $settled) { $data['before'] = [ordered]@{ url = $Before.Url; bypass = $Before.Bypass } }
+    $text = if ($settled -and -not $Now.Url) { '' } else { ConvertTo-Json $data }
+    if ((Read-Shared (Get-ProxyFile)) -cne $text) { Write-ProxyFile $text }
+}
+
+# What the service's definition gives the worker. One that cannot be read is no setting
+# to go back to, and is not the stored one either.
+function Get-AppliedProxy {
+    $path = Get-DefinitionPath
+    if (-not (Test-Path -LiteralPath $path)) { return New-ProxySetting }
+    $values = @{}
+    foreach ($element in ([Xml]([IO.File]::ReadAllText($path))).service.SelectNodes('env')) {
+        $values[$element.GetAttribute('name')] = $element.GetAttribute('value')
+    }
+    try {
+        return ConvertTo-ProxySetting $values['BROWSERFLEET_BROWSER_PROXY_URL'] $values['BROWSERFLEET_BROWSER_PROXY_BYPASS']
+    } catch { return New-ProxySetting }
+}
+
+# Whether a change that the file still has as under way has in fact worked: it was cut off,
+# or made while the service was off, and the worker that now runs has stayed up with it.
+function Test-ProxyProven([hashtable]$Stored, [hashtable]$Applied) {
+    return -not (Test-SameProxy $Stored.Now $Stored.Before) -and (Test-SameProxy $Stored.Now $Applied) -and
+        @(Get-SettledRelease) -contains (Get-CurrentRelease)
+}
+
+# The setting to install with, Now, and the one to go back to, Before. That is the one
+# that a worker last stayed up with, as far as is known.
+function Get-ProxyPlan([hashtable]$Asked) {
+    $stored = $null
+    try { $stored = Read-ProxyFile } catch { if (-not $Asked) { throw } }
+    $applied = Get-AppliedProxy
+    $before = $applied
+    if ($stored) {
+        $before = $stored.Before
+        if (Test-ProxyProven $stored $applied) { $before = $stored.Now }
+    }
+    $now = if ($Asked) { $Asked } elseif ($stored) { $stored.Now } else { New-ProxySetting }
+    return @{ Now = $now; Before = $before }
+}
+
+# The variables of the setting. The lists are always there: a machine-wide one would add
+# exceptions that nobody gave here.
+function Get-ProxyEnvironment([hashtable]$Setting, [switch]$BrowserOnly) {
+    if (-not $Setting.Url) { return @{} }
+    $list = @(@('localhost') + $Setting.Bypass.Split(',') | Where-Object { $_ }) -join ','
+    $environment = @{
+        BROWSERFLEET_BROWSER_PROXY_URL    = $Setting.Url
+        BROWSERFLEET_BROWSER_PROXY_BYPASS = $list
+    }
+    if (-not $BrowserOnly) {
+        $environment['HTTPS_PROXY'] = $Setting.Url
+        $environment['HTTP_PROXY'] = $Setting.Url
+        $environment['NO_PROXY'] = $list
+    }
+    return $environment
+}
+
+function Get-WorkerEnvironment([hashtable]$Setting) {
+    $environment = $ExtraEnvironment.Clone()
+    foreach ($pair in (Get-ProxyEnvironment $Setting).GetEnumerator()) { $environment[$pair.Key] = $pair.Value }
+    return $environment
+}
+
+# Set for the machine, it counts for job pages if the service has no proxy of its own. The
+# list of exceptions beside it is read only together with it.
+$PagesVariable = 'BROWSERFLEET_BROWSER_PROXY_URL'
+
+function Get-MachineVariable([string]$Name) { return [Environment]::GetEnvironmentVariable($Name, 'Machine') }
+
+# The machine's variables that a service gets too. The first two come before HTTPS_PROXY
+# for the worker's connection, whatever the service is given. The others only count where
+# the service has none of its own.
+function Assert-NoOtherProxy([hashtable]$Setting, [switch]$WarnOnly) {
+    foreach ($name in @('WSS_PROXY', 'SOCKS_PROXY')) {
+        if (-not (Get-MachineVariable $name)) { continue }
+        $what = "the machine-wide variable $name is set, and the worker's own connection uses it before any other proxy (a SOCKS proxy stops the worker)"
+        Assert-That ($WarnOnly -or -not $Setting.Url) "$what. Remove it, then run this again."
+        [void]$Warnings.Add("$what.")
+    }
+    if (-not $Setting.Url -and (Get-MachineVariable $PagesVariable)) {
+        [void]$Warnings.Add("the machine-wide variable $PagesVariable is set, and job pages follow it although the installer has no proxy stored. Use -Proxy instead, and remove it.")
+    }
+}
+
+function Show-ProxyUse([hashtable]$Setting, [string]$From) {
+    if (-not $Setting.Url) {
+        $pages = if (Get-MachineVariable $PagesVariable) { "Job pages follow the machine-wide variable $PagesVariable" } else { 'Job pages connect directly' }
+        Write-Host "proxy: none. $pages."
+        return
+    }
+    Write-Host "proxy: the one $From, for the worker's connection, its uploads and job pages. It must itself block cloud metadata services: the firewall rules cannot see what a proxy fetches, and the check does not try it."
+}
+
+# Before a log or a process is shown: Chromium's command line has the proxy in it, and
+# Playwright's errors quote that.
+function Hide-ProxyValue([string]$Text) {
+    $Text = $Text -replace '(--proxy-(?:server|bypass-list)=)\S*', '$1[redacted]'
+    foreach ($name in @($ProxyNames | Sort-Object Length -Descending)) {
+        $Text = $Text -replace "(?<![\w-])$([regex]::Escape($name))(?![\w-])", '[redacted]'
+    }
+    return $Text
+}
+
 # ---- definitions
 
 # A release's own template, filled, so that a rollback gets the old release's.
@@ -656,8 +940,9 @@ function New-Definition([string]$Python, [string]$Release, [string]$Data, [hasht
 }
 
 # The temporary service that runs check.py: the worker's definition under another
-# account, with no restart, no access to worker.json and folders of its own.
-function ConvertTo-CheckDefinition([Xml.XmlDocument]$Definition, [string]$Release, [string]$Temp) {
+# account, with no restart, no access to worker.json and folders of its own. Of the proxy
+# it gets what the browser gets.
+function ConvertTo-CheckDefinition([Xml.XmlDocument]$Definition, [string]$Release, [string]$Temp, [hashtable]$Setting = (New-ProxySetting)) {
     $checkDefinition = $Definition.Clone()
     $root = $checkDefinition.DocumentElement
     $root.SelectSingleNode('id').InnerText = $CheckName
@@ -677,7 +962,7 @@ function ConvertTo-CheckDefinition([Xml.XmlDocument]$Definition, [string]$Releas
         PLAYWRIGHT_BROWSERS_PATH = (Join-Path $Release 'browsers')
         TEMP                     = $Temp
         TMP                      = $Temp
-    }
+    } + (Get-ProxyEnvironment $Setting -BrowserOnly)
     foreach ($name in $environment.Keys) {
         $element = $checkDefinition.CreateElement('env')
         $element.SetAttribute('name', $name)
@@ -692,11 +977,7 @@ function Write-Definition([Xml.XmlDocument]$Definition) {
     $path = Get-DefinitionPath
     $new = "$path.new"
     Write-Utf8 $new $Definition.OuterXml
-    if (Test-Path -LiteralPath $path) {
-        [IO.File]::Replace($new, $path, [NullString]::Value)
-    } else {
-        [IO.File]::Move($new, $path)
-    }
+    Move-IntoPlace $new $path
 }
 
 function ConvertTo-Seconds([string]$Duration) {
@@ -948,7 +1229,7 @@ function Show-ProfileHolders([string]$Sid) {
         foreach ($process in $candidates) {
             $owner = try { (Invoke-CimMethod -InputObject $process -MethodName GetOwnerSid -ErrorAction Stop).Sid } catch { '' }
             if ($owner -eq $Sid) {
-                Write-Host "  running as the account: $($process.ProcessId) $($process.Name) $($process.CommandLine)"
+                Write-Host "  running as the account: $($process.ProcessId) $($process.Name) $(Hide-ProxyValue $process.CommandLine)"
             }
         }
     } catch { Write-Host "  processes: $($_.Exception.Message)" }
@@ -1067,7 +1348,7 @@ function Test-CheckOutput([string]$Said) {
 
 # check.py --all under a service account of its own, as the worker will run: the
 # sandbox, and the firewall rules.
-function Invoke-CheckService([string]$Id) {
+function Invoke-CheckService([string]$Id, [hashtable]$Setting) {
     $release = Get-ReleasePath $Id
     $folder = Join-Path $InstallRoot 'check-service'
     $temp = Join-Path $DataRoot 'check-temp'
@@ -1075,7 +1356,7 @@ function Invoke-CheckService([string]$Id) {
     Remove-CheckService
     Assert-SafeFolders
     $definition = New-Definition (Get-ReleasePython $Id) $release $DataRoot @{}
-    $checkDefinition = ConvertTo-CheckDefinition $definition $release $temp
+    $checkDefinition = ConvertTo-CheckDefinition $definition $release $temp $Setting
     $said = ''
     try {
         Remove-Tree $folder
@@ -1093,7 +1374,7 @@ function Invoke-CheckService([string]$Id) {
         # Two checks, each at most 60 s and 20 s more to close its browser.
         Wait-Until 240 'the check ending' { (Get-ServiceState $CheckName) -eq 'Stopped' }
         $said = Read-Shared (Join-Path $temp "$CheckName.out.log")
-        Write-Host $said
+        Write-Host (Hide-ProxyValue $said)
     } finally {
         $passed = Test-CheckOutput $said
         # Shown before it is removed: nothing else keeps it.
@@ -1115,7 +1396,7 @@ function Show-CheckFailure([string]$Temp) {
         $log = Join-Path $Temp "$CheckName.$stream.log"
         if ((Test-Path -LiteralPath $log) -and -not (Test-Link $log)) {
             Write-Host "---- $log"
-            (Read-Shared $log) -split "`n" | Select-Object -Last 40 | Out-Host
+            (Hide-ProxyValue (Read-Shared $log)) -split "`n" | Select-Object -Last 40 | Out-Host
         }
     }
     $ErrorActionPreference = 'Continue'
@@ -1128,27 +1409,28 @@ function Show-CheckFailure([string]$Temp) {
 # uninstall that stopped half way) nothing starts it, except this run going back to it,
 # which makes its rules first or does not start it.
 # Then the config as administrator (the check service cannot read it), and the service.
-function Test-Release([string]$Id) {
+function Test-Release([string]$Id, [hashtable]$Setting) {
     $config = Join-Path $DataRoot 'config\worker.json'
     try {
-        Protect-Release $Id
-        $current = Get-CurrentRelease
-        # Without its folder nothing can start from it, and this run may be the repair.
-        if ($current -and $current -ne $Id -and (Test-Path -LiteralPath (Get-ReleasePath $current)) -and
-            (Get-ServiceState $ServiceName) -ne 'Absent') {
-            try { Protect-Release $current -Present } catch {
-                $way = if ($_.Exception.Message -like 'incomplete release*') {
-                    ". The service $ServiceName can still start that release. Remove it and install again: install.ps1 -Uninstall (it keeps the config and the logs), then install.ps1"
-                }
-                throw "$($_.Exception.Message)$way"
+        $registered = Get-RegisteredRelease
+        $release = $Id
+        try {
+            Protect-Release $Id
+            # Without its folder nothing can start from it, and this run may be the repair.
+            if ($registered -and $registered -ne $Id -and (Test-Path -LiteralPath (Get-ReleasePath $registered))) {
+                $release = $registered
+                Protect-Release $registered -Present
             }
+        } catch {
+            $way = if ($release -eq $registered -and $_.Exception.Message -like 'incomplete release*') { $WayOut }
+            throw "$($_.Exception.Message)$way"
         }
         Assert-That (Test-BlockCheck $Id) 'it is from before the check of the firewall rules. Update: run install.ps1 from the newest checkout'
         if (Test-Path -LiteralPath $config) {
             Invoke-Native (Get-ReleasePython $Id) @('-I', '-S', '-B', '-X', 'utf8',
                 (Join-Path (Get-ReleasePath $Id) 'workers\windows\check.py'), '--config', $config)
         }
-        Invoke-CheckService $Id
+        Invoke-CheckService $Id $Setting
     } catch {
         throw "release $Id did not pass its check, and nothing was switched: $($_.Exception.Message)"
     }
@@ -1192,16 +1474,21 @@ function Remove-Marker([string]$Name) {
     if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path }
 }
 
-# The release the worker runs from counts as proven if it has run long enough: it
-# may have been installed while the service was off, and started by hand later.
-function Set-RunningReleaseProven {
+# The release that a worker runs from now, if it has run long enough.
+function Get-SettledRelease {
     $releases = [regex]::Escape((Join-Path $InstallRoot 'releases'))
     foreach ($process in @(Get-ProcessesUnder (Join-Path $InstallRoot 'python'))) {
         if ($process.CommandLine -match "$releases\\([^\\`"]+)\\workers\\windows\\launch\.py" -and
-            ((Get-Date) - $process.CreationDate).TotalSeconds -ge $SettleSeconds) {
-            Set-Proven $Matches[1]
-            Remove-Marker 'restart-owed.txt'
-        }
+            ((Get-Date) - $process.CreationDate).TotalSeconds -ge $SettleSeconds) { $Matches[1] }
+    }
+}
+
+# It counts as proven: it may have been installed while the service was off, and
+# started by hand later.
+function Set-RunningReleaseProven {
+    foreach ($id in @(Get-SettledRelease)) {
+        Set-Proven $id
+        Remove-Marker 'restart-owed.txt'
     }
 }
 
@@ -1218,13 +1505,16 @@ function Clear-ServiceFiles {
 # The service stopped, its definition naming the release, registered and granted.
 # The only place that names a release for the service to run, so its rules come first:
 # a release that is gone back to was not checked in this run.
-function Set-Definition([string]$Id, [string]$PreviousId) {
+# With $Replaced, the proxy setting is a new one that takes the place of that: it is
+# stored here, and nowhere earlier.
+function Set-Definition([string]$Id, [string]$PreviousId, [hashtable]$Setting, [hashtable]$Replaced) {
     Protect-Release $Id
     Stop-WorkerService
     Clear-ServiceFiles
     New-Item -ItemType Directory -Force (Join-Path $InstallRoot 'service') | Out-Null
-    $definition = New-Definition (Get-ReleasePython $Id) (Get-ReleasePath $Id) $DataRoot $ExtraEnvironment
+    $definition = New-Definition (Get-ReleasePython $Id) (Get-ReleasePath $Id) $DataRoot (Get-WorkerEnvironment $Setting)
     Set-PreviousRelease $PreviousId
+    if ($Replaced) { Save-ProxyFile $Setting $Replaced }
     Write-Definition $definition
     Register-WorkerService $definition
     Grant-WorkerAccess
@@ -1254,7 +1544,7 @@ function Test-StaysRunning {
 function Show-WorkerLog {
     $log = Join-Path $DataRoot "logs\$ServiceName.err.log"
     if (Test-Link $log) { return }
-    (Read-Shared $log) -split "`n" | Select-Object -Last 30 | Out-Host
+    (Hide-ProxyValue (Read-Shared $log)) -split "`n" | Select-Object -Last 30 | Out-Host
 }
 
 # Whether a worker runs now, for the message of a switch that failed.
@@ -1273,8 +1563,9 @@ function Complete-Switch([string]$Id) {
 }
 
 # Make a built and checked release the current one and see that it stays running;
-# if it does not, or the switch fails part way, put the last good one back.
-function Set-Release([string]$Id) {
+# if it does not, or the switch fails part way, put the last good one back, and with it
+# the proxy setting from before.
+function Set-Release([string]$Id, [hashtable]$Settings = (Get-ProxyPlan)) {
     $marker = Join-Path $InstallRoot 'not-started.txt'
     $mode = Get-ServiceMode $ServiceName
     $running = @('Absent', 'Stopped') -notcontains (Get-ServiceState $ServiceName)
@@ -1299,11 +1590,14 @@ function Set-Release([string]$Id) {
     if ($first) { Write-Utf8 $marker '' }
     if ($running) { Write-Utf8 $owed '' }
     $configured = Test-Path -LiteralPath (Join-Path $DataRoot 'config\worker.json')
+    $changed = -not (Test-SameProxy $Settings.Now $Settings.Before)
     $threw = $false
     $what = ''
     try {
-        Set-Definition $Id $plan.Previous
+        Set-Definition $Id $plan.Previous $Settings.Now $Settings.Before
         if (-not $configured) {
+            # No worker has run with the setting from before: nothing to go back to later.
+            if ($first) { Save-ProxyFile $Settings.Now }
             # Manual, or it would fail at every boot. The marker makes the next run enable it.
             if ($first -and $mode -ne 'Disabled') { Set-StartMode $ServiceName 'Manual' }
             Write-Host "Installed, not started: there is no worker.json. Copy (do not move) the provisioned file to $DataRoot\config\worker.json, then run install.ps1 again."
@@ -1322,7 +1616,7 @@ function Set-Release([string]$Id) {
         $what = "release $Id could not be switched to: $($_.Exception.Message)"
     }
     if (-not $what) {
-        try { Complete-Switch $Id } catch {
+        try { Complete-Switch $Id; Save-ProxyFile $Settings.Now } catch {
             throw "release $Id started, but that could not be recorded: $($_.Exception.Message). $(Get-Standing) Run install.ps1 again."
         }
         # The update is done: what cannot be removed is left over, not a failure of it.
@@ -1334,20 +1628,28 @@ function Set-Release([string]$Id) {
     $stayed = $false
     try {
         if (-not $threw) { Invoke-Cleanup @({ Show-WorkerLog }) }
+        # First of all, and whatever fails after it: the next run must not take the setting
+        # that failed for the good one. If this fails, the file still names both.
+        if ($changed) { Invoke-Cleanup @({ Save-ProxyFile $Settings.Before }) }
         $back = $plan.Back
-        # The same release again, stopped by a switch that threw: set it up once more.
-        if (-not $back -and $threw -and $Id -eq $old) { $back = $old }
+        # The same release again, with the proxy setting from before, or stopped by a
+        # switch that threw: set it up once more.
+        if (-not $back -and ($changed -or ($threw -and $Id -eq $old))) { $back = $Id }
         if (-not $back) {
             if ($Id -eq $old) { throw "$what. It was the current release already, so nothing was switched. $(Get-Standing) To go back to the one before: install.ps1 -Rollback" }
             $retries = if ($threw) { '' } else { ' Windows tries this one again a few times.' }
             throw "$what. There is no earlier release to go back to. $(Get-Standing)$retries"
         }
 
-        Write-Host "$what. Going back to release $back."
+        $with = if ($changed) { ', with the proxy setting from before' } else { '' }
+        Write-Host "$what. Going back to release $back$with."
         $keep = if ($previous -ne $back) { $previous } else { '' }
-        $start = $plan.Run -and $configured
+        # Where no worker has run yet, nobody asked for one with the setting from before. One
+        # that ran, or is owed a restart, comes back, also if the first install is still
+        # marked as not started: it may have been started by hand.
+        $start = $plan.Run -and $configured -and -not ($first -and $changed -and -not $wanted)
         try {
-            Set-Definition $back $keep
+            Set-Definition $back $keep $(if ($changed) { $Settings.Before } else { $Settings.Now })
             if (-not (Test-BlockCheck $back)) {
                 [void]$Warnings.Add("release $back is from before the check of the firewall rules. It has its rules, but they were not tried; its job pages may follow Windows' own proxy settings and ignore the browser proxy, and machine-wide variables (PLAYWRIGHT_NODEJS_PATH) can have it start a program that no rule names. Install a newer release.")
             }
@@ -1358,12 +1660,15 @@ function Set-Release([string]$Id) {
         } catch {
             throw "$what. Going back to release $back failed too: $($_.Exception.Message). $(Get-Standing)"
         }
-        if (-not $start) { throw "$what. Went back: release $back is set up again and left stopped. $(Get-Standing)" }
-        if (-not $stayed) { throw "$what. Went back to release $back, but it did not stay running either. $(Get-Standing)" }
-        try { Complete-Switch $back } catch {
+        if (-not $start) { throw "$what. Went back: release $back is set up again$with, and left stopped. $(Get-Standing)" }
+        if (-not $stayed) { throw "$what. Went back to release $back$with, but it did not stay running either. $(Get-Standing)" }
+        try {
+            Complete-Switch $back
+            if ($changed) { Save-ProxyFile $Settings.Before }  # if that failed above
+        } catch {
             throw "$what. Went back to release $back, but that could not be recorded: $($_.Exception.Message). $(Get-Standing)"
         }
-        throw "$what. Went back: release $back is running again."
+        throw "$what. Went back: release $back is running again$with."
     } finally {
         # A first install that did not get a worker to stay up must not start at boot.
         if (-not $stayed -and $first -and $mode -ne 'Disabled') {
@@ -1376,15 +1681,19 @@ function Set-Release([string]$Id) {
 
 # ---- the four actions
 
-function Install-Worker {
+function Install-Worker([hashtable]$Asked) {
     $uv = Get-Uv
     Initialize-DataFolders
     New-Item -ItemType Directory -Force $InstallRoot | Out-Null
     Protect-ConfigFile
-    Assert-FirewallUsable  # before the long build
+    # Before the long build.
+    $settings = Get-ProxyPlan $Asked
+    Assert-NoOtherProxy $settings.Now
+    Show-ProxyUse $settings.Now $(if ($Asked) { 'given with -Proxy' } else { "stored in $(Get-ProxyFile)" })
+    Assert-FirewallUsable
     $id = New-Release $uv
-    Test-Release $id
-    Set-Release $id
+    Test-Release $id $settings.Now
+    Set-Release $id $settings
     Write-Host "installed: release $id"
 }
 
@@ -1394,7 +1703,17 @@ function Test-Worker {
     Assert-FirewallUsable
     Initialize-DataFolders
     Protect-ConfigFile
-    Test-Release $current
+    # With what the worker has, which is not the stored one after a run that was cut off.
+    $applied = Get-AppliedProxy
+    Assert-NoOtherProxy $applied -WarnOnly
+    Show-ProxyUse $applied 'of the service'
+    Test-Release $current $applied
+    $stored = Read-ProxyFile
+    if (-not $stored) { $stored = @{ Now = New-ProxySetting; Before = New-ProxySetting } }
+    Assert-That (Test-SameProxy $applied $stored.Now) "release $current passes its check, but the service has not the proxy setting in $(Get-ProxyFile): a run was cut off, or one of the two was edited. Run install.ps1 again: it gives the service the stored one"
+    # All that -Check writes of the setting, which stays the same: that it has worked, so
+    # that a later update that fails does not put back an older one.
+    if (Test-ProxyProven $stored $applied) { Save-ProxyFile $stored.Now }
     Write-Host "ok: release $current passes its check"
 }
 
@@ -1407,8 +1726,11 @@ function Restore-Worker {
     Assert-That (Test-BlockCheck $previous) "release $previous is from before the check of the firewall rules, so it cannot be shown to keep job pages off cloud metadata services. Nothing was changed. Install a newer release instead."
     Initialize-DataFolders
     Protect-ConfigFile
-    Test-Release $previous
-    Set-Release $previous
+    $settings = Get-ProxyPlan
+    Assert-NoOtherProxy $settings.Now
+    Show-ProxyUse $settings.Now "stored in $(Get-ProxyFile)"
+    Test-Release $previous $settings.Now
+    Set-Release $previous $settings
     Write-Host "rolled back to $previous"
 }
 
@@ -1435,12 +1757,14 @@ function Uninstall-Worker {
     Remove-Tree $InstallRoot
     # Last, and found by name: also after a run that removed the folders and not these.
     Invoke-Cleanup @({ Remove-OrphanFirewallRules })
-    Write-Host "removed. Kept: $DataRoot\config (it holds the credential) and $DataRoot\logs"
+    $proxyKept = if (Test-Path -LiteralPath (Get-ProxyFile)) { ", the proxy setting in $(Get-ProxyFile), which the next install uses" }
+    Write-Host "removed. Kept: $DataRoot\config (it holds the credential) and $DataRoot\logs$proxyKept"
 }
 
-# Returns the exit code.
-function Invoke-Installer([string]$Action) {
+# Returns the exit code. $Options holds the proxy options, as they were given.
+function Invoke-Installer([string]$Action, [Collections.IDictionary]$Options = @{}) {
     try {
+        $asked = Get-AskedProxy $Action $Options
         Assert-That ($env:PROCESSOR_ARCHITECTURE -eq 'AMD64') 'only 64-bit Windows (x86_64) is supported, from a 64-bit PowerShell'
         Assert-That (Test-Elevated) 'run it from an elevated PowerShell'
         $lock = Lock-Installer
@@ -1450,7 +1774,7 @@ function Invoke-Installer([string]$Action) {
             $Warnings.Clear()
             try {
                 switch ($Action) {
-                    'Install' { Install-Worker | Out-Host }
+                    'Install' { Install-Worker $asked | Out-Host }
                     'Check' { Test-Worker | Out-Host }
                     'Rollback' { Restore-Worker | Out-Host }
                     'Uninstall' { Uninstall-Worker | Out-Host }
@@ -1481,6 +1805,8 @@ function Invoke-InWindowsPowerShell([string]$Script, [Collections.IDictionary]$B
         $value = $Bound[$name]
         if ($value -is [Management.Automation.SwitchParameter]) {
             if ($value.IsPresent) { $arguments += "-$name" }
+        } elseif ($value -is [array]) {
+            $arguments += @("-$name", ($value -join ','))  # "-File" gives no arrays
         } else {
             $arguments += @("-$name", "$value")
         }
@@ -1503,5 +1829,5 @@ if ($MyInvocation.InvocationName -ne '.') {
         exit 1
     }
     $action = if ($actions.Count) { $actions[0] } else { 'Install' }
-    exit (Invoke-Installer $action)
+    exit (Invoke-Installer $action $PSBoundParameters)
 }
