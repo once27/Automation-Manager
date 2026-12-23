@@ -36,6 +36,8 @@ class Action(StrEnum):
     TENANT_JOB_LIMIT_CHANGED = "tenant.job_limit_changed"
     TENANT_ARTIFACT_RETENTION_CHANGED = "tenant.artifact_retention_changed"
     API_KEY_CREATED = "api_key.created"
+    API_KEY_ROTATED = "api_key.rotated"
+    API_KEY_REVOKED = "api_key.revoked"
     WORKER_REGISTERED = "worker.registered"
     WORKER_ENABLED = "worker.enabled"
     WORKER_DISABLED = "worker.disabled"
@@ -146,6 +148,11 @@ SPECS: Mapping[Action, ActionSpec] = {
     Action.API_KEY_CREATED: ActionSpec(
         TargetType.API_KEY, {"scopes": _words(*SCOPES), "expires_at": _time}
     ),
+    # The target is the key that was replaced.
+    Action.API_KEY_ROTATED: ActionSpec(
+        TargetType.API_KEY, {"new_key_id": _id, "overlap_seconds": _number}
+    ),
+    Action.API_KEY_REVOKED: ActionSpec(TargetType.API_KEY, {}),
     Action.WORKER_REGISTERED: ActionSpec(
         TargetType.WORKER,
         {

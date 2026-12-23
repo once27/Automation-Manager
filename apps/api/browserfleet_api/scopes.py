@@ -10,4 +10,6 @@ SCOPES = (
     "worker:provision",
     "pool:write",
     "audit:read",
+    "key:read",
+    "key:write",
 )

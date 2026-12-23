@@ -204,6 +204,16 @@ CASES: dict[str, Case] = {
     "GET /api/v1/audit-logs": Listed(
         filters={"target_id": "worker_id", "actor_api_key_id": "api_key_id"}
     ),
+    "GET /api/v1/api-keys": Listed(),
+    "POST /api/v1/api-keys": Created(
+        lambda _: {"name": "k", "scopes": ["job:read"], "expires_at": None}
+    ),
+    "GET /api/v1/api-keys/{api_key_id}": Hidden(),
+    "POST /api/v1/api-keys/{api_key_id}/rotate": Hidden(json={"overlap_seconds": 0}),
+    # A key cannot revoke itself.
+    "POST /api/v1/api-keys/{api_key_id}/revoke": Hidden(
+        seeded={"api_key_id": "other_api_key_id"}
+    ),
 }
 
 # Routes that hold no tenant's data, and the one with tests of its own.
@@ -411,9 +421,16 @@ def _seed(engine: Engine, name: str, *, extra_jobs: int = 0) -> Side:
             scopes=list(_AVAILABLE_SCOPES),
             **_digest(key),
         )
+        other_key = ApiKey(
+            tenant_id=tenant.id,
+            name=f"{name}-other",
+            scopes=["job:read"],
+            **_digest(f"bf_{uuid4().hex}"),
+        )
         session.add_all(
             [
                 api_key,
+                other_key,
                 WorkerCredential(
                     tenant_id=tenant.id, worker_id=worker.id, **_digest(credential)
                 ),
@@ -512,6 +529,7 @@ def _seed(engine: Engine, name: str, *, extra_jobs: int = 0) -> Side:
                 "worker_id": worker.id,
                 "pool_id": pool.id,
                 "api_key_id": api_key.id,
+                "other_api_key_id": other_key.id,
             },
             etags={
                 "job_id": f'"{jobs["running"].version}"',

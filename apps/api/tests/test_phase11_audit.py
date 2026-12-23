@@ -20,6 +20,7 @@ from alembic import command
 from alembic.config import Config
 from alembic.script import ScriptDirectory
 from browserfleet_api import cli
+from browserfleet_api.api_keys import cli as api_keys_cli
 from browserfleet_api.artifacts import cli as artifacts_cli
 from browserfleet_api.audit import cli as audit_cli
 from browserfleet_api.audit.actions import SPECS, Action, AuditDetailError
@@ -148,7 +149,7 @@ def _world(engine: Engine, monkeypatch: pytest.MonkeyPatch) -> World:
     def use_test_schema(_url: str) -> Engine:
         return engine
 
-    for module in (cli, pools_cli, artifacts_cli, audit_cli):
+    for module in (cli, pools_cli, artifacts_cli, audit_cli, api_keys_cli):
         monkeypatch.setattr(module, "create_engine", use_test_schema)
         monkeypatch.setattr(module, "get_database_url", lambda: "unused")
     user, _, host = OPERATOR.partition("@")
@@ -265,7 +266,51 @@ def _http_disable_workflow(world: World) -> tuple[UUID, dict[str, Any]]:
     return family_id, {}
 
 
+def _second_key(world: World) -> UUID:
+    raw = f"bf_{uuid4().hex}"
+    with world.factory.begin() as session:
+        key = ApiKey(
+            tenant_id=world.tenant_id,
+            name=f"{MARK} second",
+            key_prefix=raw[:16],
+            secret_hash=hashlib.sha256(raw.encode()).hexdigest(),
+            scopes=["job:read"],
+        )
+        session.add(key)
+        session.flush()
+        return key.id
+
+
+def _http_create_key(world: World) -> tuple[UUID, dict[str, Any]]:
+    body = {
+        "name": f"{MARK} second",
+        "scopes": ["job:read", "audit:read"],
+        "expires_at": "2100-01-01T02:00:00+02:00",
+    }
+    made = world.http("POST", "/api-keys", 201, json=body).json()
+    return UUID(made["api_key"]["id"]), {
+        "scopes": ["job:read", "audit:read"],
+        "expires_at": "2100-01-01T00:00:00Z",
+    }
+
+
+def _http_rotate_key(world: World) -> tuple[UUID, dict[str, Any]]:
+    key_id = _second_key(world)
+    body = {"overlap_seconds": 60}
+    made = world.http("POST", f"/api-keys/{key_id}/rotate", 201, json=body).json()
+    return key_id, {"new_key_id": made["api_key"]["id"], "overlap_seconds": 60}
+
+
+def _http_revoke_key(world: World) -> tuple[UUID, dict[str, Any]]:
+    key_id = _second_key(world)
+    world.http("POST", f"/api-keys/{key_id}/revoke", 204)
+    return key_id, {}
+
+
 HTTP_CASES: dict[Action, Case] = {
+    Action.API_KEY_CREATED: _http_create_key,
+    Action.API_KEY_ROTATED: _http_rotate_key,
+    Action.API_KEY_REVOKED: _http_revoke_key,
     Action.WORKER_REGISTERED: _http_register,
     Action.WORKER_ENABLED: _status_change("enable", 204, "DISABLED"),
     Action.WORKER_DISABLED: _status_change("disable", 204, "ONLINE"),
@@ -350,7 +395,23 @@ def _cli_region(world: World) -> tuple[UUID, dict[str, Any]]:
     return worker_id, {"cleared": False}
 
 
+def _cli_rotate_key(world: World) -> tuple[UUID, dict[str, Any]]:
+    key_id = _second_key(world)
+    world.cli("rotate-api-key", "--key-id", str(key_id), "--overlap-hours", "2")
+    with world.factory() as session:
+        new_id = session.get_one(ApiKey, key_id).replaced_by_id
+    return key_id, {"new_key_id": str(new_id), "overlap_seconds": 7200}
+
+
+def _cli_revoke_key(world: World) -> tuple[UUID, dict[str, Any]]:
+    key_id = _second_key(world)
+    world.cli("revoke-api-key", "--key-id", str(key_id))
+    return key_id, {}
+
+
 CLI_CASES: dict[Action, Case] = {
+    Action.API_KEY_ROTATED: _cli_rotate_key,
+    Action.API_KEY_REVOKED: _cli_revoke_key,
     Action.TENANT_JOB_LIMIT_CHANGED: _cli_limit,
     Action.TENANT_ARTIFACT_RETENTION_CHANGED: _cli_retention,
     Action.API_KEY_CREATED: _cli_key,

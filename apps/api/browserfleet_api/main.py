@@ -11,6 +11,7 @@ from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from browserfleet_api.api_keys.router import router as api_keys_router
 from browserfleet_api.artifacts.retention import (
     CleanUpThread,
     default_retention_days,
@@ -152,6 +153,7 @@ app.include_router(artifacts_router)
 app.include_router(workers_router)
 app.include_router(worker_pools_router)
 app.include_router(audit_router)
+app.include_router(api_keys_router)
 
 
 @app.get("/health", tags=["health"])
