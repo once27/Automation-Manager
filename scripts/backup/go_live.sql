@@ -1,0 +1,135 @@
+-- Put a restored database into service, only once it is safe to start an API on it.
+--
+--     psql -w -d postgres -v live=browserfleet -f go_live.sql
+--
+-- LOCAL_DEVELOPMENT.md, "Back up and restore PostgreSQL", has the whole procedure. It
+-- needs <live>_restored (the restored backup, at the current schema) and
+-- <live>_before_restore (the database it replaces, renamed), and nothing may be
+-- connected to either. It takes over from the old one what a restore undoes and what
+-- cannot wait: revoked and expired secrets, and how long screenshots are kept, because
+-- the API's clean-up deletes the objects for good. It then checks that, and as its last
+-- step renames <live>_restored to <live>. Until then no service finds its database.
+--
+-- Without the old database, add -v old_is_lost=yes: every secret is revoked and every
+-- screenshot is kept until an operator decides again.
+--
+-- It stops at the first error with an exit code other than 0, and can be run again.
+\set ON_ERROR_STOP on
+\pset footer off
+\set old :live _before_restore
+\set restored :live _restored
+
+\if :{?old_is_lost}
+
+\c :restored
+BEGIN;
+UPDATE api_keys SET revoked_at = now() WHERE revoked_at IS NULL;
+UPDATE worker_credentials SET revoked_at = now() WHERE revoked_at IS NULL;
+UPDATE artifacts SET retention_until = NULL WHERE retention_until IS NOT NULL;
+UPDATE tenants SET artifact_retention_days = 0; -- 0: forever
+COMMIT;
+
+\else
+
+\c :old
+SET default_transaction_read_only = on;
+-- Through files: a list of IDs can be too long for a command line. In a directory of
+-- this run, or two runs at once would read each other's lists; \copy takes no variable.
+\set lists `mktemp -d /tmp/bf_go_live.XXXXXX`
+\cd :lists
+\copy (SELECT id, revoked_at, expires_at FROM api_keys) TO 'api_keys'
+\copy (SELECT id, revoked_at, expires_at FROM worker_credentials) TO 'worker_credentials'
+\copy (SELECT id, artifact_retention_days FROM tenants) TO 'tenants'
+\copy (SELECT id, retention_until FROM artifacts) TO 'artifacts'
+
+\c :restored
+CREATE TEMP TABLE old_api_keys (id uuid PRIMARY KEY, revoked_at timestamptz, expires_at timestamptz);
+CREATE TEMP TABLE old_worker_credentials (LIKE old_api_keys INCLUDING ALL);
+CREATE TEMP TABLE old_tenants (id uuid PRIMARY KEY, artifact_retention_days integer);
+CREATE TEMP TABLE old_artifacts (id uuid PRIMARY KEY, retention_until timestamptz);
+\copy old_api_keys FROM 'api_keys'
+\copy old_worker_credentials FROM 'worker_credentials'
+\copy old_tenants FROM 'tenants'
+\copy old_artifacts FROM 'artifacts'
+\cd /tmp
+\set removed `rm -r :lists`
+
+BEGIN;
+-- least() ignores NULL: an expiry is only ever brought forward.
+UPDATE api_keys AS new
+SET revoked_at = coalesce(new.revoked_at, old.revoked_at),
+    expires_at = least(new.expires_at, old.expires_at)
+FROM old_api_keys AS old
+WHERE old.id = new.id
+  AND (new.revoked_at IS NULL AND old.revoked_at IS NOT NULL
+       OR new.expires_at IS DISTINCT FROM least(new.expires_at, old.expires_at));
+UPDATE worker_credentials AS new
+SET revoked_at = coalesce(new.revoked_at, old.revoked_at),
+    expires_at = least(new.expires_at, old.expires_at)
+FROM old_worker_credentials AS old
+WHERE old.id = new.id
+  AND (new.revoked_at IS NULL AND old.revoked_at IS NOT NULL
+       OR new.expires_at IS DISTINCT FROM least(new.expires_at, old.expires_at));
+-- A secret the old database does not know is one that it refuses.
+UPDATE api_keys SET revoked_at = now()
+WHERE revoked_at IS NULL AND id NOT IN (SELECT id FROM old_api_keys);
+UPDATE worker_credentials SET revoked_at = now()
+WHERE revoked_at IS NULL AND id NOT IN (SELECT id FROM old_worker_credentials);
+UPDATE tenants AS new SET artifact_retention_days = old.artifact_retention_days
+FROM old_tenants AS old
+WHERE old.id = new.id
+  AND new.artifact_retention_days IS DISTINCT FROM old.artifact_retention_days;
+-- An artifact that only the restored database has keeps its expiry: the clean-up had
+-- deleted its object, and then its row in the old one.
+UPDATE artifacts AS new SET retention_until = old.retention_until
+FROM old_artifacts AS old
+WHERE old.id = new.id AND new.retention_until IS DISTINCT FROM old.retention_until;
+
+-- Whatever way the values got here, or did not. Keep this check when the statements
+-- above are replaced by commands.
+DO $check$
+DECLARE
+    strangers bigint;
+    accepted bigint;
+    kept_otherwise bigint;
+BEGIN
+    -- Tenants are never deleted, so another or an empty database is noticed here.
+    SELECT count(*) INTO strangers FROM tenants
+    WHERE id NOT IN (SELECT id FROM old_tenants);
+    IF strangers > 0 THEN
+        RAISE EXCEPTION 'not put into service: the old database lacks % tenant(s) of the backup; is it the right one?',
+            strangers;
+    END IF;
+    SELECT count(*) INTO accepted FROM (
+        SELECT old.id AS old_id, new.revoked_at, new.expires_at, old.revoked_at AS old_revoked_at,
+               old.expires_at AS old_expires_at
+        FROM api_keys AS new LEFT JOIN old_api_keys AS old USING (id)
+        UNION ALL
+        SELECT old.id, new.revoked_at, new.expires_at, old.revoked_at, old.expires_at
+        FROM worker_credentials AS new LEFT JOIN old_worker_credentials AS old USING (id)
+    ) AS secret
+    WHERE revoked_at IS NULL
+      AND (old_id IS NULL OR old_revoked_at IS NOT NULL
+           OR coalesce(expires_at, 'infinity') > coalesce(old_expires_at, 'infinity'));
+    SELECT (SELECT count(*) FROM tenants AS new JOIN old_tenants AS old USING (id)
+            WHERE new.artifact_retention_days IS DISTINCT FROM old.artifact_retention_days)
+         + (SELECT count(*) FROM artifacts AS new JOIN old_artifacts AS old USING (id)
+            WHERE new.retention_until IS DISTINCT FROM old.retention_until)
+    INTO kept_otherwise;
+    IF accepted > 0 OR kept_otherwise > 0 THEN
+        RAISE EXCEPTION 'not put into service: % secret(s) would be accepted that the old database refuses, % retention(s) differ',
+            accepted, kept_otherwise;
+    END IF;
+END
+$check$;
+COMMIT;
+
+SELECT (SELECT count(*) FROM old_api_keys WHERE revoked_at IS NOT NULL) AS keys_revoked_in_old,
+       (SELECT count(*) FROM old_worker_credentials WHERE revoked_at IS NOT NULL) AS credentials_revoked_in_old,
+       (SELECT count(*) FROM artifacts JOIN old_artifacts USING (id)) AS artifacts_in_both;
+
+\endif
+
+\c postgres
+ALTER DATABASE :"restored" RENAME TO :"live";
+\echo IN SERVICE: :live

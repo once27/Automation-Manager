@@ -31,12 +31,12 @@ extend-select = ["I"]
 [tool.pytest.ini_options]
 testpaths = ["apps/api/tests", "workers/agent/tests", "packages/sdk-python/tests"]
 python_files = ["test_*.py"]
-pythonpath = ["apps/api", "workers/agent", "packages/sdk-python/src", "scripts/load"]
+pythonpath = ["apps/api", "workers/agent", "packages/sdk-python/src", "scripts/load", "scripts/backup"]
 
 [tool.pyright]
 pythonVersion = "3.12"
 typeCheckingMode = "strict"
-include = ["apps/api", "workers/agent", "packages/sdk-python", "scripts/load/checks.py", "scripts/load/report.py"]
+include = ["apps/api", "workers/agent", "packages/sdk-python", "scripts/load/checks.py", "scripts/load/report.py", "scripts/backup"]
 # The same import roots as pytest, so tests may use every package.
-extraPaths = ["apps/api", "workers/agent", "packages/sdk-python/src", "scripts/load"]
+extraPaths = ["apps/api", "workers/agent", "packages/sdk-python/src", "scripts/load", "scripts/backup"]
 exclude = ["**/__pycache__", ".venv"]

@@ -1,0 +1,21 @@
+-- What an operator can switch off or limit, one line each. Run it in the old and in the
+-- restored database (psql -At -f settings.sql) and compare: a restore undoes changes
+-- made after the backup. Retention and revoked secrets are not here: see go_live.sql.
+\set ON_ERROR_STOP on
+SELECT concat_ws(' ', 'tenant', id, slug, 'status=' || status,
+                 'max_concurrent_jobs=' || coalesce(max_concurrent_jobs::text, 'none'))
+FROM tenants
+UNION ALL
+SELECT concat_ws(' ', 'pool', id, name, 'max_concurrency=' || max_concurrency, 'labels=' || labels::text)
+FROM worker_pools
+UNION ALL
+SELECT concat_ws(' ', 'worker', id, name, 'disabled=' || (status = 'DISABLED'),
+                 'pool=' || coalesce(pool_id::text, 'none'), 'region=' || coalesce(region, 'none'))
+FROM workers
+UNION ALL
+SELECT concat_ws(' ', 'workflow', id, name, 'enabled=' || enabled) FROM workflow_families
+UNION ALL
+SELECT concat_ws(' ', 'workflow version', id, name, version, 'enabled=' || enabled,
+                 'retry_safe=' || retry_safe)
+FROM workflows
+ORDER BY 1;
