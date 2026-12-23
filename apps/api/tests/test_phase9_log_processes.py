@@ -224,7 +224,7 @@ def test_every_process_writes_json_lines(
         _run("publisher", env, tmp_path) as publisher,
         httpx2.Client(base_url=base, headers=auth, timeout=20) as client,
     ):
-        _wait(lambda: "Application startup complete" in api.text, "the API", api)
+        _wait(lambda: "Uvicorn running on" in api.text, "the API", api)
         _wait(lambda: "exporter listening" in metrics.text, "the exporter", metrics)
         accepted = client.post(f"/api/v1/jobs?token={SECRET}", json=job)
         assert accepted.status_code == 202, accepted.text

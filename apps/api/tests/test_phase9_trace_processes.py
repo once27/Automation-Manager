@@ -178,7 +178,7 @@ def test_one_job_gives_one_trace_across_the_processes(
             base_url=f"http://127.0.0.1:{port}", headers=tenant.auth, timeout=20
         ) as client,
     ):
-        _wait(lambda: "Application startup complete" in api.text, "the API", api)
+        _wait(lambda: "Uvicorn running on" in api.text, "the API", api)
         job_id, dispatch_id = _do_one_job(client, port, tenant)
     # Whatever was still waiting is sent when a process stops.
     sent = collector.spans()
@@ -249,7 +249,7 @@ def test_a_dead_collector_does_not_hold_up_a_job_or_a_stop(
                 base_url=f"http://127.0.0.1:{port}", headers=tenant.auth, timeout=20
             ) as client,
         ):
-            _wait(lambda: "Application startup complete" in api.text, "the API", api)
+            _wait(lambda: "Uvicorn running on" in api.text, "the API", api)
             job_id, _ = _do_one_job(client, port, tenant)
             detail = client.get(f"/api/v1/jobs/{job_id}")
             assert detail.json()["status"] == "FAILED"  # as the worker reported
