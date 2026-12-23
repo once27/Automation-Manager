@@ -113,29 +113,37 @@ def authenticate_worker(
         raise WorkerAuthenticationError
     now = datetime.now(UTC)
     secret_hash = hashlib.sha256(raw_credential.encode("utf-8")).hexdigest()
+    of_this_worker = (Worker.tenant_id == WorkerCredential.tenant_id) & (
+        Worker.id == WorkerCredential.worker_id
+    )
+    usable = (
+        WorkerCredential.key_prefix == raw_credential[:16],
+        WorkerCredential.secret_hash == secret_hash,
+        WorkerCredential.revoked_at.is_(None),
+        or_(WorkerCredential.expires_at.is_(None), WorkerCredential.expires_at > now),
+        _tenant_is_active(),
+    )
     with session_factory.begin() as session:
-        row = session.execute(
-            select(WorkerCredential, Worker)
-            .join(
-                Worker,
-                (Worker.tenant_id == WorkerCredential.tenant_id)
-                & (Worker.id == WorkerCredential.worker_id),
-            )
-            .where(
-                WorkerCredential.key_prefix == raw_credential[:16],
-                WorkerCredential.secret_hash == secret_hash,
-                WorkerCredential.revoked_at.is_(None),
-                or_(
-                    WorkerCredential.expires_at.is_(None),
-                    WorkerCredential.expires_at > now,
-                ),
-                _tenant_is_active(),
-            )
-            .with_for_update()
-        ).one_or_none()
-        if row is None or row[1].status == "DISABLED":
+        # The worker row before the credential row, as in _active_credential_worker: the
+        # other order deadlocks with a heartbeat on the worker's old socket (ADR-0008).
+        # So the worker is found without a lock, and the credential is checked again
+        # once the worker is held: it may have been revoked during the wait.
+        worker_id = session.scalar(
+            select(WorkerCredential.worker_id).join(Worker, of_this_worker).where(*usable)
+        )
+        if worker_id is None:
             raise WorkerAuthenticationError
-        credential, worker = row
+        worker = session.scalar(
+            select(Worker).where(Worker.id == worker_id).with_for_update()
+        )
+        credential = session.scalar(
+            select(WorkerCredential)
+            .join(Worker, of_this_worker)
+            .where(WorkerCredential.worker_id == worker_id, *usable)
+            .with_for_update(of=WorkerCredential)
+        )
+        if worker is None or credential is None or worker.status == "DISABLED":
+            raise WorkerAuthenticationError
         credential.last_used_at = now
         return WorkerPrincipal(
             tenant_id=worker.tenant_id,
