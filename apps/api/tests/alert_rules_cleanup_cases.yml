@@ -1,0 +1,93 @@
+# As alert_rules_cases.yml, for the rule on old outbox rows, whose cases last weeks: one
+# reading and one evaluation an hour. "604800+3600x24" is the age of the oldest
+# published row while nothing is deleted; 604800 is 7 days, the usual period.
+rule_files: [/infra/prometheus-rules.yml]
+evaluation_interval: 1h
+
+tests:
+  - name: the clean-up works, then stops on day 10
+    interval: 1h
+    input_series:
+      - series: 'browserfleet_outbox_oldest_published_seconds{instance="x:1",job="browserfleet"}'
+        values: '604800x240 604800+3600x480'
+    promql_expr_test:
+      - expr: ALERTS{alertname="BrowserFleetOutboxCleanupStuck",alertstate="firing"}
+        eval_time: 17d
+      - expr: ALERTS{alertname="BrowserFleetOutboxCleanupStuck",alertstate="firing"}
+        eval_time: 19d
+        exp_samples:
+          - labels: 'ALERTS{alertname="BrowserFleetOutboxCleanupStuck",alertstate="firing",severity="warning",instance="x:1",job="browserfleet"}'
+            value: 1
+
+  # The broker is down from day 10 to 13. What was created on day 10 is published on day 13
+  # and kept for 7 days from then: up to 10 days old, and then deleted.
+  - name: messages are published 3 days late
+    interval: 1h
+    input_series:
+      - series: 'browserfleet_outbox_oldest_published_seconds{instance="x:1",job="browserfleet"}'
+        values: '604800x408 604800+3600x71 604800x240'
+    promql_expr_test: &quiet
+      - expr: max_over_time(ALERTS{alertname="BrowserFleetOutboxCleanupStuck",alertstate="firing"}[60d])
+        eval_time: 30d
+
+  # From day 10 to 20: nothing published is left on day 17; on day 20 the oldest is 10 days
+  # old, and on day 27 it is 17 days old and deleted.
+  - name: messages are published 10 days late
+    interval: 1h
+    input_series:
+      - series: 'browserfleet_outbox_oldest_published_seconds{instance="x:1",job="browserfleet"}'
+        values: '604800x408 0x71 864000+3600x167 604800x100'
+    promql_expr_test: *quiet
+
+  - name: Prometheus is new and the oldest row is 9 days old
+    interval: 1h
+    input_series:
+      - series: 'browserfleet_outbox_oldest_published_seconds{instance="x:1",job="browserfleet"}'
+        values: '777600+3600x72 604800x700'
+    promql_expr_test: *quiet
+
+  # Prometheus does not know the period: such a deployment must remove the rule.
+  - name: rows are kept for ever
+    interval: 1h
+    input_series:
+      - series: 'browserfleet_outbox_oldest_published_seconds{instance="x:1",job="browserfleet"}'
+        values: '0+3600x480'
+    promql_expr_test:
+      - expr: ALERTS{alertname="BrowserFleetOutboxCleanupStuck",alertstate="firing"}
+        eval_time: 14d
+      - expr: ALERTS{alertname="BrowserFleetOutboxCleanupStuck",alertstate="firing"}
+        eval_time: 16d
+        exp_samples:
+          - labels: 'ALERTS{alertname="BrowserFleetOutboxCleanupStuck",alertstate="firing",severity="warning",instance="x:1",job="browserfleet"}'
+            value: 1
+
+  # The rule needs a reading from 7 days ago, then waits 1 hour.
+  - name: the oldest row is just over and exactly 8 days old
+    interval: 1h
+    input_series:
+      - series: 'browserfleet_outbox_oldest_published_seconds{instance="over",job="browserfleet"}'
+        values: '691201x200'
+      - series: 'browserfleet_outbox_oldest_published_seconds{instance="exactly",job="browserfleet"}'
+        values: '691200x200'
+    promql_expr_test:
+      - expr: ALERTS{alertname="BrowserFleetOutboxCleanupStuck",alertstate="firing"}
+        eval_time: 168h
+      - expr: ALERTS{alertname="BrowserFleetOutboxCleanupStuck",alertstate="firing"}
+        eval_time: 169h
+        exp_samples:
+          - labels: 'ALERTS{alertname="BrowserFleetOutboxCleanupStuck",alertstate="firing",severity="warning",instance="over",job="browserfleet"}'
+            value: 1
+
+  - name: the oldest row was last under 8 days old at 240h
+    interval: 1h
+    input_series:
+      - series: 'browserfleet_outbox_oldest_published_seconds{instance="x:1",job="browserfleet"}'
+        values: '691000x240 691201x200'
+    promql_expr_test:
+      - expr: ALERTS{alertname="BrowserFleetOutboxCleanupStuck",alertstate="firing"}
+        eval_time: 408h
+      - expr: ALERTS{alertname="BrowserFleetOutboxCleanupStuck",alertstate="firing"}
+        eval_time: 409h
+        exp_samples:
+          - labels: 'ALERTS{alertname="BrowserFleetOutboxCleanupStuck",alertstate="firing",severity="warning",instance="x:1",job="browserfleet"}'
+            value: 1

@@ -4,6 +4,11 @@
 # needs TLS: see prometheus-tls.yml.
 global:
   scrape_interval: 15s
+  evaluation_interval: 15s
+
+# Mounted by compose.yaml. Prometheus says nothing if the file is not there.
+rule_files:
+  - /etc/prometheus/browserfleet-rules.yml
 
 scrape_configs:
   - job_name: browserfleet

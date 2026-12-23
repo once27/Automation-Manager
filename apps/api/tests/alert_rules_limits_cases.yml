@@ -1,0 +1,282 @@
+# The limits, times and windows of the alert rules, for `promtool test rules`: each with a
+# deployment just above and one just below, which is what its "instance" is named after.
+# To change a limit, change it here too. Values as in alert_rules_cases.yml.
+rule_files: [/infra/prometheus-rules.yml]
+evaluation_interval: 15s
+
+tests:
+  - name: messages and scheduler
+    interval: 15s
+    input_series:
+      - {series: 'up{instance="x",job="browserfleet"}', values: '1x600'}
+      - {series: 'browserfleet_outbox_oldest_pending_seconds{instance="pending-301",job="browserfleet"}', values: '301x40'}
+      - {series: 'browserfleet_outbox_oldest_pending_seconds{instance="pending-300",job="browserfleet"}', values: '300x40'}
+      - {series: 'browserfleet_queue_oldest_unexplained_wait_seconds{instance="stuck-301",job="browserfleet"}', values: '301x40'}
+      - {series: 'browserfleet_queue_oldest_unexplained_wait_seconds{instance="stuck-300",job="browserfleet"}', values: '300x40'}
+      - {series: 'browserfleet_queue_oldest_unexplained_wait_seconds{instance="stuck-pending-30",job="browserfleet"}', values: '301x40'}
+      - {series: 'browserfleet_outbox_oldest_pending_seconds{instance="stuck-pending-30",job="browserfleet"}', values: '30x40'}
+      - {series: 'browserfleet_queue_oldest_unexplained_wait_seconds{instance="stuck-pending-31",job="browserfleet"}', values: '301x40'}
+      - {series: 'browserfleet_outbox_oldest_pending_seconds{instance="stuck-pending-31",job="browserfleet"}', values: '31x40'}
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 45s
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 1m
+        exp_samples:
+          - {labels: 'ALERTS{alertname="BrowserFleetMessagesNotPublished",alertstate="firing",severity="critical",instance="pending-301",job="browserfleet"}', value: 1}
+          - {labels: 'ALERTS{alertname="BrowserFleetSchedulerNotPlacing",alertstate="firing",severity="critical",instance="stuck-301",job="browserfleet"}', value: 1}
+          - {labels: 'ALERTS{alertname="BrowserFleetSchedulerNotPlacing",alertstate="firing",severity="critical",instance="stuck-pending-30",job="browserfleet"}', value: 1}
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 5m
+        exp_samples:
+          - {labels: 'ALERTS{alertname="BrowserFleetMessagesNotPublished",alertstate="firing",severity="critical",instance="pending-301",job="browserfleet"}', value: 1}
+          - {labels: 'ALERTS{alertname="BrowserFleetSchedulerNotPlacing",alertstate="firing",severity="critical",instance="stuck-301",job="browserfleet"}', value: 1}
+          - {labels: 'ALERTS{alertname="BrowserFleetSchedulerNotPlacing",alertstate="firing",severity="critical",instance="stuck-pending-30",job="browserfleet"}', value: 1}
+
+  - name: the scheduler last placed a job at 10m
+    interval: 15s
+    input_series:
+      - {series: 'up{instance="x",job="browserfleet"}', values: '1x600'}
+      - {series: 'browserfleet_queue_oldest_unexplained_wait_seconds{instance="x",job="browserfleet"}', values: '301x100'}
+      - {series: 'browserfleet_queue_wait_seconds_count{instance="x",job="browserfleet"}', values: '5x39 6x60'}
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 9m45s
+        exp_samples:
+          - {labels: 'ALERTS{alertname="BrowserFleetSchedulerNotPlacing",alertstate="firing",severity="critical",instance="x",job="browserfleet"}', value: 1}
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 10m
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 15m30s
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 15m45s
+        exp_samples:
+          - {labels: 'ALERTS{alertname="BrowserFleetSchedulerNotPlacing",alertstate="firing",severity="critical",instance="x",job="browserfleet"}', value: 1}
+
+  - name: no API, no worker, no counters
+    interval: 15s
+    input_series:
+      - {series: 'up{instance="x",job="browserfleet"}', values: '1x600'}
+      - {series: 'browserfleet_api_instances_alive{instance="no-api",job="browserfleet"}', values: '0x80'}
+      - {series: 'browserfleet_api_instances_alive{instance="one-api",job="browserfleet"}', values: '1x80'}
+      - {series: 'browserfleet_workers_online{instance="no-worker",job="browserfleet"}', values: '0x80'}
+      - {series: 'browserfleet_queued_jobs{reason="NO_WORKER_ONLINE",instance="no-worker",job="browserfleet"}', values: '1x80'}
+      - {series: 'browserfleet_workers_online{instance="one-worker",job="browserfleet"}', values: '1x80'}
+      - {series: 'browserfleet_queued_jobs{reason="NO_WORKER_ONLINE",instance="one-worker",job="browserfleet"}', values: '1x80'}
+      - {series: 'browserfleet_metrics_history_ready{instance="no-counters",job="browserfleet"}', values: '0x80'}
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 1m45s
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 2m
+        exp_samples:
+          - {labels: 'ALERTS{alertname="BrowserFleetNoApiAlive",alertstate="firing",severity="critical",instance="no-api",job="browserfleet"}', value: 1}
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 4m45s
+        exp_samples:
+          - {labels: 'ALERTS{alertname="BrowserFleetNoApiAlive",alertstate="firing",severity="critical",instance="no-api",job="browserfleet"}', value: 1}
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 5m
+        exp_samples:
+          - {labels: 'ALERTS{alertname="BrowserFleetNoApiAlive",alertstate="firing",severity="critical",instance="no-api",job="browserfleet"}', value: 1}
+          - {labels: 'ALERTS{alertname="BrowserFleetNoWorkerOnline",alertstate="firing",severity="critical",instance="no-worker",job="browserfleet"}', value: 1}
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 14m45s
+        exp_samples:
+          - {labels: 'ALERTS{alertname="BrowserFleetNoApiAlive",alertstate="firing",severity="critical",instance="no-api",job="browserfleet"}', value: 1}
+          - {labels: 'ALERTS{alertname="BrowserFleetNoWorkerOnline",alertstate="firing",severity="critical",instance="no-worker",job="browserfleet"}', value: 1}
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 15m
+        exp_samples:
+          - {labels: 'ALERTS{alertname="BrowserFleetNoApiAlive",alertstate="firing",severity="critical",instance="no-api",job="browserfleet"}', value: 1}
+          - {labels: 'ALERTS{alertname="BrowserFleetNoWorkerOnline",alertstate="firing",severity="critical",instance="no-worker",job="browserfleet"}', value: 1}
+          - {labels: 'ALERTS{alertname="BrowserFleetJobCountersMissing",alertstate="firing",severity="warning",instance="no-counters",job="browserfleet"}', value: 1}
+
+  - name: a job waits long, by reason
+    interval: 15s
+    input_series:
+      - {series: 'up{instance="x",job="browserfleet"}', values: '1x600'}
+      - {series: 'browserfleet_queue_oldest_wait_seconds{instance="NO_WORKER_ONLINE",job="browserfleet"}', values: '3601x40'}
+      - {series: 'browserfleet_queued_jobs{reason="NO_WORKER_ONLINE",instance="NO_WORKER_ONLINE",job="browserfleet"}', values: '1x40'}
+      - {series: 'browserfleet_queue_oldest_wait_seconds{instance="NO_COMPATIBLE_WORKER",job="browserfleet"}', values: '3601x40'}
+      - {series: 'browserfleet_queued_jobs{reason="NO_COMPATIBLE_WORKER",instance="NO_COMPATIBLE_WORKER",job="browserfleet"}', values: '1x40'}
+      - {series: 'browserfleet_queue_oldest_wait_seconds{instance="WORKFLOW_NOT_ADVERTISED",job="browserfleet"}', values: '3601x40'}
+      - {series: 'browserfleet_queued_jobs{reason="WORKFLOW_NOT_ADVERTISED",instance="WORKFLOW_NOT_ADVERTISED",job="browserfleet"}', values: '1x40'}
+      - {series: 'browserfleet_queue_oldest_wait_seconds{instance="NO_FREE_CAPACITY",job="browserfleet"}', values: '3601x40'}
+      - {series: 'browserfleet_queued_jobs{reason="NO_FREE_CAPACITY",instance="NO_FREE_CAPACITY",job="browserfleet"}', values: '1x40'}
+      - {series: 'browserfleet_queue_oldest_wait_seconds{instance="REQUIREMENTS_UNSUPPORTED",job="browserfleet"}', values: '3601x40'}
+      - {series: 'browserfleet_queued_jobs{reason="REQUIREMENTS_UNSUPPORTED",instance="REQUIREMENTS_UNSUPPORTED",job="browserfleet"}', values: '1x40'}
+      - {series: 'browserfleet_queue_oldest_wait_seconds{instance="TENANT_LIMIT_REACHED",job="browserfleet"}', values: '3601x40'}
+      - {series: 'browserfleet_queued_jobs{reason="TENANT_LIMIT_REACHED",instance="TENANT_LIMIT_REACHED",job="browserfleet"}', values: '1x40'}
+      - {series: 'browserfleet_queue_oldest_wait_seconds{instance="POOL_LIMIT_REACHED",job="browserfleet"}', values: '3601x40'}
+      - {series: 'browserfleet_queued_jobs{reason="POOL_LIMIT_REACHED",instance="POOL_LIMIT_REACHED",job="browserfleet"}', values: '1x40'}
+      - {series: 'browserfleet_queue_oldest_wait_seconds{instance="WORKFLOW_DISABLED",job="browserfleet"}', values: '3601x40'}
+      - {series: 'browserfleet_queued_jobs{reason="WORKFLOW_DISABLED",instance="WORKFLOW_DISABLED",job="browserfleet"}', values: '1x40'}
+      - {series: 'browserfleet_queue_oldest_wait_seconds{instance="none",job="browserfleet"}', values: '3601x40'}
+      - {series: 'browserfleet_queued_jobs{reason="none",instance="none",job="browserfleet"}', values: '1x40'}
+      - {series: 'browserfleet_queue_oldest_wait_seconds{instance="wait-3600",job="browserfleet"}', values: '3600x40'}
+      - {series: 'browserfleet_queued_jobs{reason="NO_FREE_CAPACITY",instance="wait-3600",job="browserfleet"}', values: '1x40'}
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 4m45s
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 5m
+        exp_samples:
+          - {labels: 'ALERTS{alertname="BrowserFleetJobWaitingLong",alertstate="firing",severity="warning",instance="NO_WORKER_ONLINE",job="browserfleet"}', value: 1}
+          - {labels: 'ALERTS{alertname="BrowserFleetJobWaitingLong",alertstate="firing",severity="warning",instance="NO_COMPATIBLE_WORKER",job="browserfleet"}', value: 1}
+          - {labels: 'ALERTS{alertname="BrowserFleetJobWaitingLong",alertstate="firing",severity="warning",instance="WORKFLOW_NOT_ADVERTISED",job="browserfleet"}', value: 1}
+          - {labels: 'ALERTS{alertname="BrowserFleetJobWaitingLong",alertstate="firing",severity="warning",instance="NO_FREE_CAPACITY",job="browserfleet"}', value: 1}
+          - {labels: 'ALERTS{alertname="BrowserFleetJobWaitingLong",alertstate="firing",severity="warning",instance="REQUIREMENTS_UNSUPPORTED",job="browserfleet"}', value: 1}
+
+  # In each pair one deployment has the first half of a rule and the other the second.
+  - name: each deployment is judged alone
+    interval: 15s
+    input_series:
+      - {series: 'up{instance="x",job="browserfleet"}', values: '1x600'}
+      - {series: 'browserfleet_workers_online{instance="no-worker-but-idle",job="browserfleet"}', values: '0x40'}
+      - {series: 'browserfleet_queued_jobs{reason="NO_WORKER_ONLINE",instance="no-worker-but-idle",job="browserfleet"}', values: '0x40'}
+      - {series: 'browserfleet_workers_online{instance="one-tenant-without-worker",job="browserfleet"}', values: '2x40'}
+      - {series: 'browserfleet_queued_jobs{reason="NO_WORKER_ONLINE",instance="one-tenant-without-worker",job="browserfleet"}', values: '3x40'}
+      - {series: 'browserfleet_queue_oldest_wait_seconds{instance="tenant-limit",job="browserfleet"}', values: '7200x40'}
+      - {series: 'browserfleet_queued_jobs{reason="NO_FREE_CAPACITY",instance="tenant-limit",job="browserfleet"}', values: '0x40'}
+      - {series: 'browserfleet_queue_oldest_wait_seconds{instance="just-queued",job="browserfleet"}', values: '10x40'}
+      - {series: 'browserfleet_queued_jobs{reason="NO_FREE_CAPACITY",instance="just-queued",job="browserfleet"}', values: '1x40'}
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 10m
+
+  # Known gap: old reasons stay, so only the long wait shows it.
+  - name: the scheduler is stopped, but it has noted a reason for every job
+    interval: 15s
+    input_series:
+      - {series: 'up{instance="x",job="browserfleet"}', values: '1x600'}
+      - {series: 'browserfleet_queue_oldest_unexplained_wait_seconds{instance="x",job="browserfleet"}', values: '0x400'}
+      - {series: 'browserfleet_outbox_oldest_pending_seconds{instance="x",job="browserfleet"}', values: '0x400'}
+      - {series: 'browserfleet_queue_wait_seconds_count{instance="x",job="browserfleet"}', values: '5x400'}
+      - {series: 'browserfleet_workers_online{instance="x",job="browserfleet"}', values: '2x400'}
+      - {series: 'browserfleet_api_instances_alive{instance="x",job="browserfleet"}', values: '1x400'}
+      - {series: 'browserfleet_queued_jobs{reason="NO_FREE_CAPACITY",instance="x",job="browserfleet"}', values: '5x400'}
+      - {series: 'browserfleet_queue_oldest_wait_seconds{instance="x",job="browserfleet"}', values: '3300+15x400'}
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 10m
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 10m15s
+        exp_samples:
+          - {labels: 'ALERTS{alertname="BrowserFleetJobWaitingLong",alertstate="firing",severity="warning",instance="x",job="browserfleet"}', value: 1}
+
+  # They are carried for 2 minutes.
+  - name: readings stop after 10m
+    interval: 15s
+    input_series:
+      - {series: 'up{instance="x",job="browserfleet"}', values: '1x600'}
+      - {series: 'browserfleet_api_instances_alive{instance="api",job="browserfleet"}', values: '0x40 _x20'}
+      - {series: 'browserfleet_outbox_oldest_pending_seconds{instance="pending",job="browserfleet"}', values: '301x40 _x20'}
+      - {series: 'browserfleet_queue_oldest_unexplained_wait_seconds{instance="stuck",job="browserfleet"}', values: '301x40 _x20'}
+      - {series: 'browserfleet_workers_online{instance="worker",job="browserfleet"}', values: '0x40 _x20'}
+      - {series: 'browserfleet_queued_jobs{reason="NO_WORKER_ONLINE",instance="worker",job="browserfleet"}', values: '1x40 _x20'}
+      - {series: 'browserfleet_queue_oldest_wait_seconds{instance="wait",job="browserfleet"}', values: '3601x40 _x20'}
+      - {series: 'browserfleet_queued_jobs{reason="NO_FREE_CAPACITY",instance="wait",job="browserfleet"}', values: '1x40 _x20'}
+      - {series: 'browserfleet_workers_online{instance="worker-a",job="browserfleet"}', values: '0x40 _x20'}
+      - {series: 'browserfleet_queued_jobs{reason="NO_WORKER_ONLINE",instance="worker-a",job="browserfleet"}', values: '1x60'}
+      - {series: 'browserfleet_workers_online{instance="worker-b",job="browserfleet"}', values: '0x60'}
+      - {series: 'browserfleet_queued_jobs{reason="NO_WORKER_ONLINE",instance="worker-b",job="browserfleet"}', values: '1x40 _x20'}
+      - {series: 'browserfleet_queue_oldest_wait_seconds{instance="wait-a",job="browserfleet"}', values: '3601x40 _x20'}
+      - {series: 'browserfleet_queued_jobs{reason="NO_FREE_CAPACITY",instance="wait-a",job="browserfleet"}', values: '1x60'}
+      - {series: 'browserfleet_queue_oldest_wait_seconds{instance="wait-b",job="browserfleet"}', values: '3601x60'}
+      - {series: 'browserfleet_queued_jobs{reason="NO_FREE_CAPACITY",instance="wait-b",job="browserfleet"}', values: '1x40 _x20'}
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 11m45s
+        exp_samples:
+          - {labels: 'ALERTS{alertname="BrowserFleetNoApiAlive",alertstate="firing",severity="critical",instance="api",job="browserfleet"}', value: 1}
+          - {labels: 'ALERTS{alertname="BrowserFleetMessagesNotPublished",alertstate="firing",severity="critical",instance="pending",job="browserfleet"}', value: 1}
+          - {labels: 'ALERTS{alertname="BrowserFleetSchedulerNotPlacing",alertstate="firing",severity="critical",instance="stuck",job="browserfleet"}', value: 1}
+          - {labels: 'ALERTS{alertname="BrowserFleetNoWorkerOnline",alertstate="firing",severity="critical",instance="worker",job="browserfleet"}', value: 1}
+          - {labels: 'ALERTS{alertname="BrowserFleetJobWaitingLong",alertstate="firing",severity="warning",instance="wait",job="browserfleet"}', value: 1}
+          - {labels: 'ALERTS{alertname="BrowserFleetNoWorkerOnline",alertstate="firing",severity="critical",instance="worker-a",job="browserfleet"}', value: 1}
+          - {labels: 'ALERTS{alertname="BrowserFleetNoWorkerOnline",alertstate="firing",severity="critical",instance="worker-b",job="browserfleet"}', value: 1}
+          - {labels: 'ALERTS{alertname="BrowserFleetJobWaitingLong",alertstate="firing",severity="warning",instance="wait-a",job="browserfleet"}', value: 1}
+          - {labels: 'ALERTS{alertname="BrowserFleetJobWaitingLong",alertstate="firing",severity="warning",instance="wait-b",job="browserfleet"}', value: 1}
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 12m
+
+  - name: queue wait, all jobs placed at 10m
+    interval: 15s
+    input_series:
+      - {series: 'up{instance="x",job="browserfleet"}', values: '1x600'}
+      - {series: 'browserfleet_queue_wait_seconds_bucket{le="300.0",instance="11-of-100",job="browserfleet"}', values: '0x39 89x300'}
+      - {series: 'browserfleet_queue_wait_seconds_count{instance="11-of-100",job="browserfleet"}', values: '0x39 100x300'}
+      - {series: 'browserfleet_queue_wait_seconds_bucket{le="300.0",instance="10-of-100",job="browserfleet"}', values: '0x39 90x300'}
+      - {series: 'browserfleet_queue_wait_seconds_count{instance="10-of-100",job="browserfleet"}', values: '0x39 100x300'}
+      - {series: 'browserfleet_queue_wait_seconds_bucket{le="300.0",instance="20-jobs",job="browserfleet"}', values: '0x39 0x300'}
+      - {series: 'browserfleet_queue_wait_seconds_count{instance="20-jobs",job="browserfleet"}', values: '0x39 20x300'}
+      - {series: 'browserfleet_queue_wait_seconds_bucket{le="300.0",instance="19-jobs",job="browserfleet"}', values: '0x39 0x300'}
+      - {series: 'browserfleet_queue_wait_seconds_count{instance="19-jobs",job="browserfleet"}', values: '0x39 19x300'}
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 14m45s
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 15m
+        exp_samples:
+          - {labels: 'ALERTS{alertname="BrowserFleetQueueWaitHigh",alertstate="firing",severity="warning",instance="11-of-100",job="browserfleet"}', value: 1}
+          - {labels: 'ALERTS{alertname="BrowserFleetQueueWaitHigh",alertstate="firing",severity="warning",instance="20-jobs",job="browserfleet"}', value: 1}
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 39m30s
+        exp_samples:
+          - {labels: 'ALERTS{alertname="BrowserFleetQueueWaitHigh",alertstate="firing",severity="warning",instance="11-of-100",job="browserfleet"}', value: 1}
+          - {labels: 'ALERTS{alertname="BrowserFleetQueueWaitHigh",alertstate="firing",severity="warning",instance="20-jobs",job="browserfleet"}', value: 1}
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 39m45s
+
+  - name: failures, all jobs ended at 10m
+    interval: 15s
+    input_series:
+      - {series: 'up{instance="x",job="browserfleet"}', values: '1x600'}
+      - {series: 'browserfleet_jobs_failed_total{category="workflow",instance="26-of-100",job="browserfleet"}', values: '0x39 26x300'}
+      - {series: 'browserfleet_jobs_completed_total{instance="26-of-100",job="browserfleet"}', values: '0x39 74x300'}
+      - {series: 'browserfleet_jobs_failed_total{category="workflow",instance="25-of-100",job="browserfleet"}', values: '0x39 25x300'}
+      - {series: 'browserfleet_jobs_completed_total{instance="25-of-100",job="browserfleet"}', values: '0x39 75x300'}
+      - {series: 'browserfleet_jobs_failed_total{category="workflow",instance="20-jobs",job="browserfleet"}', values: '0x39 10x300'}
+      - {series: 'browserfleet_jobs_completed_total{instance="20-jobs",job="browserfleet"}', values: '0x39 10x300'}
+      - {series: 'browserfleet_jobs_failed_total{category="workflow",instance="19-jobs",job="browserfleet"}', values: '0x39 10x300'}
+      - {series: 'browserfleet_jobs_completed_total{instance="19-jobs",job="browserfleet"}', values: '0x39 9x300'}
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 14m45s
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 15m
+        exp_samples:
+          - {labels: 'ALERTS{alertname="BrowserFleetFailureRateHigh",alertstate="firing",severity="warning",instance="26-of-100",job="browserfleet"}', value: 1}
+          - {labels: 'ALERTS{alertname="BrowserFleetFailureRateHigh",alertstate="firing",severity="warning",instance="20-jobs",job="browserfleet"}', value: 1}
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 69m30s
+        exp_samples:
+          - {labels: 'ALERTS{alertname="BrowserFleetFailureRateHigh",alertstate="firing",severity="warning",instance="26-of-100",job="browserfleet"}', value: 1}
+          - {labels: 'ALERTS{alertname="BrowserFleetFailureRateHigh",alertstate="firing",severity="warning",instance="20-jobs",job="browserfleet"}', value: 1}
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 69m45s
+
+  - name: lost and refused runs at 10m
+    interval: 15s
+    input_series:
+      - {series: 'up{instance="x",job="browserfleet"}', values: '1x600'}
+      - {series: 'browserfleet_job_duration_seconds_count{outcome="lost",instance="3-lost",job="browserfleet"}', values: '0x39 3x300'}
+      - {series: 'browserfleet_job_duration_seconds_count{outcome="lost",instance="2-lost",job="browserfleet"}', values: '0x39 2x300'}
+      - {series: 'browserfleet_jobs_failed_total{category="dispatch",instance="1-refused",job="browserfleet"}', values: '0x39 1x300'}
+      - {series: 'browserfleet_jobs_failed_total{category="dispatch",instance="0-refused",job="browserfleet"}', values: '0x39 0x300'}
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 9m45s
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 10m
+        exp_samples:
+          - {labels: 'ALERTS{alertname="BrowserFleetRunsLost",alertstate="firing",severity="warning",outcome="lost",instance="3-lost",job="browserfleet"}', value: 1}
+          - {labels: 'ALERTS{alertname="BrowserFleetDispatchesExhausted",alertstate="firing",severity="warning",category="dispatch",instance="1-refused",job="browserfleet"}', value: 1}
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 69m30s
+        exp_samples:
+          - {labels: 'ALERTS{alertname="BrowserFleetRunsLost",alertstate="firing",severity="warning",outcome="lost",instance="3-lost",job="browserfleet"}', value: 1}
+          - {labels: 'ALERTS{alertname="BrowserFleetDispatchesExhausted",alertstate="firing",severity="warning",category="dispatch",instance="1-refused",job="browserfleet"}', value: 1}
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 69m45s
