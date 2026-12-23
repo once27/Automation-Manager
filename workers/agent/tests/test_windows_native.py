@@ -48,6 +48,7 @@ from browserfleet_worker.protocol import (
 )
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import async_playwright
+from proxy_cases import BYPASSES, PROXIES
 from pydantic import ValidationError
 from server_replies import reply_to
 from test_client import registered
@@ -359,7 +360,7 @@ def test_a_bypassed_domain_covers_its_subdomains_as_no_proxy_does(
     monkeypatch.setenv(
         _PROXY_BYPASS,
         " corp.example, .lab.test ,,intranet,10.1.2.3,10.0.0.0/8,*.a.test,"
-        "b.test:8443,localhost",
+        "b.test:8443,.c.test:81,10.1.2.4:9000,[fd00::7]:8443,fd00::7,localhost",
     )
 
     assert _launched_with()["proxy"]["bypass"].split(",") == [
@@ -374,6 +375,12 @@ def test_a_bypassed_domain_covers_its_subdomains_as_no_proxy_does(
         "10.0.0.0/8",
         "*.a.test",
         "b.test:8443",
+        ".b.test:8443",
+        "c.test:81",
+        ".c.test:81",
+        "10.1.2.4:9000",
+        "[fd00::7]:8443",
+        "fd00::7",
         ".localhost",
     ]
 
@@ -434,6 +441,37 @@ def test_a_bypass_entry_cannot_bring_back_proxied_loopback(
     with pytest.raises(ValueError, match=_PROXY_BYPASS) as refused:
         WindowsNativeEnvironment()
 
+    assert _SECRET not in str(refused.value)
+
+
+@pytest.mark.parametrize(("value", "accepted"), [(v, w) for v, _, w in PROXIES])
+def test_the_proxies_that_a_worker_accepts(
+    value: str, accepted: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The same cases as the installer's (test_windows_installer.py).
+    monkeypatch.setenv(_PROXY_URL, value)
+
+    if accepted:
+        WindowsNativeEnvironment()
+        return
+    with pytest.raises(ValueError, match=_PROXY_URL) as refused:
+        WindowsNativeEnvironment()
+    assert _SECRET not in str(refused.value)
+    assert refused.value.__context__ is None
+
+
+@pytest.mark.parametrize(("value", "accepted"), [(v, w) for v, _, w in BYPASSES])
+def test_the_bypass_lists_that_a_worker_accepts(
+    value: str, accepted: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(_PROXY_URL, "http://proxy.corp.example:3128")
+    monkeypatch.setenv(_PROXY_BYPASS, value)
+
+    if accepted:
+        WindowsNativeEnvironment()
+        return
+    with pytest.raises(ValueError, match=_PROXY_BYPASS) as refused:
+        WindowsNativeEnvironment()
     assert _SECRET not in str(refused.value)
 
 
@@ -519,7 +557,7 @@ class _DiesAfterLaunch(FakeEnvironment, WindowsNativeEnvironment):
         "Browser.new_context: Target page, context or browser has been closed\n"
         "Browser logs:\n<launching> chrome.exe --headless "
         "--proxy-server=http://proxy:3128 "
-        "--proxy-bypass-list=localhost;intra;*.intra --no-sandbox-here\n"
+        "--proxy-bypass-list=localhost;intra:8080;*.intra:8080 --no-sandbox-here\n"
         "[pid=1][err] cannot resolve PROXY while asking intra and www.intra\n"
         "[pid=1][err] proxying through a proxy-like intranet"
     )
@@ -581,6 +619,20 @@ def test_an_ipv6_address_is_redacted_however_it_is_written(
     message = WindowsNativeEnvironment().public_error(PlaywrightError(text))
 
     assert message == expected.replace("X", "[redacted]")
+
+
+def test_localhost_in_the_list_is_no_name_to_hide(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The installer always gives it, so that a machine-wide list does not count.
+    monkeypatch.setenv(_PROXY_URL, "http://proxy:3128")
+    monkeypatch.setenv(_PROXY_BYPASS, "localhost")
+
+    message = WindowsNativeEnvironment().public_error(
+        PlaywrightError("no answer from http://localhost:8000/ through proxy")
+    )
+
+    assert message == "no answer from http://localhost:8000/ through [redacted]"
 
 
 def test_without_a_proxy_a_launch_error_is_reported_whole() -> None:
@@ -651,10 +703,15 @@ def test_chromium_proxies_job_pages_but_not_loopback_or_link_local(
 
     with _serving(proxy) as proxy_port, _serving(_Page) as page_port:
         monkeypatch.setenv(_PROXY_URL, f"http://127.0.0.1:{proxy_port}")
-        monkeypatch.setenv(_PROXY_BYPASS, "skipped.invalid")
+        monkeypatch.setenv(_PROXY_BYPASS, "skipped.invalid,skipped-port.invalid:8443")
         proxied = "http://job-page.invalid/"
         local = [f"http://127.0.0.1:{page_port}/", f"http://localhost:{page_port}/"]
-        skipped = ["http://skipped.invalid/", "http://sub.skipped.invalid/"]
+        skipped = [
+            "http://skipped.invalid/",
+            "http://sub.skipped.invalid/",
+            "http://skipped-port.invalid:8443/",
+            "http://sub.skipped-port.invalid:8443/",
+        ]
         link_local = ["http://169.254.77.77/", "http://[fe80::77]/"]
         secure = "https://secure-page.invalid/"
 

@@ -38,13 +38,32 @@ _PROXY_URL = re.compile(
 )
 # No "<", which would let "<-loopback>" in, and no ";", which separates rules.
 _BYPASS_ENTRY = re.compile(r"[A-Za-z0-9._*:/\[\]-]+")
+# One that names a host, with a port or not: no address, network or pattern.
+_BYPASS_NAME = re.compile(r"(?=.*[A-Za-z])[A-Za-z0-9._-]+(:[0-9]+)?")
 # As Playwright writes them into a command line, which its errors quote.
 _PROXY_SWITCH = re.compile(r"(--proxy-(?:server|bypass-list)=)\S*")
 _REDACTED = "[redacted]"
+# The last part of a host that Chromium reads as an IPv4 address, in any form.
+_NUMBER = re.compile(r"[0-9]+|0x[0-9a-f]*", re.IGNORECASE)
 # Without it Chromium follows Windows' own settings, automatic detection included, and
 # a proxy fetches pages past the firewall rules. "--no-proxy-server" does not do it in
 # the headless shell.
 _DIRECT = "--proxy-server=direct://"
+
+
+def _is_odd_address(host: str) -> bool:
+    """True for an IPv4 address that is not written as a.b.c.d.
+
+    Chromium takes 10.5 or 0x0a000005 and writes it in another way in its errors,
+    where ``public_error`` would not find it.
+    """
+    if _NUMBER.fullmatch(host.removesuffix(".").rsplit(".", 1)[-1]) is None:
+        return False
+    try:
+        ipaddress.IPv4Address(host)
+    except ValueError:
+        return True
+    return False
 
 
 def _browser_proxy() -> dict[str, str] | None:
@@ -56,10 +75,10 @@ def _browser_proxy() -> dict[str, str] | None:
     if not value:
         return None
     match = _PROXY_URL.fullmatch(value)
-    if match is None or not 0 < int(match[2]) < 65536:
+    if match is None or not 0 < int(match[2]) < 65536 or _is_odd_address(match[1]):
         raise ValueError(
             f"{PROXY_URL_VARIABLE} must be http://host:port, "
-            "with no user name or password"
+            "with no user name or password, and an IPv4 address as a.b.c.d"
         )
     # Unless a loopback name is bypassed, Playwright adds "<-loopback>", which
     # sends loopback and link-local requests to the proxy, past the host firewall.
@@ -75,7 +94,7 @@ def _browser_proxy() -> dict[str, str] | None:
             )
         # A name covers its subdomains, as in NO_PROXY. To Chromium it is one host.
         name = entry.lstrip(".")
-        if re.search("[A-Za-z]", name) and not set(name) & set("*/:[]"):
+        if _BYPASS_NAME.fullmatch(name):
             bypass += [name, f".{name}"]
         else:
             bypass.append(entry)
@@ -105,7 +124,7 @@ def _private_names(proxy: dict[str, str]) -> list[str]:
     server = proxy["server"].removeprefix("http://").rsplit(":", 1)[0]
     names = _spellings(server.strip("[]"))
     for entry in proxy["bypass"].split(","):
-        if entry == "localhost":  # ours, and no secret
+        if entry.lstrip(".") == "localhost":  # ours, and no secret
             continue
         name = entry.split("://")[-1]
         name = re.sub(r"^([^:]+|\[.*\]):[0-9]+$", r"\1", name)  # without a port
