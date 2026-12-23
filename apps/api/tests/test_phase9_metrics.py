@@ -929,6 +929,7 @@ def test_a_failed_history_reading_keeps_the_gauges(
         "job_attempts": "tenant_id, worker_id, status, lease_expires_at",
         "outbox_events": "status, created_at",
         "api_instances": "last_seen_at",
+        "scheduler_instances": "last_pass_at",
     }
     new_grants = {
         "outbox_events": "aggregate_type, aggregate_id, event_type, payload",

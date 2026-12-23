@@ -35,6 +35,7 @@ CASES = (
 ALERTS = {
     "BrowserFleetMetricsDown": "critical",
     "BrowserFleetNoApiAlive": "critical",
+    "BrowserFleetNoSchedulerAlive": "critical",
     "BrowserFleetMessagesNotPublished": "critical",
     "BrowserFleetSchedulerNotPlacing": "critical",
     "BrowserFleetNoWorkerOnline": "critical",
@@ -47,8 +48,8 @@ ALERTS = {
     "BrowserFleetOutboxCleanupStuck": "warning",
 }
 PROMQL_WORDS = {
-    "absent", "and", "ignoring", "increase", "last_over_time", "min_over_time",
-    "offset", "on", "or", "round", "sum", "unless",
+    "absent", "and", "ignoring", "increase", "last_over_time", "max_over_time",
+    "min_over_time", "offset", "on", "or", "round", "sum", "unless",
 }  # fmt: skip
 _LABEL_LIST = re.compile(r"\b(?:by|on|ignoring)\s*\(([^)]*)\)")
 _RULE = re.compile(
