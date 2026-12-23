@@ -624,7 +624,8 @@ def test_the_block_check_does_not_ask_the_proxy(
         result = _run("--all", cwd=tmp_path)
 
     assert "ok: headless Chromium opens" in result.stdout
-    assert "ERR_PROXY" not in result.stdout and "answered" not in result.stdout
+    # An answer says nothing: a cloud machine's metadata service gives one itself.
+    assert "ERR_PROXY" not in result.stdout
     assert result.stdout.count("link-local IPv") == 2
     assert [line for line in heard if "169.254" in line or "fe80" in line] == []
 
