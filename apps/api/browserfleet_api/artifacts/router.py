@@ -11,6 +11,8 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from browserfleet_api.artifacts.retention import not_expired
+from browserfleet_api.audit.actions import Action
+from browserfleet_api.audit.log import record
 from browserfleet_api.auth import APIKeyPrincipal, require_api_key
 from browserfleet_api.db.models import Artifact, Job
 from browserfleet_api.errors import APIError
@@ -89,6 +91,10 @@ def artifact_download_url(
     request: Request,
     session: Annotated[Session, Depends(_session)],
 ) -> DownloadUrlResponse:
+    """Sign a link and record who asked for it (ADR-0013).
+
+    What is done with the link is not recorded: storage serves the file itself.
+    """
     artifact = session.scalar(
         select(Artifact).where(
             Artifact.tenant_id == principal.tenant_id,
@@ -109,7 +115,18 @@ def artifact_download_url(
             code="ARTIFACT_STORAGE_UNAVAILABLE",
             message="Artifact storage is not configured.",
         )
-    return DownloadUrlResponse(
+    link = DownloadUrlResponse(
         url=store.download_url(artifact.object_key, expires=_DOWNLOAD_LIFETIME),
         expires_in_seconds=int(_DOWNLOAD_LIFETIME.total_seconds()),
     )
+    record(
+        session,
+        principal.actor,
+        tenant_id=principal.tenant_id,
+        action=Action.ARTIFACT_LINK_ISSUED,
+        target_id=artifact.id,
+        job_id=artifact.job_id,
+    )
+    # Before the answer: a link that could not be recorded is not given out.
+    session.commit()
+    return link

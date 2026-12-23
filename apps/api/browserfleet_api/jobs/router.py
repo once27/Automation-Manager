@@ -10,6 +10,8 @@ from sqlalchemy import exists, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from browserfleet_api.audit.actions import Action
+from browserfleet_api.audit.log import record
 from browserfleet_api.auth import APIKeyPrincipal, require_api_key
 from browserfleet_api.db.models import (
     Job,
@@ -810,20 +812,33 @@ def _mutate_job(
     operation: JobMutation,
     *,
     session: Session,
-    tenant_id: UUID,
+    principal: APIKeyPrincipal,
     job_id: UUID,
     expected_version: int,
+    action: Action,
+    **details: bool,
 ) -> JobDetailResponse:
+    """Change one job and record who asked, or neither (ADR-0013)."""
     try:
         with session.begin():
             job = operation(
                 session,
-                tenant_id=tenant_id,
+                tenant_id=principal.tenant_id,
                 job_id=job_id,
                 expected_version=expected_version,
             )
             workflow, family = _workflow_for_job(session, job)
             result = _detail(job, workflow, family)
+            # A repeated cancel succeeds and changes nothing.
+            if job.version != expected_version:
+                record(
+                    session,
+                    principal.actor,
+                    tenant_id=principal.tenant_id,
+                    action=action,
+                    target_id=job.id,
+                    **details,
+                )
     except JobDomainError as error:
         _raise_job_error(error)
     return result
@@ -845,9 +860,10 @@ def cancel_job_route(
     result = _mutate_job(
         cancel_job,
         session=session,
-        tenant_id=principal.tenant_id,
+        principal=principal,
         job_id=job_id,
         expected_version=_parse_if_match(if_match),
+        action=Action.JOB_CANCEL_REQUESTED,
     )
     _set_etag(response, result.version)
     return result
@@ -873,9 +889,11 @@ def retry_job_route(
     result = _mutate_job(
         partial(retry_failed_job, confirm_unknown_outcome=confirm_unknown_outcome),
         session=session,
-        tenant_id=principal.tenant_id,
+        principal=principal,
         job_id=job_id,
         expected_version=_parse_if_match(if_match),
+        action=Action.JOB_RETRY_REQUESTED,
+        confirmed_unknown_outcome=confirm_unknown_outcome,
     )
     _set_etag(response, result.version)
     return result

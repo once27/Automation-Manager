@@ -1,4 +1,4 @@
-"""Write the audit log: one row for each administrative change (ADR-0013).
+"""Write the audit log: one row for each recorded change or link (ADR-0013).
 
 The row is added to the transaction of the change, so there is never one without the
 other: a change that cannot be recorded does not happen. Record it last, while the
@@ -123,6 +123,8 @@ def _log(
         ids["request_id"] = actor.request_id
     if target_type is TargetType.WORKER:
         ids["worker_id"] = target_id
+    elif target_type is TargetType.JOB:
+        ids["job_id"] = target_id
     # Every detail passed ``checked_details``, so none is text that somebody typed.
     logger.info(
         "audit entry %s: %s on %s %s by %s %s",
