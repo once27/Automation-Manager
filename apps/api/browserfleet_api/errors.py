@@ -1,5 +1,6 @@
 """Shared API error responses for control-plane requests."""
 
+import re
 from typing import Any
 from uuid import uuid4
 
@@ -7,6 +8,11 @@ from fastapi import Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
+
+# What a client may read back of a name it made up. Keys and credentials are longer.
+_PLAIN_NAME = re.compile(r"[A-Za-z0-9_.-]{1,40}")
+_HIDDEN_NAME = "(unknown field)"  # not a plain name, so never a client's own
+_MAX_VALIDATION_ERRORS = 20
 
 
 class APIError(Exception):
@@ -53,17 +59,29 @@ async def api_error_handler(request: Request, error: APIError) -> JSONResponse:
     return response
 
 
+def _safe_location(item: dict[str, Any]) -> list[str]:
+    """Where the error is. Only the name of an unknown field comes from the client."""
+    location = [str(part) for part in item.get("loc", ())]
+    if (
+        item.get("type") == "extra_forbidden"
+        and location
+        and not _PLAIN_NAME.fullmatch(location[-1])
+    ):
+        location[-1] = _HIDDEN_NAME
+    return location
+
+
 async def validation_error_handler(
     request: Request, error: RequestValidationError
 ) -> JSONResponse:
-    """Return validation locations without echoing any submitted values."""
+    """Return the first validation errors without echoing any submitted values."""
     request_id = _request_id(request)
     safe_errors = [
         {
-            "location": [str(part) for part in item.get("loc", ())],
+            "location": _safe_location(item),
             "code": str(item.get("type", "invalid")),
         }
-        for item in error.errors()
+        for item in error.errors()[:_MAX_VALIDATION_ERRORS]
     ]
     response = JSONResponse(
         status_code=422,
