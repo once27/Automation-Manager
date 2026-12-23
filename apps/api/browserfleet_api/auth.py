@@ -58,7 +58,7 @@ def require_api_key(required_scope: str) -> Callable[..., APIKeyPrincipal]:
 
         raw_key = credentials.credentials
         if not raw_key or len(raw_key) > 4096:
-            raise _invalid_api_key()
+            raise invalid_api_key()
 
         session_factory = request.app.state.session_factory
         key_hash = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
@@ -78,7 +78,7 @@ def require_api_key(required_scope: str) -> Callable[..., APIKeyPrincipal]:
             row = session.execute(statement).one_or_none()
 
         if row is None or row[1] != "active":
-            raise _invalid_api_key()
+            raise invalid_api_key()
 
         api_key = row[0]
         # For the log only. The row's ID says nothing about the key itself.
@@ -115,7 +115,8 @@ def require_api_key(required_scope: str) -> Callable[..., APIKeyPrincipal]:
     return dependency
 
 
-def _invalid_api_key() -> APIError:
+def invalid_api_key() -> APIError:
+    """The answer for a key that is unknown, revoked, expired or of no active tenant."""
     return APIError(
         status_code=401,
         code="INVALID_API_KEY",

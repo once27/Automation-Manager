@@ -90,6 +90,12 @@ class ApiKey(UUIDPrimaryKey, CreatedAt, Base):
         CheckConstraint(
             "length(key_prefix) BETWEEN 1 AND 16", name="ck_api_keys_prefix_length"
         ),
+        ForeignKeyConstraint(
+            ["tenant_id", "replaced_by_id"],
+            ["api_keys.tenant_id", "api_keys.id"],
+            ondelete="RESTRICT",
+            name="fk_api_keys_replaced_by",
+        ),
     )
 
     tenant_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
@@ -102,6 +108,8 @@ class ApiKey(UUIDPrimaryKey, CreatedAt, Base):
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # The key that a rotation issued in place of this one.
+    replaced_by_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True))
 
 
 Index("ix_api_keys_tenant_prefix", ApiKey.tenant_id, ApiKey.key_prefix)

@@ -1,21 +1,21 @@
 """Local administration commands for the BrowserFleet API."""
 
 import argparse
-import hashlib
 import re
-import secrets
 import sys
 from collections.abc import Callable
 from uuid import UUID
 
 from sqlalchemy import select
 
+from browserfleet_api.api_keys.cli import add_api_key_commands
+from browserfleet_api.api_keys.service import create_key
 from browserfleet_api.artifacts.cli import add_artifact_commands
 from browserfleet_api.audit.actions import Action
 from browserfleet_api.audit.cli import add_audit_commands
 from browserfleet_api.audit.log import cli_actor, record
 from browserfleet_api.db.config import get_database_url
-from browserfleet_api.db.models import ApiKey, Tenant
+from browserfleet_api.db.models import Tenant
 from browserfleet_api.db.session import create_engine, create_session_factory
 from browserfleet_api.scopes import SCOPES
 from browserfleet_api.workers.pools import MAX_CONCURRENCY, find_pool
@@ -103,6 +103,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     add_artifact_commands(commands, tenant_slug=_tenant_slug)
     add_audit_commands(commands, tenant_slug=_tenant_slug)
+    add_api_key_commands(commands, tenant_slug=_tenant_slug)
     tenant_limit = commands.add_parser(
         "set-tenant-limit",
         help="limit how many of a tenant's jobs may be on workers at once",
@@ -127,8 +128,6 @@ def _provision_tenant_key(
 ) -> tuple[UUID, str]:
     """Create or reuse an active tenant and issue one secret API key."""
     granted_scopes = _select_scopes(scopes)
-    raw_key = f"bf_{secrets.token_urlsafe(32)}"
-    secret_hash = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
     actor = cli_actor()
     engine = create_engine(get_database_url())
     session_factory = create_session_factory(engine)
@@ -146,15 +145,6 @@ def _provision_tenant_key(
                     "refusing to issue a key"
                 )
 
-            api_key = ApiKey(
-                tenant_id=tenant.id,
-                name=key_name,
-                key_prefix=raw_key[:16],
-                secret_hash=secret_hash,
-                scopes=granted_scopes,
-            )
-            session.add(api_key)
-            session.flush()
             if is_new:
                 record(
                     session,
@@ -163,21 +153,20 @@ def _provision_tenant_key(
                     action=Action.TENANT_CREATED,
                     target_id=tenant.id,
                 )
-            record(
+            issued = create_key(
                 session,
                 actor,
                 tenant_id=tenant.id,
-                action=Action.API_KEY_CREATED,
-                target_id=api_key.id,
+                name=key_name,
                 scopes=granted_scopes,
-                expires_at=api_key.expires_at,
+                expires_at=None,
             )
             tenant_id = tenant.id
     finally:
         engine.dispose()
 
     # Return the secret only after the transaction committed successfully.
-    return tenant_id, raw_key
+    return tenant_id, issued.secret
 
 
 def _select_scopes(scopes: list[str] | None) -> list[str]:
