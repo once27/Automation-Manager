@@ -1,0 +1,196 @@
+"""The actions the audit log knows, and the details each one carries.
+
+A detail is an ID, a number, a yes or no, a time or a word from a fixed list. Text
+that somebody typed is refused, so there is nothing to redact later: a name or a
+label is read from the row that ``target_id`` names.
+"""
+
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from enum import StrEnum
+from typing import Any, cast
+from uuid import UUID
+
+from browserfleet_api.scopes import SCOPES
+from browserfleet_api.workers.provisioning import (
+    WORKER_ENVIRONMENTS,
+    WORKER_PLATFORMS,
+)
+
+# As in ck_workers_status.
+WORKER_STATUSES = (
+    "REGISTERING",
+    "ONLINE",
+    "BUSY",
+    "DRAINING",
+    "OFFLINE",
+    "DISABLED",
+    "ERROR",
+)
+POOL_FIELDS = ("description", "labels", "max_concurrency")
+
+
+class Action(StrEnum):
+    TENANT_CREATED = "tenant.created"
+    TENANT_JOB_LIMIT_CHANGED = "tenant.job_limit_changed"
+    TENANT_ARTIFACT_RETENTION_CHANGED = "tenant.artifact_retention_changed"
+    API_KEY_CREATED = "api_key.created"
+    WORKER_REGISTERED = "worker.registered"
+    WORKER_ENABLED = "worker.enabled"
+    WORKER_DISABLED = "worker.disabled"
+    WORKER_DRAIN_REQUESTED = "worker.drain_requested"
+    WORKER_POOL_CHANGED = "worker.pool_changed"
+    WORKER_REGION_CHANGED = "worker.region_changed"
+    POOL_CREATED = "worker_pool.created"
+    POOL_UPDATED = "worker_pool.updated"
+    WORKFLOW_CREATED = "workflow.created"
+    WORKFLOW_VERSION_CREATED = "workflow.version_created"
+    WORKFLOW_DISABLED = "workflow.disabled"
+
+
+class TargetType(StrEnum):
+    TENANT = "tenant"
+    API_KEY = "api_key"
+    WORKER = "worker"
+    WORKER_POOL = "worker_pool"
+    WORKFLOW = "workflow"
+
+
+class AuditDetailError(TypeError):
+    """A detail that the action does not have, lacks, or cannot hold.
+
+    A mistake in the calling code. The message names the detail, never its value.
+    """
+
+
+# Return what the JSON column stores, or raise ``TypeError``.
+Check = Callable[[Any], Any]
+
+
+def _id(value: Any) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, UUID):
+        raise TypeError("must be a UUID")
+    return str(value)
+
+
+def _number(value: Any) -> int | None:
+    if value is not None and type(value) is not int:
+        raise TypeError("must be an integer")
+    return value
+
+
+def _flag(value: Any) -> bool:
+    if type(value) is not bool:
+        raise TypeError("must be a boolean")
+    return value
+
+
+def _time(value: Any) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, datetime) or value.tzinfo is None:
+        raise TypeError("must be a time with a zone")
+    return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+
+def _word(*allowed: str) -> Check:
+    def check(value: Any) -> str:
+        if not isinstance(value, str) or value not in allowed:
+            raise TypeError("must be one of a fixed list of words")
+        return str(value)
+
+    return check
+
+
+def _words(*allowed: str) -> Check:
+    word = _word(*allowed)
+
+    def check(value: Any) -> list[str]:
+        if not isinstance(value, list | tuple):
+            raise TypeError("must be a list of words")
+        return [word(item) for item in cast(list[Any], value)]
+
+    return check
+
+
+@dataclass(frozen=True, slots=True)
+class ActionSpec:
+    target_type: TargetType
+    details: Mapping[str, Check]
+
+
+_PREVIOUS_STATUS: Mapping[str, Check] = {"previous_status": _word(*WORKER_STATUSES)}
+_WORKFLOW_VERSION: Mapping[str, Check] = {"version_id": _id, "retry_safe": _flag}
+
+SPECS: Mapping[Action, ActionSpec] = {
+    Action.TENANT_CREATED: ActionSpec(TargetType.TENANT, {}),
+    # Null means no limit.
+    Action.TENANT_JOB_LIMIT_CHANGED: ActionSpec(
+        TargetType.TENANT, {"old_limit": _number, "new_limit": _number}
+    ),
+    # Days: null means the platform's default, 0 forever. ``changed`` and ``expired``
+    # count existing artifacts, and are null when it was not applied to them.
+    Action.TENANT_ARTIFACT_RETENTION_CHANGED: ActionSpec(
+        TargetType.TENANT,
+        {
+            "old_days": _number,
+            "new_days": _number,
+            "applied_to_existing": _flag,
+            "changed": _number,
+            "expired": _number,
+        },
+    ),
+    Action.API_KEY_CREATED: ActionSpec(
+        TargetType.API_KEY, {"scopes": _words(*SCOPES), "expires_at": _time}
+    ),
+    Action.WORKER_REGISTERED: ActionSpec(
+        TargetType.WORKER,
+        {
+            "platform": _word(*WORKER_PLATFORMS),
+            "environment": _word(*WORKER_ENVIRONMENTS),
+            "max_concurrency": _number,
+            "pool_id": _id,
+        },
+    ),
+    Action.WORKER_ENABLED: ActionSpec(TargetType.WORKER, _PREVIOUS_STATUS),
+    Action.WORKER_DISABLED: ActionSpec(TargetType.WORKER, _PREVIOUS_STATUS),
+    Action.WORKER_DRAIN_REQUESTED: ActionSpec(TargetType.WORKER, _PREVIOUS_STATUS),
+    Action.WORKER_POOL_CHANGED: ActionSpec(
+        TargetType.WORKER, {"old_pool_id": _id, "new_pool_id": _id}
+    ),
+    # A region is text that an operator typed, so only whether it was removed.
+    Action.WORKER_REGION_CHANGED: ActionSpec(TargetType.WORKER, {"cleared": _flag}),
+    Action.POOL_CREATED: ActionSpec(
+        TargetType.WORKER_POOL, {"max_concurrency": _number}
+    ),
+    Action.POOL_UPDATED: ActionSpec(
+        TargetType.WORKER_POOL,
+        {
+            "changed_fields": _words(*POOL_FIELDS),
+            "old_max_concurrency": _number,
+            "new_max_concurrency": _number,
+        },
+    ),
+    # The target is the family; the version is a detail.
+    Action.WORKFLOW_CREATED: ActionSpec(TargetType.WORKFLOW, _WORKFLOW_VERSION),
+    Action.WORKFLOW_VERSION_CREATED: ActionSpec(TargetType.WORKFLOW, _WORKFLOW_VERSION),
+    Action.WORKFLOW_DISABLED: ActionSpec(TargetType.WORKFLOW, {}),
+}
+
+
+def checked_details(action: Action, details: Mapping[str, Any]) -> dict[str, Any]:
+    """The details as they are stored: exactly those of the action, each checked."""
+    checks = SPECS[action].details
+    if details.keys() != checks.keys():
+        wrong = sorted(details.keys() ^ checks.keys())
+        raise AuditDetailError(f"{action}: missing or unknown details {wrong}")
+    stored: dict[str, Any] = {}
+    for name, check in checks.items():
+        try:
+            stored[name] = check(details[name])
+        except TypeError as error:
+            raise AuditDetailError(f"{action}: {name} {error}") from None
+    return stored

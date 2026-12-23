@@ -11,9 +11,10 @@ from fastapi import Depends, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import or_, select, update
 
+from browserfleet_api.audit.log import Actor
 from browserfleet_api.db.models import ApiKey, Tenant
 from browserfleet_api.errors import APIError
-from browserfleet_api.structured_logs import bind_log_context
+from browserfleet_api.structured_logs import as_uuid, bind_log_context
 
 _bearer_scheme = HTTPBearer(auto_error=False)
 # Bounds the writes a busy key causes; last_used_at is only this precise.
@@ -27,6 +28,15 @@ class APIKeyPrincipal:
     tenant_id: UUID
     api_key_id: UUID
     scopes: frozenset[str]
+    # Of the request that presented the key; None in an app without the middleware.
+    request_id: UUID | None = None
+
+    @property
+    def actor(self) -> Actor:
+        """Who the audit log names for what this request changes."""
+        return Actor(
+            "api_key", api_key_id=self.api_key_id, request_id=self.request_id
+        )
 
 
 def require_api_key(required_scope: str) -> Callable[..., APIKeyPrincipal]:
@@ -99,6 +109,7 @@ def require_api_key(required_scope: str) -> Callable[..., APIKeyPrincipal]:
             tenant_id=api_key.tenant_id,
             api_key_id=api_key.id,
             scopes=scopes,
+            request_id=as_uuid(getattr(request.state, "request_id", None)),
         )
 
     return dependency

@@ -24,6 +24,8 @@ from starlette.concurrency import run_in_threadpool
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from browserfleet_api.artifacts.storage import ArtifactStore
+from browserfleet_api.audit.actions import Action
+from browserfleet_api.audit.log import record
 from browserfleet_api.auth import APIKeyPrincipal, require_api_key
 from browserfleet_api.db.models import Worker
 from browserfleet_api.errors import APIError
@@ -706,6 +708,17 @@ def register_worker_identity(
             hostname=body.hostname,
             max_concurrency=body.max_concurrency,
         )
+        record(
+            session,
+            principal.actor,
+            tenant_id=principal.tenant_id,
+            action=Action.WORKER_REGISTERED,
+            target_id=worker.id,
+            platform=body.platform,
+            environment=body.environment,
+            max_concurrency=body.max_concurrency,
+            pool_id=None,
+        )
     response.headers["Cache-Control"] = "no-store"
     return WorkerRegistrationResponse(
         worker=WorkerResponse.model_validate(worker), credential=credential
@@ -784,6 +797,7 @@ async def _set_enabled(
             tenant_id=principal.tenant_id,
             worker_id=worker_id,
             enabled=enabled,
+            actor=principal.actor,
         )
     except WorkerConnectionError:
         raise APIError(
@@ -837,6 +851,7 @@ async def drain_worker(
             request.app.state.session_factory,
             tenant_id=principal.tenant_id,
             worker_id=worker_id,
+            actor=principal.actor,
         )
     except WorkerConnectionError:
         raise APIError(

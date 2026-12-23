@@ -19,6 +19,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from broker_support import FakeBroker, delivery_pipeline
+from browserfleet_api.audit.log import SYSTEM
 from browserfleet_api.broker.consumer import DeliveryHandler
 from browserfleet_api.broker.publisher import publish_pass
 from browserfleet_api.db.models import (
@@ -680,7 +681,11 @@ def test_the_socket_of_a_disabled_worker_says_why(
     with _connect(client, tenant) as socket:
         Worker(socket, tenant).register()
         set_worker_enabled(
-            factory, tenant_id=tenant.id, worker_id=tenant.worker_id, enabled=False
+            factory,
+            tenant_id=tenant.id,
+            worker_id=tenant.worker_id,
+            enabled=False,
+            actor=SYSTEM,
         )
         assert client.portal is not None
         client.portal.call(

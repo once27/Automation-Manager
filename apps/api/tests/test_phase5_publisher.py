@@ -18,6 +18,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from broker_support import FakeBroker
+from browserfleet_api.audit.log import SYSTEM
 from browserfleet_api.broker.publisher import claim_batch, publish_pass, run_publisher
 from browserfleet_api.broker.transport import BrokerUnavailable
 from browserfleet_api.db.models import Job, JobAttempt, JobEvent, OutboxEvent
@@ -139,7 +140,9 @@ def test_drain_and_disable_write_a_worker_row_in_their_transaction(
     factory = create_session_factory(migrated_engine)
     tenant_id = _tenant_id(migrated_engine, seed)
 
-    request_worker_drain(factory, tenant_id=tenant_id, worker_id=seed.worker_id)
+    request_worker_drain(
+        factory, tenant_id=tenant_id, worker_id=seed.worker_id, actor=SYSTEM
+    )
     [drain] = _outbox(migrated_engine, "worker.drain_requested")
     assert drain.aggregate_type == "worker"
     assert drain.aggregate_id == seed.worker_id
@@ -149,12 +152,20 @@ def test_drain_and_disable_write_a_worker_row_in_their_transaction(
     }
 
     set_worker_enabled(
-        factory, tenant_id=tenant_id, worker_id=seed.worker_id, enabled=False
+        factory,
+        tenant_id=tenant_id,
+        worker_id=seed.worker_id,
+        enabled=False,
+        actor=SYSTEM,
     )
     assert len(_outbox(migrated_engine, "worker.disabled")) == 1
     # Enabling needs no message (D46).
     set_worker_enabled(
-        factory, tenant_id=tenant_id, worker_id=seed.worker_id, enabled=True
+        factory,
+        tenant_id=tenant_id,
+        worker_id=seed.worker_id,
+        enabled=True,
+        actor=SYSTEM,
     )
     assert len(_outbox(migrated_engine, "worker.disabled")) == 1
     assert len(_outbox(migrated_engine)) == 2
@@ -352,6 +363,7 @@ def test_an_unroutable_drain_is_marked_published(
         create_session_factory(migrated_engine),
         tenant_id=tenant_id,
         worker_id=seed.worker_id,
+        actor=SYSTEM,
     )
     broker = FakeBroker()
 

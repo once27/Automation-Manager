@@ -38,6 +38,7 @@ from browserfleet_api.workers.pools import (
     check_labels,
     check_name,
     create_pool,
+    edit_pool,
     get_pool,
     move_worker,
     pool_version,
@@ -207,7 +208,10 @@ def create_worker_pool(
     try:
         with session.begin():
             pool = create_pool(
-                session, tenant_id=principal.tenant_id, **body.model_dump()
+                session,
+                principal.actor,
+                tenant_id=principal.tenant_id,
+                **body.model_dump(),
             )
     except PoolNameTakenError:
         raise APIError(
@@ -277,8 +281,9 @@ def edit_worker_pool(
                     code="WORKER_POOL_VERSION_MISMATCH",
                     message="The worker pool has changed since it was read.",
                 )
-            for name, value in body.model_dump(exclude_unset=True).items():
-                setattr(pool, name, value)
+            edit_pool(
+                session, principal.actor, pool, body.model_dump(exclude_unset=True)
+            )
     except PoolNotFoundError:
         raise _pool_not_found() from None
     return _pool_response(pool, response)
@@ -296,6 +301,7 @@ def set_worker_pool(
         with session.begin():
             worker = move_worker(
                 session,
+                principal.actor,
                 tenant_id=principal.tenant_id,
                 worker_id=worker_id,
                 pool_id=body.pool_id,

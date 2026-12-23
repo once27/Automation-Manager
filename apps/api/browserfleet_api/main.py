@@ -18,6 +18,7 @@ from browserfleet_api.artifacts.retention import (
 )
 from browserfleet_api.artifacts.router import router as artifacts_router
 from browserfleet_api.artifacts.storage import load_artifact_store
+from browserfleet_api.audit.router import router as audit_router
 from browserfleet_api.broker.config import load_broker_settings
 from browserfleet_api.broker.consumer import DeliveryRuntime
 from browserfleet_api.broker.transport import aio_pika_consumer
@@ -150,6 +151,7 @@ app.include_router(jobs_router)
 app.include_router(artifacts_router)
 app.include_router(workers_router)
 app.include_router(worker_pools_router)
+app.include_router(audit_router)
 
 
 @app.get("/health", tags=["health"])

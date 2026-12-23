@@ -18,6 +18,8 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from browserfleet_api.audit.actions import Action
+from browserfleet_api.audit.log import record
 from browserfleet_api.auth import APIKeyPrincipal, require_api_key
 from browserfleet_api.db.models import Workflow, WorkflowFamily
 from browserfleet_api.errors import APIError
@@ -240,6 +242,15 @@ def create_workflow(
             session.flush()
             session.refresh(family)
             session.refresh(version)
+            record(
+                session,
+                principal.actor,
+                tenant_id=principal.tenant_id,
+                action=Action.WORKFLOW_CREATED,
+                target_id=family.id,
+                version_id=version.id,
+                retry_safe=version.retry_safe,
+            )
             result = _workflow_detail(family, [version])
     except IntegrityError as error:
         _raise_integrity_conflict(error)
@@ -327,6 +338,15 @@ def create_workflow_version(
             session.add(version)
             session.flush()
             session.refresh(version)
+            record(
+                session,
+                principal.actor,
+                tenant_id=principal.tenant_id,
+                action=Action.WORKFLOW_VERSION_CREATED,
+                target_id=family.id,
+                version_id=version.id,
+                retry_safe=version.retry_safe,
+            )
             result = _version_response(version)
     except IntegrityError as error:
         _raise_integrity_conflict(error)
@@ -342,5 +362,13 @@ def disable_workflow(
     """Disable a family without mutating historical versions or jobs."""
     with session.begin():
         family = _get_family(session, principal.tenant_id, workflow_id, lock=True)
-        family.enabled = False
+        if family.enabled:
+            family.enabled = False
+            record(
+                session,
+                principal.actor,
+                tenant_id=principal.tenant_id,
+                action=Action.WORKFLOW_DISABLED,
+                target_id=family.id,
+            )
     return Response(status_code=status.HTTP_204_NO_CONTENT)

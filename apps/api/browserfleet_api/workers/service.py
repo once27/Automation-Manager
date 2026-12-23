@@ -17,6 +17,8 @@ from sqlalchemy.sql import ColumnElement
 from browserfleet_api.artifacts.keys import artifact_object_key, screenshot_artifact_id
 from browserfleet_api.artifacts.retention import new_artifact_expiry
 from browserfleet_api.artifacts.storage import ArtifactStore
+from browserfleet_api.audit.actions import Action
+from browserfleet_api.audit.log import Actor, record
 from browserfleet_api.db.models import (
     Artifact,
     Job,
@@ -462,8 +464,12 @@ def set_worker_enabled(
     tenant_id: UUID,
     worker_id: UUID,
     enabled: bool,
+    actor: Actor,
 ) -> Worker:
-    """Enable or disable one tenant-owned worker without trusting client tenancy."""
+    """Enable or disable one tenant-owned worker without trusting client tenancy.
+
+    Recorded in the audit log even if it already was so: its connection is dropped.
+    """
     now = datetime.now(UTC)
     with session_factory.begin() as session:
         worker = session.scalar(
@@ -473,6 +479,7 @@ def set_worker_enabled(
         )
         if worker is None:
             raise WorkerConnectionError
+        previous = worker.status
         if enabled:
             worker.status = "OFFLINE"
             worker.disabled_at = None
@@ -485,11 +492,23 @@ def set_worker_enabled(
             # Written with the change, so the process that holds the socket hears
             # about it even when this one does not (D19). Enabling needs no message.
             _append_worker_outbox(session, worker, "worker.disabled")
+        record(
+            session,
+            actor,
+            tenant_id=tenant_id,
+            action=Action.WORKER_ENABLED if enabled else Action.WORKER_DISABLED,
+            target_id=worker.id,
+            previous_status=previous,
+        )
         return worker
 
 
 def request_worker_drain(
-    session_factory: sessionmaker[Session], *, tenant_id: UUID, worker_id: UUID
+    session_factory: sessionmaker[Session],
+    *,
+    tenant_id: UUID,
+    worker_id: UUID,
+    actor: Actor,
 ) -> Worker:
     """Persist a drain request so it survives WebSocket reconnection."""
     with session_factory.begin() as session:
@@ -500,8 +519,17 @@ def request_worker_drain(
         )
         if worker is None or worker.status == "DISABLED":
             raise WorkerConnectionError
+        previous = worker.status
         worker.status = "DRAINING"
         _append_worker_outbox(session, worker, "worker.drain_requested")
+        record(
+            session,
+            actor,
+            tenant_id=tenant_id,
+            action=Action.WORKER_DRAIN_REQUESTED,
+            target_id=worker.id,
+            previous_status=previous,
+        )
         return worker
 
 

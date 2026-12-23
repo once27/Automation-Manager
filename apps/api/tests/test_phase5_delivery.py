@@ -19,6 +19,7 @@ from uuid import UUID, uuid4
 import pytest
 from broker_support import FakeBroker, FakeDelivery, FakeQueue, delivery_pipeline
 from browserfleet_api.artifacts.router import router as artifacts_router
+from browserfleet_api.audit.log import SYSTEM
 from browserfleet_api.broker.consumer import DeliveryHandler
 from browserfleet_api.broker.publisher import publish_pass
 from browserfleet_api.db.models import (
@@ -887,6 +888,7 @@ def test_drain_reaches_the_process_holding_the_socket(
             create_session_factory(migrated_engine),
             tenant_id=tenant_id,
             worker_id=seed.worker_id,
+            actor=SYSTEM,
         )
         message = websocket.receive_json()
     assert message["message_type"] == "worker.drain"
@@ -911,6 +913,7 @@ def test_disable_closes_the_socket_in_another_process(
             tenant_id=tenant_id,
             worker_id=seed.worker_id,
             enabled=False,
+            actor=SYSTEM,
         )
         with pytest.raises(WebSocketDisconnect):
             while True:
@@ -929,7 +932,9 @@ def test_a_drain_is_dropped_when_the_worker_is_no_longer_draining(
         with Session(migrated_engine) as session:
             tenant_id = session.get_one(Worker, seed.worker_id).tenant_id
         factory = create_session_factory(migrated_engine)
-        request_worker_drain(factory, tenant_id=tenant_id, worker_id=seed.worker_id)
+        request_worker_drain(
+            factory, tenant_id=tenant_id, worker_id=seed.worker_id, actor=SYSTEM
+        )
         with Session(migrated_engine) as session, session.begin():
             session.get_one(Worker, seed.worker_id).status = "ONLINE"
         sends = _spy_sends(client)
@@ -955,6 +960,7 @@ def test_disabled_worker_is_dropped_by_its_next_heartbeat(
             tenant_id=tenant_id,
             worker_id=seed.worker_id,
             enabled=False,
+            actor=SYSTEM,
         )
         ws.send_text(
             _envelope(

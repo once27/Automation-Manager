@@ -10,6 +10,8 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from browserfleet_api.artifacts.retention import KEEP_FOREVER
+from browserfleet_api.audit.actions import Action
+from browserfleet_api.audit.log import cli_actor, record
 from browserfleet_api.db.config import get_database_url
 from browserfleet_api.db.models import MAX_ARTIFACT_RETENTION_DAYS, Artifact, Tenant
 from browserfleet_api.db.session import create_engine, create_session_factory
@@ -102,11 +104,25 @@ def _set_artifact_retention(args: argparse.Namespace) -> str:
                 f"Tenant '{args.tenant_slug}' artifact retention: "
                 f"{_policy_text(previous)} -> {_policy_text(policy)}"
             )
+            changed = expired = None
             if args.apply_to_existing and policy is not None:
                 changed, expired = _apply_to_existing(session, tenant.id, policy)
                 text += (
                     f"\n{changed} existing artifact(s) changed; "
                     f"{expired} expired at once"
+                )
+            if previous != policy or changed:
+                record(
+                    session,
+                    cli_actor(),
+                    tenant_id=tenant.id,
+                    action=Action.TENANT_ARTIFACT_RETENTION_CHANGED,
+                    target_id=tenant.id,
+                    old_days=previous,
+                    new_days=policy,
+                    applied_to_existing=args.apply_to_existing,
+                    changed=changed,
+                    expired=expired,
                 )
     except OperationalError as error:
         # 57014: the statement timeout above.

@@ -11,9 +11,13 @@ from uuid import UUID
 from sqlalchemy import select
 
 from browserfleet_api.artifacts.cli import add_artifact_commands
+from browserfleet_api.audit.actions import Action
+from browserfleet_api.audit.cli import add_audit_commands
+from browserfleet_api.audit.log import cli_actor, record
 from browserfleet_api.db.config import get_database_url
 from browserfleet_api.db.models import ApiKey, Tenant
 from browserfleet_api.db.session import create_engine, create_session_factory
+from browserfleet_api.scopes import SCOPES
 from browserfleet_api.workers.pools import MAX_CONCURRENCY, find_pool
 from browserfleet_api.workers.pools_cli import add_pool_commands, pool_name, region
 from browserfleet_api.workers.provisioning import (
@@ -24,16 +28,7 @@ from browserfleet_api.workers.provisioning import (
 )
 
 _BOOTSTRAP_SCOPES = ("workflow:read", "workflow:write")
-_AVAILABLE_SCOPES = (
-    "workflow:read",
-    "workflow:write",
-    "job:read",
-    "job:write",
-    "worker:read",
-    "worker:write",
-    "worker:provision",
-    "pool:write",
-)
+_AVAILABLE_SCOPES = SCOPES
 _SLUG_PATTERN = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\Z")
 
 
@@ -107,6 +102,7 @@ def _parser() -> argparse.ArgumentParser:
         commands, tenant_slug=_tenant_slug, positive_int=_positive_int
     )
     add_artifact_commands(commands, tenant_slug=_tenant_slug)
+    add_audit_commands(commands, tenant_slug=_tenant_slug)
     tenant_limit = commands.add_parser(
         "set-tenant-limit",
         help="limit how many of a tenant's jobs may be on workers at once",
@@ -133,11 +129,13 @@ def _provision_tenant_key(
     granted_scopes = _select_scopes(scopes)
     raw_key = f"bf_{secrets.token_urlsafe(32)}"
     secret_hash = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
+    actor = cli_actor()
     engine = create_engine(get_database_url())
     session_factory = create_session_factory(engine)
     try:
         with session_factory.begin() as session:
             tenant = session.scalar(select(Tenant).where(Tenant.slug == tenant_slug))
+            is_new = tenant is None
             if tenant is None:
                 tenant = Tenant(name=tenant_name, slug=tenant_slug)
                 session.add(tenant)
@@ -157,6 +155,23 @@ def _provision_tenant_key(
             )
             session.add(api_key)
             session.flush()
+            if is_new:
+                record(
+                    session,
+                    actor,
+                    tenant_id=tenant.id,
+                    action=Action.TENANT_CREATED,
+                    target_id=tenant.id,
+                )
+            record(
+                session,
+                actor,
+                tenant_id=tenant.id,
+                action=Action.API_KEY_CREATED,
+                target_id=api_key.id,
+                scopes=granted_scopes,
+                expires_at=api_key.expires_at,
+            )
             tenant_id = tenant.id
     finally:
         engine.dispose()
@@ -212,6 +227,16 @@ def _set_tenant_limit(*, tenant_slug: str, limit: int | None) -> int | None:
                 raise ValueError(f"Tenant '{tenant_slug}' does not exist")
             previous = tenant.max_concurrent_jobs
             tenant.max_concurrent_jobs = limit
+            if previous != limit:
+                record(
+                    session,
+                    cli_actor(),
+                    tenant_id=tenant.id,
+                    action=Action.TENANT_JOB_LIMIT_CHANGED,
+                    target_id=tenant.id,
+                    old_limit=previous,
+                    new_limit=limit,
+                )
     finally:
         engine.dispose()
     return previous
@@ -262,6 +287,17 @@ def _provision_worker(
                     else find_pool(session, tenant_id=tenant.id, name=pool).id
                 ),
                 region=region,
+            )
+            record(
+                session,
+                cli_actor(),
+                tenant_id=tenant.id,
+                action=Action.WORKER_REGISTERED,
+                target_id=worker.id,
+                platform=platform,
+                environment=environment,
+                max_concurrency=max_concurrency,
+                pool_id=worker.pool_id,
             )
             tenant_id = tenant.id
             worker_id = worker.id

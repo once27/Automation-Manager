@@ -32,8 +32,9 @@ def create_worker(
 ) -> tuple[Worker, str]:
     """Add an offline worker and return it with its one-time credential.
 
-    Only the credential's hash is stored. The caller owns the transaction and
-    must not reveal the credential unless it commits.
+    Only the credential's hash is stored. The caller owns the transaction, records
+    the worker in the audit log, and must not reveal the credential unless it
+    commits.
     """
     check_compatible(platform, environment)
     raw_credential = f"bfw_{secrets.token_urlsafe(32)}"
