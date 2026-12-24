@@ -648,7 +648,7 @@ function Start-Pretended {
     $launcher = [IO.File]::ReadAllText((Join-Path (Get-ReleasePath $sim.Release) 'workers\windows\launch.py'))
     $stays = -not $launcher.Contains('raise SystemExit(1)') -and -not (Get-AppliedProxy).Url.EndsWith(':2222') -and
         -not (Read-Shared (Join-Path $DataRoot 'config\worker.json')).Contains($WrongCredential)
-    [IO.File]::AppendAllText((Join-Path $DataRoot "logs\$ServiceName.err.log"), "2026-12-23 10:00:00 started`n")
+    [IO.File]::AppendAllText((Join-Path $DataRoot "logs\$ServiceName.err.log"), '{"timestamp":"2026-12-23T10:00:00.000Z","level":"INFO","service":"worker","logger":"browserfleet_worker.main","message":"started"}' + "`n")
     $sim.State = if ($stays) { 'Running' } else { 'Stopped' }
 }
 function Invoke-Native($Program, $Arguments) {

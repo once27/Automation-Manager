@@ -14,6 +14,7 @@ import threading
 import time
 from collections.abc import Callable, Coroutine
 from contextlib import suppress
+from contextvars import Context
 from pathlib import Path
 from types import FrameType
 from typing import Any
@@ -23,6 +24,7 @@ import psutil
 from browserfleet_worker.agent.execution_manager import ExecutionManager
 from browserfleet_worker.client import WorkerClient
 from browserfleet_worker.config import WorkerConfig, load_config
+from browserfleet_worker.debug_switches import remove_debug_switches
 from browserfleet_worker.environments.base import BrowserEnvironment
 from browserfleet_worker.environments.headed_check import (
     check_headed,
@@ -39,6 +41,11 @@ from browserfleet_worker.environments.windows_native import (
     WindowsNativeEnvironment,
     check_browsers,
 )
+from browserfleet_worker.structured_logs import (
+    configure_logging,
+    set_worker_identity,
+    stop_reason,
+)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -52,7 +59,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--log-timestamps",
         action="store_true",
-        help="for a log that nothing else puts the time on, such as a file",
+        help="has no effect: every line has its time. Accepted so that a service "
+        "definition written for an older release still starts the worker",
     )
     return parser
 
@@ -170,7 +178,9 @@ class _Shutdown:
         self._deadline.start()
         if self._loop is not None:
             with suppress(RuntimeError):  # the loop has already closed
-                self._loop.call_soon_threadsafe(self._stop_on_loop)
+                # Of its own: a signal arrives in the middle of any job, and what is
+                # called here would otherwise be logged with that job's IDs.
+                self._loop.call_soon_threadsafe(self._stop_on_loop, context=Context())
 
     def _stop_on_loop(self) -> None:
         # Read here, on the loop: another thread could miss a task just being made.
@@ -333,6 +343,7 @@ def _on_windows() -> bool:
 
 async def _run(config_path: Path, shutdown: _Shutdown) -> None:
     config = load_config(config_path)
+    set_worker_identity(config.worker_id, config.credential.get_secret_value())
     log = logging.getLogger(__name__)
     viewer = os.environ.get("BROWSERFLEET_VIEWER") == "1"
     if config.environment == "windows_native":
@@ -431,16 +442,24 @@ def main(argv: list[str] | None = None) -> int:
     """Run until the server, a signal or a Windows console event stops the worker."""
 
     args = _parser().parse_args(argv)
-    line = "%(levelname)s %(name)s: %(message)s"
-    logging.basicConfig(
-        level=getattr(logging, args.log_level),
-        format=f"%(asctime)s {line}" if args.log_timestamps else line,
-    )
+    log = logging.getLogger(__name__)
+    try:
+        configure_logging(getattr(logging, args.log_level))
+    except ValueError as error:
+        log.error("worker stopped: %s", stop_reason(error))
+        return 1
     # At DEBUG, websockets logs the handshake headers, which carry the worker's
     # credential, and both ends of each message, which can carry a signed upload URL.
     logging.getLogger("websockets").setLevel(
         max(logging.INFO, logging.getLogger().getEffectiveLevel())
     )
+    # ``__main__`` has done this already; here for another way in, and to say so.
+    if removed := remove_debug_switches():
+        log.warning(
+            "ignoring the environment variable(s) %s: Playwright would write page "
+            "addresses to this log",
+            ", ".join(removed),
+        )
     shutdown = _Shutdown()
     try:
         # Set by the Windows service definition only.
@@ -448,7 +467,11 @@ def main(argv: list[str] | None = None) -> int:
             shutdown.stop_with_parent()
         asyncio.run(_run(args.config, shutdown))
     except (OSError, ValueError, RuntimeError) as error:
-        logging.getLogger(__name__).error("worker stopped: %s", error)
+        reason = stop_reason(error)
+        if reason is None:  # a library's, which may quote a setting: say where
+            log.error("worker stopped: %s", type(error).__name__, exc_info=error)
+        else:
+            log.error("worker stopped: %s", reason or type(error).__name__)
         return 1
     finally:
         shutdown.restore()

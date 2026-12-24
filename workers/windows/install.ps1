@@ -908,12 +908,16 @@ function Show-ProxyUse([hashtable]$Setting, [string]$From) {
     Write-Host "proxy: the one $From, for the worker's connection, its uploads and job pages. It must itself block cloud metadata services: the firewall rules cannot see what a proxy fetches, and the check does not try it."
 }
 
+# An escaped line break or other character in the worker's log, JSON or text. Its last
+# letter or digit is not part of the word after it, unless its backslash is escaped too.
+$EscapeBefore = '(?<=(?<!\\)(?:\\\\)*\\(?-i:[bfnrt]|x[0-9a-f]{2}|u[0-9a-f]{4}|U[0-9a-f]{8}))'
+
 # Before a log or a process is shown: Chromium's command line has the proxy in it, and
 # Playwright's errors quote that.
 function Hide-ProxyValue([string]$Text) {
     $Text = $Text -replace '(--proxy-(?:server|bypass-list)=)\S*', '$1[redacted]'
     foreach ($name in @($ProxyNames | Sort-Object Length -Descending)) {
-        $Text = $Text -replace "(?<![\w-])$([regex]::Escape($name))(?![\w-])", '[redacted]'
+        $Text = $Text -replace "(?:(?<![\w-])|$EscapeBefore)$([regex]::Escape($name))(?![\w-])", '[redacted]'
     }
     return $Text
 }

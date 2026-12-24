@@ -599,6 +599,9 @@ def test_job_that_breaks_as_shutdown_arrives_is_reported_as_the_shutdown() -> No
 # The command line in a child process, with a client that will not stop cleanly.
 _STUCK_WORKER = """
 import asyncio, signal, sys, time
+from types import SimpleNamespace
+from uuid import uuid4
+from pydantic import SecretStr
 from browserfleet_worker import main as main_module
 
 main_module._SHUTDOWN_DEADLINE_SECONDS = 1
@@ -618,7 +621,9 @@ class Client:
         asyncio.get_running_loop().run_in_executor(None, time.sleep, 30)
 
 # Only what the command reads of it: a plain worker, with the client below.
-main_module.load_config = lambda path: type("Config", (), {"environment": "docker"})()
+main_module.load_config = lambda path: SimpleNamespace(
+    environment="docker", worker_id=uuid4(), credential=SecretStr("c" * 32)
+)
 main_module.WorkerClient = Client
 sys.exit(main_module.main(["--config", "worker.json"]))
 """

@@ -894,7 +894,7 @@ function Invoke-Checks([string]$Work, [hashtable]$Api) {
     $written = @(Get-ChildItem -Path $logs, (Join-Path $InstallRoot 'service') -File |
             Where-Object { $_.Extension -eq '.log' -or $_.Extension -eq '.xml' })
     $errors = Read-Shared (Join-Path $logs "$ServiceName.err.log")
-    Assert-That ($errors -match '(?m)^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d') 'the log has no times'
+    Assert-That ($errors -match '(?m)^\{"timestamp": ?"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d') 'the log has no times'
     foreach ($file in $written) {
         $text = Read-Shared $file.FullName
         foreach ($secret in @($Credential, $WrongCredential)) {

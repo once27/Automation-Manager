@@ -163,6 +163,8 @@ def load_config(path: Path) -> WorkerConfig:
         payload = json.loads(raw)
     except OSError as error:
         raise ValueError(f"unable to read config file: {path}") from error
+    except UnicodeDecodeError as error:  # such as UTF-16, from a Windows editor
+        raise ValueError(f"config file is not UTF-8 text: {path}") from error
     except json.JSONDecodeError as error:
         raise ValueError(f"config file is not valid JSON: {path}") from error
     try:

@@ -284,7 +284,9 @@ def _assert_stopped_without_secrets(
 ) -> None:
     output = result.stdout + result.stderr
     assert result.returncode == 1
-    assert "ERROR browserfleet_worker.main: worker stopped: " in output
+    stopped = json.loads(result.stderr.splitlines()[-1])
+    assert (stopped["level"], stopped["logger"]) == ("ERROR", "browserfleet_worker.main")
+    assert stopped["message"].startswith("worker stopped: ")
     for secret in (_CREDENTIAL, *secrets):
         assert secret not in output
 
