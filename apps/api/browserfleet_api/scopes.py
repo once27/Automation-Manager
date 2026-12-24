@@ -1,4 +1,7 @@
-"""Every scope an API key can have."""
+"""Every scope an API key can have, and the roles that stand for some of them."""
+
+from collections.abc import Mapping
+from typing import Literal
 
 SCOPES = (
     "workflow:read",
@@ -13,3 +16,25 @@ SCOPES = (
     "key:read",
     "key:write",
 )
+
+Role = Literal["viewer", "operator", "admin"]
+
+# What each role gives a new key. The key stores the scopes, not the role, so a change
+# here reaches later keys only. What a role leaves out hands out a secret, decides what
+# may run or where, or shows who may do what (ADR-0014).
+_VIEWER = ("workflow:read", "job:read", "worker:read")
+_OPERATOR = (*_VIEWER, "job:write", "worker:write")
+_ADMIN = (
+    *_OPERATOR,
+    "workflow:write",
+    "worker:provision",
+    "pool:write",
+    "audit:read",
+    "key:read",
+    "key:write",
+)
+ROLE_SCOPES: Mapping[Role, tuple[str, ...]] = {
+    "viewer": _VIEWER,
+    "operator": _OPERATOR,
+    "admin": _ADMIN,
+}
