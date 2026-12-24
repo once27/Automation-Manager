@@ -130,7 +130,171 @@ tests:
       - expr: ALERTS{alertstate="firing"}
         eval_time: 3m
 
+  # Stopped at 5m: the exporter counts it for 60 seconds more. One alert, not two.
   - name: the scheduler is stopped
+    interval: 15s
+    input_series:
+      - {series: 'up{instance="x:1",job="browserfleet"}', values: '1x600'}
+      - {series: 'browserfleet_scheduler_instances_alive{instance="x:1",job="browserfleet"}', values: '1x23 0x100'}
+      - {series: 'browserfleet_queue_oldest_unexplained_wait_seconds{instance="x:1",job="browserfleet"}', values: '0x20 0+15x100'}
+      - {series: 'browserfleet_outbox_oldest_pending_seconds{instance="x:1",job="browserfleet"}', values: '0x200'}
+      - {series: 'browserfleet_queue_wait_seconds_count{instance="x:1",job="browserfleet"}', values: '0+1x20 20x100'}
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 7m45s
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 8m
+        exp_samples:
+          - {labels: 'ALERTS{alertname="BrowserFleetNoSchedulerAlive",alertstate="firing",severity="critical",instance="x:1",job="browserfleet"}', value: 1}
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 20m
+        exp_samples:
+          - {labels: 'ALERTS{alertname="BrowserFleetNoSchedulerAlive",alertstate="firing",severity="critical",instance="x:1",job="browserfleet"}', value: 1}
+
+  - name: the scheduler is stopped and there are no counters
+    interval: 15s
+    input_series:
+      - {series: 'up{instance="x:1",job="browserfleet"}', values: '1x600'}
+      - {series: 'browserfleet_scheduler_instances_alive{instance="x:1",job="browserfleet"}', values: '1x23 0x100'}
+      - {series: 'browserfleet_queue_oldest_unexplained_wait_seconds{instance="x:1",job="browserfleet"}', values: '0x20 0+15x100'}
+      - {series: 'browserfleet_outbox_oldest_pending_seconds{instance="x:1",job="browserfleet"}', values: '0x200'}
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 7m45s
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 20m
+        exp_samples:
+          - {labels: 'ALERTS{alertname="BrowserFleetNoSchedulerAlive",alertstate="firing",severity="critical",instance="x:1",job="browserfleet"}', value: 1}
+
+  - name: the scheduler never ran
+    interval: 15s
+    input_series:
+      - {series: 'up{instance="x:1",job="browserfleet"}', values: '1x600'}
+      - {series: 'browserfleet_scheduler_instances_alive{instance="x:1",job="browserfleet"}', values: '0x100'}
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 1m45s
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 2m
+        exp_samples:
+          - {labels: 'ALERTS{alertname="BrowserFleetNoSchedulerAlive",alertstate="firing",severity="critical",instance="x:1",job="browserfleet"}', value: 1}
+
+  - name: the scheduler restarts in 90 seconds
+    interval: 15s
+    input_series:
+      - {series: 'up{instance="x:1",job="browserfleet"}', values: '1x600'}
+      - {series: 'browserfleet_scheduler_instances_alive{instance="x:1",job="browserfleet"}', values: '1x20 0x5 1x40'}
+      - {series: 'browserfleet_queue_oldest_unexplained_wait_seconds{instance="x:1",job="browserfleet"}', values: '0x20 0+15x5 0x40'}
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 6m30s
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 8m
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 10m
+
+  - name: one of two schedulers stops
+    interval: 15s
+    input_series:
+      - {series: 'up{instance="x:1",job="browserfleet"}', values: '1x600'}
+      - {series: 'browserfleet_scheduler_instances_alive{instance="x:1",job="browserfleet"}', values: '2x20 1x100'}
+      - {series: 'browserfleet_queue_oldest_unexplained_wait_seconds{instance="x:1",job="browserfleet"}', values: '0x200'}
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 20m
+
+  - name: the scheduler works but does not place jobs
+    interval: 15s
+    input_series:
+      - {series: 'up{instance="x:1",job="browserfleet"}', values: '1x600'}
+      - {series: 'browserfleet_scheduler_instances_alive{instance="x:1",job="browserfleet"}', values: '1x200'}
+      - {series: 'browserfleet_queue_oldest_unexplained_wait_seconds{instance="x:1",job="browserfleet"}', values: '0x20 0+15x100'}
+      - {series: 'browserfleet_outbox_oldest_pending_seconds{instance="x:1",job="browserfleet"}', values: '0x200'}
+      - {series: 'browserfleet_queue_wait_seconds_count{instance="x:1",job="browserfleet"}', values: '0+1x20 20x100'}
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 10m
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 11m30s
+        exp_samples:
+          - {labels: 'ALERTS{alertname="BrowserFleetSchedulerNotPlacing",alertstate="firing",severity="critical",instance="x:1",job="browserfleet"}', value: 1}
+
+  # A sign of life counts for 60 seconds, so with longer rounds the count goes up and down.
+  # The alert must fire all the same, and stay on: 40 evaluations in 10 minutes.
+  - name: rounds of the scheduler take about 105 seconds
+    interval: 15s
+    input_series:
+      - {series: 'up{instance="x:1",job="browserfleet"}', values: '1x600'}
+      - {series: 'browserfleet_scheduler_instances_alive{instance="x:1",job="browserfleet"}', values: '1x3 0x2 1x3 0x2 1x3 0x2 1x3 0x2 1x3 0x2 1x3 0x2 1x3 0x2 1x3 0x2 1x3 0x2 1x3 0x2 1x3 0x2 1x3 0x2'}
+      - {series: 'browserfleet_queue_oldest_unexplained_wait_seconds{instance="x:1",job="browserfleet"}', values: '400+15x200'}
+      - {series: 'browserfleet_outbox_oldest_pending_seconds{instance="x:1",job="browserfleet"}', values: '0x200'}
+      - {series: 'browserfleet_queue_wait_seconds_count{instance="x:1",job="browserfleet"}', values: '20x200'}
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 15m
+        exp_samples:
+          - {labels: 'ALERTS{alertname="BrowserFleetSchedulerNotPlacing",alertstate="firing",severity="critical",instance="x:1",job="browserfleet"}', value: 1}
+      - expr: count_over_time(ALERTS{alertname="BrowserFleetSchedulerNotPlacing",alertstate="firing"}[10m])
+        eval_time: 15m
+        exp_samples:
+          - {labels: '{alertname="BrowserFleetSchedulerNotPlacing",alertstate="firing",severity="critical",instance="x:1",job="browserfleet"}', value: 40}
+
+  - name: rounds of the scheduler take about 165 seconds
+    interval: 15s
+    input_series:
+      - {series: 'up{instance="x:1",job="browserfleet"}', values: '1x600'}
+      - {series: 'browserfleet_scheduler_instances_alive{instance="x:1",job="browserfleet"}', values: '1x3 0x6 1x3 0x6 1x3 0x6 1x3 0x6 1x3 0x6 1x3 0x6 1x3 0x6 1x3 0x6'}
+      - {series: 'browserfleet_queue_oldest_unexplained_wait_seconds{instance="x:1",job="browserfleet"}', values: '400+15x200'}
+      - {series: 'browserfleet_outbox_oldest_pending_seconds{instance="x:1",job="browserfleet"}', values: '0x200'}
+      - {series: 'browserfleet_queue_wait_seconds_count{instance="x:1",job="browserfleet"}', values: '20x200'}
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 15m
+        exp_samples:
+          - {labels: 'ALERTS{alertname="BrowserFleetSchedulerNotPlacing",alertstate="firing",severity="critical",instance="x:1",job="browserfleet"}', value: 1}
+      - expr: count_over_time(ALERTS{alertname="BrowserFleetSchedulerNotPlacing",alertstate="firing"}[10m])
+        eval_time: 15m
+        exp_samples:
+          - {labels: '{alertname="BrowserFleetSchedulerNotPlacing",alertstate="firing",severity="critical",instance="x:1",job="browserfleet"}', value: 40}
+
+  # It stops at 10m and is back at 20m15s, still without placing. Never two alerts.
+  - name: a scheduler that does not place jobs stops and comes back
+    interval: 15s
+    input_series:
+      - {series: 'up{instance="x:1",job="browserfleet"}', values: '1x600'}
+      - {series: 'browserfleet_scheduler_instances_alive{instance="x:1",job="browserfleet"}', values: '1x40 0x39 1x40'}
+      - {series: 'browserfleet_queue_oldest_unexplained_wait_seconds{instance="x:1",job="browserfleet"}', values: '400+15x200'}
+      - {series: 'browserfleet_outbox_oldest_pending_seconds{instance="x:1",job="browserfleet"}', values: '0x200'}
+      - {series: 'browserfleet_queue_wait_seconds_count{instance="x:1",job="browserfleet"}', values: '20x200'}
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 11m45s
+        exp_samples:
+          - {labels: 'ALERTS{alertname="BrowserFleetSchedulerNotPlacing",alertstate="firing",severity="critical",instance="x:1",job="browserfleet"}', value: 1}
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 12m
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 12m15s
+        exp_samples:
+          - {labels: 'ALERTS{alertname="BrowserFleetNoSchedulerAlive",alertstate="firing",severity="critical",instance="x:1",job="browserfleet"}', value: 1}
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 20m
+        exp_samples:
+          - {labels: 'ALERTS{alertname="BrowserFleetNoSchedulerAlive",alertstate="firing",severity="critical",instance="x:1",job="browserfleet"}', value: 1}
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 20m15s
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 21m
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 21m15s
+        exp_samples:
+          - {labels: 'ALERTS{alertname="BrowserFleetSchedulerNotPlacing",alertstate="firing",severity="critical",instance="x:1",job="browserfleet"}', value: 1}
+      - expr: max_over_time(count(ALERTS{alertstate="firing"})[25m:15s])
+        eval_time: 25m
+        exp_samples:
+          - {labels: '{}', value: 1}
+
+  - name: an exporter from before the sign of life
     interval: 15s
     input_series:
       - {series: 'up{instance="x:1",job="browserfleet"}', values: '1x600'}
@@ -143,21 +307,7 @@ tests:
       - expr: ALERTS{alertstate="firing"}
         eval_time: 11m30s
         exp_samples:
-          - labels: 'ALERTS{alertname="BrowserFleetSchedulerNotPlacing",alertstate="firing",severity="critical",instance="x:1",job="browserfleet"}'
-            value: 1
-
-  - name: the scheduler is stopped and there are no counters
-    interval: 15s
-    input_series:
-      - {series: 'up{instance="x:1",job="browserfleet"}', values: '1x600'}
-      - {series: 'browserfleet_queue_oldest_unexplained_wait_seconds{instance="x:1",job="browserfleet"}', values: '0x20 0+15x100'}
-      - {series: 'browserfleet_outbox_oldest_pending_seconds{instance="x:1",job="browserfleet"}', values: '0x200'}
-    promql_expr_test:
-      - expr: ALERTS{alertstate="firing"}
-        eval_time: 11m30s
-        exp_samples:
-          - labels: 'ALERTS{alertname="BrowserFleetSchedulerNotPlacing",alertstate="firing",severity="critical",instance="x:1",job="browserfleet"}'
-            value: 1
+          - {labels: 'ALERTS{alertname="BrowserFleetSchedulerNotPlacing",alertstate="firing",severity="critical",instance="x:1",job="browserfleet"}', value: 1}
 
   # A backlog above its scan leaves some jobs without a reason.
   - name: the scheduler places jobs but not the oldest
@@ -171,6 +321,21 @@ tests:
       - expr: ALERTS{alertstate="firing"}
         eval_time: 20m
 
+  # The scheduler pauses then, which is a normal round of its loop.
+  - name: the publisher is stopped and the scheduler waits for it
+    interval: 15s
+    input_series:
+      - {series: 'up{instance="x:1",job="browserfleet"}', values: '1x600'}
+      - {series: 'browserfleet_queue_oldest_unexplained_wait_seconds{instance="x:1",job="browserfleet"}', values: '0x20 0+15x100'}
+      - {series: 'browserfleet_outbox_oldest_pending_seconds{instance="x:1",job="browserfleet"}', values: '0x20 0+15x100'}
+      - {series: 'browserfleet_queue_wait_seconds_count{instance="x:1",job="browserfleet"}', values: '20x200'}
+      - {series: 'browserfleet_scheduler_instances_alive{instance="x:1",job="browserfleet"}', values: '1x200'}
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 20m
+        exp_samples:
+          - {labels: 'ALERTS{alertname="BrowserFleetMessagesNotPublished",alertstate="firing",severity="critical",instance="x:1",job="browserfleet"}', value: 1}
+
   - name: the publisher and the scheduler are stopped
     interval: 15s
     input_series:
@@ -178,12 +343,14 @@ tests:
       - {series: 'browserfleet_queue_oldest_unexplained_wait_seconds{instance="x:1",job="browserfleet"}', values: '0x20 0+15x100'}
       - {series: 'browserfleet_outbox_oldest_pending_seconds{instance="x:1",job="browserfleet"}', values: '0x20 0+15x100'}
       - {series: 'browserfleet_queue_wait_seconds_count{instance="x:1",job="browserfleet"}', values: '20x200'}
+      - {series: 'browserfleet_scheduler_instances_alive{instance="x:1",job="browserfleet"}', values: '1x20 0x200'}
     promql_expr_test:
       - expr: ALERTS{alertstate="firing"}
         eval_time: 20m
         exp_samples:
           - labels: 'ALERTS{alertname="BrowserFleetMessagesNotPublished",alertstate="firing",severity="critical",instance="x:1",job="browserfleet"}'
             value: 1
+          - {labels: 'ALERTS{alertname="BrowserFleetNoSchedulerAlive",alertstate="firing",severity="critical",instance="x:1",job="browserfleet"}', value: 1}
 
   - name: an idle platform without workers
     interval: 15s

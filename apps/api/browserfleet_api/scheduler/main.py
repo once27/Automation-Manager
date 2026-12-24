@@ -5,6 +5,7 @@ dispatches that ran out of lease, ends the runs of workers that have gone silent
 and the waiting jobs that are past their deadline, queues the retries whose delay has passed and places queued jobs on workers. It
 talks to
 PostgreSQL only: it never connects to a worker, an API process or the broker.
+After each round in which every step worked it records a sign of life there.
 Several copies may run; every step is a row lock and a recheck. If a period is set, a
 thread beside these steps deletes jobs that ended long ago (``jobs/retention.py``).
 """
@@ -28,6 +29,7 @@ from browserfleet_api.scheduler.dispatch import PLACE_LIMIT, Dispatcher
 from browserfleet_api.scheduler.expiry import PASS_LIMIT, expire_dispatches
 from browserfleet_api.scheduler.loss import LossPass
 from browserfleet_api.scheduler.promotion import promote_due_retries
+from browserfleet_api.scheduler.sign_of_life import SignOfLife
 from browserfleet_api.structured_logs import configure_logging
 from browserfleet_api.tracing import start_tracing, stop_tracing
 
@@ -75,8 +77,10 @@ def run(
         ("promotion", promote, PASS_LIMIT),
         ("dispatch", place, PLACE_LIMIT),
     )
+    sign = SignOfLife(session_factory)
     while not stop.is_set():
         busy = False
+        worked = True
         for name, work, full in passes:
             try:
                 done = work(session_factory)
@@ -84,10 +88,12 @@ def run(
                 # A database outage must not end the process: the next pass retries.
                 logger.exception("scheduler pass failed; retrying (%s)", name)
                 done = 0
+                worked = False
             if done >= full:
                 busy = True
+        sign.round_ended(worked=worked)
         if not busy:
-            stop.wait(interval)
+            sign.wait(stop, interval)
 
 
 def main() -> int:

@@ -25,6 +25,7 @@ from browserfleet_api.db.models import (
     ApiInstance,
     JobAttempt,
     OutboxEvent,
+    Tenant,
     WorkerPool,
 )
 from browserfleet_api.db.session import create_session_factory
@@ -249,7 +250,52 @@ def test_the_oldest_wait_without_a_reason_leaves_out_what_the_scheduler_explaine
     wait = _get(samples, "queue_oldest_unexplained_wait_seconds")
     assert wait is not None and 300 <= wait < 420
     everything = _get(samples, "queue_oldest_wait_seconds")
-    assert everything is not None and everything >= 6000
+    assert everything is not None and 5000 <= everything < 5120
+
+
+def test_jobs_of_a_suspended_tenant_are_not_in_the_queue_numbers(
+    migrated_engine: Engine, exporter_engine: Engine
+) -> None:
+    with Session(migrated_engine) as session, session.begin():
+        tenant = make_tenant(session)
+        _, workflow = make_workflow(session, tenant)
+        suspended = make_tenant(session, status="suspended")
+        _, theirs = make_workflow(session, suspended)
+        for owner, version, age, reason in (
+            (tenant, workflow, 300, "NO_FREE_CAPACITY"),
+            # Marked before the suspension; nothing takes the mark away.
+            (suspended, theirs, 9000, "NO_WORKER_ONLINE"),
+            (suspended, theirs, 8000, None),
+        ):
+            job = make_job(session, owner, version)
+            job.created_at = job.updated_at = _ago(age)
+            job.scheduling_reason = reason
+        make_job(session, suspended, theirs).status = "RUNNING"
+        suspended_id = suspended.id
+
+    def check(no_worker: int, none: int, apart: int, wait: float) -> None:
+        samples = _scrape(exporter_engine)
+        assert _get(samples, "queued_jobs", reason="NO_FREE_CAPACITY") == 1
+        assert _get(samples, "queued_jobs", reason="NO_WORKER_ONLINE") == no_worker
+        assert _get(samples, "queued_jobs", reason="none") == none
+        assert _get(samples, "queued_jobs_suspended") == apart
+        oldest = _get(samples, "queue_oldest_wait_seconds")
+        assert oldest is not None and wait <= oldest < wait + 120
+        # Every unfinished job, whoever it belongs to.
+        assert _get(samples, "queue_depth", status="QUEUED") == 3
+        assert _get(samples, "queue_depth", status="RUNNING") == 1
+        by_reason = sum(
+            value
+            for (name, _), value in samples.items()
+            if name == "browserfleet_queued_jobs"
+        )
+        assert by_reason + apart == 3
+
+    check(no_worker=0, none=0, apart=2, wait=300)
+    with Session(migrated_engine) as session, session.begin():
+        session.get_one(Tenant, suspended_id).status = "active"
+    # They count again at once, with their true age.
+    check(no_worker=1, none=1, apart=0, wait=9000)
 
 
 def test_a_running_scheduler_leaves_no_unplaceable_job_unexplained(
@@ -288,6 +334,8 @@ def test_an_empty_database_reports_zeros(exporter_engine: Engine) -> None:
 
     assert _get(samples, "queue_oldest_wait_seconds") == 0
     assert _get(samples, "queue_oldest_unexplained_wait_seconds") == 0
+    assert _get(samples, "queued_jobs_suspended") == 0
+    assert _get(samples, "scheduler_instances_alive") == 0
     assert _get(samples, "outbox_oldest_pending_seconds") == 0
     assert _get(samples, "workers_online") == 0
     assert _get(samples, "worker_capacity") == 0
@@ -351,8 +399,6 @@ def test_metrics_report_online_workers_active_jobs_and_usage(
 
 
 def worker_tenant(session: Session, worker: Any) -> Any:
-    from browserfleet_api.db.models import Tenant
-
     return session.get_one(Tenant, worker.tenant_id)
 
 

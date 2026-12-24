@@ -13,7 +13,7 @@ running in this database, so a very long one (a dump) delays it.
 Additive only. Downgrade drops both indexes and loses no data.
 
 Revision ID: b3f8d2a6c471
-Revises: e4b1d7a90c36
+Revises: f1a6c3e98d27
 Create Date: 2026-12-23
 """
 
@@ -22,7 +22,7 @@ from collections.abc import Sequence
 from alembic import op
 
 revision: str = "b3f8d2a6c471"
-down_revision: str | None = "e4b1d7a90c36"
+down_revision: str | None = "f1a6c3e98d27"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

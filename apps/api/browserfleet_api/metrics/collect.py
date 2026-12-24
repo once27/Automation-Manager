@@ -17,12 +17,14 @@ from browserfleet_api.db.models import (
     ApiInstance,
     Job,
     OutboxEvent,
+    SchedulerInstance,
     Tenant,
     Worker,
 )
 from browserfleet_api.liveness import GAP_SECONDS
 from browserfleet_api.scheduler import eligibility
 from browserfleet_api.scheduler.capacity import active_counts, capacity_limit
+from browserfleet_api.scheduler.sign_of_life import ALIVE_SECONDS
 from browserfleet_api.workers.usage import read_usage
 
 PREFIX = "browserfleet_"
@@ -78,6 +80,7 @@ def _known(counts: Counter[str], names: tuple[str, ...]) -> dict[str, float]:
 def _jobs(session: Session) -> list[Metric]:
     states: Counter[str] = Counter()
     reasons: Counter[str] = Counter()
+    suspended = 0
     # Written into the statement, so that the planner can match the partial index.
     terminal = bindparam(
         "terminal",
@@ -86,14 +89,21 @@ def _jobs(session: Session) -> list[Metric]:
         expanding=True,
         literal_execute=True,
     )
-    for status, reason, count in session.execute(
-        select(Job.status, Job.scheduling_reason, func.count())
+    for status, reason, tenant_status, count in session.execute(
+        select(Job.status, Job.scheduling_reason, Tenant.status, func.count())
+        .join(Tenant, Tenant.id == Job.tenant_id)
         .where(Job.status.not_in(terminal))
-        .group_by(Job.status, Job.scheduling_reason)
+        .group_by(Job.status, Job.scheduling_reason, Tenant.status)
     ):
         states[status] += count
-        if status == "QUEUED":
+        if status != "QUEUED":
+            continue
+        # The scheduler never places a suspended tenant's jobs nor updates their
+        # reason, so counting them would keep alerts on that nobody can clear.
+        if tenant_status == "active":
             reasons["none" if reason is None else reason] += count
+        else:
+            suspended += count
     # A queued job's row changes only when it changes state (the scheduler's note
     # keeps ``updated_at``), so this is when it became queued, or due if later.
     waiting_since = func.greatest(
@@ -101,40 +111,46 @@ def _jobs(session: Session) -> list[Metric]:
     )
     # A delay that has not passed puts the start in the future: not the oldest, and
     # with nothing else queued the negative age is shown as 0.
-    oldest = select(func.extract("epoch", func.now() - func.min(waiting_since))).where(
-        Job.status == "QUEUED"
+    oldest = (
+        select(func.extract("epoch", func.now() - func.min(waiting_since)))
+        .join(Tenant, Tenant.id == Job.tenant_id)
+        .where(Job.status == "QUEUED", Tenant.status == "active")
     )
     wait = session.scalar(oldest)
     # One job that can never be placed makes the wait above grow for good, which
-    # would hide a stopped scheduler. This one leaves out what a running scheduler
-    # has given a reason for, and the suspended tenants, whose jobs it never reads.
-    unexplained = session.scalar(
-        oldest.join(Tenant, Tenant.id == Job.tenant_id).where(
-            Job.scheduling_reason.is_(None), Tenant.status == "active"
-        )
-    )
+    # would hide a scheduler that places nothing. This one leaves out what a working
+    # scheduler has given a reason for.
+    unexplained = session.scalar(oldest.where(Job.scheduling_reason.is_(None)))
     return [
         _labelled(
             "queue_depth",
-            "Jobs that have not ended, by state.",
+            "Jobs that have not ended, by state, those of suspended tenants included.",
             "status",
             _known(states, JOB_STATES),
         ),
         _labelled(
             "queued_jobs",
-            "Queued jobs by why the scheduler has not placed them.",
+            "Queued jobs by why the scheduler has not placed them. Jobs of a suspended "
+            "tenant are left out: the scheduler never places them while the tenant is "
+            "suspended, so counting them would keep alerts on that nobody can clear.",
             "reason",
             _known(reasons, (*WAITING_REASONS, "none")),
         ),
         _gauge(
+            "queued_jobs_suspended",
+            "Queued jobs of suspended tenants, which are kept and not placed.",
+            suspended,
+        ),
+        _gauge(
             "queue_oldest_wait_seconds",
-            "How long the job queued the longest has waited; 0 with none.",
+            "How long the job queued the longest has waited, over active tenants; 0 "
+            "with none.",
             max(0.0, float(wait or 0)),
         ),
         _gauge(
             "queue_oldest_unexplained_wait_seconds",
-            "The same, over active tenants' jobs with no waiting reason; it grows "
-            "if the scheduler stops.",
+            "The same, over jobs with no waiting reason; it grows if the scheduler "
+            "stops.",
             max(0.0, float(unexplained or 0)),
         ),
     ]
@@ -210,6 +226,14 @@ def _processes(session: Session) -> list[Metric]:
             >= func.now() - func.make_interval(0, 0, 0, 0, 0, 0, GAP_SECONDS)
         )
     )
+    schedulers = session.scalar(
+        select(func.count())
+        .select_from(SchedulerInstance)
+        .where(
+            SchedulerInstance.last_pass_at
+            >= func.now() - func.make_interval(0, 0, 0, 0, 0, 0, ALIVE_SECONDS)
+        )
+    )
     return [
         _gauge("outbox_pending", "Messages not yet published.", pending),
         _gauge(
@@ -221,6 +245,12 @@ def _processes(session: Session) -> list[Metric]:
             "api_instances_alive",
             "API processes seen recently.",
             alive or 0,
+        ),
+        _gauge(
+            "scheduler_instances_alive",
+            "Scheduler processes that recently finished a round in which every step "
+            "worked.",
+            schedulers or 0,
         ),
     ]
 

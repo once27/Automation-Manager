@@ -765,3 +765,17 @@ class ApiInstance(Base):
     last_seen_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False
     )
+
+
+class SchedulerInstance(Base):
+    """One scheduler process, for the metrics: when a whole round last worked.
+
+    Not tenant data. The time is on the database clock.
+    """
+
+    __tablename__ = "scheduler_instances"
+
+    instance_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True)
+    last_pass_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )

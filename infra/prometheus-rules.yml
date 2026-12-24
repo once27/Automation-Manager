@@ -40,6 +40,21 @@ groups:
             Clients get no answer and workers lose their connection. Do: start the API and
             read its log; if it runs, check that it reaches the database.
 
+      # A scheduler counts for 60 seconds after its last round in which every step worked.
+      - alert: BrowserFleetNoSchedulerAlive
+        expr: |
+          last_over_time(browserfleet_scheduler_instances_alive[2m]) == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: No BrowserFleet scheduler is working
+          description: >-
+            Jobs are not placed, runs of lost workers do not end, and retries and deadlines
+            stand still. Do: start the scheduler; if it runs, read its log for "scheduler
+            pass failed", which names the step. A step that is stuck logs nothing: without
+            such a line look for blocked queries in PostgreSQL, or restart the scheduler.
+
       - alert: BrowserFleetMessagesNotPublished
         expr: |
           last_over_time(browserfleet_outbox_oldest_pending_seconds[2m]) > 300
@@ -53,12 +68,15 @@ groups:
             meanwhile. Do: check that the outbox publisher and RabbitMQ run; read the
             publisher's log.
 
-      # Not while messages are unpublished (the scheduler then pauses, and the alert above
-      # says why), and not while other jobs are placed: a backlog larger than one pass of
-      # the scheduler leaves some jobs without a reason.
+      # Not while messages are unpublished (the scheduler then pauses) or once no scheduler
+      # has been alive for 2 minutes: the alerts above say so. max_over_time, because with
+      # rounds of over 60 seconds the count goes to 0 and back, and with last_over_time each
+      # 0 would start the "for" time again. And not while other jobs are placed: a backlog
+      # larger than one pass of the scheduler leaves some jobs without a reason.
       - alert: BrowserFleetSchedulerNotPlacing
         expr: |
           last_over_time(browserfleet_queue_oldest_unexplained_wait_seconds[2m]) > 300
+          unless max_over_time(browserfleet_scheduler_instances_alive[2m]) == 0
           unless last_over_time(browserfleet_outbox_oldest_pending_seconds[2m]) > 30
           unless increase(browserfleet_queue_wait_seconds_count[5m]) > 0
         for: 1m
@@ -68,7 +86,7 @@ groups:
           summary: The BrowserFleet scheduler does not place jobs
           description: >-
             A job has been queued for over 5 minutes, and the scheduler has neither given it
-            to a worker nor noted why not. Do: check that the scheduler runs; read its log.
+            to a worker nor noted why not, although it runs. Do: read the scheduler's log.
 
       # By the scheduler's reason, so that jobs of a disabled workflow do not count.
       - alert: BrowserFleetNoWorkerOnline
@@ -84,8 +102,7 @@ groups:
           summary: BrowserFleet jobs wait and no worker is connected
           description: >-
             Do: start the workers; read a worker's log for a refused credential or a TLS
-            error. Old queued jobs of a suspended tenant can keep this alert on; they can be
-            cancelled only while the tenant is active.
+            error.
 
       - alert: BrowserFleetJobCountersMissing
         expr: |
@@ -132,11 +149,9 @@ groups:
         annotations:
           summary: A BrowserFleet job has been queued for over an hour
           description: >-
-            Jobs also wait because no worker can take them. Do: check that the scheduler
-            runs, because a stopped one leaves its old reasons on the jobs; see on the fleet
-            dashboard which reasons are given; start a worker that fits or has the workflow,
-            or cancel the job. The oldest job and the jobs with those reasons need not be the
-            same.
+            Jobs also wait because no worker can take them. Do: see on the fleet dashboard
+            which reasons are given; start a worker that fits or has the workflow, or cancel
+            the job. The oldest job and the jobs with those reasons need not be the same.
 
       - alert: BrowserFleetFailureRateHigh
         expr: |
