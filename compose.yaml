@@ -210,7 +210,47 @@ services:
         read_only: true
         bind:
           create_host_path: false
+    networks:
+      - default # Prometheus
+      - traces
     logging: *default-logging
+
+  # Off unless asked for, and not part of the profile "grafana":
+  # docker compose --profile grafana --profile traces up -d tempo grafana
+  tempo:
+    image: grafana/tempo:3.1.2
+    profiles: ["traces"]
+    restart: unless-stopped
+    command: ["-config.file=/etc/tempo.yaml"]
+    environment:
+      # Go frees memory from here on, well before mem_limit, which also counts the files
+      # in the tmpfs below.
+      GOMEMLIMIT: 256MiB
+    # Only the port that receives spans. It has no password: a program or container on this
+    # machine can send false spans. Reading (3200) has none either. It is not published, and
+    # only Grafana shares a network with Tempo, but what runs in the Docker host's own network
+    # can still reach the container and read every trace: for a machine with one user only.
+    ports:
+      - "127.0.0.1:${TEMPO_PORT:-4318}:4318"
+    networks:
+      - traces
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 768m
+    memswap_limit: 768m # no swap on top
+    cpus: 2
+    # In memory: no trace is kept on disk. 10001 is the image's own user.
+    tmpfs:
+      - /var/tempo:uid=10001,gid=10001,mode=0700,size=192m
+    volumes:
+      - ./infra/tempo.yaml:/etc/tempo.yaml:ro
+    logging: *default-logging
+
+networks:
+  # Grafana and Tempo only, so that a container on another network cannot read traces
+  # without a login. One in the host's own network can.
+  traces:
 
 volumes:
   postgres_data:

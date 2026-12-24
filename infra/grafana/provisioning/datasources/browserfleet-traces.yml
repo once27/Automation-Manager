@@ -1,0 +1,11 @@
+# The local Tempo of compose.yaml (profile "traces"). It is listed also when Tempo is not
+# started: only a search for a trace then fails, and the dashboards do not use it.
+apiVersion: 1
+datasources:
+  - name: BrowserFleet Tempo
+    uid: browserfleet-tempo
+    type: tempo
+    access: proxy
+    url: http://tempo:3200
+    isDefault: false
+    editable: false

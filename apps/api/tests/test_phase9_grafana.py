@@ -353,18 +353,20 @@ def test_dashboards_fit_any_grafana_and_hold_nothing_private(name: str) -> None:
 # ---------------------------------------------------------------- the service
 
 
-def _service() -> str:
+def _service(name: str = "grafana") -> str:
     """The Compose service without comment lines (no YAML parser is a dependency)."""
     found = re.search(
-        r"^  grafana:\n((?:    .*\n|\n)+)", _text("compose.yaml"), re.MULTILINE
+        rf"^  {name}:\n((?:    .*\n|\n)+)", _text("compose.yaml"), re.MULTILINE
     )
     assert found is not None
     return found[1]
 
 
-def _block(name: str) -> list[str]:
+def _block(name: str, service: str = "grafana") -> list[str]:
     """The lines under one key of the service, which must be there once."""
-    found = re.findall(rf"^    {name}:\n((?:      .*\n)+)", _service(), re.MULTILINE)
+    found = re.findall(
+        rf"^    {name}:\n((?:      .*\n)+)", _service(service), re.MULTILINE
+    )
     assert len(found) == 1, name
     return [line.strip() for line in found[0].splitlines()]
 
@@ -374,7 +376,7 @@ def test_grafana_is_loopback_only_and_has_no_default_password() -> None:
     # Anything else, such as env_file or network_mode, needs a look at this test.
     assert re.findall(r"^    (\S+?):", service, re.MULTILINE) == [
         "image", "profiles", "restart", "entrypoint", "environment", "ports", "tmpfs",
-        "volumes", "logging",
+        "volumes", "networks", "logging",
     ]  # fmt: skip
     assert re.search(r"image: grafana/grafana:\d+\.\d+\.\d+\n", service)
     assert _block("ports") == ['- "127.0.0.1:${GRAFANA_PORT:-3001}:3000"']
@@ -437,6 +439,7 @@ def test_the_metrics_profile_does_not_start_grafana() -> None:
     assert re.findall(r"^    profiles: (.*)$", compose, re.MULTILINE) == [
         '["metrics"]',
         '["grafana"]',
+        '["traces"]',
     ]
     assert 'profiles: ["grafana"]' in _service()
 
