@@ -3898,14 +3898,16 @@ def test_uninstall_keeps_the_proxy_without_reading_it(
 def test_a_log_that_is_shown_does_not_tell_the_proxy(tmp_path: Path) -> None:
     said = _run(
         tmp_path,
-        """
+        r"""
 ConvertTo-ProxySetting 'http://Egress.Corp.Example:3128' 'intra,.hidden.example:81' | Out-Null
 ConvertTo-ProxySetting 'http://[FD00:0:0::5]:3128' '10.1.2.3' | Out-Null
 $logs = Join-Path $DataRoot 'logs'
 New-Item -ItemType Directory -Force $logs | Out-Null
 $text = "chrome --proxy-server=http://x:1 --proxy-bypass-list=localhost;y --no-first-run`n" +
     "cannot reach egress.corp.example:3128, [fd00::5]:3128 or 10.1.2.3`n" +
-    "asked www.hidden.example and INTRA, not an intranet page"
+    "asked www.hidden.example and INTRA, not an intranet page`n" +
+    '{"timestamp":"2026-12-23T10:00:00.000Z","message":"no\negress.corp.example:3128\r\nintra\tintra \u001b10.1.2.3 \\\nintra C:\\nintra \nintranet \\u001bintra"}' + "`n" +
+    '2026-12-23T10:00:00.000Z ERROR worker x: no\x0aegress.corp.example:3128\x0d\x0aintra \u2028fd00::5 \U0001f600intra \x0aintranet xintra'
 Write-Utf8 (Join-Path $logs 'browserfleet-worker.err.log') $text
 Write-Utf8 (Join-Path $logs 'browserfleet-check.out.log') $text
 Show-WorkerLog
@@ -3921,6 +3923,18 @@ Show-CheckFailure $logs
             "chrome --proxy-server=[redacted] --proxy-bypass-list=[redacted] --no-first-run",
             "cannot reach [redacted]:3128, [[redacted]]:3128 or [redacted]",
             "asked www.[redacted] and [redacted], not an intranet page",
+            # As the worker writes it, with a line break or another control character
+            # right before the name. An escaped backslash is no such character.
+            (
+                r'{"timestamp":"2026-12-23T10:00:00.000Z","message":"no\n[redacted]:3128'
+                r"\r\n[redacted]\t[redacted] \u001b[redacted] \\\n[redacted] C:\\nintra"
+                r' \nintranet \\u001bintra"}'
+            ),
+            (
+                r"2026-12-23T10:00:00.000Z ERROR worker x: no\x0a[redacted]:3128"
+                r"\x0d\x0a[redacted] \u2028[redacted] \U0001f600[redacted]"
+                r" \x0aintranet xintra"
+            ),
         ]
         * 2
     )

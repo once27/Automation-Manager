@@ -9,6 +9,7 @@ What needs a real Windows console or process handle is skipped elsewhere.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
 import signal
@@ -214,17 +215,10 @@ sys.exit(main_module.main(["--config", "worker.json", *sys.argv[1:]]))
 """
 
 
-@pytest.mark.parametrize(
-    ("flags", "line"),
-    [
-        ([], r"WARNING probe: hello"),
-        (
-            ["--log-timestamps"],
-            r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3} WARNING probe: hello",
-        ),
-    ],
-)
-def test_log_timestamps_flag(flags: list[str], line: str) -> None:
+@pytest.mark.parametrize("flags", [[], ["--log-timestamps"]])
+def test_log_timestamps_flag(flags: list[str]) -> None:
+    """Every line has its time. The flag is still taken: an older release that a
+    rollback starts needs it in the service definition."""
     done = subprocess.run(
         [sys.executable, "-c", _LOGS, *flags],
         env={**os.environ, "PYTHONPATH": _WORKER_PATH},
@@ -235,7 +229,13 @@ def test_log_timestamps_flag(flags: list[str], line: str) -> None:
     )
 
     assert done.returncode == 0, done.stderr
-    assert re.fullmatch(line, done.stderr.strip()), done.stderr
+    line = json.loads(done.stderr)
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z", line["timestamp"])
+    assert (line["level"], line["logger"], line["message"]) == (
+        "WARNING",
+        "probe",
+        "hello",
+    )
 
 
 # ----------------------------------------------- processes and consoles, for real
@@ -243,6 +243,9 @@ def test_log_timestamps_flag(flags: list[str], line: str) -> None:
 # The command itself, with a client that only waits to be told to stop.
 _WORKER = """
 import asyncio, os, pathlib, sys
+from types import SimpleNamespace
+from uuid import uuid4
+from pydantic import SecretStr
 from browserfleet_worker import main as main_module
 
 class Client:
@@ -259,7 +262,9 @@ class Client:
         await self.stop.wait()
         pathlib.Path(sys.argv[2]).write_text("stopped")
 
-main_module.load_config = lambda path: type("Config", (), {"environment": "docker"})()
+main_module.load_config = lambda path: SimpleNamespace(
+    environment="docker", worker_id=uuid4(), credential=SecretStr("c" * 32)
+)
 main_module.WorkerClient = Client
 sys.exit(main_module.main(["--config", "worker.json"]))
 """

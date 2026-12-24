@@ -7,6 +7,7 @@ import asyncio
 import logging
 import os
 from contextlib import suppress
+from contextvars import Context
 from typing import Any, cast
 
 # Private, because ``async_playwright()`` hands out nothing that can stop a driver
@@ -62,7 +63,11 @@ class DockerLinuxEnvironment(BrowserEnvironment):
         if self._playwright is not None:
             return
         if self._starting is None:
-            self._starting = asyncio.create_task(self._start_driver())
+            # Not in the context of the job that needs it first: the driver keeps the
+            # one it starts in, and calls the handlers of every later job in it.
+            self._starting = asyncio.create_task(
+                self._start_driver(), context=Context()
+            )
             # Read even if every caller has gone, so that asyncio does not log it.
             self._starting.add_done_callback(lambda t: t.cancelled() or t.exception())
         await asyncio.shield(self._starting)

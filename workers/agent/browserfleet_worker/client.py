@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 import threading
 import urllib.request
@@ -63,6 +64,11 @@ from browserfleet_worker.protocol import (
     parse_payload,
 )
 from browserfleet_worker.reconnect import ExponentialBackoff
+from browserfleet_worker.structured_logs import (
+    bind_log_context,
+    log_context,
+    new_log_context,
+)
 from browserfleet_worker.usage import UsageReader
 
 logger = logging.getLogger(__name__)
@@ -250,8 +256,21 @@ def _put_in_background(url: str, data: bytes) -> asyncio.Future[None]:
         with suppress(RuntimeError):
             loop.call_soon_threadsafe(finish, failure)
 
-    threading.Thread(target=upload, name="artifact-upload", daemon=True).start()
+    # A thread starts without a context: give it a copy of the job's.
+    context = contextvars.copy_context()
+    threading.Thread(
+        target=context.run, args=(upload,), name="artifact-upload", daemon=True
+    ).start()
     return done
+
+
+def _run_context(dispatch: JobDispatchPayload) -> contextvars.Context:
+    """The context of one run: its IDs, on every line and in every task it starts."""
+    return new_log_context(
+        job_id=dispatch.job_id,
+        dispatch_id=dispatch.dispatch_id,
+        attempt_number=dispatch.attempt_number,
+    )
 
 
 class WorkerClient:
@@ -390,7 +409,8 @@ class WorkerClient:
     async def _reconnect_until_stopped(self) -> None:
         while not self._done():
             try:
-                await self._run_connection()
+                with log_context():  # gets the connection's ID once it has one
+                    await self._run_connection()
                 self._failures = 0
             except ConnectionRejectedError:
                 raise
@@ -508,6 +528,8 @@ class WorkerClient:
         # The server re-sends worker.drain if a drain is still in force. A
         # server shutdown is not re-sent, and still holds.
         self._draining = self._stop_requested
+        bind_log_context(connection_id=payload.connection_id)
+        logger.info("connected to the API", extra={"event": "worker.connected"})
 
     async def _serve_connection(self, transport: WorkerTransport) -> None:
         self._transport = transport
@@ -618,7 +640,8 @@ class WorkerClient:
                 self._stop_requested = True
             case MessageType.JOB_DISPATCH:
                 assert isinstance(payload, JobDispatchPayload)
-                await self._handle_job_dispatch(transport, payload)
+                with log_context(job_id=payload.job_id, dispatch_id=payload.dispatch_id):
+                    await self._handle_job_dispatch(transport, payload)
             case MessageType.JOB_LEASE_RENEW:
                 assert isinstance(payload, JobLeaseRenewPayload)
                 waiting = self._grants.get(payload.lease_id)
@@ -631,7 +654,8 @@ class WorkerClient:
                 self._wake.set()
             case MessageType.JOB_CANCEL:
                 assert isinstance(payload, JobCancelPayload)
-                self._cancel_job(payload)
+                with log_context(job_id=payload.job_id, dispatch_id=payload.dispatch_id):
+                    self._cancel_job(payload)
             case _:
                 raise ProtocolError(
                     f"unexpected server message: {envelope.message_type}"
@@ -674,9 +698,12 @@ class WorkerClient:
             self._cancels[
                 (dispatch.job_id, dispatch.dispatch_id, dispatch.lease_id)
             ] = cancel
-            job = asyncio.create_task(self._run_job(dispatch, cancel))
+            context = _run_context(dispatch)
+            job = asyncio.create_task(self._run_job(dispatch, cancel), context=context)
             self._jobs.add(job)
-            job.add_done_callback(lambda done: self._job_ended(done, dispatch))
+            job.add_done_callback(
+                lambda done: self._job_ended(done, dispatch), context=context
+            )
             return
 
         await self._send(
@@ -711,6 +738,7 @@ class WorkerClient:
     ) -> None:
         """Run one dispatched job, whatever goes wrong inside the task."""
         execution_id = uuid4()
+        bind_log_context(execution_id=execution_id)
         try:
             await self._run_granted_job(dispatch, execution_id, cancel)
         except Exception as error:  # noqa: BLE001
@@ -720,6 +748,11 @@ class WorkerClient:
                 dispatch.job_id,
                 type(error).__name__,
                 frames_only(error),
+                extra={
+                    "event": "run.finished",
+                    "outcome": "failed",
+                    "error_code": "EXECUTION_ERROR",
+                },
             )
             await self._report_task_error(dispatch, execution_id)
         finally:
@@ -789,6 +822,7 @@ class WorkerClient:
             return
 
         self._executions[dispatch.lease_id] = execution_id
+        logger.info("job %s started", dispatch.job_id, extra={"event": "run.started"})
         # Advisory: the job is running whether or not this arrives.
         await self._send_for_job(
             self._encode(
@@ -822,8 +856,24 @@ class WorkerClient:
         result = await self._execution_manager.execute_job(
             dispatch, report, self._shutdown, cancel
         )
-        message_id, outcome = await self._encode_outcome(dispatch, execution_id, result)
-        await self._deliver(message_id, outcome)
+        message_id, report_text, error_code = await self._encode_outcome(
+            dispatch, execution_id, result
+        )
+        outcome = (
+            "cancelled" if result.cancelled else "failed" if error_code else "completed"
+        )
+        logger.info(
+            "job %s %s",
+            dispatch.job_id,
+            outcome,
+            extra={
+                "event": "run.finished",
+                "outcome": outcome,
+                "error_code": error_code,
+                "duration_ms": result.duration_ms,
+            },
+        )
+        await self._deliver(message_id, report_text)
 
     async def _wait_for_grant(
         self, grant: asyncio.Future[JobLeaseRenewPayload], cancel: asyncio.Event
@@ -892,9 +942,10 @@ class WorkerClient:
         dispatch: JobDispatchPayload,
         execution_id: UUID,
         result: ExecutionResult,
-    ) -> tuple[UUID, str]:
+    ) -> tuple[UUID, str, str | None]:
+        """The report as ``_encode_with_id`` gives it, and the error code it carries."""
         if result.cancelled:
-            return self._encode_with_id(
+            message_id, text = self._encode_with_id(
                 MessageType.JOB_CANCELLED,
                 JobCancelledPayload(
                     job_id=dispatch.job_id,
@@ -906,6 +957,7 @@ class WorkerClient:
                 ),
                 correlation_id=dispatch.job_id,
             )
+            return message_id, text, result.error_code
         artifact_ids = await self._upload_screenshot(dispatch, result.screenshot)
         failure = (
             None
@@ -917,7 +969,7 @@ class WorkerClient:
         )
         if failure is None:
             try:
-                return self._encode_with_id(
+                message_id, text = self._encode_with_id(
                     MessageType.JOB_COMPLETED,
                     JobCompletedPayload(
                         job_id=dispatch.job_id,
@@ -932,6 +984,7 @@ class WorkerClient:
                     ),
                     correlation_id=dispatch.job_id,
                 )
+                return message_id, text, None
             except ProtocolError:
                 failure = (
                     "RESULT_TOO_LARGE",
@@ -942,7 +995,7 @@ class WorkerClient:
                     "RESULT_NOT_SERIALIZABLE",
                     "the workflow result cannot be encoded as JSON",
                 )
-        return self._encode_with_id(
+        message_id, text = self._encode_with_id(
             MessageType.JOB_FAILED,
             JobFailedPayload(
                 job_id=dispatch.job_id,
@@ -958,6 +1011,7 @@ class WorkerClient:
             ),
             correlation_id=dispatch.job_id,
         )
+        return message_id, text, failure[0]
 
     async def _upload_screenshot(
         self, dispatch: JobDispatchPayload, screenshot: bytes | None

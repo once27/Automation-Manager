@@ -315,7 +315,14 @@ class ExecutionManager:
                     f"unexpected browser execution error: {name}",
                 )
             else:
-                logger.exception("job %s failed unexpectedly", dispatch.job_id)
+                # Its text, unlike any other browser error's: nothing here has seen the
+                # job's input yet, and only the text says "sandboxing failed".
+                logger.error(
+                    "job %s failed unexpectedly: %s",
+                    dispatch.job_id,
+                    str(error),
+                    exc_info=error,
+                )
                 text = self._environment.public_error(error)
                 failure = (
                     "EXECUTION_ERROR",
@@ -345,7 +352,8 @@ class ExecutionManager:
             try:
                 browser = await launching
             except Exception as error:  # noqa: BLE001
-                logger.info("an interrupted browser launch failed: %s", error)
+                # Its text, as for any launch that fails.
+                logger.info("an interrupted browser launch failed: %s", str(error))
                 return
             await self._close_browser(None, browser, shutdown)
 
@@ -441,6 +449,12 @@ class ExecutionManager:
             return None
         try:
             return task.result()
-        except Exception:
-            logger.warning("could not capture a screenshot", exc_info=True)
+        except Exception as error:  # noqa: BLE001
+            # Without its text, which can quote the page, and without its context:
+            # that is why the job failed, which can quote the job's input.
+            logger.warning(
+                "could not capture a screenshot: %s\n%s",
+                failure_reason(error),
+                frames_only(error),
+            )
             return None

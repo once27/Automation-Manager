@@ -1,6 +1,7 @@
 """What ``--log-level`` writes to the log, through the real command line."""
 
 import asyncio
+import json
 import os
 import sys
 from pathlib import Path
@@ -13,9 +14,8 @@ CREDENTIAL = "bfw_test_debug_log_credential_0001"
 FRAME_SECRET = "upload-signature-marker"
 AGENT_DIR = Path(__file__).resolve().parents[1]
 
-# The command line, in a process of its own: under pytest the root logger already
-# has handlers, so ``logging.basicConfig`` would do nothing. The configuration
-# insists on wss; a copy skips that for a loopback server.
+# The command line, in a process of its own, with nothing of pytest's logging. The
+# configuration insists on wss; a copy skips that for a loopback server.
 SCRIPT = """
 import logging, sys
 from browserfleet_worker import main
@@ -81,7 +81,9 @@ def test_debug_logging_leaves_out_what_crosses_the_worker_socket() -> None:
 
     assert CREDENTIAL not in log
     assert FRAME_SECRET not in log
-    assert "DEBUG asyncio:" in log  # other debug logging still works
+    lines = [json.loads(line) for line in log.splitlines()]
+    # Other debug logging still works.
+    assert ("DEBUG", "asyncio") in [(line["level"], line["logger"]) for line in lines]
 
 
 @pytest.mark.parametrize(("level", "shown"), [("INFO", True), ("WARNING", False)])
