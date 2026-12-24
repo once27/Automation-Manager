@@ -1,0 +1,345 @@
+"""Delete jobs that ended long ago, with their history (off unless a period is set).
+
+A job goes whole or not at all: its events, its attempts and the job itself, in one
+transaction. It goes only if it ended before the period, and nothing else names it:
+an artifact row must have been removed first by the artifact clean-up, which deletes
+the stored object before the row (ADR-0012). Audit entries and outbox rows name a job
+without a foreign key and are left alone.
+
+The age is that of ``updated_at``: it is on the database clock, and nothing changes a
+job after it ended except a manual retry (``jobs/stats.py``). Several schedulers may
+clean up at once; each takes jobs the others have not locked, and never waits for one.
+"""
+
+import logging
+import os
+import threading
+from collections.abc import Generator, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import Any
+from uuid import UUID
+
+from sqlalchemy import (
+    ColumnElement,
+    Select,
+    String,
+    bindparam,
+    delete,
+    func,
+    literal,
+    select,
+    tuple_,
+    union,
+)
+from sqlalchemy.orm import Session, sessionmaker
+
+from browserfleet_api.db.models import (
+    Artifact,
+    Job,
+    JobAttempt,
+    JobEvent,
+    SessionLease,
+    Tenant,
+)
+from browserfleet_api.jobs.stats import ENDED_STATES
+
+logger = logging.getLogger(__name__)
+
+RETENTION_ENV = "BROWSERFLEET_JOB_RETENTION_DAYS"
+# The metrics exporter reads the events of the last 48 hours (ADR-0011).
+MIN_DAYS = 7
+MAX_DAYS = 3650
+
+# Jobs looked at in one transaction, and events deleted by one statement: a job can
+# have any number of progress events.
+BATCH_SIZE = 200
+EVENTS_AT_ONCE = 5000
+# Between two batches, between two passes, and after a pass that failed.
+PAUSE_SECONDS = 1.0
+INTERVAL_SECONDS = 3600.0
+RETRY_SECONDS = 300.0
+# For each statement: a slow disk, or a table that a migration has locked.
+STATEMENT_SECONDS = 5.0
+# How long a stopping scheduler waits for the batch in progress. What is not committed
+# by then is rolled back when the process ends.
+STOP_SECONDS = 5.0
+_LOGGED_EVERY = 100_000
+
+# When a job of a page was last changed, and its ID.
+Position = tuple[datetime, UUID]
+
+
+def job_retention_days() -> int | None:
+    """How many days ended jobs are kept, or ``None``, the default, for ever."""
+    raw = os.environ.get(RETENTION_ENV, "").strip()
+    if not raw:
+        return None
+    try:
+        days = int(raw)
+    except ValueError:
+        days = -1
+    if days == 0:
+        return None
+    if not MIN_DAYS <= days <= MAX_DAYS:
+        raise ValueError(
+            f"{RETENTION_ENV} must be a whole number of days from {MIN_DAYS} to "
+            f"{MAX_DAYS}, or 0 to keep jobs forever"
+        )
+    return days
+
+
+@dataclass(frozen=True, slots=True)
+class Batch:
+    found: int  # jobs that ended before the period, on this page
+    deleted: int
+    last: Position | None  # the page's last job
+
+
+def _expired(tenant_id: UUID, days: int) -> tuple[ColumnElement[bool], ...]:
+    """What every deleted job must meet. The one place that decides it."""
+    if not MIN_DAYS <= days <= MAX_DAYS:
+        raise ValueError(f"the period must be {MIN_DAYS} to {MAX_DAYS} days")
+    # Written into the statement, so that the planner can match the partial index
+    # ``ix_jobs_tenant_ended``.
+    ended = bindparam(
+        "ended", ENDED_STATES, type_=String(), expanding=True, literal_execute=True
+    )
+    return (
+        Job.tenant_id == tenant_id,
+        Job.status.in_(ended),
+        Job.updated_at < func.now() - timedelta(days=days),
+    )
+
+
+def _page(
+    tenant_id: UUID, *, days: int, after: Position | None, limit: int
+) -> Select[tuple[UUID, datetime]]:
+    """The tenant's jobs that ended before the period, the oldest first."""
+    page = (
+        select(Job.id, Job.updated_at)
+        .where(*_expired(tenant_id, days))
+        .order_by(Job.updated_at, Job.id)
+        .limit(limit)
+    )
+    if after is not None:
+        # Past the jobs that stay, and past what was just deleted: that remains in the
+        # index until a vacuum.
+        page = page.where(
+            tuple_(Job.updated_at, Job.id)
+            > tuple_(literal(after[0]), literal(after[1]))
+        )
+    return page
+
+
+def _still_named(
+    session: Session, tenant_id: UUID, job_ids: Sequence[UUID]
+) -> set[UUID]:
+    """The jobs that an artifact or a session lease names. They stay."""
+    named = union(
+        *(
+            select(table.job_id).where(
+                table.tenant_id == tenant_id, table.job_id.in_(job_ids)
+            )
+            for table in (Artifact, SessionLease)
+        )
+    )
+    return set(session.scalars(named))
+
+
+def _delete_page(
+    session: Session, tenant_id: UUID, *, days: int, after: Position | None, limit: int
+) -> Batch:
+    session.execute(
+        select(
+            func.set_config(
+                "statement_timeout", f"{int(STATEMENT_SECONDS * 1000)}ms", True
+            )
+        )
+    )
+    page = session.execute(_page(tenant_id, days=days, after=after, limit=limit)).all()
+    if not page:
+        return Batch(0, 0, None)
+    ids = [job_id for job_id, _ in page]
+    # Before any lock: jobs that stay would be locked, and so written, at every pass.
+    named = _still_named(session, tenant_id, ids)
+    free = [job_id for job_id in ids if job_id not in named]
+    held: list[UUID] = []
+    if free:
+        # The job before its attempts, as everywhere else (ADR-0008). Asked again
+        # whether it ended: it may have been retried since. A locked one is left for
+        # the next pass.
+        held = list(
+            session.scalars(
+                select(Job.id)
+                .where(*_expired(tenant_id, days), Job.id.in_(free))
+                .with_for_update(skip_locked=True)
+            )
+        )
+    if held:
+        # Whoever adds a row that names a job locks the job first, so from here on
+        # nothing new can. This also sees what was added before the lock.
+        named = _still_named(session, tenant_id, held)
+        held = [job_id for job_id in held if job_id not in named]
+    if held:
+        _delete_jobs(session, tenant_id, held, days=days)
+    return Batch(len(page), len(held), (page[-1][1], page[-1][0]))
+
+
+def _delete_jobs(
+    session: Session, tenant_id: UUID, job_ids: Sequence[UUID], *, days: int
+) -> None:
+    """Delete locked jobs and all their history."""
+    some_events = (
+        select(JobEvent.id)
+        .where(JobEvent.tenant_id == tenant_id, JobEvent.job_id.in_(job_ids))
+        .limit(EVENTS_AT_ONCE)
+    )
+    while (
+        _rows_deleted(
+            session,
+            delete(JobEvent).where(
+                JobEvent.tenant_id == tenant_id, JobEvent.id.in_(some_events)
+            ),
+        )
+        == EVENTS_AT_ONCE
+    ):
+        pass
+    _rows_deleted(
+        session,
+        delete(JobAttempt).where(
+            JobAttempt.tenant_id == tenant_id, JobAttempt.job_id.in_(job_ids)
+        ),
+    )
+    # Checked once more by the statement that deletes, though the rows are locked.
+    gone = _rows_deleted(
+        session,
+        delete(Job).where(*_expired(tenant_id, days), Job.id.in_(job_ids)),
+    )
+    if gone != len(job_ids):  # never keep a job without its history
+        raise RuntimeError("a locked job changed while it was being deleted")
+
+
+def _rows_deleted(session: Session, statement: Any) -> int:
+    result: Any = session.execute(
+        statement.execution_options(synchronize_session=False)
+    )
+    return result.rowcount
+
+
+def delete_batch(
+    session_factory: sessionmaker[Session],
+    tenant_id: UUID,
+    *,
+    days: int,
+    after: Position | None = None,
+    limit: int = BATCH_SIZE,
+) -> Batch:
+    """Look at up to ``limit`` old jobs of a tenant and delete those that may go."""
+    with session_factory.begin() as session:
+        return _delete_page(session, tenant_id, days=days, after=after, limit=limit)
+
+
+def delete_expired_jobs(
+    session_factory: sessionmaker[Session],
+    stop: threading.Event,
+    *,
+    days: int,
+    pause: float = PAUSE_SECONDS,
+    limit: int = BATCH_SIZE,
+) -> int:
+    """One pass over the ended jobs of every tenant, active or not."""
+    deleted = logged = 0
+    try:
+        with session_factory() as session:
+            tenants = session.scalars(select(Tenant.id).order_by(Tenant.id)).all()
+        for tenant_id in tenants:
+            after: Position | None = None
+            while not stop.is_set():
+                batch = delete_batch(
+                    session_factory, tenant_id, days=days, after=after, limit=limit
+                )
+                deleted += batch.deleted
+                after = batch.last
+                if deleted - logged >= _LOGGED_EVERY:
+                    logger.info("%d old jobs deleted so far", deleted)
+                    logged = deleted
+                if batch.found:
+                    stop.wait(pause)
+                # Unlike old outbox rows, a page of jobs that stay says nothing about
+                # the ones after it.
+                if batch.found < limit:
+                    break
+    finally:
+        if deleted:
+            logger.info(
+                "deleted %d job(s) that ended more than %d day(s) ago, with their "
+                "events and attempts",
+                deleted,
+                days,
+            )
+    return deleted
+
+
+def run_retention(
+    session_factory: sessionmaker[Session],
+    stop: threading.Event,
+    *,
+    days: int,
+    interval: float = INTERVAL_SECONDS,
+    retry: float = RETRY_SECONDS,
+    pause: float = PAUSE_SECONDS,
+    limit: int = BATCH_SIZE,
+) -> None:
+    """Delete now and then every ``interval`` until ``stop`` is set.
+
+    A failed pass never ends the loop.
+    """
+    failing = False
+    while not stop.is_set():
+        try:
+            delete_expired_jobs(
+                session_factory, stop, days=days, pause=pause, limit=limit
+            )
+        except Exception:
+            if not failing:  # said once per outage
+                logger.exception(
+                    "deleting old jobs failed; scheduling goes on, retrying every %g s",
+                    retry,
+                )
+            failing = True
+        else:
+            if failing:
+                logger.info("deleting old jobs works again")
+            failing = False
+        stop.wait(retry if failing else interval)
+
+
+@contextmanager
+def job_retention(
+    session_factory: sessionmaker[Session], stop: threading.Event, *, days: int | None
+) -> Generator[None]:
+    """Delete old jobs beside what runs in this block, or do nothing without a period.
+
+    On a thread with a connection of its own, so that placing jobs never waits for it.
+    Leaving the block sets ``stop``.
+    """
+    if days is None:
+        logger.info("ended jobs are kept forever: %s is not set, or 0", RETENTION_ENV)
+        yield
+        return
+    logger.info("jobs are deleted %d day(s) after they ended", days)
+    thread = threading.Thread(
+        target=run_retention,
+        args=(session_factory, stop),
+        kwargs={"days": days},
+        name="job-retention",
+        daemon=True,  # the exit of the process never waits for the database
+    )
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join(STOP_SECONDS)

@@ -665,6 +665,7 @@ def test_region_migration_goes_down_and_up(fresh_migrated_engine: Engine) -> Non
         assert revision is not None and isinstance(revision.down_revision, str)
         command.downgrade(config, revision.down_revision)
         assert "region" not in columns()
+        connection.commit()  # a later revision builds an index outside a transaction
         command.upgrade(config, "head")
         command.check(config)
         assert "region" in columns()

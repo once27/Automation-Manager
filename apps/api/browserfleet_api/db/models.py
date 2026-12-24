@@ -546,6 +546,9 @@ Index(
     JobEvent.job_id,
     JobEvent.created_at,
 )
+# What PostgreSQL looks up in both tables when an attempt is deleted
+# (``jobs/retention.py``).
+Index("ix_job_events_tenant_attempt", JobEvent.tenant_id, JobEvent.attempt_id)
 
 
 class BrowserSession(UUIDPrimaryKey, CreatedUpdatedAt, Base):
@@ -667,6 +670,7 @@ Index(
     Artifact.job_id,
     Artifact.created_at,
 )
+Index("ix_artifacts_tenant_attempt", Artifact.tenant_id, Artifact.attempt_id)
 Index(
     "ix_artifacts_retention_until",
     Artifact.retention_until,
