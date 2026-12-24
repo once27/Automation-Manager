@@ -7,7 +7,7 @@ not tenant data. A table of its own and not ``api_instances``, whose rows tell t
 scheduler that workers can renew their leases.
 
 Revision ID: f1a6c3e98d27
-Revises: c8e3f6b02d49
+Revises: e4b1d7a90c36
 Create Date: 2026-12-23
 """
 
@@ -17,7 +17,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "f1a6c3e98d27"
-down_revision: str | None = "c8e3f6b02d49"
+down_revision: str | None = "e4b1d7a90c36"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
