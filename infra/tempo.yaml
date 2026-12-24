@@ -1,0 +1,44 @@
+# The optional local trace viewer (Compose profile "traces"): Grafana Tempo 3.1 as one
+# process. Grafana asks it; it has no login of its own, so its query port must not be
+# published. What is not set here is Tempo's default for this version.
+server:
+  http_listen_port: 3200
+  # Tempo's parts talk to each other here, inside the container.
+  grpc_listen_address: 127.0.0.1
+  log_level: warn
+
+distributor:
+  receivers:
+    otlp:
+      protocols:
+        # Every address inside the container; compose.yaml publishes it on 127.0.0.1.
+        http:
+          endpoint: 0.0.0.0:4318
+
+# Everyone on this machine can send spans. Without these limits a flood of them ran
+# Tempo out of memory within a minute. 1 MB is about 500 jobs; what is above the limit
+# is refused, which the sending process logs.
+overrides:
+  defaults:
+    ingestion:
+      rate_limit_bytes: 1000000
+      burst_size_bytes: 4000000
+live_store:
+  max_live_traces_bytes: 64000000
+
+# Everything is below /var/tempo, which is in memory: gone when the container stops.
+storage:
+  trace:
+    backend: local
+    local:
+      path: /var/tempo/blocks
+    wal:
+      path: /var/tempo/wal
+
+backend_worker:
+  compaction:
+    block_retention: 24h # deleted up to a few hours later
+
+# No calls to the internet.
+usage_report:
+  reporting_enabled: false
