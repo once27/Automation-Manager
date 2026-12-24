@@ -1120,6 +1120,43 @@ def test_disabling_a_worker_stops_its_browser_end_to_end(
     environment.assert_everything_closed()
 
 
+def test_revoking_a_credential_stops_the_worker_end_to_end(
+    api: httpx2.Client,
+    worker: UUID,
+    environment: _RecordingEnvironment,
+    demo_url: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The shipped worker needs no change: it stops its browser and is not let in again."""
+    caplog.set_level(logging.INFO, logger="browserfleet_worker.client")
+    url = demo_url.replace("index.html", "never-loads")
+    job = _submit_job(api, "demo_extraction", url)
+    job_path = f"/api/v1/jobs/{job['id']}"
+    _wait_for(
+        lambda: (
+            api.get(job_path).json()["status"] == "RUNNING"
+            and environment.contexts == 1
+        ),
+        "the job to be running",
+    )
+
+    credentials = f"/api/v1/workers/{worker}/credentials"
+    [own] = api.get(credentials).json()["items"]
+    asked = time.monotonic()
+    assert api.post(f"{credentials}/{own['id']}/revoke").status_code == 204
+    _wait_for(lambda: environment.contexts_closed == 1, "the browser to close")
+
+    assert time.monotonic() - asked < PROMPT_SECONDS
+    assert "credential_revoked" in caplog.text
+    _wait_for(
+        lambda: api.get(f"/api/v1/workers/{worker}").json()["status"] == "OFFLINE",
+        "the worker to be shown offline",
+    )
+    # It cannot report, so the job waits for its lease to run out.
+    assert api.get(job_path).json()["status"] == "RUNNING"
+    environment.assert_everything_closed()
+
+
 def test_killed_worker_safe_job_succeeds_elsewhere_end_to_end(
     api: httpx2.Client,
     database_url: str,

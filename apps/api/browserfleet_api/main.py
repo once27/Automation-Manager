@@ -39,6 +39,9 @@ from browserfleet_api.liveness import record_alive, run_liveness
 from browserfleet_api.request_id import RequestIdMiddleware, configure_request_logging
 from browserfleet_api.tracing import start_tracing, stop_tracing
 from browserfleet_api.workers.connections import WorkerConnectionRegistry
+from browserfleet_api.workers.credentials_router import (
+    router as worker_credentials_router,
+)
 from browserfleet_api.workers.pools_router import router as worker_pools_router
 from browserfleet_api.workers.router import router as workers_router
 from browserfleet_api.workers.screenshots import ScreenshotChecks
@@ -155,6 +158,7 @@ app.include_router(workflows_router)
 app.include_router(jobs_router)
 app.include_router(artifacts_router)
 app.include_router(workers_router)
+app.include_router(worker_credentials_router)
 app.include_router(worker_pools_router)
 app.include_router(audit_router)
 app.include_router(api_keys_router)

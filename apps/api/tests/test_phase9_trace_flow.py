@@ -30,6 +30,7 @@ from log_support import (
 )
 from scheduling_support import (
     assign,
+    credential_of,
     make_job,
     make_tenant,
     make_worker,
@@ -342,7 +343,10 @@ def _granted(factory: Factory, *, retry_safe: bool = False) -> Run:
     run = _dispatched(factory, retry_safe=retry_safe)
     with factory.begin() as session:
         decision = service.record_job_accepted(
-            session, **run.ids, execution_id=run.execution_id
+            session,
+            **run.ids,
+            credential_id=credential_of(session, run.worker_id),
+            execution_id=run.execution_id,
         )
     assert decision.granted, decision.reason
     return run
@@ -569,7 +573,10 @@ def test_retries_are_attempts_of_one_trace(factory: Factory, spans: Spans) -> No
     second = _run_of(factory, run.job_id)
     with factory.begin() as session:
         assert service.record_job_accepted(
-            session, **second.ids, execution_id=second.execution_id
+            session,
+            **second.ids,
+            credential_id=credential_of(session, second.worker_id),
+            execution_id=second.execution_id,
         ).granted
     _complete(factory, second)
     found = spans.named("job.attempt")

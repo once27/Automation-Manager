@@ -34,7 +34,10 @@ from browserfleet_api.db.models import (
 from browserfleet_api.db.session import create_session_factory
 from browserfleet_api.errors import APIError, api_error_handler
 from browserfleet_api.jobs.router import router as jobs_router
-from browserfleet_api.workers.connections import WorkerConnectionRegistry
+from browserfleet_api.workers.connections import (
+    HeldConnection,
+    WorkerConnectionRegistry,
+)
 from browserfleet_api.workers.router import router as workers_router
 from browserfleet_api.workers.service import request_worker_drain, set_worker_enabled
 from fastapi import FastAPI
@@ -481,6 +484,7 @@ def test_transient_database_error_requeues_the_message(
         await registry.register(
             worker_id=seed.worker_id,
             connection_id=uuid4(),
+            credential_id=uuid4(),
             send=lambda _m: asyncio.sleep(0),
             disconnect=lambda: None,
         )
@@ -536,10 +540,8 @@ def test_failed_send_is_not_stamped_delivered(
         async def with_hanging_socket(
             worker_id: UUID, connection_id: UUID, message: str, *, timeout: float
         ) -> bool:
-            registry._connections[worker_id] = (
-                connection_id,
-                hang,
-                lambda: None,
+            registry._connections[worker_id] = HeldConnection(
+                connection_id, uuid4(), hang, lambda: None
             )
             return cast(
                 bool,
@@ -569,6 +571,7 @@ def test_a_send_that_hangs_closes_the_socket() -> None:
         await registry.register(
             worker_id=worker_id,
             connection_id=connection_id,
+            credential_id=uuid4(),
             send=hang,
             disconnect=lambda: closed.append(True),
         )
@@ -597,6 +600,7 @@ def test_send_if_current_refuses_another_connection() -> None:
         await registry.register(
             worker_id=worker_id,
             connection_id=current,
+            credential_id=uuid4(),
             send=send,
             disconnect=lambda: None,
         )
@@ -670,10 +674,18 @@ def test_binding_follows_the_registry_when_an_older_connection_leaves() -> None:
         async def send(_m: str) -> None: ...
 
         await registry.register(
-            worker_id=worker, connection_id=old, send=send, disconnect=lambda: None
+            worker_id=worker,
+            connection_id=old,
+            credential_id=uuid4(),
+            send=send,
+            disconnect=lambda: None,
         )
         await registry.register(
-            worker_id=worker, connection_id=new, send=send, disconnect=lambda: None
+            worker_id=worker,
+            connection_id=new,
+            credential_id=uuid4(),
+            send=send,
+            disconnect=lambda: None,
         )
         await manager.sync()
         await registry.remove(worker_id=worker, connection_id=old)  # the old one leaves
@@ -714,7 +726,11 @@ def test_a_failed_sync_does_not_forget_a_binding_that_is_no_longer_wanted() -> N
         manager = BindingManager(registry, interval=0.02)
         manager.attach(queue)
         await registry.register(
-            worker_id=w1, connection_id=c1, send=send, disconnect=lambda: None
+            worker_id=w1,
+            connection_id=c1,
+            credential_id=uuid4(),
+            send=send,
+            disconnect=lambda: None,
         )
         await manager.sync()
         assert queue.keys == {str(w1)}
@@ -724,7 +740,11 @@ def test_a_failed_sync_does_not_forget_a_binding_that_is_no_longer_wanted() -> N
         try:
             await registry.remove(worker_id=w1, connection_id=c1)
             await registry.register(
-                worker_id=w2, connection_id=c2, send=send, disconnect=lambda: None
+                worker_id=w2,
+                connection_id=c2,
+                credential_id=uuid4(),
+                send=send,
+                disconnect=lambda: None,
             )
             manager.changed()  # the first bind of w2 fails; w1 is no longer wanted
             deadline = time.monotonic() + 5
@@ -764,7 +784,11 @@ def test_a_bind_that_keeps_failing_does_not_block_stale_unbinds() -> None:
         manager = BindingManager(registry)
         manager.attach(queue)
         await registry.register(
-            worker_id=w1, connection_id=c1, send=send, disconnect=lambda: None
+            worker_id=w1,
+            connection_id=c1,
+            credential_id=uuid4(),
+            send=send,
+            disconnect=lambda: None,
         )
         await manager.sync()
         assert queue.keys == {str(w1)}
@@ -772,7 +796,11 @@ def test_a_bind_that_keeps_failing_does_not_block_stale_unbinds() -> None:
         queue.bind = failing_bind  # type: ignore[method-assign]
         await registry.remove(worker_id=w1, connection_id=c1)
         await registry.register(
-            worker_id=w2, connection_id=c2, send=send, disconnect=lambda: None
+            worker_id=w2,
+            connection_id=c2,
+            credential_id=uuid4(),
+            send=send,
+            disconnect=lambda: None,
         )
         with pytest.raises(BrokerUnavailable):
             await manager.sync()
@@ -804,7 +832,11 @@ def test_a_key_whose_unbind_failed_is_bound_again_when_wanted() -> None:
         manager = BindingManager(registry)
         manager.attach(queue)
         await registry.register(
-            worker_id=worker, connection_id=first, send=send, disconnect=lambda: None
+            worker_id=worker,
+            connection_id=first,
+            credential_id=uuid4(),
+            send=send,
+            disconnect=lambda: None,
         )
         await manager.sync()
         assert queue.keys == {str(worker)}
@@ -816,7 +848,11 @@ def test_a_key_whose_unbind_failed_is_bound_again_when_wanted() -> None:
         assert queue.keys == set()
 
         await registry.register(  # the worker is wanted again
-            worker_id=worker, connection_id=second, send=send, disconnect=lambda: None
+            worker_id=worker,
+            connection_id=second,
+            credential_id=uuid4(),
+            send=send,
+            disconnect=lambda: None,
         )
         await manager.sync()
         return set(queue.keys), str(worker)
@@ -1009,6 +1045,7 @@ def test_sync_in_flight_across_a_reconnect_records_nothing_for_the_new_connectio
         await registry.register(
             worker_id=worker,
             connection_id=uuid4(),
+            credential_id=uuid4(),
             send=send,
             disconnect=lambda: None,
         )

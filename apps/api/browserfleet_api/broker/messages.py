@@ -1,10 +1,10 @@
 """What goes through the broker: identifiers only (D2, D45, D46).
 
 An outbox row becomes one of three things. A ``job.dispatched`` row that has a
-``dispatch_id`` is a dispatch; a worker row asking for a drain or a disable, and a
-``job.cancel_requested`` row that names the run to stop, is a control message;
-everything else is an event for later consumers (D48). Rows written before they
-carried those identifiers are only ever events (D18).
+``dispatch_id`` is a dispatch; a worker row asking for a drain or a disable or
+telling that a credential was revoked, and a ``job.cancel_requested`` row that names
+the run to stop, is a control message; everything else is an event for later consumers
+(D48). Rows written before they carried those identifiers are only ever events (D18).
 """
 
 import json
@@ -16,7 +16,12 @@ JOB_DISPATCHED = "job.dispatched"
 JOB_CANCEL_REQUESTED = "job.cancel_requested"
 WORKER_DRAIN_REQUESTED = "worker.drain_requested"
 WORKER_DISABLED = "worker.disabled"
-_CONTROL_KINDS = {WORKER_DRAIN_REQUESTED: "drain", WORKER_DISABLED: "disable"}
+WORKER_CREDENTIAL_REVOKED = "worker.credential_revoked"
+_CONTROL_KINDS = {
+    WORKER_DRAIN_REQUESTED: "drain",
+    WORKER_DISABLED: "disable",
+    WORKER_CREDENTIAL_REVOKED: "credential_revoked",
+}
 
 
 _JOB_KINDS = {JOB_DISPATCHED: "dispatch", JOB_CANCEL_REQUESTED: "cancel"}
@@ -37,7 +42,7 @@ class DispatchMessage:
 
 @dataclass(frozen=True, slots=True)
 class ControlMessage:
-    kind: Literal["drain", "disable"]
+    kind: Literal["drain", "disable", "credential_revoked"]
     tenant_id: UUID
     worker_id: UUID
 
@@ -140,7 +145,7 @@ def parse_message(body: bytes) -> DispatchMessage | ControlMessage | CancelMessa
     tenant_id, worker_id = ids["tenant_id"], ids["worker_id"]
     if tenant_id is None or worker_id is None:
         raise MalformedMessage("missing identifiers")
-    if kind in ("drain", "disable"):
+    if kind in ("drain", "disable", "credential_revoked"):
         return ControlMessage(kind=kind, tenant_id=tenant_id, worker_id=worker_id)
     job_id, dispatch_id, lease_id = ids["job_id"], ids["dispatch_id"], ids["lease_id"]
     if kind in ("dispatch", "cancel") and job_id and dispatch_id and lease_id:

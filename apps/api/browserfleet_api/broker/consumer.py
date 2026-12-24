@@ -55,7 +55,10 @@ from browserfleet_api.jobs.service import seconds_until_deadline
 from browserfleet_api.structured_logs import bind_log_context, log_context
 from browserfleet_api.tracing import record_span
 from browserfleet_api.workers.connections import WorkerConnectionRegistry
-from browserfleet_api.workers.disabling import disconnect_disabled_worker
+from browserfleet_api.workers.disabling import (
+    disconnect_disabled_worker,
+    disconnect_ended_credential,
+)
 from browserfleet_api.workers.protocol import (
     CANCEL_REQUESTED_REASON,
     FEATURE_JOB_CANCEL,
@@ -63,6 +66,7 @@ from browserfleet_api.workers.protocol import (
     job_cancel_envelope,
     server_envelope,
 )
+from browserfleet_api.workers.provisioning import credential_works
 
 logger = logging.getLogger(__name__)
 
@@ -94,6 +98,7 @@ def plan_dispatch(
     message: DispatchMessage,
     *,
     connection_id: UUID,
+    credential_id: UUID,
 ) -> _Plan | str:
     """Re-read everything the dispatch depends on. A string is the reason to drop it.
 
@@ -116,6 +121,14 @@ def plan_dispatch(
             return f"the worker is {worker.status}"
         if worker.connection_id != connection_id:
             return "the worker is connected elsewhere"
+        # The socket may still be open for a moment, and must not get job input.
+        if not credential_works(
+            session,
+            tenant_id=tenant,
+            worker_id=worker.id,
+            credential_id=credential_id,
+        ):
+            return "the credential of the connection has ended"
         if not runs_with_leases(worker):
             return "the worker does not support job leases"
         attempt = session.scalar(
@@ -353,8 +366,8 @@ class DeliveryHandler:
 
     async def _dispatch(self, message: DispatchMessage) -> bool | None:
         """Whether it was sent; ``None`` if the socket is not held here."""
-        connection_id = self._registry.connection_id_of(message.worker_id)
-        if connection_id is None:
+        held = self._registry.held(message.worker_id)
+        if held is None:
             logger.info(
                 "dropping dispatch %s: this process does not hold the socket of worker %s",
                 message.dispatch_id,
@@ -362,7 +375,11 @@ class DeliveryHandler:
             )
             return None
         plan = await asyncio.to_thread(
-            plan_dispatch, self._session_factory, message, connection_id=connection_id
+            plan_dispatch,
+            self._session_factory,
+            message,
+            connection_id=held.connection_id,
+            credential_id=held.credential_id,
         )
         if isinstance(plan, str):
             logger.info(
@@ -386,7 +403,7 @@ class DeliveryHandler:
             )
             return False
         sent = await self._registry.send_if_current(
-            message.worker_id, connection_id, text, timeout=self._send_timeout
+            message.worker_id, held.connection_id, text, timeout=self._send_timeout
         )
         if not sent:
             logger.info(
@@ -443,6 +460,14 @@ class DeliveryHandler:
         )
 
     async def _control(self, message: ControlMessage) -> None:
+        if message.kind == "credential_revoked":
+            await disconnect_ended_credential(
+                self._registry,
+                self._session_factory,
+                tenant_id=message.tenant_id,
+                worker_id=message.worker_id,
+            )
+            return
         connection_id = self._registry.connection_id_of(message.worker_id)
         if connection_id is None:
             return

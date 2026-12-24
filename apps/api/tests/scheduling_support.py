@@ -14,6 +14,7 @@ from browserfleet_api.db.models import (
     Job,
     Tenant,
     Worker,
+    WorkerCredential,
     Workflow,
     WorkflowFamily,
 )
@@ -26,8 +27,9 @@ from browserfleet_api.scheduler.dispatch import (
     run_dispatch_pass,
 )
 from browserfleet_api.scheduler.eligibility import JobNeeds, match_workers
+from browserfleet_api.workers.provisioning import add_credential
 from database_support import migrated_engine
-from sqlalchemy import update
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session, sessionmaker
 
 API_ROOT = Path(__file__).parents[1]
@@ -38,6 +40,7 @@ FEATURES = ["job.lease", "job.report.ack"]
 __all__ = [
     "FEATURES",
     "assign",
+    "credential_of",
     "full_capabilities",
     "make_job",
     "make_tenant",
@@ -64,6 +67,23 @@ def full_capabilities(
         ],
         **extra,
     }
+
+
+def credential_of(session: Session, worker_id: UUID) -> UUID:
+    """The credential the worker connects with, made if it has none.
+
+    A run is granted only to a connection whose credential works.
+    """
+    found = session.scalar(
+        select(WorkerCredential.id).where(
+            WorkerCredential.worker_id == worker_id,
+            WorkerCredential.revoked_at.is_(None),
+            WorkerCredential.expires_at.is_(None),
+        )
+    )
+    if found is None:
+        found = add_credential(session, session.get_one(Worker, worker_id))[0].id
+    return found
 
 
 def make_tenant(session: Session, *, status: str = "active") -> Tenant:

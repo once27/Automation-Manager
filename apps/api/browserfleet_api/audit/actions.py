@@ -44,6 +44,8 @@ class Action(StrEnum):
     WORKER_DRAIN_REQUESTED = "worker.drain_requested"
     WORKER_POOL_CHANGED = "worker.pool_changed"
     WORKER_REGION_CHANGED = "worker.region_changed"
+    WORKER_CREDENTIAL_ROTATED = "worker_credential.rotated"
+    WORKER_CREDENTIAL_REVOKED = "worker_credential.revoked"
     POOL_CREATED = "worker_pool.created"
     POOL_UPDATED = "worker_pool.updated"
     WORKFLOW_CREATED = "workflow.created"
@@ -175,6 +177,14 @@ SPECS: Mapping[Action, ActionSpec] = {
     ),
     # A region is text that an operator typed, so only whether it was removed.
     Action.WORKER_REGION_CHANGED: ActionSpec(TargetType.WORKER, {"cleared": _flag}),
+    # The target is the worker, so its whole history is found with one filter. A
+    # rotation ends every earlier credential: at once when the overlap is 0.
+    Action.WORKER_CREDENTIAL_ROTATED: ActionSpec(
+        TargetType.WORKER, {"new_credential_id": _id, "overlap_seconds": _number}
+    ),
+    Action.WORKER_CREDENTIAL_REVOKED: ActionSpec(
+        TargetType.WORKER, {"credential_id": _id}
+    ),
     Action.POOL_CREATED: ActionSpec(
         TargetType.WORKER_POOL, {"max_concurrency": _number}
     ),
