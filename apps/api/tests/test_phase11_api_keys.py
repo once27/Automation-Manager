@@ -248,8 +248,8 @@ def test_a_bad_rotation_is_refused_without_an_echo(world: World, body: Any) -> N
 
 def test_the_api_description_offers_only_what_http_can_grant() -> None:
     schema = app.openapi()["components"]["schemas"]["ApiKeyCreate"]
-    assert schema["required"] == ["name", "scopes", "expires_at"]
-    assert schema["properties"]["scopes"]["items"]["enum"] == [
+    assert schema["required"] == ["name", "expires_at"]
+    assert schema["properties"]["scopes"]["anyOf"][0]["items"]["enum"] == [
         scope for scope in SCOPES if scope != "key:write"
     ]
 

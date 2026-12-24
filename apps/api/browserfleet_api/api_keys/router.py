@@ -3,7 +3,7 @@
 from collections.abc import Generator
 from contextlib import contextmanager
 from datetime import UTC, datetime
-from typing import Annotated
+from typing import Annotated, Self
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request, Response, status
@@ -16,7 +16,9 @@ from pydantic import (
     StringConstraints,
     WithJsonSchema,
     field_serializer,
+    model_validator,
 )
+from pydantic_core import PydanticCustomError
 from sqlalchemy.orm import Session
 
 from browserfleet_api.api_keys.service import (
@@ -44,7 +46,7 @@ from browserfleet_api.auth import APIKeyPrincipal, invalid_api_key, require_api_
 from browserfleet_api.db.models import ApiKey
 from browserfleet_api.errors import APIError
 from browserfleet_api.request_body import RequestBody
-from browserfleet_api.scopes import SCOPES
+from browserfleet_api.scopes import ROLE_SCOPES, SCOPES, Role
 from browserfleet_api.workers.pools import check_name
 
 router = APIRouter(prefix="/api/v1/api-keys", tags=["api-keys"])
@@ -98,17 +100,44 @@ Scopes = Annotated[
         }
     ),
 ]
+# ``admin`` is understood too, and refused like a list with ``key:write``.
+KeyRole = Annotated[
+    Role,
+    WithJsonSchema(
+        {
+            "type": "string",
+            "enum": [
+                role
+                for role, scopes in ROLE_SCOPES.items()
+                if not CLI_ONLY_SCOPES.intersection(scopes)
+            ],
+        }
+    ),
+]
 Expiry = Annotated[AwareDatetime, AfterValidator(_in_the_future)]
 
 
 class ApiKeyCreate(RequestBody):
-    """A new key. ``expires_at`` has to be said; null means never."""
+    """A new key, with either ``scopes`` or the scopes of a ``role``, never both.
+
+    ``expires_at`` has to be said; null means never.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
     name: KeyName
-    scopes: Scopes
+    scopes: Scopes | None = None
+    role: KeyRole | None = None
     expires_at: Expiry | None
+
+    @model_validator(mode="after")
+    def _either_role_or_scopes(self) -> Self:
+        if (self.role is None) == (self.scopes is None):
+            raise PydanticCustomError("role_or_scopes", "give either scopes or a role")
+        return self
+
+    def granted_scopes(self) -> list[str]:
+        return list(ROLE_SCOPES[self.role]) if self.role else self.scopes or []
 
 
 class ApiKeyRotate(RequestBody):
@@ -290,7 +319,7 @@ def create_api_key(
             principal.actor,
             tenant_id=principal.tenant_id,
             name=body.name,
-            scopes=body.scopes,
+            scopes=body.granted_scopes(),
             expires_at=body.expires_at,
         )
     return _issued_response(issued, response)

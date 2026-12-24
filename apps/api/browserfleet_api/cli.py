@@ -8,7 +8,11 @@ from uuid import UUID
 
 from sqlalchemy import select
 
-from browserfleet_api.api_keys.cli import add_api_key_commands
+from browserfleet_api.api_keys.cli import (
+    add_api_key_commands,
+    add_scope_choice,
+    chosen_scopes,
+)
 from browserfleet_api.api_keys.service import create_key
 from browserfleet_api.artifacts.cli import add_artifact_commands
 from browserfleet_api.audit.actions import Action
@@ -66,13 +70,10 @@ def _parser() -> argparse.ArgumentParser:
     bootstrap.add_argument(
         "--key-name", default="local-bootstrap", type=_text_argument(120)
     )
-    bootstrap.add_argument(
-        "--scope",
-        dest="scopes",
-        action="append",
-        choices=_AVAILABLE_SCOPES,
-        default=None,
-        help=(
+    add_scope_choice(
+        bootstrap,
+        required=False,
+        scope_help=(
             "scope to grant (repeat for multiple scopes; "
             "defaults to workflow read/write)"
         ),
@@ -307,7 +308,7 @@ def main(argv: list[str] | None = None) -> int:
                 tenant_name=args.tenant_name,
                 tenant_slug=args.tenant_slug,
                 key_name=args.key_name,
-                scopes=args.scopes,
+                scopes=chosen_scopes(args),
             )
         except ValueError as error:
             print(f"error: {error}", file=sys.stderr)

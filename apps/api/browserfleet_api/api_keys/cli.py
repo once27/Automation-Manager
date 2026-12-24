@@ -29,7 +29,7 @@ from browserfleet_api.audit.log import cli_actor
 from browserfleet_api.db.config import get_database_url
 from browserfleet_api.db.models import ApiKey, Tenant
 from browserfleet_api.db.session import create_engine, create_session_factory
-from browserfleet_api.scopes import SCOPES
+from browserfleet_api.scopes import ROLE_SCOPES, SCOPES
 from browserfleet_api.workers.pools import check_name
 
 _MAX_EXPIRY_DAYS = 3650
@@ -56,6 +56,27 @@ def _whole_number(maximum: int) -> Callable[[str], int]:
     return parse
 
 
+def add_scope_choice(
+    parser: argparse.ArgumentParser, *, required: bool, scope_help: str
+) -> None:
+    """Take single scopes or one role; ``chosen_scopes`` reads the answer."""
+    choice = parser.add_mutually_exclusive_group(required=required)
+    choice.add_argument(
+        "--scope", dest="scopes", action="append", choices=SCOPES, help=scope_help
+    )
+    roles = "; ".join(f"{role}: {', '.join(ROLE_SCOPES[role])}" for role in ROLE_SCOPES)
+    choice.add_argument(
+        "--role",
+        choices=tuple(ROLE_SCOPES),
+        help=f"grant the scopes of a role instead ({roles})",
+    )
+
+
+def chosen_scopes(args: argparse.Namespace) -> list[str] | None:
+    """The scopes to grant; null when neither option was given."""
+    return args.scopes if args.role is None else list(ROLE_SCOPES[args.role])
+
+
 def add_api_key_commands(
     commands: "argparse._SubParsersAction[argparse.ArgumentParser]",  # pyright: ignore[reportPrivateUsage]
     *,
@@ -73,13 +94,8 @@ def add_api_key_commands(
     )
     create.add_argument("--tenant-slug", required=True, type=tenant_slug)
     create.add_argument("--name", required=True, type=_key_name)
-    create.add_argument(
-        "--scope",
-        dest="scopes",
-        action="append",
-        required=True,
-        choices=SCOPES,
-        help="scope to grant (repeat for multiple scopes)",
+    add_scope_choice(
+        create, required=True, scope_help="scope to grant (repeat for multiple scopes)"
     )
     _add_expiry(create, required=True)
     create.set_defaults(run=_create_api_key)
@@ -165,7 +181,8 @@ def _list_api_keys(args: argparse.Namespace) -> str:
 
 
 def _create_api_key(args: argparse.Namespace) -> str:
-    if len(args.scopes) != len(set(args.scopes)):
+    scopes = chosen_scopes(args) or []
+    if len(scopes) != len(set(scopes)):
         raise ValueError("scope values must not be repeated")
     with tenant_transaction(args.tenant_slug, active_only=True) as (session, tenant):
         issued = create_key(
@@ -173,7 +190,7 @@ def _create_api_key(args: argparse.Namespace) -> str:
             cli_actor(),
             tenant_id=tenant,
             name=args.name,
-            scopes=args.scopes,
+            scopes=scopes,
             expires_at=_expiry(args),
         )
     return _issued_lines(issued)
