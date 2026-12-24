@@ -6,7 +6,8 @@ and the waiting jobs that are past their deadline, queues the retries whose dela
 talks to
 PostgreSQL only: it never connects to a worker, an API process or the broker.
 After each round in which every step worked it records a sign of life there.
-Several copies may run; every step is a row lock and a recheck.
+Several copies may run; every step is a row lock and a recheck. If a period is set, a
+thread beside these steps deletes jobs that ended long ago (``jobs/retention.py``).
 """
 
 import logging
@@ -21,6 +22,7 @@ from browserfleet_api.db.config import get_database_url
 from browserfleet_api.db.schema_version import verify_schema_is_current
 from browserfleet_api.db.session import create_engine, create_session_factory
 from browserfleet_api.jobs.leases import job_lease_seconds
+from browserfleet_api.jobs.retention import job_retention, job_retention_days
 from browserfleet_api.process_signals import install_stop_handlers
 from browserfleet_api.scheduler.deadline import time_out_overdue_jobs
 from browserfleet_api.scheduler.dispatch import PLACE_LIMIT, Dispatcher
@@ -99,6 +101,7 @@ def main() -> int:
         configure_logging("scheduler")
         interval = poll_seconds()
         lease = job_lease_seconds()
+        retention = job_retention_days()
         engine = create_engine(get_database_url())
         start_tracing("scheduler")
     except (ValueError, RuntimeError) as error:
@@ -111,7 +114,9 @@ def main() -> int:
         logger.info(
             "scheduler started: polling every %.2f s, job lease %d s", interval, lease
         )
-        run(create_session_factory(engine), stop, interval=interval)
+        session_factory = create_session_factory(engine)
+        with job_retention(session_factory, stop, days=retention):
+            run(session_factory, stop, interval=interval)
     except Exception as error:  # the top of the process: report, exit 1
         logger.error("scheduler stopped: %s", error, exc_info=error)
         return 1

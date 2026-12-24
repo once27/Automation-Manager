@@ -1194,6 +1194,7 @@ def test_the_migration_goes_down_and_up_with_rows(
         command.downgrade(config, revision.down_revision)
         assert not added & columns()
         assert connection.execute(kept).all() == rows
+        connection.commit()  # a later revision builds an index outside a transaction
         command.upgrade(config, "head")
         command.check(config)
         assert added <= columns()

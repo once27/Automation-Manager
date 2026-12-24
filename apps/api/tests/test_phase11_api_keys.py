@@ -1195,6 +1195,7 @@ def test_the_migration_goes_down_and_up_with_keys(
         command.downgrade(config, revision.down_revision)
         assert "replaced_by_id" not in columns()
         assert connection.execute(kept).all() == rows
+        connection.commit()  # a later revision builds an index outside a transaction
         command.upgrade(config, "head")
         command.check(config)
         assert connection.execute(kept).all() == rows

@@ -1560,7 +1560,8 @@ def retry_failed_job(
     )
     if family_id is not None:
         lock_family_shared(session, family_id)
-    job = _lock_job(session, tenant_id, job_id) or job
+    if _lock_job(session, tenant_id, job_id) is None:  # deleted since (retention.py)
+        raise JobNotFoundError("The job was not found.")
     session.refresh(job)
     _require_version(job, expected_version)
     transition = manual_retry_transition(job.status)

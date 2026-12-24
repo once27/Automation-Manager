@@ -1410,6 +1410,8 @@ def test_the_migration_goes_down_and_up_with_credentials(
         with fresh_migrated_engine.connect() as connection:
             schema = connection.execute(text("SELECT current_schema()")).scalar_one()
             config.attributes.update(connection=connection, version_table_schema=schema)
+            # A later revision builds an index outside a transaction.
+            connection.commit()
             yield connection
             connection.commit()
 
