@@ -53,6 +53,25 @@ tests:
         exp_samples:
           - {labels: 'ALERTS{alertname="BrowserFleetSchedulerNotPlacing",alertstate="firing",severity="critical",instance="x",job="browserfleet"}', value: 1}
 
+  - name: two deployments, one without a scheduler
+    interval: 15s
+    input_series:
+      - {series: 'up{instance="x",job="browserfleet"}', values: '1x600'}
+      - {series: 'browserfleet_scheduler_instances_alive{instance="no-scheduler",job="browserfleet"}', values: '0x100'}
+      - {series: 'browserfleet_queue_oldest_unexplained_wait_seconds{instance="no-scheduler",job="browserfleet"}', values: '301x100'}
+      - {series: 'browserfleet_scheduler_instances_alive{instance="one-scheduler",job="browserfleet"}', values: '1x100'}
+      - {series: 'browserfleet_queue_oldest_unexplained_wait_seconds{instance="one-scheduler",job="browserfleet"}', values: '301x100'}
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 1m45s
+        exp_samples:
+          - {labels: 'ALERTS{alertname="BrowserFleetSchedulerNotPlacing",alertstate="firing",severity="critical",instance="one-scheduler",job="browserfleet"}', value: 1}
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 2m
+        exp_samples:
+          - {labels: 'ALERTS{alertname="BrowserFleetNoSchedulerAlive",alertstate="firing",severity="critical",instance="no-scheduler",job="browserfleet"}', value: 1}
+          - {labels: 'ALERTS{alertname="BrowserFleetSchedulerNotPlacing",alertstate="firing",severity="critical",instance="one-scheduler",job="browserfleet"}', value: 1}
+
   - name: no API, no worker, no counters
     interval: 15s
     input_series:
@@ -145,7 +164,6 @@ tests:
       - expr: ALERTS{alertstate="firing"}
         eval_time: 10m
 
-  # Known gap: old reasons stay, so only the long wait shows it.
   - name: the scheduler is stopped, but it has noted a reason for every job
     interval: 15s
     input_series:
@@ -157,12 +175,18 @@ tests:
       - {series: 'browserfleet_api_instances_alive{instance="x",job="browserfleet"}', values: '1x400'}
       - {series: 'browserfleet_queued_jobs{reason="NO_FREE_CAPACITY",instance="x",job="browserfleet"}', values: '5x400'}
       - {series: 'browserfleet_queue_oldest_wait_seconds{instance="x",job="browserfleet"}', values: '3300+15x400'}
+      - {series: 'browserfleet_scheduler_instances_alive{instance="x",job="browserfleet"}', values: '1x3 0x400'}
     promql_expr_test:
       - expr: ALERTS{alertstate="firing"}
-        eval_time: 10m
+        eval_time: 2m45s
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 3m
+        exp_samples:
+          - {labels: 'ALERTS{alertname="BrowserFleetNoSchedulerAlive",alertstate="firing",severity="critical",instance="x",job="browserfleet"}', value: 1}
       - expr: ALERTS{alertstate="firing"}
         eval_time: 10m15s
         exp_samples:
+          - {labels: 'ALERTS{alertname="BrowserFleetNoSchedulerAlive",alertstate="firing",severity="critical",instance="x",job="browserfleet"}', value: 1}
           - {labels: 'ALERTS{alertname="BrowserFleetJobWaitingLong",alertstate="firing",severity="warning",instance="x",job="browserfleet"}', value: 1}
 
   # They are carried for 2 minutes.
@@ -171,6 +195,7 @@ tests:
     input_series:
       - {series: 'up{instance="x",job="browserfleet"}', values: '1x600'}
       - {series: 'browserfleet_api_instances_alive{instance="api",job="browserfleet"}', values: '0x40 _x20'}
+      - {series: 'browserfleet_scheduler_instances_alive{instance="scheduler",job="browserfleet"}', values: '0x40 _x20'}
       - {series: 'browserfleet_outbox_oldest_pending_seconds{instance="pending",job="browserfleet"}', values: '301x40 _x20'}
       - {series: 'browserfleet_queue_oldest_unexplained_wait_seconds{instance="stuck",job="browserfleet"}', values: '301x40 _x20'}
       - {series: 'browserfleet_workers_online{instance="worker",job="browserfleet"}', values: '0x40 _x20'}
@@ -189,6 +214,7 @@ tests:
       - expr: ALERTS{alertstate="firing"}
         eval_time: 11m45s
         exp_samples:
+          - {labels: 'ALERTS{alertname="BrowserFleetNoSchedulerAlive",alertstate="firing",severity="critical",instance="scheduler",job="browserfleet"}', value: 1}
           - {labels: 'ALERTS{alertname="BrowserFleetNoApiAlive",alertstate="firing",severity="critical",instance="api",job="browserfleet"}', value: 1}
           - {labels: 'ALERTS{alertname="BrowserFleetMessagesNotPublished",alertstate="firing",severity="critical",instance="pending",job="browserfleet"}', value: 1}
           - {labels: 'ALERTS{alertname="BrowserFleetSchedulerNotPlacing",alertstate="firing",severity="critical",instance="stuck",job="browserfleet"}', value: 1}

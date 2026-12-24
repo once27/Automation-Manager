@@ -496,6 +496,7 @@ def seed(engine: Engine) -> Credentials:
                 aggregate_type="job", aggregate_id=job, event_type="job.started"
             ),
             models.ApiInstance(instance_id=uuid4(), alive_since=now, last_seen_at=now),
+            models.SchedulerInstance(instance_id=uuid4(), last_pass_at=now),
         ]
         for row in rows:  # in this order, which the foreign keys need
             session.add(row)
