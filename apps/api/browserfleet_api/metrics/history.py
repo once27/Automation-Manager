@@ -342,8 +342,8 @@ def _metrics(totals: _Totals) -> list[Metric]:
         elif event == "job.failed":
             failed[categorize(code).value] += count
 
-    waits = _Histogram(WAIT_BUCKETS)
-    runs = {outcome: _Histogram(RUN_BUCKETS) for outcome in OUTCOMES}
+    waits = Histogram(WAIT_BUCKETS)
+    runs = {outcome: Histogram(RUN_BUCKETS) for outcome in OUTCOMES}
     for key, count in totals.counts.items():
         event, code, bucket = key
         if bucket is None:
@@ -402,7 +402,7 @@ def _counter(name: str, documentation: str, value: int) -> Metric:
     return CounterMetricFamily(PREFIX + name, documentation, value=value)
 
 
-class _Histogram:
+class Histogram:
     def __init__(self, bounds: tuple[float, ...]) -> None:
         self._bounds = bounds
         self._counts = [0] * (len(bounds) + 1)

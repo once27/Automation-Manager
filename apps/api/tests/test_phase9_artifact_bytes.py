@@ -17,6 +17,7 @@ from alembic.script import ScriptDirectory
 from browserfleet_api.db.models import Artifact, Job
 from browserfleet_api.db.session import create_session_factory
 from browserfleet_api.metrics import artifacts as artifacts_module
+from browserfleet_api.metrics import day as day_module
 from browserfleet_api.metrics.artifacts import TYPES, ArtifactBytes
 from browserfleet_api.metrics.history import SETTLE, JobHistory
 from browserfleet_api.metrics.main import read_metrics
@@ -124,9 +125,7 @@ def test_a_type_that_is_not_in_the_list_is_other(
         assert hidden not in shown
     # The database already leaves the text out.
     with create_session_factory(exporter_engine)() as session:
-        found = artifacts_module._stored(
-            session, DAY, DAY + timedelta(days=1), time.monotonic() + 60
-        )
+        found = ArtifactBytes().query(session, DAY, DAY + timedelta(days=1))
     assert found == {"other": 50}
 
 
@@ -213,18 +212,22 @@ def _asked(
 ) -> list[tuple[datetime, datetime]]:
     """Record what is asked for; let PostgreSQL cancel what covers too much."""
     asked: list[tuple[datetime, datetime]] = []
-    real = artifacts_module._stored
+    real = ArtifactBytes._between
 
-    def stored(
-        session: Session, start: datetime, stop: datetime, give_up_at: float
+    def between(
+        self: ArtifactBytes,
+        session: Session,
+        start: datetime,
+        stop: datetime,
+        give_up_at: float,
     ) -> Any:
         asked.append((start, stop))
         if slow_over is not None and slow_over < stop - start <= timedelta(hours=1):
             session.execute(text("SET LOCAL statement_timeout = 20"))
             session.execute(text("SELECT pg_sleep(5)"))
-        return real(session, start, stop, give_up_at)
+        return real(self, session, start, stop, give_up_at)
 
-    monkeypatch.setattr(artifacts_module, "_stored", stored)
+    monkeypatch.setattr(ArtifactBytes, "_between", between)
     return asked
 
 
@@ -282,7 +285,7 @@ def test_catching_up_goes_on_at_the_next_reading(
             clock[0] += 0.1  # each query takes a tenth of a second
             return clock[0]
 
-    monkeypatch.setattr(artifacts_module, "time", _Time)
+    monkeypatch.setattr(day_module, "time", _Time)
     running = ArtifactBytes(_at(NOON))
     factory = create_session_factory(exporter_engine)
     readings = 1
@@ -305,7 +308,7 @@ def test_without_time_nothing_is_asked_and_a_long_absence_is_reported_once(
         def monotonic() -> float:
             return clock[0]
 
-    monkeypatch.setattr(artifacts_module, "time", _Time)
+    monkeypatch.setattr(day_module, "time", _Time)
     asked = _asked(monkeypatch)
     running = ArtifactBytes(_at(DAY))
     factory = create_session_factory(exporter_engine)

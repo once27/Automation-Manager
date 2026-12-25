@@ -240,6 +240,7 @@ def test_only_known_attributes_are_exported(spans: Spans) -> None:
         "attempt_number",
         "attempt_status",
         "outcome_unknown",
+        "ok",
     }
     record_span("job.attempt", job_id, started=5, error_code=KNOWN_ERROR_CODES[0])
     assert spans.all[1].attributes["error_code"] == KNOWN_ERROR_CODES[0]

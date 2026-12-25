@@ -904,10 +904,12 @@ def _said(answers: list[dict[str, Any]]) -> list[Any]:
 
 def test_every_job_report_is_tested() -> None:
     reports = {t for t in SUPPORTED_WORKER_MESSAGE_TYPES if t.startswith("job.")}
-    # The last two are about files, not the job: their test is below.
+    # Two are about files, not the job: their test is below. The steps change no row:
+    # test_phase9_trace_flow.py, test_steps_of_another_workers_run_are_dropped.
     assert reports == REPORTS.keys() | {
         "job.artifacts.ready",
         "job.artifacts.uploaded",
+        "job.steps",
     }, "add the new report to REPORTS"
 
 

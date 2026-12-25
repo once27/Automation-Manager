@@ -16,9 +16,11 @@ from browserfleet_api.artifacts.kinds import ArtifactKind
 from browserfleet_api.artifacts.storage import ArtifactStore
 from browserfleet_api.db.models import Worker
 from browserfleet_api.jobs.schemas import artifact_policy_spec, execution_spec
+from browserfleet_api.tracing import trace_id_for
 from browserfleet_api.workers.protocol import (
     FEATURE_ARTIFACT_CHECKSUM,
     FEATURE_JOB_ARTIFACTS,
+    FEATURE_JOB_CONTEXT,
     FEATURE_JOB_LEASE,
     MAX_MESSAGE_BYTES,
     ArtifactUploadSpec,
@@ -57,6 +59,11 @@ def uploads_after_result(worker: Worker) -> bool:
     return declares_feature(worker, FEATURE_JOB_ARTIFACTS)
 
 
+def takes_context(worker: Worker) -> bool:
+    """Whether the worker can be told whose run it is and that the job is traced."""
+    return declares_feature(worker, FEATURE_JOB_CONTEXT)
+
+
 def build_payload(
     *,
     job_id: UUID,
@@ -85,13 +92,30 @@ def build_payload(
     )
 
 
+def add_context(
+    payload: JobDispatchPayload,
+    *,
+    tenant_id: UUID,
+    attempt_id: UUID,
+    trace_id: str | None,
+) -> None:
+    """Only for a worker that ``takes_context``. ``trace_id`` if the job is traced."""
+    payload.tenant_id = tenant_id
+    payload.attempt_id = attempt_id
+    payload.trace_id = trace_id
+
+
 def reserve_upload_room(payload: JobDispatchPayload) -> None:
-    """Add the longest possible upload offer, for the size check only."""
+    """Add the longest possible upload offer, and all that only some workers are sent,
+    for the size check only."""
     if payload.artifact_policy.screenshots != "never":
         payload.screenshot_upload = ArtifactUploadSpec(
             artifact_id=uuid4(), url=UPLOAD_URL_RESERVE, checksum="sha256"
         )
     payload.artifact_kinds = [kind.value for kind in ArtifactKind]
+    add_context(
+        payload, tenant_id=uuid4(), attempt_id=uuid4(), trace_id=trace_id_for(uuid4())
+    )
 
 
 def add_upload(

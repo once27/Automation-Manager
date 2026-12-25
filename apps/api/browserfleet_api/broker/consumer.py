@@ -46,17 +46,19 @@ from browserfleet_api.db.models import (
 )
 from browserfleet_api.jobs.dispatch_message import (
     DispatchTooLarge,
+    add_context,
     add_upload,
     build_payload,
     declares_checksums,
     declares_feature,
     encode,
     runs_with_leases,
+    takes_context,
     uploads_after_result,
 )
 from browserfleet_api.jobs.service import seconds_until_deadline
 from browserfleet_api.structured_logs import bind_log_context, log_context
-from browserfleet_api.tracing import record_span
+from browserfleet_api.tracing import record_span, trace_id_if_traced
 from browserfleet_api.workers.connections import WorkerConnectionRegistry
 from browserfleet_api.workers.disabling import (
     disconnect_disabled_worker,
@@ -96,6 +98,7 @@ class _Plan:
     artifact_policy: dict[str, Any]
     ask_checksum: bool
     artifact_kinds: tuple[ArtifactKind, ...]
+    give_context: bool
 
 
 def plan_dispatch(
@@ -195,6 +198,7 @@ def plan_dispatch(
             artifact_kinds=artifact_kinds(session, job)
             if uploads_after_result(worker)
             else (),
+            give_context=takes_context(worker),
         )
 
 
@@ -213,6 +217,13 @@ def build_message(plan: _Plan, store: ArtifactStore | None) -> str:
         input_payload=plan.input_payload,
         artifact_policy=plan.artifact_policy,
     )
+    if plan.give_context:
+        add_context(
+            payload,
+            tenant_id=plan.message.tenant_id,
+            attempt_id=plan.attempt_id,
+            trace_id=trace_id_if_traced(plan.message.job_id),
+        )
     # ``ensure_bucket`` is a network call; no database session is open here.
     if store is not None and store.ensure_bucket():
         add_upload(

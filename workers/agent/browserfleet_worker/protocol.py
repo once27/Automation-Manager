@@ -20,6 +20,8 @@ FEATURE_REPORT_ACK = "job.report.ack"  # holds reports until ``job.report.ack``
 FEATURE_JOB_CANCEL = "job.cancel"  # stops a job on ``job.cancel``
 FEATURE_ARTIFACT_CHECKSUM = "artifact.checksum"  # declares the checksum of an upload
 FEATURE_JOB_ARTIFACTS = "job.artifacts"  # uploads files after a job's result
+# Takes the IDs of a run in its dispatch, and says how long its steps took if asked.
+FEATURE_JOB_CONTEXT = "job.context"
 
 
 class ProtocolError(ValueError):
@@ -50,6 +52,7 @@ class MessageType(StrEnum):
     JOB_REJECTED = "job.rejected"
     JOB_STARTED = "job.started"
     JOB_PROGRESS = "job.progress"
+    JOB_STEPS = "job.steps"
     JOB_COMPLETED = "job.completed"
     JOB_FAILED = "job.failed"
     JOB_CANCEL = "job.cancel"
@@ -223,6 +226,18 @@ class JobDispatchPayload(BaseModel):
     artifact_kinds: list[str] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    # For the log lines of the run. ``trace_id`` is there only if the job is traced, and
+    # asks for ``job.steps``.
+    tenant_id: UUID | None = Field(default=None, exclude_if=lambda value: value is None)
+    attempt_id: UUID | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    trace_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=64,
+        exclude_if=lambda value: value is None,
+    )
 
     @field_validator("lease_expires_at")
     @classmethod
@@ -326,6 +341,33 @@ class JobProgressPayload(BaseModel):
     message: str | None = Field(default=None, max_length=500)
 
 
+class JobStep(BaseModel):
+    """One step of a run, in milliseconds from the moment the grant arrived."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=40)
+    start_ms: int = Field(ge=0)
+    duration_ms: int = Field(ge=0)
+    ok: bool
+
+
+class JobStepsPayload(BaseModel):
+    """What a run spent its time on, for its trace. Sent once, just before the outcome.
+
+    Only for a dispatch with a ``trace_id``: an older API ends the connection over a
+    message type it does not know.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    job_id: UUID
+    dispatch_id: UUID
+    lease_id: UUID
+    execution_id: UUID
+    steps: list[JobStep] = Field(min_length=1, max_length=20)
+
+
 class JobCompletedPayload(BaseModel):
     """Worker report of successful workflow execution and structured results."""
 
@@ -346,6 +388,10 @@ class JobCompletedPayload(BaseModel):
         default_factory=lambda: dict[UUID, str](),
         max_length=10,
         exclude_if=lambda value: not value,
+    )
+    # Only for a server that sent ``attempt_id``: an older one refuses the name.
+    browser_launch_ms: int | None = Field(
+        default=None, ge=0, exclude_if=lambda value: value is None
     )
 
     @field_validator("started_at", "finished_at")
@@ -383,6 +429,9 @@ class JobFailedPayload(BaseModel):
         exclude_if=lambda value: not value,
     )
     workflow_started: bool | None = None
+    browser_launch_ms: int | None = Field(
+        default=None, ge=0, exclude_if=lambda value: value is None
+    )
 
     @field_validator("started_at", "finished_at")
     @classmethod
@@ -409,6 +458,9 @@ class JobCancelledPayload(BaseModel):
     execution_id: UUID
     finished_at: datetime
     workflow_started: bool
+    browser_launch_ms: int | None = Field(
+        default=None, ge=0, exclude_if=lambda value: value is None
+    )
 
     @field_validator("finished_at")
     @classmethod

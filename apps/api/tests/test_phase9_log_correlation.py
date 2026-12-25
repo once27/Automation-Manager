@@ -189,10 +189,12 @@ def _wait(condition: Callable[[], bool], what: str) -> None:
 class Worker:
     """The worker's side of one socket."""
 
-    def __init__(self, socket: Any, tenant: Tenant) -> None:
+    def __init__(self, socket: Any, tenant: Tenant, name: str = "linux-01") -> None:
         self._socket = socket
+        self._name = name
         self._tenant = tenant
         self._early: list[dict[str, Any]] = []
+        self.dispatch: dict[str, Any] = {}  # the last one it accepted
 
     def send(self, message_type: str, payload: dict[str, Any]) -> None:
         self._socket.send_text(
@@ -208,12 +210,12 @@ class Worker:
             )
         )
 
-    def register(self) -> None:
+    def register(self, *more_features: str) -> None:
         capabilities = full_capabilities()
         self.send(
             "worker.register",
             {
-                "worker_name": "linux-01",
+                "worker_name": self._name,
                 "platform": "linux",
                 "environment": "docker",
                 "worker_version": "0.1.0",
@@ -227,7 +229,7 @@ class Worker:
                     )
                 },
                 "resources": {"cpu_cores": 2, "memory_mb": 4096},
-                "features": ["job.lease", "job.report.ack"],
+                "features": ["job.lease", "job.report.ack", *more_features],
                 "workflows": capabilities["workflows"],
             },
         )
@@ -246,14 +248,27 @@ class Worker:
             self._early.append(message)
 
     def accept(self) -> dict[str, Any]:
-        sent = self.next("job.dispatch")
+        sent = self.dispatch = self.next("job.dispatch")
         run = {name: sent[name] for name in ("job_id", "dispatch_id", "lease_id")}
         run["execution_id"] = str(uuid4())
         self.send("job.accepted", run)
         self.next("job.lease.renew")
         return run
 
-    def complete(self, run: dict[str, Any]) -> None:
+    def steps(self, run: dict[str, Any], *steps: tuple[str, int, int, bool]) -> None:
+        names = ("name", "start_ms", "duration_ms", "ok")
+        self.send(
+            "job.steps",
+            {**run, "steps": [dict(zip(names, step, strict=True)) for step in steps]},
+        )
+
+    def still_connected(self) -> None:
+        """Wait for the answer to a report about nothing, which has no effect."""
+        ids = {name: str(uuid4()) for name in ("job_id", "dispatch_id", "lease_id")}
+        self.send("job.rejected", {**ids, "reason": "none"})
+        assert self.next("job.report.ack")["job_id"] == ids["job_id"]
+
+    def complete(self, run: dict[str, Any], **more: Any) -> None:
         now = datetime.now(UTC).isoformat()
         self.send("job.started", {**run, "started_at": now})
         self.send(
@@ -264,6 +279,7 @@ class Worker:
                 "finished_at": now,
                 "duration_ms": 1,
                 "result": {"page": SECRET},
+                **more,
             },
         )
         self.next("job.report.ack")

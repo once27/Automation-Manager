@@ -585,6 +585,13 @@ def record_job_started(
     return True
 
 
+def _run_metrics(browser_launch_ms: int | None, **known: int) -> dict[str, Any]:
+    """What the worker measured of a run. The exporter reads the launch (ADR-0011)."""
+    if browser_launch_ms is None:
+        return {**known}
+    return {**known, "browser_launch_ms": browser_launch_ms}
+
+
 def record_job_completed(
     session: Session,
     *,
@@ -598,6 +605,7 @@ def record_job_completed(
     finished_at: datetime,
     result: dict[str, Any],
     duration_ms: int,
+    browser_launch_ms: int | None = None,
 ) -> Job:
     """Transition a running job to succeeded and record structured results.
 
@@ -618,7 +626,7 @@ def record_job_completed(
     )
     if lost is not None:
         lost.started_at = lost.started_at or started_at
-        lost.metrics = {"duration_ms": duration_ms}
+        lost.metrics = _run_metrics(browser_launch_ms, duration_ms=duration_ms)
         lost.result_payload = result
         _record_late_report(
             session,
@@ -642,7 +650,7 @@ def record_job_completed(
     attempt.started_at = attempt.started_at or started_at
     attempt.finished_at = finished_at
     attempt.execution_id = execution_id
-    attempt.metrics = {"duration_ms": duration_ms}
+    attempt.metrics = _run_metrics(browser_launch_ms, duration_ms=duration_ms)
     _trace_attempt_end(session, attempt)
 
     _apply_transition(
@@ -685,6 +693,7 @@ def record_job_failed(
     error_code: str,
     error_message: str,
     workflow_started: bool | None = None,
+    browser_launch_ms: int | None = None,
 ) -> Job:
     """Transition an active job to failed upon execution error.
 
@@ -707,6 +716,7 @@ def record_job_failed(
     )
     if lost is not None:
         lost.started_at = lost.started_at or started_at
+        lost.metrics = _run_metrics(browser_launch_ms)
         _record_late_report(
             session,
             lost,
@@ -746,6 +756,7 @@ def record_job_failed(
     attempt.execution_id = execution_id
     attempt.error_code = error_code
     attempt.error_message = error_message
+    attempt.metrics = _run_metrics(browser_launch_ms)
     _trace_attempt_end(session, attempt)
 
     delay = _automatic_retry_delay(session, job, error_code)
@@ -778,6 +789,7 @@ def record_job_cancelled(
     execution_id: UUID,
     finished_at: datetime,
     workflow_started: bool,
+    browser_launch_ms: int | None = None,
 ) -> Job:
     """Finish a cancel request: the worker stopped the run it was granted.
 
@@ -797,6 +809,7 @@ def record_job_cancelled(
         execution_id=execution_id,
     )
     if lost is not None:
+        lost.metrics = _run_metrics(browser_launch_ms)
         _record_late_report(
             session,
             lost,
@@ -828,6 +841,7 @@ def record_job_cancelled(
     attempt.status = "CANCELLED"
     attempt.finished_at = finished_at
     attempt.outcome_unknown = workflow_started
+    attempt.metrics = _run_metrics(browser_launch_ms)
     if workflow_started:
         attempt.error_code = "CANCELLED_DURING_RUN"
         attempt.error_message = (

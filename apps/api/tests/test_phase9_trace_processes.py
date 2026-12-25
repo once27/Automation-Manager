@@ -139,9 +139,12 @@ def _do_one_job(client: httpx2.Client, port: int, tenant: Tenant) -> tuple[UUID,
         additional_headers=tenant.worker_auth,
     ) as connection:
         worker = Worker(_Socket(connection), tenant)
-        worker.register()
+        worker.register("job.context")
         run = worker.accept()
         assert run["job_id"] == str(job_id)
+        assert worker.dispatch["tenant_id"] == str(tenant.id)
+        if worker.dispatch.get("trace_id") == job_id.hex:
+            worker.steps(run, ("browser_launch", 0, 1, True), (SECRET, 1, 1, False))
         now = datetime.now(UTC).isoformat()
         worker.send("job.started", {**run, "started_at": now})
         worker.send(
@@ -186,6 +189,8 @@ def test_one_job_gives_one_trace_across_the_processes(
         ("api", "job.attempt"),
         ("api", "job.deliver"),
         ("api", "job.submit"),
+        ("api", "worker.browser_launch"),
+        ("api", "worker.other"),
         ("publisher", "job.publish"),
         ("scheduler", "job.place"),
     ]
@@ -198,6 +203,8 @@ def test_one_job_gives_one_trace_across_the_processes(
         "job.attempt": root,
         "job.publish": run,
         "job.deliver": run,
+        "worker.browser_launch": run,
+        "worker.other": run,
     }
     assert spans["job.submit"].span_id == root
     assert spans["job.attempt"].span_id == run

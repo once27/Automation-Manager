@@ -29,6 +29,7 @@ from browserfleet_api.metrics.collect import collect
 from browserfleet_api.metrics.config import MetricsSettings, load_metrics_settings
 from browserfleet_api.metrics.deadline import DeadlineConnection
 from browserfleet_api.metrics.history import BUDGET_SECONDS, JobHistory
+from browserfleet_api.metrics.launches import BrowserLaunches
 from browserfleet_api.metrics.outbox import OutboxAge
 from browserfleet_api.process_signals import install_stop_handlers
 from browserfleet_api.structured_logs import configure_logging
@@ -88,6 +89,7 @@ def read_metrics(
     history: JobHistory,
     outbox_age: OutboxAge | None = None,
     artifact_bytes: ArtifactBytes | None = None,
+    launches: BrowserLaunches | None = None,
 ) -> list[Metric]:
     """One reading of everything. Raises if the gauges cannot be read."""
     began = time.monotonic()
@@ -98,7 +100,9 @@ def read_metrics(
     age = (outbox_age or OutboxAge()).read(session_factory, left)
     left = READING_SECONDS - (time.monotonic() - began)
     stored = (artifact_bytes or ArtifactBytes()).read(session_factory, left)
-    return [*gauges, *counted, *age, *stored]
+    left = READING_SECONDS - (time.monotonic() - began)
+    started = (launches or BrowserLaunches()).read(session_factory, left)
+    return [*gauges, *counted, *age, *stored, *started]
 
 
 def open_socket(host: str, port: int) -> socket.socket:
@@ -178,8 +182,9 @@ def main() -> int:
             return 2
         factory = create_session_factory(engine)
         history, outbox_age, stored = JobHistory(), OutboxAge(), ArtifactBytes()
+        launches = BrowserLaunches()
         app = MetricsApp(
-            lambda: read_metrics(factory, history, outbox_age, stored),
+            lambda: read_metrics(factory, history, outbox_age, stored, launches),
             token=settings.token,
         )
         logger.info(

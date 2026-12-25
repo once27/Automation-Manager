@@ -18,6 +18,8 @@ FEATURE_REPORT_ACK = "job.report.ack"  # holds reports until ``job.report.ack``
 FEATURE_JOB_CANCEL = "job.cancel"  # stops a job on ``job.cancel``
 FEATURE_ARTIFACT_CHECKSUM = "artifact.checksum"  # declares the checksum of an upload
 FEATURE_JOB_ARTIFACTS = "job.artifacts"  # uploads files after a job's result
+# Takes the IDs of a run in its dispatch, and says how long its steps took if asked.
+FEATURE_JOB_CONTEXT = "job.context"
 CANCEL_REQUESTED_REASON = "cancel_requested"
 # The run was declared lost while the worker was away.
 LEASE_LOST_REASON = "lease_lost"
@@ -31,6 +33,7 @@ SUPPORTED_WORKER_MESSAGE_TYPES = frozenset(
         "job.rejected",
         "job.started",
         "job.progress",
+        "job.steps",
         "job.completed",
         "job.failed",
         "job.cancelled",
@@ -56,6 +59,20 @@ def _declared_checksum(value: Any) -> str | None:
 DeclaredChecksum = Annotated[str | None, BeforeValidator(_declared_checksum)]
 # By artifact ID. A missing one was not declared; None was, and matches nothing.
 ArtifactChecksums = dict[UUID, DeclaredChecksum]
+
+# The longest a job may run, so no launch of a job's browser takes longer.
+MAX_BROWSER_LAUNCH_MS = 3_600_000
+
+
+def _launch_time(value: Any) -> int | None:
+    """None for what cannot be a launch time. Not an error, as for a checksum."""
+    if type(value) is int and 0 <= value <= MAX_BROWSER_LAUNCH_MS:
+        return value
+    return None
+
+
+# How long the browser took to start. Only a number for the metrics (ADR-0011).
+BrowserLaunchMs = Annotated[int | None, BeforeValidator(_launch_time)]
 
 
 class ProtocolValidationError(ValueError):
@@ -226,6 +243,19 @@ class JobDispatchPayload(BaseModel):
     artifact_kinds: list[str] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    # For the worker's log lines, and left out for one that did not declare
+    # ``FEATURE_JOB_CONTEXT``. ``trace_id`` is there only if the job is traced, and
+    # asks for ``job.steps`` (ADR-0015).
+    tenant_id: UUID | None = Field(default=None, exclude_if=lambda value: value is None)
+    attempt_id: UUID | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    trace_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=64,
+        exclude_if=lambda value: value is None,
+    )
 
     @field_validator("lease_expires_at")
     @classmethod
@@ -328,6 +358,33 @@ class JobProgressPayload(BaseModel):
     message: str | None = Field(default=None, max_length=500)
 
 
+class JobStep(BaseModel):
+    """One step of a run, in milliseconds from the moment the grant arrived."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    # Text, not a fixed set: one this server does not know is shown as ``other``.
+    name: str = Field(min_length=1, max_length=40)
+    start_ms: int = Field(ge=0)
+    duration_ms: int = Field(ge=0)
+    ok: bool
+
+
+class JobStepsPayload(BaseModel):
+    """What a run spent its time on, for its trace. Sent once, just before the outcome.
+
+    Only for a dispatch with a ``trace_id``. Advisory: it changes nothing about the job.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    job_id: UUID
+    dispatch_id: UUID
+    lease_id: UUID
+    execution_id: UUID
+    steps: list[JobStep] = Field(min_length=1, max_length=20)
+
+
 class JobCompletedPayload(BaseModel):
     """Worker report of successful workflow execution and structured results."""
 
@@ -345,6 +402,7 @@ class JobCompletedPayload(BaseModel):
     artifact_checksums: ArtifactChecksums = Field(
         default_factory=lambda: ArtifactChecksums(), max_length=10
     )
+    browser_launch_ms: BrowserLaunchMs = None
 
     @field_validator("started_at", "finished_at")
     @classmethod
@@ -377,6 +435,7 @@ class JobFailedPayload(BaseModel):
         default_factory=lambda: ArtifactChecksums(), max_length=10
     )
     workflow_started: bool | None = None
+    browser_launch_ms: BrowserLaunchMs = None
 
     @field_validator("started_at", "finished_at")
     @classmethod
@@ -403,6 +462,7 @@ class JobCancelledPayload(BaseModel):
     execution_id: UUID
     finished_at: datetime
     workflow_started: bool
+    browser_launch_ms: BrowserLaunchMs = None
 
     @field_validator("finished_at")
     @classmethod
@@ -513,6 +573,8 @@ def parse_worker_message(raw_text: str) -> tuple[MessageEnvelope, BaseModel]:
             return envelope, JobStartedPayload.model_validate(payload)
         if envelope.message_type == "job.progress":
             return envelope, JobProgressPayload.model_validate(payload)
+        if envelope.message_type == "job.steps":
+            return envelope, JobStepsPayload.model_validate(payload)
         if envelope.message_type == "job.completed":
             return envelope, JobCompletedPayload.model_validate(payload)
         if envelope.message_type == "job.failed":
