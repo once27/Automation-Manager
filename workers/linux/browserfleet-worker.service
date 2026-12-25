@@ -48,7 +48,10 @@ OOMPolicy=continue
 # metadata addresses. 127.0.0.53 is Ubuntu's DNS resolver. The installer checks
 # that the block is enforced, because systemd only logs it when it is not.
 # The machine's LAN and public addresses are NOT blocked.
-IPAddressDeny=localhost link-local
+# link-local is 169.254.0.0/16 and fe80::/64. The single addresses are the metadata
+# services elsewhere; workers/windows/install.ps1 has the same, with their sources.
+# Azure's 168.63.129.16 is left open: it is also DNS, and no port can be named here.
+IPAddressDeny=localhost link-local fd00:ec2::254 fd00:ec2::23 fd20:ce::254 fd00:c1::a9fe:a9fe 100.100.100.200
 IPAddressAllow=127.0.0.53/32
 
 NoNewPrivileges=yes

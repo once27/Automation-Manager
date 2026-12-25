@@ -6,13 +6,19 @@ keep the settings that must not be lost, and run on every system.
 
 from __future__ import annotations
 
+import errno
+import importlib.util
+import ipaddress
 import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 from pathlib import Path
+from types import ModuleType
+from typing import Self
 
 import pytest
 
@@ -62,7 +68,6 @@ def _settings() -> dict[str, list[str]]:
         ("PrivateDevices", "yes"),
         ("CapabilityBoundingSet", ""),
         ("RestrictNamespaces", "user pid net"),
-        ("IPAddressDeny", "localhost link-local"),
         ("IPAddressAllow", "127.0.0.53/32"),
         ("SystemCallErrorNumber", "EPERM"),
         (
@@ -73,6 +78,122 @@ def _settings() -> dict[str, list[str]]:
 )
 def test_unit_setting(key: str, value: str) -> None:
     assert _settings().get(key) == [value]
+
+
+# What systemd's names stand for: man systemd.resource-control, IPAddressAllow=.
+SYSTEMD_NAMES = {
+    "localhost": ["127.0.0.0/8", "::1/128"],
+    "link-local": ["169.254.0.0/16", "fe80::/64"],
+}
+Network = ipaddress.IPv4Network | ipaddress.IPv6Network
+
+
+def _unit_networks(key: str) -> set[Network]:
+    return {
+        ipaddress.ip_network(address)
+        for value in _settings()[key]
+        for word in value.split()
+        for address in SYSTEMD_NAMES.get(word, [word])
+    }
+
+
+def _windows_networks() -> set[Network]:
+    """The addresses that the Windows installer blocks on every port."""
+    script = (ROOT / "workers/windows/install.ps1").read_text(encoding="utf-8")
+    found = re.search(
+        r"^\$BlockedAddresses = @\(\n(.*?)^\)", script, re.MULTILINE | re.DOTALL
+    )
+    assert found
+    lines = [
+        line for line in found[1].splitlines() if not line.lstrip().startswith("#")
+    ]
+    return {
+        ipaddress.ip_network(address)
+        for address in re.findall(r"'([^']+)'", "\n".join(lines))
+    }
+
+
+def test_unit_denies_the_metadata_addresses_that_the_windows_installer_blocks() -> None:
+    loopback = {ipaddress.ip_network(name) for name in SYSTEMD_NAMES["localhost"]}
+    windows = _windows_networks()
+    # Windows names the whole block set aside for link-local, systemd the part in use.
+    windows.remove(ipaddress.ip_network("fe80::/10"))
+    windows.add(ipaddress.ip_network("fe80::/64"))
+
+    denied = _unit_networks("IPAddressDeny")
+
+    assert loopback <= denied  # which Windows does not block
+    assert denied - loopback == windows
+
+
+def test_unit_allows_no_metadata_address() -> None:
+    """systemd lets an address on both lists through."""
+    for allowed in _unit_networks("IPAddressAllow"):
+        for blocked in _windows_networks():
+            assert not allowed.overlaps(blocked), (allowed, blocked)
+
+
+def test_unit_leaves_azures_dns_server_open() -> None:
+    azure = ipaddress.ip_network("168.63.129.16")
+
+    assert not any(azure.overlaps(net) for net in _unit_networks("IPAddressDeny"))
+
+
+def _check_module() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("native_check", NATIVE / "check.py")
+    assert spec
+    assert spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize(
+    ("error", "passes", "said"),
+    [
+        (PermissionError(errno.EPERM, "not permitted"), True, "ok: {} is blocked"),
+        (OSError(errno.ENETUNREACH, "no"), True, "not tried: {} cannot be routed to here"),
+        (OSError(errno.EINVAL, "blackhole"), True, "not tried: {} cannot be routed to here"),
+        (OSError(errno.EIO, "odd"), False, "FAILED: {} was not blocked: "),
+        (None, False, "FAILED: {} was not blocked"),
+    ],
+)
+def test_release_check_tries_every_metadata_address(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    error: OSError | None,
+    passes: bool,
+    said: str,
+) -> None:
+    tried: list[str] = []
+
+    class Sender:
+        def __init__(self, *_: object) -> None: ...
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_: object) -> None: ...
+
+        def sendto(self, _: bytes, address: tuple[str, int]) -> None:
+            tried.append(address[0])
+            if error:
+                raise error
+
+    check = _check_module()
+    monkeypatch.setattr(socket, "socket", Sender)
+
+    assert check.check_metadata_blocked() is passes
+
+    singles = {
+        str(net.network_address)
+        for net in _windows_networks()
+        if net.prefixlen == net.max_prefixlen
+    }
+    assert set(tried) == {"169.254.169.254", *singles}
+    output = capsys.readouterr().out
+    for address in tried:
+        assert said.format(address) in output
 
 
 def test_unit_turns_the_sandbox_on_and_keeps_proc_whole() -> None:
