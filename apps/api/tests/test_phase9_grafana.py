@@ -21,6 +21,7 @@ from browserfleet_api.db.session import create_session_factory
 from browserfleet_api.metrics.app import MetricsApp
 from browserfleet_api.metrics.artifacts import ArtifactBytes
 from browserfleet_api.metrics.history import JobHistory
+from browserfleet_api.metrics.launches import BrowserLaunches
 from browserfleet_api.metrics.main import read_metrics
 from scheduling_support import make_tenant, make_worker
 from sqlalchemy import Engine
@@ -129,9 +130,9 @@ def known(
         worker = make_worker(session, make_tenant(session))
         worker.resource_usage = {"cpu": 0.5, "memory": 0.5}
     factory = create_session_factory(exporter_engine)
-    history, stored = JobHistory(), ArtifactBytes()
+    history, stored, launches = JobHistory(), ArtifactBytes(), BrowserLaunches()
     app = MetricsApp(
-        lambda: read_metrics(factory, history, None, stored),
+        lambda: read_metrics(factory, history, None, stored, launches),
         token=TOKEN,
         max_age_seconds=0,
     )
@@ -143,6 +144,7 @@ def known(
         if {
             "browserfleet_jobs_submitted_total",
             "browserfleet_artifact_upload_bytes_total",
+            "browserfleet_browser_launch_duration_seconds_count",
         } <= names:
             break
     else:

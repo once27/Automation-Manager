@@ -57,6 +57,20 @@ DeclaredChecksum = Annotated[str | None, BeforeValidator(_declared_checksum)]
 # By artifact ID. A missing one was not declared; None was, and matches nothing.
 ArtifactChecksums = dict[UUID, DeclaredChecksum]
 
+# The longest a job may run, so no launch of a job's browser takes longer.
+MAX_BROWSER_LAUNCH_MS = 3_600_000
+
+
+def _launch_time(value: Any) -> int | None:
+    """None for what cannot be a launch time. Not an error, as for a checksum."""
+    if type(value) is int and 0 <= value <= MAX_BROWSER_LAUNCH_MS:
+        return value
+    return None
+
+
+# How long the browser took to start. Only a number for the metrics (ADR-0011).
+BrowserLaunchMs = Annotated[int | None, BeforeValidator(_launch_time)]
+
 
 class ProtocolValidationError(ValueError):
     """Raised when a worker message does not satisfy the stable protocol."""
@@ -345,6 +359,7 @@ class JobCompletedPayload(BaseModel):
     artifact_checksums: ArtifactChecksums = Field(
         default_factory=lambda: ArtifactChecksums(), max_length=10
     )
+    browser_launch_ms: BrowserLaunchMs = None
 
     @field_validator("started_at", "finished_at")
     @classmethod
@@ -377,6 +392,7 @@ class JobFailedPayload(BaseModel):
         default_factory=lambda: ArtifactChecksums(), max_length=10
     )
     workflow_started: bool | None = None
+    browser_launch_ms: BrowserLaunchMs = None
 
     @field_validator("started_at", "finished_at")
     @classmethod
@@ -403,6 +419,7 @@ class JobCancelledPayload(BaseModel):
     execution_id: UUID
     finished_at: datetime
     workflow_started: bool
+    browser_launch_ms: BrowserLaunchMs = None
 
     @field_validator("finished_at")
     @classmethod

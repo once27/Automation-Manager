@@ -744,6 +744,7 @@ def test_every_run_leaves_a_log_the_tenant_can_download(
     extra_input: dict[str, str],
     status: str,
     steps: list[str],
+    database_url: str,
 ) -> None:
     if not os.environ.get("BROWSERFLEET_TEST_ARTIFACT_ENDPOINT"):
         pytest.skip("set BROWSERFLEET_TEST_ARTIFACT_ENDPOINT to run the MinIO test")
@@ -776,6 +777,12 @@ def test_every_run_leaves_a_log_the_tenant_can_download(
         assert line["job_id"] == job["id"]
         assert line["worker_id"] == str(worker)
         assert line["attempt_number"] == attempt["attempt_number"]
+    # Measured once: the metrics get the number that the log has.
+    engine = create_engine(database_url)
+    with engine.connect() as connection:
+        measured = connection.scalar(text("SELECT metrics FROM job_attempts"))
+    engine.dispose()
+    assert measured["browser_launch_ms"] == lines[2]["duration_ms"] > 0
     # Neither what the job was given nor what the page showed.
     assert demo_url.encode() not in content
     assert b"div[" not in content

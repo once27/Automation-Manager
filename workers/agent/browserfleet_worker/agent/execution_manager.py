@@ -133,6 +133,7 @@ class ExecutionResult:
     duration_ms: int
     cancelled: bool = False  # stopped on request: neither a result nor a failure
     workflow_started: bool = False
+    browser_launch_ms: int | None = None  # None if the browser did not start
 
 
 class ExecutionManager:
@@ -180,6 +181,7 @@ class ExecutionManager:
         """
         started_at = datetime.now(UTC)
         workflow_started = False
+        launch_ms: int | None = None
 
         def outcome(
             *,
@@ -200,6 +202,7 @@ class ExecutionManager:
                 duration_ms=int((finished_at - started_at).total_seconds() * 1000),
                 cancelled=cancelled,
                 workflow_started=workflow_started,
+                browser_launch_ms=launch_ms,
             )
 
         # Refuse before launching a browser.
@@ -237,7 +240,7 @@ class ExecutionManager:
                 ),
                 deadline,
             ):
-                starting = time.monotonic()
+                starting = time.perf_counter()
                 await self._environment.start()
                 # Its own task: interrupted, the driver may still finish the launch,
                 # and only the answer to this call gives us the browser to close.
@@ -248,10 +251,9 @@ class ExecutionManager:
                     )
                 )
                 browser = await asyncio.shield(launching)
+                launch_ms = int((time.perf_counter() - starting) * 1000)
                 log_step(
-                    "browser.started",
-                    "the browser started",
-                    duration_ms=int((time.monotonic() - starting) * 1000),
+                    "browser.started", "the browser started", duration_ms=launch_ms
                 )
                 try:
                     self._environment.label_browser(browser, dispatch.job_id)

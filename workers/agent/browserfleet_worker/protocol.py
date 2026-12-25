@@ -347,6 +347,10 @@ class JobCompletedPayload(BaseModel):
         max_length=10,
         exclude_if=lambda value: not value,
     )
+    # Only for a server that sent ``artifact_kinds``: an older one refuses the name.
+    browser_launch_ms: int | None = Field(
+        default=None, ge=0, exclude_if=lambda value: value is None
+    )
 
     @field_validator("started_at", "finished_at")
     @classmethod
@@ -383,6 +387,9 @@ class JobFailedPayload(BaseModel):
         exclude_if=lambda value: not value,
     )
     workflow_started: bool | None = None
+    browser_launch_ms: int | None = Field(
+        default=None, ge=0, exclude_if=lambda value: value is None
+    )
 
     @field_validator("started_at", "finished_at")
     @classmethod
@@ -409,6 +416,9 @@ class JobCancelledPayload(BaseModel):
     execution_id: UUID
     finished_at: datetime
     workflow_started: bool
+    browser_launch_ms: int | None = Field(
+        default=None, ge=0, exclude_if=lambda value: value is None
+    )
 
     @field_validator("finished_at")
     @classmethod

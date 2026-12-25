@@ -530,6 +530,7 @@ def test_report_and_loss_race(
             finished_at=now,
             result={"ok": True},
             duration_ms=1,
+            browser_launch_ms=None,
         )
         return True
 

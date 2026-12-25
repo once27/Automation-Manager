@@ -996,6 +996,10 @@ class WorkerClient:
         result: ExecutionResult,
     ) -> tuple[UUID, str, str | None]:
         """The report as ``_encode_with_id`` gives it, and the error code it carries."""
+        # A server that sends kinds knows the field (slice 8c); another refuses it.
+        launch_ms = (
+            None if dispatch.artifact_kinds is None else result.browser_launch_ms
+        )
         if result.cancelled:
             message_id, text = self._encode_with_id(
                 MessageType.JOB_CANCELLED,
@@ -1006,6 +1010,7 @@ class WorkerClient:
                     execution_id=execution_id,
                     finished_at=result.finished_at,
                     workflow_started=result.workflow_started,
+                    browser_launch_ms=launch_ms,
                 ),
                 correlation_id=dispatch.job_id,
             )
@@ -1034,20 +1039,23 @@ class WorkerClient:
                     result=result.result,
                     artifact_ids=artifact_ids,
                     artifact_checksums=checksums,
+                    browser_launch_ms=launch_ms,
                 )
-                try:
-                    message_id, text = self._encode_with_id(
-                        MessageType.JOB_COMPLETED, report, dispatch.job_id
-                    )
-                except ProtocolError:
-                    if not checksums:
-                        raise
-                    # Too large. An unchecked screenshot is better than a lost result.
-                    report.artifact_checksums = {}
-                    message_id, text = self._encode_with_id(
-                        MessageType.JOB_COMPLETED, report, dispatch.job_id
-                    )
-                return message_id, text, None
+                while True:
+                    try:
+                        message_id, text = self._encode_with_id(
+                            MessageType.JOB_COMPLETED, report, dispatch.job_id
+                        )
+                        return message_id, text, None
+                    except ProtocolError:
+                        # Too large. A result without a number for the metrics, or with
+                        # an unchecked screenshot, is better than a lost one.
+                        if report.browser_launch_ms is not None:
+                            report.browser_launch_ms = None
+                        elif report.artifact_checksums:
+                            report.artifact_checksums = {}
+                        else:
+                            raise
             except ProtocolError:
                 failure = (
                     "RESULT_TOO_LARGE",
@@ -1072,6 +1080,7 @@ class WorkerClient:
                 artifact_ids=artifact_ids,
                 artifact_checksums=checksums,
                 workflow_started=result.workflow_started,
+                browser_launch_ms=launch_ms,
             ),
             correlation_id=dispatch.job_id,
         )

@@ -694,6 +694,7 @@ def record_worker_job_completed(
             finished_at=payload.finished_at,
             result=payload.result,
             duration_ms=payload.duration_ms,
+            browser_launch_ms=payload.browser_launch_ms,
         )
         return True
     return False
@@ -719,6 +720,7 @@ def record_worker_job_failed(
             error_code=payload.error_code,
             error_message=payload.error_message,
             workflow_started=payload.workflow_started,
+            browser_launch_ms=payload.browser_launch_ms,
         )
         return True
     return False
@@ -741,6 +743,7 @@ def record_worker_job_cancelled(
             execution_id=payload.execution_id,
             finished_at=payload.finished_at,
             workflow_started=payload.workflow_started,
+            browser_launch_ms=payload.browser_launch_ms,
         )
         return True
     return False
