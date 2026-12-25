@@ -1,0 +1,67 @@
+name: Worker isolation
+
+# Shows on throwaway machines that a Docker worker's job pages cannot reach cloud
+# metadata, private networks or the machine itself. Each address is reached WITHOUT
+# the rules first: a block of something that is not there would prove nothing.
+#
+# Not part of `ci-ok`, so it blocks no merge yet. A workflow of its own, because it
+# changes the runner's firewall and restarts Docker. No secret is used.
+#
+# Actions are pinned by commit, as in security.yml.
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths: &paths
+      - "workers/docker/**"
+      - "workers/agent/browserfleet_worker/**"
+      - "workers/agent/pyproject.toml"
+      - "uv.lock"
+      # One list of metadata addresses for all worker types.
+      - "workers/windows/install.ps1"
+      - ".github/workflows/worker-isolation.yml"
+  push:
+    branches: [main]
+    paths: *paths
+
+permissions:
+  contents: read
+
+jobs:
+  docker:
+    name: Docker worker (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-22.04, ubuntu-24.04]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Whether the image has nft is worth knowing: network.py asks for it.
+      - name: Show Docker, nftables and the runner's own rules
+        run: |
+          docker version --format 'Docker Engine {{.Server.Version}}'
+          docker info --format '{{.SecurityOptions}} {{.LoggingDriver}}'
+          uname -r
+          command -v nft || { echo "nft is not in this image"; sudo apt-get update; sudo apt-get install -y nftables; }
+          nft --version
+          sudo nft list ruleset
+
+      - name: Build the worker image
+        run: docker build -f workers/docker/Dockerfile -t browserfleet-worker .
+
+      - name: Show that the rules block what could be reached without them
+        run: sudo env CI=true python3 workers/docker/check_network.py browserfleet-worker
+
+      # Also after a failure above: it does not depend on it. The first two lines clean
+      # up what a failed check may have left.
+      - name: Show that the launcher's limits hold and the sandbox stays on
+        if: ${{ !cancelled() }}
+        run: |
+          sudo python3 workers/docker/network.py remove || true
+          sudo rm -f /etc/browserfleet/worker-network.conf
+          sudo env CI=true python3 workers/docker/check_run.py browserfleet-worker

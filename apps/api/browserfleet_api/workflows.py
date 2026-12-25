@@ -14,6 +14,7 @@ from pydantic import (
     field_serializer,
     field_validator,
 )
+from pydantic_core import PydanticCustomError
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -24,6 +25,11 @@ from browserfleet_api.auth import APIKeyPrincipal, require_api_key
 from browserfleet_api.db.models import Workflow, WorkflowFamily
 from browserfleet_api.errors import APIError
 from browserfleet_api.request_body import RequestBody
+from browserfleet_api.workflow_checksums import (
+    ChecksumMode,
+    checksum_mode,
+    is_checksum,
+)
 from browserfleet_api.workflow_locks import lock_family_exclusive
 
 router = APIRouter(prefix="/api/v1/workflows", tags=["workflows"])
@@ -56,6 +62,16 @@ class WorkflowVersionInput(RequestBody):
         if not normalized:
             raise ValueError("must not be empty")
         return normalized
+
+    @field_validator("checksum")
+    @classmethod
+    def refuse_what_could_never_run(cls, value: str) -> str:
+        """With ``enforce``, no worker can match anything but a SHA-256 (ADR-0016)."""
+        if checksum_mode() is ChecksumMode.ENFORCE and not is_checksum(value):
+            raise PydanticCustomError(
+                "checksum_not_sha256", "must be sha256: and 64 hexadecimal digits"
+            )
+        return value
 
 
 class WorkflowCreate(WorkflowVersionInput):

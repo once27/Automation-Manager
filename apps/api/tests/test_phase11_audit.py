@@ -506,6 +506,30 @@ def _cli_resume(world: World) -> tuple[UUID, dict[str, Any]]:
     return world.tenant_id, {}
 
 
+def _cli_checksum(world: World) -> tuple[UUID, dict[str, Any]]:
+    family_id = world.workflow()
+    with world.factory.begin() as session:
+        version = Workflow(
+            tenant_id=world.tenant_id,
+            workflow_family_id=family_id,
+            name=f"{MARK} flow",
+            **VERSION,
+        )
+        session.add(version)
+        session.flush()
+        version_id = version.id
+    checksum = "sha256:" + "ab" * 32
+    world.cli(
+        "set-workflow-checksum", "--name", f"{MARK} flow", "--version", f"{MARK}-1",
+        "--checksum", checksum,
+    )  # fmt: skip
+    return family_id, {
+        "version_id": str(version_id),
+        "old_checksum": None,  # it was no checksum
+        "new_checksum": checksum,
+    }
+
+
 CLI_CASES: dict[Action, Case] = {
     Action.TENANT_SUSPENDED: _cli_suspend,
     Action.TENANT_RESUMED: _cli_resume,
@@ -521,6 +545,7 @@ CLI_CASES: dict[Action, Case] = {
     Action.WORKER_POOL_CHANGED: _cli_move,
     Action.WORKER_REGION_CHANGED: _cli_region,
     Action.POOL_CREATED: _cli_create_pool,
+    Action.WORKFLOW_CHECKSUM_CHANGED: _cli_checksum,
 }
 
 
