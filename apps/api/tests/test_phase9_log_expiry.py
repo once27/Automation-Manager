@@ -424,6 +424,22 @@ def test_a_retried_job_keeps_its_log_and_leaves_no_entry(world: World) -> None:
     assert [row.action for row in world.rows()] == ["job.retry_requested"]
 
 
+def test_a_job_retried_after_its_log_expired_stays_without_that_log(
+    world: World,
+) -> None:
+    """The log's object may be gone already, so a retry cannot bring it back."""
+    job_id, answers = _failed_run(world), list[Any]()
+    with world.factory.begin() as session:
+        log = _add_artifact(session, world.tenant_id, job_id, None)
+        session.execute(update(Artifact).values(artifact_type="log"))
+    assert delete_batch(world.factory, world.tenant_id, days=7).expiring == 1
+    _retry(world, job_id, answers)
+    assert [answer.status_code for answer in answers] == [202]
+    assert delete_batch(world.factory, world.tenant_id, days=7).found == 0
+    assert _expired(world.factory) == {log}
+    assert [row.action for row in world.rows()] == ["job.retry_requested"]
+
+
 @pytest.mark.parametrize("table", ["jobs", "artifacts"])
 def test_a_locked_job_or_log_is_not_waited_for(
     maker: Maker, factory: Factory, monkeypatch: pytest.MonkeyPatch, table: str
