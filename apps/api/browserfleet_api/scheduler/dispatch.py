@@ -73,6 +73,11 @@ from browserfleet_api.scheduler.eligibility import (
 )
 from browserfleet_api.structured_logs import log_context
 from browserfleet_api.tracing import record_span
+from browserfleet_api.workflow_checksums import (
+    CHECKSUMS_ENV,
+    ChecksumMode,
+    checksum_mode,
+)
 from browserfleet_api.workflow_locks import (
     lock_family_shared,
     lock_pool,
@@ -125,6 +130,8 @@ class Candidate:
     reason: str | None
     tenant_limit: int | None
     tenant_active: int
+    workflow_id: UUID
+    checksum: str  # as registered
 
 
 @dataclass(slots=True)
@@ -158,6 +165,10 @@ class DispatchState:
     # candidates, so one that left the scan and came back is checked again. A queued
     # job's input and settings never change.
     sendable_checked: set[UUID] = field(default_factory=lambda: set[UUID]())
+    # (worker, workflow version, registered checksum, reported checksum)
+    checksum_logged: set[tuple[UUID, UUID, str, str | None]] = field(
+        default_factory=lambda: set[tuple[UUID, UUID, str, str | None]]()
+    )
 
 
 def _oldest_unsent_dispatch_seconds(session: Session) -> float | None:
@@ -265,8 +276,10 @@ def _candidate_query(cut: int) -> Select[Any]:
         select(
             Job.id,
             Workflow.workflow_family_id,
+            Workflow.id.label("workflow_id"),
             Workflow.name,
             Workflow.version,
+            Workflow.checksum,
             Job.requirements,
             Job.execution_config,
             Job.timeout_seconds,
@@ -313,6 +326,8 @@ def _candidate_query(cut: int) -> Select[Any]:
             queue.c.scheduling_reason,
             Tenant.max_concurrent_jobs,
             func.coalesce(active.c.active, 0).label("running"),
+            queue.c.workflow_id,
+            queue.c.checksum,
             queue.c.place,
             queue.c.created_at,
         )
@@ -338,6 +353,9 @@ def _needs_of(candidate: Candidate) -> JobNeeds | str:
         mode=spec.mode,
         session_mode=spec.session_mode,
         requirements=requirements,
+        checksum=(
+            candidate.checksum if checksum_mode() is ChecksumMode.ENFORCE else None
+        ),
     )
 
 
@@ -493,6 +511,25 @@ def _correct_view(
     views[:] = others if seen is None else [*others, seen]
 
 
+def _with_current_checksum(
+    session: Session, candidate: Candidate, needs: JobNeeds
+) -> JobNeeds:
+    """The needs with the checksum that is registered now.
+
+    A correction holds the family's lock exclusive, so with that lock held here it
+    cannot change before the commit.
+    """
+    if needs.checksum is None:
+        return needs
+    current = session.scalar(
+        select(Workflow.checksum).where(
+            Workflow.tenant_id == candidate.tenant_id,
+            Workflow.id == candidate.workflow_id,
+        )
+    )
+    return replace(needs, checksum=current or "")  # "" matches no worker
+
+
 def _seen_pool_id(
     session: Session,
     tenant_id: UUID,
@@ -531,6 +568,7 @@ def _place_locked(
     claimed = _claim(session, candidate)
     if isinstance(claimed, Outcome):
         return claimed
+    needs = _with_current_checksum(session, candidate, needs)
     # Before the worker: waiting here with its row held would stop its heartbeats.
     if _tenant_is_full(session, candidate.tenant_id):
         return Outcome.TENANT_FULL
@@ -673,6 +711,39 @@ def _mark_disabled_workflows(session_factory: sessionmaker[Session]) -> None:
         write_reasons(session_factory, {key: WORKFLOW_DISABLED for key in keys})
 
 
+def _log_checksum(
+    state: DispatchState, candidate: Candidate, worker: WorkerView
+) -> None:
+    """Say once that a worker got a job without having the registered code for it.
+
+    With ``enforce`` it gets none. Other code is a warning. No checksum is only
+    information: what the worker runs is not known, and an older worker reports none.
+    """
+    reported = worker.checksums.get(
+        (candidate.workflow_name, candidate.workflow_version)
+    )
+    if reported == candidate.checksum or checksum_mode() is ChecksumMode.ENFORCE:
+        return
+    key = (worker.id, candidate.workflow_id, candidate.checksum, reported)
+    if key in state.checksum_logged:
+        return
+    if len(state.checksum_logged) >= _SEEN_LIMIT:
+        state.checksum_logged.clear()  # some are then said again
+    state.checksum_logged.add(key)
+    logger.log(
+        logging.INFO if reported is None else logging.WARNING,
+        "worker %s reports %s for workflow version %s; it still gets its jobs, "
+        "because %s is not enforce",
+        worker.id,
+        "no checksum"
+        if reported is None
+        else "another checksum than the registered one",
+        candidate.workflow_id,
+        CHECKSUMS_ENV,
+        extra={"tenant_id": candidate.tenant_id, "worker_id": worker.id},
+    )
+
+
 class Dispatcher:
     """One scheduler's dispatch pass. Callable: returns how many jobs it placed."""
 
@@ -743,7 +814,10 @@ def run_dispatch_pass(
             reasons.pop((candidate.tenant_id, candidate.job_id), None)
             tenant_workers = workers[candidate.tenant_id]
             for view in tenant_workers:
-                if view.id == used and view.pool is not None:
+                if view.id != used:
+                    continue
+                _log_checksum(state, candidate, view)
+                if view.pool is not None:
                     view.pool.active += 1  # shared by the pool's workers: once
             tenant_workers[:] = [
                 replace(

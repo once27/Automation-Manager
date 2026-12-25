@@ -59,6 +59,7 @@ const REASONS: Record<string, string> = {
   NO_WORKER_ONLINE: "No worker online",
   NO_COMPATIBLE_WORKER: "No compatible worker",
   WORKFLOW_NOT_ADVERTISED: "Workflow not advertised",
+  WORKFLOW_CHECKSUM_MISMATCH: "Workflow code not confirmed",
   NO_FREE_CAPACITY: "No free capacity",
   REQUIREMENTS_UNSUPPORTED: "Requirements unsupported",
   WORKFLOW_DISABLED: "Workflow disabled",

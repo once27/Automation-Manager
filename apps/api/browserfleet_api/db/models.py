@@ -671,6 +671,8 @@ Index(
     Artifact.created_at,
 )
 Index("ix_artifacts_tenant_attempt", Artifact.tenant_id, Artifact.attempt_id)
+# For the metrics exporter, which reads the artifacts of the day (ADR-0011).
+Index("ix_artifacts_created_at", Artifact.created_at)
 Index(
     "ix_artifacts_retention_until",
     Artifact.retention_until,

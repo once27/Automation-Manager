@@ -1,7 +1,7 @@
 """The actions the audit log knows, and the details each one carries.
 
-A detail is an ID, a number, a yes or no, a time or a word from a fixed list. Text
-that somebody typed is refused, so there is nothing to redact later: a name or a
+A detail is an ID, a number, a yes or no, a time, a SHA-256 checksum or a word from a
+fixed list. Text that somebody typed is refused, so there is nothing to redact later: a name or a
 label is read from the row that ``target_id`` names, while there is one.
 """
 
@@ -18,6 +18,7 @@ from browserfleet_api.workers.provisioning import (
     WORKER_ENVIRONMENTS,
     WORKER_PLATFORMS,
 )
+from browserfleet_api.workflow_checksums import is_checksum
 
 # As in ck_workers_status.
 WORKER_STATUSES = (
@@ -54,6 +55,7 @@ class Action(StrEnum):
     WORKFLOW_CREATED = "workflow.created"
     WORKFLOW_VERSION_CREATED = "workflow.version_created"
     WORKFLOW_DISABLED = "workflow.disabled"
+    WORKFLOW_CHECKSUM_CHANGED = "workflow.checksum_changed"
     JOB_CANCEL_REQUESTED = "job.cancel_requested"
     JOB_RETRY_REQUESTED = "job.retry_requested"
     JOB_DELETED = "job.deleted"
@@ -116,6 +118,12 @@ def _word(*allowed: str) -> Check:
         return str(value)
 
     return check
+
+
+def _checksum(value: Any) -> str | None:
+    if value is not None and not is_checksum(value):
+        raise TypeError("must be a SHA-256 checksum")
+    return value
 
 
 def _words(*allowed: str) -> Check:
@@ -209,6 +217,11 @@ SPECS: Mapping[Action, ActionSpec] = {
     Action.WORKFLOW_CREATED: ActionSpec(TargetType.WORKFLOW, _WORKFLOW_VERSION),
     Action.WORKFLOW_VERSION_CREATED: ActionSpec(TargetType.WORKFLOW, _WORKFLOW_VERSION),
     Action.WORKFLOW_DISABLED: ActionSpec(TargetType.WORKFLOW, {}),
+    # The old one is null if it was no checksum: that is text that somebody typed.
+    Action.WORKFLOW_CHECKSUM_CHANGED: ActionSpec(
+        TargetType.WORKFLOW,
+        {"version_id": _id, "old_checksum": _checksum, "new_checksum": _checksum},
+    ),
     # Also of a job that no worker had, which is cancelled at once.
     Action.JOB_CANCEL_REQUESTED: ActionSpec(TargetType.JOB, {}),
     # What the caller sent, whether or not the retry needed it.
