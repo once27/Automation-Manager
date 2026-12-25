@@ -31,7 +31,11 @@ PREFIX=/opt/browserfleet
 CONFIG=/etc/browserfleet/worker.json
 SERVICE=browserfleet-worker.service
 UNIT=/etc/systemd/system/$SERVICE
+# The operator's own copy of private-networks.conf, if there is one. Only ever read.
+PRIVATE_NETWORKS=$UNIT.d/private-networks.conf
 CHECK_UNIT=browserfleet-check.service
+CHECK_FILE=/run/systemd/system/$CHECK_UNIT
+CHECK_DROP_INS=$CHECK_FILE.d
 PROFILE=/etc/apparmor.d/browserfleet-chromium
 SERVICE_USER=browserfleet
 # After the worker has said it started, how long it must go on running. A startup
@@ -49,6 +53,7 @@ FILES=(
     workers/agent/browserfleet_worker
     workers/linux/check.py
     workers/linux/browserfleet-worker.service
+    workers/linux/private-networks.conf
 )
 LISTENER=""
 PORT_FILE=""
@@ -68,8 +73,8 @@ cleanup() {
     if [ -n "$PORT_FILE" ]; then
         rm -f "$PORT_FILE"
     fi
-    if [ -e "/run/systemd/system/$CHECK_UNIT" ]; then
-        rm -f "/run/systemd/system/$CHECK_UNIT"
+    if [ -e "$CHECK_FILE" ] || [ -e "$CHECK_DROP_INS" ]; then
+        rm -rf "$CHECK_FILE" "$CHECK_DROP_INS"
         systemctl daemon-reload || true
     fi
 }
@@ -120,8 +125,8 @@ run_check() {
     sed -e '/^\[Install\]/,$d' \
         -e '/^\(Type\|TimeoutStartSec\|ExecStart\|LoadCredential\|Restart\|RestartSec\|WorkingDirectory\|StartLimit[A-Za-z]*\)=/d' \
         "$release/workers/linux/browserfleet-worker.service" \
-        >"/run/systemd/system/$CHECK_UNIT" || return 1
-    cat >>"/run/systemd/system/$CHECK_UNIT" <<EOF || return 1
+        >"$CHECK_FILE" || return 1
+    cat >>"$CHECK_FILE" <<EOF || return 1
 Type=oneshot
 WorkingDirectory=$release/workers/agent
 Environment=PYTHONPATH=$release/workers/agent
@@ -139,7 +144,7 @@ EOF
     journalctl --sync || true
     journalctl -u "$CHECK_UNIT" --after-cursor="$cursor" -o cat --no-pager || true
     systemctl reset-failed "$CHECK_UNIT" 2>/dev/null || true
-    rm -f "/run/systemd/system/$CHECK_UNIT"
+    rm -f "$CHECK_FILE"
     systemctl daemon-reload || true
     return "$status"
 }
@@ -185,8 +190,87 @@ socket.create_connection(("127.0.0.1", int(sys.argv[1])), 3).close()
     return "$status"
 }
 
+# Print the address lists that the service would have with this release's unit and the
+# drop-ins that are there now. systemd is asked about a copy of them all under the check
+# unit's name, which is never started: before a first install the service does not exist,
+# and later it has the old release's unit.
+effective_lists() {
+    local release=$1 folders folder drop_in deny allow
+    rm -rf "$CHECK_DROP_INS"
+    install -d -m 755 "$CHECK_DROP_INS" || return 1
+    # Of two drop-ins with one name systemd takes the one in the first of these folders.
+    folders="$(systemctl show -p UnitPath --value)" || return 1
+    [ -n "$folders" ] || return 1
+    for folder in $folders; do
+        for drop_in in "$folder/$SERVICE.d"/*.conf; do
+            if [ -e "$drop_in" ] && [ ! -d "$drop_in" ] &&
+                [ ! -e "$CHECK_DROP_INS/${drop_in##*/}" ]; then
+                # Root only, as it may hold a secret. A link to /dev/null gives an empty
+                # file: it stands for "none of that name".
+                install -m 600 "$drop_in" "$CHECK_DROP_INS/${drop_in##*/}" || return 1
+            fi
+        done
+    done
+    install -m 644 "$release/workers/linux/browserfleet-worker.service" "$CHECK_FILE" || return 1
+    systemctl daemon-reload || return 1
+    deny="$(systemctl show -p IPAddressDeny --value "$CHECK_UNIT")" || return 1
+    allow="$(systemctl show -p IPAddressAllow --value "$CHECK_UNIT")" || return 1
+    rm -rf "$CHECK_FILE" "$CHECK_DROP_INS"
+    # The empty lines clear what the unit itself has.
+    printf '[Service]\nIPAddressDeny=\nIPAddressDeny=%s\nIPAddressAllow=\nIPAddressAllow=%s\n' \
+        "$deny" "$allow"
+}
+
+# See that no drop-in undoes the unit's block or that of private-networks.conf, the
+# operator's optional file. If that file is there, also try it: from inside the check
+# unit, with the lists that the service would have.
+check_private_networks() {
+    local release=$1 status=0 effective hint=""
+    local file="$CHECK_DROP_INS/private-networks.conf" lists="$CHECK_DROP_INS/zz-lists.conf"
+    if [ ! -e "$PRIVATE_NETWORKS" ]; then
+        # A release from before this file does not have it.
+        if [ -e "$release/workers/linux/private-networks.conf" ]; then
+            hint=". To block them, see $release/workers/linux/private-networks.conf"
+        fi
+        echo "private networks: NOT blocked, so job pages can open addresses there$hint"
+    fi
+    # The check.py of a release from before this file does not know the options.
+    if [ ! -e "$release/workers/linux/private-networks.conf" ]; then
+        if [ -e "$PRIVATE_NETWORKS" ]; then
+            echo "WARNING: this release is too old to try $PRIVATE_NETWORKS. systemd" \
+                "applies the file to it all the same."
+        fi
+        return 0
+    fi
+    if ! effective="$(effective_lists "$release")"; then
+        echo "FAILED: cannot read the service's address lists from systemd"
+        return 1
+    fi
+    # As a drop-in of the check unit, after the operator's file by its name.
+    install -d -m 755 "$CHECK_DROP_INS" || return 1
+    printf '%s\n' "$effective" >"$lists" || return 1
+    local check=("$release/.venv/bin/python" -B "$release/workers/linux/check.py")
+    local denying=() needs=("$file" "$lists")
+    if [ -e "$PRIVATE_NETWORKS" ]; then
+        install -m 644 "$PRIVATE_NETWORKS" "$file" || return 1
+        denying=("$file")
+    fi
+    PYTHONPATH="$release/workers/agent" "${check[@]}" --lists "$lists" "${denying[@]}" ||
+        status=1
+    if [ -e "$PRIVATE_NETWORKS" ]; then
+        run_check "$release" --private "$file" "$lists" || status=1
+        # As root, for worker.json.
+        [ ! -f "$CONFIG" ] || needs+=("$CONFIG")
+        PYTHONPATH="$release/workers/agent" "${check[@]}" --cut-off "${needs[@]}" || status=1
+    fi
+    rm -rf "$CHECK_DROP_INS"
+    systemctl daemon-reload || true
+    return "$status"
+}
+
 verify_release() {
     local release=$1
+    rm -rf "$CHECK_DROP_INS" # left by a killed run, it would change every check
     # As root: the check unit has no credential, so it cannot read the file.
     if [ -f "$CONFIG" ]; then
         PYTHONPATH="$release/workers/agent" "$release/.venv/bin/python" -B \
@@ -199,6 +283,9 @@ verify_release() {
     check_blocked "$release" || fail "systemd does not keep this service off the" \
         "machine's own loopback or off cloud metadata addresses (IPAddressDeny is not" \
         "fully enforced here), so job pages could reach them. $UNCHANGED"
+    check_private_networks "$release" || fail "a drop-in of $SERVICE" \
+        "opens a cloud metadata address or removes a block, or private networks are not" \
+        "blocked as $PRIVATE_NETWORKS says: see the lines above. $UNCHANGED"
     if grep -Eq '^nameserver[[:space:]]+(127\.|::1)' /etc/resolv.conf &&
         ! grep -Eq '^nameserver[[:space:]]+127\.0\.0\.53([[:space:]]|$)' /etc/resolv.conf; then
         echo "WARNING: /etc/resolv.conf uses a local resolver other than 127.0.0.53," \

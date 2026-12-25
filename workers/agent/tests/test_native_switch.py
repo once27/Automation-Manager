@@ -370,3 +370,230 @@ def test_a_masked_service_is_left_masked(machine: Machine) -> None:
     assert os.readlink(machine.folder / "unit") == "/dev/null"
     assert machine.target("current") == "good"
     assert machine.calls() == []
+
+
+# What a drop-in does to the address lists, as systemd does it: folders in order, one
+# file for each name, sorted by name. The real one is asked in check_native.sh.
+LISTS = r"""
+UNIT=$T/etc/$SERVICE PRIVATE_NETWORKS=$T/etc/$SERVICE.d/private-networks.conf
+CHECK_FILE=$T/run/$CHECK_UNIT CHECK_DROP_INS=$T/run/$CHECK_UNIT.d
+systemctl() {
+    case "$*" in
+        "show -p UnitPath --value") echo "$T/control $T/etc $T/run" ;;
+        "show -p IPAddress"*" --value $CHECK_UNIT")
+            cat "$CHECK_FILE" "$CHECK_DROP_INS"/*.conf | awk -F= -v key="$3" '
+                $1 == key { list = $2 == "" ? "" : list " " $2 }
+                END {
+                    sub(/localhost/, "127.0.0.0/8 ::1/128", list)
+                    sub(/link-local/, "169.254.0.0/16 fe80::/64", list)
+                    print list
+                }' ;;
+        # The service is not installed.
+        "show -p LoadState --value $SERVICE") echo not-found ;;
+        "show "*" $SERVICE") echo ;;
+        daemon-reload) ;;
+        *) echo "unexpected: systemctl $*" >&2; return 9 ;;
+    esac
+}
+run_check() {
+    echo "run_check ${*:2}" >>"$T/calls"
+    cp -r "$CHECK_DROP_INS" "$T/seen"
+    return "${RUN_CHECK:-0}"
+}
+"""
+
+
+class DropIns:
+    """A machine without the service, but with drop-ins of it."""
+
+    def __init__(self, machine: Machine) -> None:
+        self.machine = machine
+        self.folder = machine.folder
+        (self.folder / "run").mkdir()
+        (self.folder / "worker.json").unlink()
+        release = self.folder / "release"
+        (release / ".venv" / "bin").mkdir(parents=True)
+        (release / "workers").mkdir()
+        shutil.copytree(SCRIPT.parent, release / "workers" / "linux")
+        (release / "workers" / "agent").symlink_to(SCRIPT.parents[1] / "agent")
+        python = release / ".venv" / "bin" / "python"
+        python.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
+        python.chmod(0o755)
+
+    def path(self, name: str, where: str = "etc") -> Path:
+        folder = self.folder / where / "browserfleet-worker.service.d"
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder / name
+
+    def add(self, name: str, line: str, where: str = "etc") -> None:
+        self.path(name, where).write_text(f"[Service]\n{line}\n")
+
+    def add_private_networks(self) -> None:
+        shutil.copy(SCRIPT.with_name("private-networks.conf"), self.path("x"))
+        self.path("x").rename(self.path("private-networks.conf"))
+
+    def check(self, run_check: int = 0) -> subprocess.CompletedProcess[str]:
+        result = self.machine.run(
+            f"{LISTS}\nRUN_CHECK={run_check}\n"
+            'if check_private_networks "$T/release"; then echo PASSED; '
+            "else echo REFUSED; fi"
+        )
+        assert result.returncode == 0, result.stderr
+        assert "unexpected" not in result.stderr
+        assert not list((self.folder / "run").iterdir()), "the check left files"
+        return result
+
+
+@pytest.fixture
+def drop_ins(machine: Machine) -> DropIns:
+    return DropIns(machine)
+
+
+def test_private_networks_pass_on_a_first_install(drop_ins: DropIns) -> None:
+    drop_ins.add_private_networks()
+
+    assert drop_ins.check().stdout.endswith("PASSED\n")
+    [call] = drop_ins.machine.calls()
+    assert call.startswith("run_check --private ")
+
+
+def test_an_older_release_passes_without_a_hint_at_a_file_it_lacks(
+    drop_ins: DropIns,
+) -> None:
+    drop_ins.add("override.conf", "TasksMax=1024")
+    hint = "see " + str(drop_ins.folder / "release/workers/linux/private-networks.conf")
+    assert hint in drop_ins.check().stdout
+    (drop_ins.folder / "release/workers/linux/private-networks.conf").unlink()
+
+    output = drop_ins.check().stdout
+    assert "NOT blocked" in output and output.endswith("PASSED\n")
+    assert "private-networks.conf" not in output
+
+    drop_ins.add_private_networks()
+    output = drop_ins.check().stdout
+    assert "too old to try" in output and output.endswith("PASSED\n")
+    assert drop_ins.machine.calls() == []
+
+
+def test_private_networks_are_refused_if_the_trial_in_the_unit_fails(
+    drop_ins: DropIns,
+) -> None:
+    drop_ins.add_private_networks()
+
+    assert drop_ins.check(run_check=1).stdout.endswith("REFUSED\n")
+
+
+def _values(lines: list[str], key: str) -> list[str]:
+    return [line.partition("=")[2] for line in lines if line.startswith(f"{key}=")]
+
+
+def test_the_trial_uses_what_other_drop_ins_allow(drop_ins: DropIns) -> None:
+    drop_ins.add_private_networks()
+    drop_ins.add("override.conf", "IPAddressAllow=10.0.0.5")
+
+    assert drop_ins.check().stdout.endswith("PASSED\n")
+    lists = (drop_ins.folder / "seen" / "zz-lists.conf").read_text().splitlines()
+    assert [line.split() for line in _values(lists, "IPAddressAllow")] == [
+        [],
+        ["127.0.0.53/32", "10.0.0.5"],
+    ]
+
+
+@pytest.mark.parametrize("private", [True, False])
+def test_an_allowed_metadata_range_is_refused_on_a_first_install(
+    drop_ins: DropIns, private: bool
+) -> None:
+    if private:
+        drop_ins.add_private_networks()
+    drop_ins.add("override.conf", "IPAddressAllow=100.64.0.0/10")
+
+    output = drop_ins.check().stdout
+
+    assert output.endswith("REFUSED\n")
+    assert "opens the cloud metadata address 100.100.100.200" in output
+
+
+def test_a_later_drop_in_that_clears_the_private_networks_is_refused(
+    drop_ins: DropIns,
+) -> None:
+    drop_ins.add_private_networks()
+    drop_ins.add("zz.conf", "IPAddressDeny=")
+
+    output = drop_ins.check().stdout
+
+    assert output.endswith("REFUSED\n")
+    assert "FAILED: 10.0.0.0/8, which private-networks.conf denies" in output
+
+
+@pytest.mark.parametrize("private", [True, False])
+def test_a_drop_in_that_clears_the_units_own_block_is_refused(
+    drop_ins: DropIns, private: bool
+) -> None:
+    if private:
+        drop_ins.add_private_networks()
+    drop_ins.add("override.conf", "IPAddressDeny=")
+
+    output = drop_ins.check().stdout
+
+    assert output.endswith("REFUSED\n")
+    assert "FAILED: 127.0.0.0/8, which browserfleet-worker.service denies" in output
+    assert "FAILED: 10.0.0.0/8" not in output
+
+
+@pytest.mark.parametrize(
+    "line", ["TasksMax=1024", "IPAddressAllow=127.0.0.1", "IPAddressAllow=10.0.0.5"]
+)
+def test_ordinary_drop_ins_pass_without_the_private_networks_file(
+    drop_ins: DropIns, line: str
+) -> None:
+    drop_ins.add("override.conf", line)
+
+    result = drop_ins.check()
+
+    first, last = result.stdout.splitlines()
+    assert first.startswith("private networks: NOT blocked")
+    assert last == "PASSED"
+    assert drop_ins.machine.calls() == []
+
+
+def test_of_two_drop_ins_with_one_name_the_first_folder_counts(
+    drop_ins: DropIns,
+) -> None:
+    """/etc/systemd/system.control, which "systemctl set-property" writes, is first."""
+    drop_ins.add("override.conf", "IPAddressDeny=")
+    drop_ins.path("override.conf", "control").symlink_to("/dev/null")  # masked
+
+    assert drop_ins.check().stdout.endswith("PASSED\n")
+
+    drop_ins.add("50-set.conf", "IPAddressDeny=", "control")
+    assert drop_ins.check().stdout.endswith("REFUSED\n")
+
+
+def test_the_check_only_reads_the_operators_drop_ins(drop_ins: DropIns) -> None:
+    drop_ins.add_private_networks()
+    drop_ins.add("override.conf", "Environment=PASSWORD=x")
+    folder = drop_ins.path("x").parent
+    before = {path.name: path.read_bytes() for path in folder.iterdir()}
+
+    drop_ins.check()
+
+    assert {path.name: path.read_bytes() for path in folder.iterdir()} == before
+    # Their other settings, such as a password, are not handed on to the trial.
+    assert {path.name for path in (drop_ins.folder / "seen").iterdir()} == {
+        "private-networks.conf",
+        "zz-lists.conf",
+    }
+
+
+def test_a_refused_drop_in_stops_the_install_before_the_switch(
+    drop_ins: DropIns,
+) -> None:
+    drop_ins.add("override.conf", "IPAddressDeny=")
+
+    result = drop_ins.machine.run(
+        f'{LISTS}\ncheck_blocked() {{ :; }}\nverify_release "$T/release"\necho SWITCHED'
+    )
+
+    assert result.returncode == 1
+    assert "SWITCHED" not in result.stdout
+    assert "removes a block" in result.stderr

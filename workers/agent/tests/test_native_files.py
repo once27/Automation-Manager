@@ -152,8 +152,16 @@ def _check_module() -> ModuleType:
     ("error", "passes", "said"),
     [
         (PermissionError(errno.EPERM, "not permitted"), True, "ok: {} is blocked"),
-        (OSError(errno.ENETUNREACH, "no"), True, "not tried: {} cannot be routed to here"),
-        (OSError(errno.EINVAL, "blackhole"), True, "not tried: {} cannot be routed to here"),
+        (
+            OSError(errno.ENETUNREACH, "no"),
+            True,
+            "not tried: {} cannot be routed to here",
+        ),
+        (
+            OSError(errno.EINVAL, "blackhole"),
+            True,
+            "not tried: {} cannot be routed to here",
+        ),
         (OSError(errno.EIO, "odd"), False, "FAILED: {} was not blocked: "),
         (None, False, "FAILED: {} was not blocked"),
     ],
@@ -465,7 +473,9 @@ def test_native_check_stops_the_restarted_worker_only_once_it_is_up() -> None:
     until_stop = after_kill.split('systemctl stop "$SERVICE"')[0]
 
     assert until_stop.index("$(cursor)") < until_stop.index('kill -9 "$before"')
-    assert until_stop.index("the restart after a kill") < until_stop.index("reconnecting")
+    assert until_stop.index("the restart after a kill") < until_stop.index(
+        "reconnecting"
+    )
 
 
 def test_native_check_waits_long_enough_for_the_restart_after_a_kill() -> None:
@@ -473,7 +483,421 @@ def test_native_check_waits_long_enough_for_the_restart_after_a_kill() -> None:
     settings = _settings()
     longest = int(settings["RestartSec"][0]) + int(settings["TimeoutStartSec"][0])
     wait = re.search(
-        r'^wait_for (\d+) "the restart after a kill"', _read("check_native.sh"), re.MULTILINE
+        r'^wait_for (\d+) "the restart after a kill"',
+        _read("check_native.sh"),
+        re.MULTILINE,
     )
     assert wait
     assert int(wait.group(1)) >= longest + 10
+
+
+def test_native_check_removes_a_drop_in_that_would_hide_the_next_one() -> None:
+    """smoke.conf sorts after reach.conf, and sets ExecStart= too."""
+    script = _read("check_native.sh")
+    last = None
+    state: list[str] = []
+    for line in script.splitlines():
+        if re.match(r"\s*smoke_drop_in ", line):
+            last = "smoke.conf"
+        elif re.match(r'\s*rm -f "\$DROP_IN/smoke.conf"', line):
+            last = None
+        elif re.match(r"try_private$", line):
+            state.append(last or "clean")
+
+    assert state == ["clean", "clean"]
+
+
+PRIVATE_NETWORKS = {
+    ipaddress.ip_network(address)
+    for address in (
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "100.64.0.0/10",
+        "192.0.0.0/24",
+        "198.18.0.0/15",
+        "fc00::/7",
+    )
+}
+
+
+def test_private_networks_file_denies_the_private_ranges_and_allows_nothing() -> None:
+    denied, allowed = _check_module().address_lists(NATIVE / "private-networks.conf")
+
+    assert set(denied) == PRIVATE_NETWORKS
+    assert allowed == []
+    lines = _read("private-networks.conf").splitlines()
+    settings = [line for line in lines if line and not line.startswith("#")]
+    assert settings[0] == "[Service]"
+    # An empty value would clear the unit's own list, the metadata addresses included.
+    assert all(re.match(r"IPAddressDeny=\S", line) for line in settings[1:])
+
+
+def test_a_release_holds_the_private_networks_file_but_never_installs_it() -> None:
+    script = _read("install.sh")
+
+    assert "    workers/linux/private-networks.conf\n" in script
+    # The operator's copy is only ever read: no command may write, move or delete it.
+    commands = re.findall(
+        r"^\s*(?:rm|mv|cp|ln|install|sed|tee|chmod|chown)\b.*PRIVATE_NETWORKS.*",
+        script,
+        re.MULTILINE,
+    )
+    assert [line.strip() for line in commands] == [
+        'install -m 644 "$PRIVATE_NETWORKS" "$file" || return 1'
+    ]
+    assert not re.search(r">\s*\"?\$PRIVATE_NETWORKS", script)
+    assert "$UNIT.d" not in _function("do_uninstall").split("echo ")[0]
+
+
+def test_installer_checks_private_networks_before_it_switches_release() -> None:
+    assert "check_private_networks" in _function("verify_release")
+
+
+def test_installer_does_not_ask_an_older_release_for_the_private_check() -> None:
+    """Its check.py would take the unknown option for a browser check, and pass."""
+    body = _function("check_private_networks")
+
+    guard = body.index('[ ! -e "$release/workers/linux/private-networks.conf" ]')
+    assert guard < body.index("run_check")
+
+
+def _sender(answers: dict[str, OSError | None], tried: list[str]) -> type:
+    """A socket whose sends to the networks given fail as said."""
+
+    class Sender:
+        def __init__(self, *_: object) -> None: ...
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_: object) -> None: ...
+
+        def sendto(self, _: bytes, address: tuple[str, int]) -> None:
+            tried.append(address[0])
+            for network, error in answers.items():
+                ip, net = (
+                    ipaddress.ip_address(address[0]),
+                    ipaddress.ip_network(network),
+                )
+                if ip in net and error:
+                    raise error
+
+    return Sender
+
+
+BLOCKED = PermissionError(errno.EPERM, "not permitted")
+ALL_BLOCKED: dict[str, OSError | None] = {"0.0.0.0/0": BLOCKED, "::/0": BLOCKED}
+
+
+def _private_file(folder: Path, extra: str = "") -> Path:
+    path = folder / "private-networks.conf"
+    path.write_text(_read("private-networks.conf") + extra, encoding="utf-8")
+    return path
+
+
+def test_private_check_tries_an_address_of_each_network(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    tried: list[str] = []
+    check = _check_module()
+    monkeypatch.setattr(socket, "socket", _sender(ALL_BLOCKED, tried))
+    # The middle of what is left of 10.0.0.0/8, so the first guess is on the list.
+    path = _private_file(tmp_path, "IPAddressAllow=10.128.0.1 10.0.0.5/32\n")
+
+    assert check.check_private_blocked(path, path) is True
+
+    addresses = [ipaddress.ip_address(address) for address in tried]
+    for network in PRIVATE_NETWORKS:
+        assert any(address in network for address in addresses), network
+    assert "10.128.0.1" not in tried
+    output = capsys.readouterr().out
+    assert "ok: private network 10.0.0.0/8 (tried 10." in output
+    assert "ok: private network fc00::/7 (tried fd" in output
+
+
+@pytest.mark.parametrize(
+    ("answer", "passes", "said"),
+    [
+        (
+            None,
+            False,
+            "FAILED: private network 10.0.0.0/8 (tried 10.128.0.1) was not blocked",
+        ),
+        (OSError(errno.EIO, "odd"), False, "FAILED: private network 10.0.0.0/8"),
+        (
+            OSError(errno.ENETUNREACH, "no"),
+            True,
+            "not tried: private network 10.0.0.0/8",
+        ),
+        # A broadcast address or a "prohibit" route, not systemd's block.
+        (
+            PermissionError(errno.EACCES, "no"),
+            True,
+            "not tried: private network 10.0.0.0/8",
+        ),
+    ],
+)
+def test_private_check_reports_what_is_not_blocked(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    answer: OSError | None,
+    passes: bool,
+    said: str,
+) -> None:
+    check = _check_module()
+    answers = {"10.0.0.0/8": answer, "128.0.0.0/1": BLOCKED, "::/0": BLOCKED}
+    answers |= {"100.64.0.0/10": BLOCKED}
+    monkeypatch.setattr(socket, "socket", _sender(answers, []))
+    path = _private_file(tmp_path)
+
+    assert check.check_private_blocked(path, path) is passes
+    assert said in capsys.readouterr().out
+
+
+def test_private_check_says_when_a_whole_network_is_allowed(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    check = _check_module()
+    monkeypatch.setattr(socket, "socket", _sender(ALL_BLOCKED, []))
+    path = _private_file(tmp_path, "IPAddressAllow=192.168.0.0/16\n")
+
+    assert check.check_private_blocked(path, path) is True
+    output = capsys.readouterr().out
+    assert "WARNING: private network 192.168.0.0/16 is NOT blocked" in output
+
+
+def test_private_check_names_what_is_allowed_inside_a_denied_network(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    check = _check_module()
+    monkeypatch.setattr(socket, "socket", _sender(ALL_BLOCKED, []))
+    path = _private_file(tmp_path)
+    effective = tmp_path / "effective.conf"
+    # The last holds a denied network, and more. It is not inside 10.0.0.0/8.
+    effective.write_text(
+        "[Service]\nIPAddressAllow=10.9.0.5 10.0.0.0/16 192.0.0.0/23\n",
+        encoding="utf-8",
+    )
+
+    assert check.check_private_blocked(path, effective) is True
+
+    lines = capsys.readouterr().out.splitlines()
+    assert (
+        "ok: private network 10.0.0.0/8 (tried 10.192.0.1) is blocked, except"
+        " 10.0.0.0/16, 10.9.0.5/32 (IPAddressAllow=)"
+    ) in lines
+    warnings = [line for line in lines if line.startswith("WARNING")]
+    assert len(warnings) == 2
+    assert "opens 10.0.0.0/16 inside 10.0.0.0/8, to job pages too" in warnings[0]
+    assert "private network 192.0.0.0/24 is NOT blocked" in warnings[1]
+    assert "ok: private network 172.16.0.0/12 (tried 172.24.0.1) is blocked" in lines
+
+
+UNIT_LISTS = (
+    "IPAddressDeny=localhost link-local fd00:ec2::254 fd00:ec2::23 fd20:ce::254"
+    " fd00:c1::a9fe:a9fe 100.100.100.200\nIPAddressAllow=127.0.0.53/32\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("lists", "passes", "said"),
+    [
+        (UNIT_LISTS, True, []),
+        # systemd need not name a network that another one covers, or in one piece.
+        ("IPAddressDeny=0.0.0.0/1 128.0.0.0/1 ::/0\n", True, []),
+        (
+            "IPAddressDeny=\n",
+            False,
+            ["FAILED: 127.0.0.0/8, which browserfleet-worker.service denies, is not"]
+            + ["FAILED: 169.254.0.0/16, which", "FAILED: 100.100.100.200/32, which"],
+        ),
+        # A proxy on this machine: the guide's own example.
+        (UNIT_LISTS + "IPAddressAllow=127.0.0.1\n", True, []),
+        (
+            UNIT_LISTS + "IPAddressAllow=localhost\n",
+            True,
+            ["WARNING: IPAddressAllow= opens 127.0.0.0/8 inside 127.0.0.0/8"],
+        ),
+        (
+            UNIT_LISTS + "IPAddressAllow=100.64.0.0/10\n",
+            False,
+            [
+                "FAILED: IPAddressAllow= opens the cloud metadata address 100.100.100.200",
+                "Allow the single addresses that the worker needs",
+            ],
+        ),
+        (
+            UNIT_LISTS + "IPAddressAllow=link-local\n",
+            False,
+            [
+                "FAILED: IPAddressAllow= opens the cloud metadata address 169.254.169.254"
+            ],
+        ),
+    ],
+)
+def test_lists_check_without_the_private_file(
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    lists: str,
+    passes: bool,
+    said: list[str],
+) -> None:
+    path = tmp_path / "lists.conf"
+    path.write_text(f"[Service]\n{lists}", encoding="utf-8")
+
+    assert _check_module().main(["--lists", str(path)]) == (0 if passes else 1)
+
+    output = capsys.readouterr().out
+    for text in said:
+        assert text in output
+    assert said or not output
+
+
+def test_lists_check_misses_a_private_network_that_was_cleared(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    path = tmp_path / "lists.conf"
+    path.write_text(
+        f"[Service]\n{UNIT_LISTS}IPAddressDeny=10.0.0.0/9 172.16.0.0/12"
+        " 192.168.0.0/16 100.64.0.0/10 192.0.0.0/24 198.18.0.0/15 fc00::/7\n",
+        encoding="utf-8",
+    )
+
+    assert _check_module().check_lists(path, _private_file(tmp_path)) is False
+
+    [line] = capsys.readouterr().out.splitlines()
+    assert "FAILED: 10.0.0.0/8, which private-networks.conf denies, is not" in line
+
+
+@pytest.mark.parametrize(
+    ("content", "said"),
+    [
+        # systemd logs a value it cannot read, and goes on without it.
+        (
+            "[Service]\nIPAddressDeny=10.0.0.0/8\nIPAddressAllow=api.internal\n",
+            "api.internal",
+        ),
+        ("[Service]\nIPAddressDeny=10.0.0.0/33\n", "10.0.0.0/33"),
+        ("[Service]\n#IPAddressDeny=10.0.0.0/8\n", "denies nothing"),
+        ("IPAddressDeny=10.0.0.0/8\n", "denies nothing"),
+        ("[Service]\nIPAddressDeny=10.0.0.0/8\nIPAddressDeny=\n", "denies nothing"),
+    ],
+)
+def test_private_check_refuses_a_file_that_does_not_do_what_it_says(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path, content: str, said: str
+) -> None:
+    path = tmp_path / "private-networks.conf"
+    path.write_text(content, encoding="utf-8")
+
+    assert _check_module().check_private_blocked(path, path) is False
+    assert said in capsys.readouterr().out
+
+
+def test_address_lists_read_what_systemd_reads(tmp_path: Path) -> None:
+    path = tmp_path / "lists.conf"
+    path.write_text(
+        "[Service]\nIPAddressDeny = 10.1.2.3/8 \\\n  link-local\n; note\n"
+        "IPAddressAllow=10.9.9.9\nIPAddressAllow=\nIPAddressAllow=10.0.0.5\n",
+        encoding="utf-8",
+    )
+
+    denied, allowed = _check_module().address_lists(path)
+
+    assert [str(network) for network in denied] == [
+        "10.0.0.0/8",
+        "169.254.0.0/16",
+        "fe80::/64",
+    ]
+    assert [str(network) for network in allowed] == ["10.0.0.5/32"]
+
+
+def test_private_check_also_tries_the_metadata_addresses(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """An allowed network that holds one opens it, whatever the unit denies."""
+    check = _check_module()
+    # The first match decides nothing here: 100.64.0.0/10 simply gets through.
+    answers: dict[str, OSError | None] = {
+        "0.0.0.0/2": BLOCKED,
+        "128.0.0.0/1": BLOCKED,
+        "::/0": BLOCKED,
+    }
+    monkeypatch.setattr(socket, "socket", _sender(answers, []))
+    path = _private_file(tmp_path, "IPAddressAllow=100.64.0.0/10\n")
+
+    assert check.main(["--private", str(path), str(path)]) == 1
+    assert "FAILED: 100.100.100.200 was not blocked" in capsys.readouterr().out
+
+
+def _cut_off(
+    monkeypatch: pytest.MonkeyPatch, folder: Path, address: str, extra: str = ""
+) -> int:
+    def resolve(host: str, *_: object, **__: object) -> list[object]:
+        assert host == "control.example"
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, 443))]
+
+    check = _check_module()
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    resolv = folder / "resolv.conf"
+    resolv.write_text(
+        "# note\nnameserver 127.0.0.53\nnameserver 10.0.0.2\nnameserver 9.9.9.9\n"
+        "nameserver fe80::1%eth0\nsearch example\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(check, "_RESOLV_CONF", resolv)
+    config = folder / "worker.json"
+    config.write_text(json.dumps(_worker_json()), encoding="utf-8")
+    path = str(_private_file(folder, extra))
+    return check.main(["--cut-off", path, path, str(config)])
+
+
+def test_cut_off_names_the_blocked_dns_server_and_api(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    assert _cut_off(monkeypatch, tmp_path, "192.168.1.9") == 0
+
+    output = capsys.readouterr().out
+    assert output.count("WARNING") == 2
+    assert "IPAddressAllow=10.0.0.2" in output
+    assert "IPAddressAllow=192.168.1.9" in output
+    assert SECRET not in output
+
+
+def test_cut_off_is_silent_when_what_is_needed_is_open(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    extra = "IPAddressAllow=10.0.0.2\n"
+
+    assert _cut_off(monkeypatch, tmp_path, "203.0.113.9", extra) == 0
+    assert capsys.readouterr().out == ""
+
+
+def test_cut_off_goes_on_when_the_apis_name_does_not_resolve(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    def fail(*_: object, **__: object) -> list[object]:
+        raise socket.gaierror(-2, "unknown")
+
+    check = _check_module()
+    monkeypatch.setattr(socket, "getaddrinfo", fail)
+    monkeypatch.setattr(check, "_RESOLV_CONF", tmp_path / "missing")
+    config = tmp_path / "worker.json"
+    config.write_text(json.dumps(_worker_json()), encoding="utf-8")
+
+    path = str(_private_file(tmp_path))
+    assert check.main(["--cut-off", path, path, str(config)]) == 0
+    assert "control.example" in capsys.readouterr().out
+
+
+def test_native_check_shows_private_addresses_open_before_the_file_blocks_them() -> (
+    None
+):
+    script = _read("check_native.sh")
+    control = script.index('reached "$REFUSED4" "$REFUSED6" "$ALLOWED4" "$ALLOWED6"')
+
+    assert control < script.index('"$DROP_IN/private-networks.conf"\n')
+    # Kept through update, rollback and uninstall.
+    assert script.index("== rollback") < script.rindex("private_file_kept")
+    assert script.index("--uninstall\n") < script.rindex("private_file_kept")
