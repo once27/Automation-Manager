@@ -6,6 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { API_KEY, JOB_ID, MISSING_ID, WORKER_ID, WORKFLOW_ID, defaultHandler, startFakeApi } from "./support/fake-api.mjs";
 import { appDirectory, startDashboard } from "./support/dashboard.mjs";
+import { assertBuiltFilesChecked, assertHostCheck } from "./support/hosts.mjs";
 import { h1Count, testid, titleOf } from "./support/html.mjs";
 
 // A separate directory, so this test never touches (or is touched by) `next dev`'s .next.
@@ -101,7 +102,12 @@ test("a production build makes no API calls, bundles no key and renders every ro
 
     // The same build, served by `next start`: no key in any page, and the error paths still hold.
     const server = await startDashboard(
-      { BROWSERFLEET_DASHBOARD_API_URL: api.url, BROWSERFLEET_DASHBOARD_API_KEY: API_KEY, DASHBOARD_DIST_DIR: DIST_DIR },
+      {
+        BROWSERFLEET_DASHBOARD_API_URL: api.url,
+        BROWSERFLEET_DASHBOARD_API_KEY: API_KEY,
+        BROWSERFLEET_DASHBOARD_URL: "https://fleet.example",
+        DASHBOARD_DIST_DIR: DIST_DIR,
+      },
       { command: "start" },
     );
     try {
@@ -138,6 +144,9 @@ test("a production build makes no API calls, bundles no key and renders every ro
       assert.equal(h1Count(unmatched.body), 1);
       assert.equal(titleOf(unmatched.body), "Not found | BrowserFleet");
       assert.match(unmatched.body, /<nav[^>]*aria-label="Main"/);
+      // The build did not know BROWSERFLEET_DASHBOARD_URL, so this also shows that it is read at the start.
+      await assertHostCheck(server, api, { publicName: "fleet.example", jobPath: `/jobs/${JOB_ID}` });
+      await assertBuiltFilesChecked(server);
       assert(api.state.requests.length > 0, "pages call the API at request time");
       assert.deepEqual(api.state.violations, []);
     } finally {
