@@ -19,10 +19,14 @@ from test_docker_network import DOCKER, load_script
 CREDENTIAL = "marker-credential-that-must-not-be-printed"
 
 
+def _no_problem(image: str) -> None:
+    """The answer of ``network.problem`` for a protected network."""
+
+
 @pytest.fixture
 def run(monkeypatch: pytest.MonkeyPatch) -> Any:
     """run.py, which finds network.py beside it when it is started as a script."""
-    monkeypatch.syspath_prepend(str(DOCKER))
+    monkeypatch.setattr(sys, "path", [str(DOCKER), *sys.path])
     monkeypatch.delitem(sys.modules, "network", raising=False)
     return load_script("run")
 
@@ -77,7 +81,7 @@ def docker(run: Any, monkeypatch: pytest.MonkeyPatch) -> _Docker:
     """A Docker whose protected network is in order."""
     fake = _Docker()
     monkeypatch.setattr(run, "_docker", fake)
-    monkeypatch.setattr(run.network, "problem", lambda image: None)
+    monkeypatch.setattr(run.network, "problem", _no_problem)
     return fake
 
 
@@ -311,7 +315,7 @@ def test_another_log_driver_keeps_its_own_limits(
     """Docker refuses to start a container with an option the driver does not know."""
     docker = _Docker(driver=driver)
     monkeypatch.setattr(run, "_docker", docker)
-    monkeypatch.setattr(run.network, "problem", lambda image: None)
+    monkeypatch.setattr(run.network, "problem", _no_problem)
 
     assert run.main(["--config", str(_config(tmp_path))]) == 0
     assert "--log-opt" not in docker.started
