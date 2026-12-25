@@ -12,11 +12,13 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from browserfleet_api.artifacts.keys import artifact_object_key, screenshot_artifact_id
+from browserfleet_api.artifacts.kinds import ArtifactKind
 from browserfleet_api.artifacts.storage import ArtifactStore
 from browserfleet_api.db.models import Worker
 from browserfleet_api.jobs.schemas import artifact_policy_spec, execution_spec
 from browserfleet_api.workers.protocol import (
     FEATURE_ARTIFACT_CHECKSUM,
+    FEATURE_JOB_ARTIFACTS,
     FEATURE_JOB_LEASE,
     MAX_MESSAGE_BYTES,
     ArtifactUploadSpec,
@@ -48,6 +50,11 @@ def runs_with_leases(worker: Worker) -> bool:
 def declares_checksums(worker: Worker) -> bool:
     """Whether the worker can be asked for the checksum of what it uploads."""
     return declares_feature(worker, FEATURE_ARTIFACT_CHECKSUM)
+
+
+def uploads_after_result(worker: Worker) -> bool:
+    """Whether the worker can be told which files to upload once a job has ended."""
+    return declares_feature(worker, FEATURE_JOB_ARTIFACTS)
 
 
 def build_payload(
@@ -84,6 +91,7 @@ def reserve_upload_room(payload: JobDispatchPayload) -> None:
         payload.screenshot_upload = ArtifactUploadSpec(
             artifact_id=uuid4(), url=UPLOAD_URL_RESERVE, checksum="sha256"
         )
+    payload.artifact_kinds = [kind.value for kind in ArtifactKind]
 
 
 def add_upload(

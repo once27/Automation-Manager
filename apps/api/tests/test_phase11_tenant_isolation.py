@@ -28,7 +28,7 @@ from typing import Any, cast
 from uuid import UUID, uuid4
 
 import pytest
-from artifact_support import PNG, Bucket, bucket  # noqa: F401  (fixture)
+from artifact_support import PNG, Bucket, bucket, put  # noqa: F401  (fixture)
 from browserfleet_api.artifacts.keys import (
     artifact_object_key,
     screenshot_artifact_id,
@@ -347,6 +347,7 @@ def client(
         "worker_connections": WorkerConnectionRegistry(),
         "worker_bindings": None,
         "screenshot_checks": None,
+        "job_artifacts": None,
         # Links are signed locally: nothing is sent to this address.
         "artifact_store": ArtifactStore(
             endpoint="http://127.0.0.1:9",
@@ -837,7 +838,11 @@ def _said(answers: list[dict[str, Any]]) -> list[Any]:
 
 def test_every_job_report_is_tested() -> None:
     reports = {t for t in SUPPORTED_WORKER_MESSAGE_TYPES if t.startswith("job.")}
-    assert reports == REPORTS.keys(), "add the new report to REPORTS"
+    # The last two are about files, not the job: their test is below.
+    assert reports == REPORTS.keys() | {
+        "job.artifacts.ready",
+        "job.artifacts.uploaded",
+    }, "add the new report to REPORTS"
 
 
 @pytest.mark.parametrize("message_type", REPORTS)
@@ -876,6 +881,45 @@ def test_a_report_about_another_tenants_job_changes_nothing(
         _send(socket, a.ids["worker_id"], message_type, report)
         _answers(socket, a)
         assert _rows(migrated_engine, a) != before
+
+
+def test_a_worker_cannot_upload_for_another_tenants_run(
+    client: TestClient, migrated_engine: Engine, bucket: Bucket
+) -> None:
+    """No link for it, and nothing recorded, though the upload is there."""
+    cast(Any, client.app).state.artifact_store = bucket.store()
+    a, b = _seed(migrated_engine, "a"), _seed(migrated_engine, "b")
+    data = b"the log\n"
+    checksum = f"sha256:{hashlib.sha256(data).hexdigest()}"
+    file = {"kind": "log", "size_bytes": len(data), "checksum": checksum}
+
+    def say(socket: Any, side: Side, what: str, run: dict[str, str]) -> dict[str, Any]:
+        """The answer comes from beside the socket, so it is waited for."""
+        payload = {**run, "files": [file]}
+        _send(socket, side.ids["worker_id"], f"job.artifacts.{what}", payload)
+        return socket.receive_json()["payload"]
+
+    with _connect(client, a) as socket:
+        _send(socket, a.ids["worker_id"], "worker.register", _registration(a))
+        _answers(socket, a)
+        [link] = say(socket, a, "ready", a.runs["failed"])["uploads"]
+    assert put(link["url"], data) == 200
+    before = _rows(migrated_engine, a)
+
+    with _connect(client, b) as socket:
+        _send(socket, b.ids["worker_id"], "worker.register", _registration(b))
+        _answers(socket, b)
+        for run in (a.runs["failed"], _random_run()):
+            assert say(socket, b, "ready", run)["uploads"] == []
+            assert set(say(socket, b, "uploaded", run)) == {"message_id", "job_id"}
+        assert _rows(migrated_engine, a) == before
+        assert len(_rows(migrated_engine, b)["artifacts"]) == 1
+
+    with _connect(client, a) as socket:
+        _send(socket, a.ids["worker_id"], "worker.register", _registration(a))
+        _answers(socket, a)
+        say(socket, a, "uploaded", a.runs["failed"])
+    assert len(_rows(migrated_engine, a)["artifacts"]) == 2
 
 
 def test_a_worker_is_not_told_about_another_tenants_cancel_request(

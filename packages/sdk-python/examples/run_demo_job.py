@@ -44,13 +44,20 @@ def register_workflow(client: BrowserFleet) -> None:
 def save_screenshot(client: BrowserFleet, job: Job, path: str) -> None:
     # It is recorded shortly after the job finishes, and not at all if the
     # deployment has no artifact storage, so look for a while and then give up.
+    # The job's log is listed beside it.
     deadline = time.monotonic() + 30
-    while not (artifacts := client.artifacts.list(job.id)):
+    while not (
+        found := [
+            artifact
+            for artifact in client.artifacts.list(job.id)
+            if artifact.artifact_type == "screenshot"
+        ]
+    ):
         if time.monotonic() > deadline:
             print("No screenshot: is artifact storage configured?")
             return
         time.sleep(0.5)
-    print(f"Screenshot saved to {client.artifacts.download(artifacts[-1], path)}")
+    print(f"Screenshot saved to {client.artifacts.download(found[-1], path)}")
 
 
 def run(client: BrowserFleet, arguments: argparse.Namespace) -> int:

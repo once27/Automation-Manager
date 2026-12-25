@@ -17,6 +17,7 @@ FEATURE_JOB_LEASE = "job.lease"  # waits for ``job.lease.renew`` before running
 FEATURE_REPORT_ACK = "job.report.ack"  # holds reports until ``job.report.ack``
 FEATURE_JOB_CANCEL = "job.cancel"  # stops a job on ``job.cancel``
 FEATURE_ARTIFACT_CHECKSUM = "artifact.checksum"  # declares the checksum of an upload
+FEATURE_JOB_ARTIFACTS = "job.artifacts"  # uploads files after a job's result
 CANCEL_REQUESTED_REASON = "cancel_requested"
 # The run was declared lost while the worker was away.
 LEASE_LOST_REASON = "lease_lost"
@@ -33,6 +34,8 @@ SUPPORTED_WORKER_MESSAGE_TYPES = frozenset(
         "job.completed",
         "job.failed",
         "job.cancelled",
+        "job.artifacts.ready",
+        "job.artifacts.uploaded",
     }
 )
 
@@ -50,10 +53,9 @@ def _declared_checksum(value: Any) -> str | None:
     return None
 
 
+DeclaredChecksum = Annotated[str | None, BeforeValidator(_declared_checksum)]
 # By artifact ID. A missing one was not declared; None was, and matches nothing.
-ArtifactChecksums = dict[
-    UUID, Annotated[str | None, BeforeValidator(_declared_checksum)]
-]
+ArtifactChecksums = dict[UUID, DeclaredChecksum]
 
 
 class ProtocolValidationError(ValueError):
@@ -219,6 +221,11 @@ class JobDispatchPayload(BaseModel):
     input: dict[str, Any] = Field(default_factory=dict)
     artifact_policy: ArtifactPolicySpec = Field(default_factory=ArtifactPolicySpec)
     screenshot_upload: ArtifactUploadSpec | None = None
+    # What the server takes after the result (``artifacts/kinds.py``). Left out for a
+    # worker that did not declare ``FEATURE_JOB_ARTIFACTS``, which would refuse the name.
+    artifact_kinds: list[str] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @field_validator("lease_expires_at")
     @classmethod
@@ -246,8 +253,8 @@ class JobLeaseRenewPayload(BaseModel):
 class JobReportAckPayload(BaseModel):
     """Server confirmation that a worker's report was dealt with.
 
-    Sent for ``job.rejected``, ``job.completed``, ``job.failed`` and
-    ``job.cancelled``, including a report that was ignored because the job had
+    Sent for ``job.rejected``, ``job.completed``, ``job.failed``, ``job.cancelled`` and
+    ``job.artifacts.uploaded``, including a report that was ignored because the job had
     moved on. ``message_id`` is the ``message_id`` of the report.
     """
 
@@ -405,6 +412,55 @@ class JobCancelledPayload(BaseModel):
         return _to_utc(value)
 
 
+class JobArtifactFile(BaseModel):
+    """One file of a run, as the worker that made it describes it."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    # Text, not a fixed set: a kind this server does not know is ignored.
+    kind: str = Field(min_length=1, max_length=40)
+    size_bytes: int = Field(ge=0)
+    checksum: DeclaredChecksum
+
+
+class JobArtifactsPayload(BaseModel):
+    """Files of a run that has ended.
+
+    ``job.artifacts.ready`` asks for links to upload them; ``job.artifacts.uploaded``
+    says that they were uploaded. Both may be repeated.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    job_id: UUID
+    dispatch_id: UUID
+    lease_id: UUID
+    execution_id: UUID
+    files: list[JobArtifactFile] = Field(min_length=1, max_length=10)
+
+
+class JobArtifactLink(BaseModel):
+    """A signed URL to which the worker may PUT the file of this kind."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: str = Field(min_length=1, max_length=40)
+    url: str = Field(min_length=1, max_length=4096)
+
+
+class JobArtifactUploadUrlPayload(BaseModel):
+    """The answer to ``job.artifacts.ready``, whose ``message_id`` it carries.
+
+    A kind without a link is not wanted: the worker gives that file up.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    message_id: UUID
+    job_id: UUID
+    uploads: list[JobArtifactLink] = Field(max_length=10)
+
+
 def _storable(value: Any) -> Any:
     """Drop what PostgreSQL cannot store: U+0000 in text, NaN and infinity in JSON."""
     if isinstance(value, str):
@@ -463,6 +519,8 @@ def parse_worker_message(raw_text: str) -> tuple[MessageEnvelope, BaseModel]:
             return envelope, JobFailedPayload.model_validate(payload)
         if envelope.message_type == "job.cancelled":
             return envelope, JobCancelledPayload.model_validate(payload)
+        if envelope.message_type in ("job.artifacts.ready", "job.artifacts.uploaded"):
+            return envelope, JobArtifactsPayload.model_validate(payload)
         raise ProtocolValidationError(f"unhandled message type: {envelope.message_type}")
     except ValueError as error:
         raise ProtocolValidationError("message payload does not match the protocol") from error

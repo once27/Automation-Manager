@@ -43,6 +43,11 @@ from browserfleet_api.structured_logs import (
 )
 from browserfleet_api.workers.connections import WorkerConnectionRegistry
 from browserfleet_api.workers.disabling import disconnect_disabled_worker
+from browserfleet_api.workers.job_artifacts import (
+    JobArtifacts,
+    make_links,
+    record_uploads,
+)
 from browserfleet_api.workers.protocol import (
     FEATURE_ARTIFACT_CHECKSUM,
     FEATURE_JOB_CANCEL,
@@ -51,6 +56,7 @@ from browserfleet_api.workers.protocol import (
     DrainingPayload,
     HeartbeatPayload,
     JobAcceptedPayload,
+    JobArtifactsPayload,
     JobCancelledPayload,
     JobCompletedPayload,
     JobFailedPayload,
@@ -102,6 +108,8 @@ WORKER_IDLE_TIMEOUT_SECONDS: float = WORKER_LEASE_DURATION_SECONDS
 # accepted registration or heartbeat. Time spent applying a report that changes
 # a job is not counted: heartbeats queue behind it.
 WORKER_HEARTBEAT_LIMIT_SECONDS: float = WORKER_LEASE_DURATION_SECONDS
+# For an answer that is not sent by the socket's own handler.
+_ANSWER_TIMEOUT_SECONDS = 10.0
 
 logger = logging.getLogger(__name__)
 
@@ -241,6 +249,14 @@ def _check_screenshot(
         ),
         job_id=job_id,
     )
+
+
+def _job_artifacts(application: Any) -> JobArtifacts:
+    artifacts = getattr(application.state, "job_artifacts", None)
+    if artifacts is None:
+        artifacts = JobArtifacts()
+        application.state.job_artifacts = artifacts
+    return artifacts
 
 
 def _worker_credential(websocket: WebSocket) -> str | None:
@@ -664,6 +680,29 @@ async def connect_worker(websocket: WebSocket) -> None:
                     await _send_report_ack(
                         websocket, principal.worker_id, envelope.message_id, payload.job_id
                     )
+            elif isinstance(payload, JobArtifactsPayload):
+                # Answered on this connection, whenever that is.
+                current = connection_id
+                _job_artifacts(websocket.app).start(
+                    partial(
+                        make_links
+                        if envelope.message_type == "job.artifacts.ready"
+                        else record_uploads,
+                        session_factory,
+                        principal,
+                        artifact_store,
+                        envelope.message_id,
+                        payload,
+                    ),
+                    lambda answer, connection=current: registry.send_if_current(
+                        principal.worker_id,
+                        connection,
+                        _to_json(answer),
+                        timeout=_ANSWER_TIMEOUT_SECONDS,
+                    ),
+                    worker_id=principal.worker_id,
+                    job_id=payload.job_id,
+                )
             else:
                 raise ProtocolValidationError("unhandled or invalid message type")
             # Checked after every message: a flood never lets the receive time out.

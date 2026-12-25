@@ -47,8 +47,8 @@ class Artifacts:
     def list(self, job_id: UUID | str) -> builtins.list[Artifact]:
         """All artifacts of a job.
 
-        A screenshot is recorded shortly after its job finishes, so it can be
-        missing just after ``jobs.wait`` returns.
+        A screenshot and the job log are recorded shortly after the job finishes,
+        so they can be missing just after ``jobs.wait`` returns.
         """
         path = f"api/v1/jobs/{resource_id(job_id)}/artifacts"
         return parse_body(self._transport.request("GET", path), ArtifactList).items

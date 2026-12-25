@@ -7,6 +7,7 @@ from typing import Any
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import Page
 
+from browserfleet_worker.job_log import log_step
 from browserfleet_worker.workflows.base import (
     WorkflowExecutionError,
     failure_reason,
@@ -27,6 +28,7 @@ class DemoExtractionWorkflow:
         try:
             response = await page.goto(url, wait_until="domcontentloaded", timeout=30_000)
             status_code = response.status if response else 0
+            log_step("page.opened", "the page answered", status_code=status_code)
 
             title = await page.title()
 

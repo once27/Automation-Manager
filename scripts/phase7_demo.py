@@ -45,12 +45,12 @@ from phase4_demo import (
     HOST,
     ROOT,
     SERVER_URL,
-    _artifacts,
     _certificate,
     _delete_exchanges,
     _run,
     _Site,
     _wait,
+    print_artifacts,
 )
 from sqlalchemy import create_engine
 from sqlalchemy.engine import make_url
@@ -116,13 +116,7 @@ def _report(api: httpx2.Client, job_path: str, title: str) -> None:
         print(f"result:   {json.dumps(job['result'])[:200]}")
     if attempt["error_code"]:
         print(f"error:    {attempt['error_code']}: {attempt['error_message'][:1500]}")
-    for artifact in _artifacts(api, job_path, job["status"]):
-        link = api.get(f"/api/v1/artifacts/{artifact['id']}/download-url").json()
-        image = httpx2.get(link["url"]).content
-        print(
-            f"artifact: {artifact['artifact_type']}, {len(image)} bytes, "
-            f"PNG={image.startswith(bytes([137]) + b'PNG')}"
-        )
+    print_artifacts(api, job_path)
 
 
 def _inside(*command: str) -> str:

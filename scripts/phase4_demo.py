@@ -93,14 +93,33 @@ def _wait(condition: Any, what: str) -> None:
         time.sleep(0.5)
 
 
-def _artifacts(api: httpx2.Client, job_path: str, status: str) -> list[Any]:
-    """A failed job's screenshot is recorded shortly after the job finishes."""
-    deadline = time.monotonic() + (0 if status == "SUCCEEDED" else 5)
+def _artifacts(api: httpx2.Client, job_path: str) -> list[Any]:
+    """What a job left is recorded shortly after it finishes, its log last.
+
+    A worker from before job logs has none, so this gives up after a while.
+    """
+    deadline = time.monotonic() + 5
     while True:
         items = api.get(f"{job_path}/artifacts").json()["items"]
-        if items or time.monotonic() >= deadline:
+        if (
+            any(item["artifact_type"] == "log" for item in items)
+            or time.monotonic() >= deadline
+        ):
             return items
         time.sleep(0.2)
+
+
+def print_artifacts(api: httpx2.Client, job_path: str) -> None:
+    for artifact in _artifacts(api, job_path):
+        link = api.get(f"/api/v1/artifacts/{artifact['id']}/download-url").json()
+        content = httpx2.get(link["url"]).content
+        kind = artifact["artifact_type"]
+        if kind == "log":
+            events = [json.loads(line)["event"] for line in content.splitlines()]
+            detail = " -> ".join(events)
+        else:
+            detail = f"PNG={content.startswith(bytes([137]) + b'PNG')}"
+        print(f"artifact: {kind}, {len(content)} bytes, {detail}")
 
 
 def _job(
@@ -153,13 +172,7 @@ def _job(
     if attempt["error_code"]:
         message = attempt["error_message"].splitlines()[0][:150]
         print(f"error:    {attempt['error_code']}: {message}")
-    for artifact in _artifacts(api, job_path, job["status"]):
-        link = api.get(f"/api/v1/artifacts/{artifact['id']}/download-url").json()
-        image = httpx2.get(link["url"]).content
-        print(
-            f"artifact: {artifact['artifact_type']}, {len(image)} bytes, "
-            f"PNG={image.startswith(bytes([137]) + b'PNG')}"
-        )
+    print_artifacts(api, job_path)
 
 
 async def _delete_exchanges(prefix: str) -> None:

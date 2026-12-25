@@ -51,6 +51,7 @@ def test_registration_offers_features_and_approved_workflows() -> None:
         "job.report.ack",
         "job.cancel",
         "artifact.checksum",
+        "job.artifacts",
     ]
     assert registration.payload["workflows"] == [
         {"name": "demo_extraction", "version": "1.0.0"}

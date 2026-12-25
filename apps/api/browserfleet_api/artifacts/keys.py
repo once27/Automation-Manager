@@ -4,9 +4,12 @@ import re
 from dataclasses import dataclass
 from uuid import UUID, uuid5
 
+from browserfleet_api.artifacts.kinds import ArtifactKind
+
 # Uploads land here, never at an artifact's own key: no link that can write is ever
 # signed for a recorded artifact (ADR-0012).
 UPLOAD_PREFIX = "uploads/"
+_SCREENSHOT = "screenshot"
 
 _UPLOAD_KEY = re.compile(
     r"uploads/tenants/([0-9a-f-]{36})/jobs/([0-9a-f-]{36})"
@@ -35,7 +38,12 @@ class UploadIdentity:
 
 
 def screenshot_artifact_id(attempt_id: UUID) -> UUID:
-    return uuid5(attempt_id, "screenshot")
+    return uuid5(attempt_id, _SCREENSHOT)
+
+
+def kind_artifact_id(attempt_id: UUID, kind: ArtifactKind) -> UUID:
+    """An attempt has at most one file of each kind, so repeats name the same one."""
+    return uuid5(attempt_id, kind.value)
 
 
 def artifact_object_key(
@@ -57,9 +65,10 @@ def parse_upload_key(key: str) -> UploadIdentity | None:
         identity = UploadIdentity(*(UUID(part) for part in match.groups()))
     except ValueError:
         return None
-    # UUID() accepts other spellings, and only screenshots are uploaded today.
-    if upload_key(
-        identity.object_key
-    ) != key or identity.artifact_id != screenshot_artifact_id(identity.attempt_id):
+    # UUID() accepts other spellings, and only these are ever uploaded.
+    uploaded = {
+        uuid5(identity.attempt_id, name) for name in (_SCREENSHOT, *ArtifactKind)
+    }
+    if upload_key(identity.object_key) != key or identity.artifact_id not in uploaded:
         return None
     return identity

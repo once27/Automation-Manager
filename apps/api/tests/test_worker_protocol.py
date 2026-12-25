@@ -310,6 +310,54 @@ def test_the_worker_reads_what_the_api_sends_and_the_api_reads_what_it_sends() -
     assert sent.active_execution_ids == registration.active_execution_ids
 
 
+def test_uploaded_files_are_named_in_the_same_words() -> None:
+    from browserfleet_api.workers import protocol as api
+    from browserfleet_worker import protocol as worker
+
+    assert api.FEATURE_JOB_ARTIFACTS == worker.FEATURE_JOB_ARTIFACTS
+    for name in (
+        "JobDispatchPayload",
+        "JobArtifactFile",
+        "JobArtifactsPayload",
+        "JobArtifactLink",
+        "JobArtifactUploadUrlPayload",
+    ):
+        assert set(getattr(api, name).model_fields) == set(
+            getattr(worker, name).model_fields
+        )
+
+    checksum = "sha256:" + "0a" * 32
+    said = worker.JobArtifactsPayload(
+        job_id=uuid4(),
+        dispatch_id=uuid4(),
+        lease_id=uuid4(),
+        execution_id=uuid4(),
+        files=[worker.JobArtifactFile(kind="log", size_bytes=3, checksum=checksum)],
+    )
+    for message_type in (
+        worker.MessageType.JOB_ARTIFACTS_READY,
+        worker.MessageType.JOB_ARTIFACTS_UPLOADED,
+    ):
+        _, read = parse_worker_message(
+            _envelope(message_type=message_type, payload=said.model_dump(mode="json"))
+        )
+        assert isinstance(read, api.JobArtifactsPayload)
+        assert read.model_dump() == said.model_dump()
+
+    answer = api.JobArtifactUploadUrlPayload(
+        message_id=uuid4(),
+        job_id=uuid4(),
+        uploads=[api.JobArtifactLink(kind="log", url="http://storage.test/x")],
+    )
+    envelope = worker.make_envelope(
+        message_type=worker.MessageType.JOB_ARTIFACT_UPLOAD_URL,
+        worker_id=uuid4(),
+        payload=answer,
+    )
+    parsed = worker.parse_payload(envelope)
+    assert parsed.model_dump(mode="json") == answer.model_dump(mode="json")
+
+
 def test_a_checksum_is_asked_for_and_answered_in_the_same_words() -> None:
     from browserfleet_api.workers import protocol as api
     from browserfleet_worker import protocol as worker

@@ -19,6 +19,7 @@ FEATURE_JOB_LEASE = "job.lease"  # waits for ``job.lease.renew`` before running
 FEATURE_REPORT_ACK = "job.report.ack"  # holds reports until ``job.report.ack``
 FEATURE_JOB_CANCEL = "job.cancel"  # stops a job on ``job.cancel``
 FEATURE_ARTIFACT_CHECKSUM = "artifact.checksum"  # declares the checksum of an upload
+FEATURE_JOB_ARTIFACTS = "job.artifacts"  # uploads files after a job's result
 
 
 class ProtocolError(ValueError):
@@ -53,6 +54,11 @@ class MessageType(StrEnum):
     JOB_FAILED = "job.failed"
     JOB_CANCEL = "job.cancel"
     JOB_CANCELLED = "job.cancelled"
+
+    # Files of a run that has ended
+    JOB_ARTIFACTS_READY = "job.artifacts.ready"
+    JOB_ARTIFACT_UPLOAD_URL = "job.artifact.upload_url"
+    JOB_ARTIFACTS_UPLOADED = "job.artifacts.uploaded"
 
 
 def _to_utc(value: datetime) -> datetime:
@@ -212,6 +218,11 @@ class JobDispatchPayload(BaseModel):
     input: dict[str, Any] = Field(default_factory=dict)
     artifact_policy: ArtifactPolicySpec = Field(default_factory=ArtifactPolicySpec)
     screenshot_upload: ArtifactUploadSpec | None = None
+    # What the server takes after the result. Text, not a fixed set: a newer server
+    # may name a kind that this worker does not make.
+    artifact_kinds: list[str] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @field_validator("lease_expires_at")
     @classmethod
@@ -407,6 +418,54 @@ class JobCancelledPayload(BaseModel):
         return _to_utc(value)
 
 
+class JobArtifactFile(BaseModel):
+    """One file of a run, as the worker that made it describes it."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: str = Field(min_length=1, max_length=40)
+    size_bytes: int = Field(ge=0)
+    checksum: str
+
+
+class JobArtifactsPayload(BaseModel):
+    """Files of a run that has ended.
+
+    ``job.artifacts.ready`` asks for links to upload them; ``job.artifacts.uploaded``
+    says that they were uploaded. Both may be repeated.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    job_id: UUID
+    dispatch_id: UUID
+    lease_id: UUID
+    execution_id: UUID
+    files: list[JobArtifactFile] = Field(min_length=1, max_length=10)
+
+
+class JobArtifactLink(BaseModel):
+    """A signed URL to which the worker may PUT the file of this kind."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: str = Field(min_length=1, max_length=40)
+    url: str = Field(min_length=1, max_length=4096)
+
+
+class JobArtifactUploadUrlPayload(BaseModel):
+    """The answer to ``job.artifacts.ready``, whose ``message_id`` it carries.
+
+    A kind without a link is not wanted: the worker gives that file up.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    message_id: UUID
+    job_id: UUID
+    uploads: list[JobArtifactLink] = Field(max_length=10)
+
+
 def make_envelope(
     *,
     message_type: MessageType,
@@ -472,6 +531,8 @@ def parse_payload(envelope: MessageEnvelope) -> BaseModel:
             payload_type = JobReportAckPayload
         case MessageType.JOB_CANCEL:
             payload_type = JobCancelPayload
+        case MessageType.JOB_ARTIFACT_UPLOAD_URL:
+            payload_type = JobArtifactUploadUrlPayload
         case _:
             raise ProtocolError(f"unexpected server message: {envelope.message_type}")
     try:

@@ -11,7 +11,7 @@ import logging
 import os
 import re
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future, wait
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -25,6 +25,7 @@ from minio.commonconfig import REPLACE, CopySource
 from minio.error import InvalidResponseError, MinioException, S3Error, ServerError
 
 from browserfleet_api.artifacts.keys import UPLOAD_PREFIX, upload_key
+from browserfleet_api.artifacts.kinds import KindRules
 from browserfleet_api.structured_logs import current_log_context, start_log_context
 
 logger = logging.getLogger(__name__)
@@ -77,6 +78,17 @@ class StorageRefusedError(Exception):
     """Storage answered and refused this one request."""
 
 
+class UploadRefusedError(Exception):
+    """An upload that is not recorded, now or later. The text is safe to log."""
+
+
+class ChecksumMismatchError(UploadRefusedError):
+    """What was uploaded is not what the worker declared."""
+
+    def __init__(self) -> None:
+        super().__init__("what was stored is not what the worker declared")
+
+
 class BucketMissingError(Exception):
     """There is no such bucket (yet: it is created on first use)."""
 
@@ -116,6 +128,37 @@ def _raise_storage_error(error: Exception) -> NoReturn:
     elif isinstance(error, ValueError):  # the key itself is not a possible one
         raise StorageRefusedError(_describe(error)) from error
     raise StorageUnavailableError(_describe(error)) from error
+
+
+class _NotInTimeError(Exception):
+    """Storage took longer than the caller waits."""
+
+
+def _by_deadline[T](read: Callable[[threading.Event], T], seconds: float) -> T:
+    """The result of ``read``. At the deadline it is told to stop, and this raises
+    ``_NotInTimeError``.
+
+    The client's timeouts apply to each receive, so a server that keeps sending a little
+    would pass them all: the read runs on its own thread, and the caller stops waiting.
+    """
+    outcome: Future[T] = Future()
+    abandoned = threading.Event()
+    ids = current_log_context()
+
+    def run() -> None:
+        # Its own copy: the caller goes on to other work after the deadline.
+        start_log_context(**ids)
+        try:
+            outcome.set_result(read(abandoned))
+        except BaseException as error:  # noqa: BLE001
+            outcome.set_exception(error)
+
+    # A daemon, so that storage that never finishes cannot hold up an exit.
+    threading.Thread(target=run, name="artifact-read", daemon=True).start()
+    if not wait([outcome], timeout=seconds).done:
+        abandoned.set()
+        raise _NotInTimeError
+    return outcome.result()
 
 
 def _client(endpoint: str, access_key: str, secret_key: str, region: str) -> Minio:
@@ -203,31 +246,107 @@ class ArtifactStore:
         ``None`` if it is absent, too big, too old, replaced while it was copied, or
         not read within the deadline. Both values are of the copy at ``key``. No link
         can write there, and a copy that storage carries out late (the client sends
-        a request again after a timeout) writes the same bytes or nothing. The
-        client's timeouts apply to each receive, so a server that keeps sending
-        a little would pass them all: the read runs on its own thread, and the
-        caller stops waiting for it at the deadline.
+        a request again after a timeout) writes the same bytes or nothing.
         """
-        outcome: Future[StoredObject | None] = Future()
-        abandoned = threading.Event()
-
-        ids = current_log_context()
-
-        def read() -> None:
-            # Its own copy: the caller goes on to other work after the deadline.
-            start_log_context(**ids)
-            try:
-                outcome.set_result(self._read(key, abandoned))
-            except BaseException as error:  # noqa: BLE001
-                outcome.set_exception(error)
-
-        # A daemon, so that storage that never finishes cannot hold up an exit.
-        threading.Thread(target=read, name="artifact-read", daemon=True).start()
-        if not wait([outcome], timeout=INSPECT_DEADLINE_SECONDS).done:
-            abandoned.set()
+        try:
+            return _by_deadline(
+                lambda abandoned: self._read(key, abandoned), INSPECT_DEADLINE_SECONDS
+            )
+        except _NotInTimeError:
             logger.warning("artifact %s not read within the deadline", key)
             return None
-        return outcome.result()
+
+    def take(
+        self, key: str, rules: KindRules, *, size_bytes: int, checksum: str | None
+    ) -> StoredObject:
+        """Put the upload for ``key`` in place if it is the file that was declared.
+
+        Unlike ``inspect`` it may run twice at once, also in two processes: a worker
+        that got no answer asks again. So nothing is copied to ``key``, where a recorded
+        artifact may be by now, before its bytes were read and found to be the declared
+        ones, and only the version that was read is copied.
+
+        Raises ``UploadRefusedError`` if it is not to be recorded, and
+        ``StorageUnavailableError`` if asking again later may help.
+        """
+        try:
+            return _by_deadline(
+                lambda abandoned: self._take(
+                    key, rules, size_bytes, checksum, abandoned
+                ),
+                rules.deadline_seconds,
+            )
+        except _NotInTimeError:
+            raise StorageUnavailableError("not read within the deadline") from None
+
+    def _take(
+        self,
+        key: str,
+        rules: KindRules,
+        size_bytes: int,
+        checksum: str | None,
+        abandoned: threading.Event,
+    ) -> StoredObject:
+        held = upload_key(key)
+        try:
+            upload = self._internal.stat_object(self.bucket, held)
+            if upload.size is None or upload.size > rules.max_bytes:
+                raise UploadRefusedError(f"its size is {upload.size}")
+            modified = upload.last_modified
+            if modified is None or datetime.now(UTC) - modified > UPLOAD_ACCEPTED_FOR:
+                raise UploadRefusedError("it was uploaded too long ago")
+            if upload.size != size_bytes:
+                raise ChecksumMismatchError
+            read, etag = self._digest(held, rules, abandoned)
+            if read != checksum:
+                raise ChecksumMismatchError
+            self._internal.copy_object(
+                self.bucket,
+                key,
+                CopySource(self.bucket, held, match_etag=etag),
+                metadata={
+                    "Content-Type": rules.content_type,
+                    # Saved, never shown as a page of the storage's address.
+                    "Content-Disposition": "attachment",
+                },
+                metadata_directive=REPLACE,
+            )
+            # Storage that ignores the condition may have copied a later upload.
+            copied, _ = self._digest(key, rules, abandoned)
+        except _STORAGE_ERRORS as error:
+            try:
+                _raise_storage_error(error)
+            except (StorageRefusedError, BucketMissingError) as refused:
+                raise UploadRefusedError(str(refused)) from error
+        if copied != checksum:
+            raise ChecksumMismatchError
+        return StoredObject(size_bytes, copied, self.bucket)
+
+    def _digest(
+        self, key: str, rules: KindRules, abandoned: threading.Event
+    ) -> tuple[str, str]:
+        """The checksum of an object, and the ETag of the bytes it was made from."""
+        digest = hashlib.sha256()
+        may_be_kept = rules.content_check()
+        size = 0
+        response = self._internal.get_object(self.bucket, key)
+        try:
+            etag = response.headers.get("ETag", "").strip('"')
+            while True:
+                chunk = response.read1(_READ_BYTES)
+                if abandoned.is_set():
+                    raise _NotInTimeError  # nobody waits for it any more
+                digest.update(chunk)
+                size += len(chunk)
+                if size > rules.max_bytes:
+                    raise UploadRefusedError(f"it has more than {rules.max_bytes} bytes")
+                if not may_be_kept(chunk, not chunk):
+                    raise UploadRefusedError("its content is not of its kind")
+                if not chunk:
+                    return f"sha256:{digest.hexdigest()}", etag
+        finally:
+            response.close()
+            response.release_conn()
 
     def _read(self, key: str, abandoned: threading.Event) -> StoredObject | None:
         try:

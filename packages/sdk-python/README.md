@@ -229,11 +229,14 @@ to 30 seconds:
 
 ```python
 for artifact in client.artifacts.list(job.id):
-    client.artifacts.download(artifact, f"{artifact.id}.png")
+    suffix = {"screenshot": "png", "log": "log"}.get(artifact.artifact_type, "bin")
+    client.artifacts.download(artifact, f"{artifact.id}.{suffix}")
 ```
 
-Screenshots are the only artifacts produced today. One is recorded shortly
-*after* its job finishes, so poll for a little while (the example does).
+There are two kinds today: `screenshot`, and `log`, the steps of a run as one JSON
+object per line. More may come, so choose by `artifact_type`, not by position. They
+are recorded shortly *after* the job finishes, and either can be missing, so poll for a
+little while (the example does).
 `download` writes the file only once its size and SHA-256 match, and sends no API
 key to storage. On Linux and macOS the file is readable only by your user. A link from `download_url` grants access by itself for five
 minutes: treat it as a secret.
