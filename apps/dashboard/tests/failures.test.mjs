@@ -146,6 +146,63 @@ for (const [label, suffix] of [
   });
 }
 
+test("plain http to another machine is a config problem, is not echoed and sends no request", { timeout: 90_000 }, async () => {
+  const api = await startFakeApi(defaultHandler);
+  // Not a loopback address by the rule, yet it reaches the fake API, so a request that was sent would be seen.
+  const elsewhere = api.url.replace("127.0.0.1", "[::ffff:127.0.0.1]");
+  const dashboard = await startDashboard({
+    BROWSERFLEET_DASHBOARD_API_URL: `${elsewhere}/PATH-SENTINEL-5b2`,
+    BROWSERFLEET_DASHBOARD_API_KEY: API_KEY,
+  });
+  try {
+    for (const page of PAGES) {
+      for (const rsc of [false, true]) {
+        const { status, body } = await dashboard.get(page, { rsc });
+        assert.equal(status, 200);
+        for (const hidden of ["SENTINEL", "ffff:"]) {
+          assert.equal(body.includes(hidden), false, `${page} rsc=${rsc} shows ${hidden}`);
+        }
+        if (!rsc) {
+          assert.equal(testid(body, "problem-kind"), "config", page);
+          assert.match(body, /BROWSERFLEET_DASHBOARD_API_URL uses http:.*Use https:/);
+        }
+      }
+    }
+    assert.equal(api.state.requests.length, 0, "no request is sent");
+  } finally {
+    await dashboard.stop();
+    await api.close();
+  }
+});
+
+test("a redirect to another origin does not carry the key", { timeout: 90_000 }, async () => {
+  const received = [];
+  const other = await startFakeApi((url, request) => {
+    received.push(request.headers.authorization);
+    return defaultHandler(url);
+  });
+  const api = await startFakeApi((url) => ({
+    status: 307,
+    headers: { Location: `${other.url}${url.pathname}${url.search}` },
+    body: "",
+  }));
+  const dashboard = await startDashboard({
+    BROWSERFLEET_DASHBOARD_API_URL: api.url,
+    BROWSERFLEET_DASHBOARD_API_KEY: API_KEY,
+  });
+  try {
+    await dashboard.get("/workers");
+    assert.deepEqual(api.state.violations, [], "the configured API gets the key");
+    assert(api.state.requests.length > 0, "the configured API was called");
+    assert(received.length > 0, "the redirect was followed");
+    for (const authorization of received) assert.equal(authorization, undefined);
+  } finally {
+    await dashboard.stop();
+    await api.close();
+    await other.close();
+  }
+});
+
 test("an API that never answers is reported as unreachable after the timeout", { timeout: 120_000 }, async () => {
   const sockets = new Set();
   const hanging = createServer(() => {});
