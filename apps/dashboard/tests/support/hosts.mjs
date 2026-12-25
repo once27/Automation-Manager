@@ -9,6 +9,8 @@ async function ask(base, path, { host, method = "GET", headers = {}, body } = {}
   const outgoing = request(`${base}${path}`, {
     method,
     headers: { ...headers, ...(host === undefined ? {} : { Host: host }) },
+    // Otherwise Node replaces an empty Host with the address it connects to.
+    setHost: host === undefined,
     agent: false,
     signal: AbortSignal.timeout(55_000),
   });
