@@ -23,7 +23,7 @@ import time
 import tracemalloc
 import zipfile
 from collections.abc import Awaitable, Callable
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
 from typing import Any, Literal
 from uuid import UUID, uuid4
@@ -967,6 +967,20 @@ def test_the_folders_of_this_host_are_taken_out_of_a_trace(folder: bytes) -> Non
     assert trace == line % b"redacted"
 
 
+def test_a_folder_with_a_letter_beyond_ascii_is_taken_out_of_a_trace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The driver writes the letter itself, where Python's JSON writes ``\\u00f6``."""
+    folder = PureWindowsPath("C:\\Users\\J\u00f6rg\\venv\\playwright")
+    monkeypatch.setattr(trace_cleaner, "_FOLDERS", [folder])
+    # Written out as the driver's JSON.stringify does it, not made with Python's.
+    line = b'{"stack":"at f (C:\\\\Users\\\\J\xc3\xb6rg\\\\venv\\\\playwright\\\\a.js:1)"}\n'
+
+    trace = cleaned([], trace_trace=line)["trace.trace"]
+
+    assert trace == b'{"stack":"at f (redacted\\\\a.js:1)"}\n'
+
+
 def test_every_mention_of_the_proxy_is_taken_out_of_a_trace() -> None:
     """Also the address of a server where no proxy is known of."""
     network = (
@@ -1031,6 +1045,32 @@ def test_a_large_trace_is_copied_in_little_memory_and_never_for_long(
     monkeypatch.setattr(trace_cleaner, "REWRITE_SECONDS", -1)
     with pytest.raises(TimeoutError):
         trace_cleaner.clean_trace(source, io.BytesIO(), proxies=[], max_bytes=10**9)
+
+
+@pytest.mark.parametrize("limit", ["size", "time"])
+def test_many_small_files_do_not_get_past_the_limits_of_the_copy(
+    monkeypatch: pytest.MonkeyPatch, limit: str
+) -> None:
+    """Each is read in one piece, so a check only between pieces never happens."""
+    small = {f"picture{number}_jpeg": b"\0" * 20_000 for number in range(100)}
+    ticks = iter(range(10_000))
+    monkeypatch.setattr(
+        trace_cleaner, "time", SimpleNamespace(monotonic=ticks.__next__)
+    )
+    monkeypatch.setattr(
+        trace_cleaner, "REWRITE_SECONDS", 5 if limit == "time" else 10_000
+    )
+    target = io.BytesIO()
+
+    with pytest.raises(TimeoutError if limit == "time" else ValueError):
+        trace_cleaner.clean_trace(
+            io.BytesIO(zipped(**small)),
+            target,
+            proxies=[],
+            max_bytes=100_000 if limit == "size" else 10**9,
+        )
+
+    assert 0 < len(target.getvalue()) < 150_000  # of 2 million
 
 
 def test_a_trace_discarded_while_it_is_copied_leaves_nothing(

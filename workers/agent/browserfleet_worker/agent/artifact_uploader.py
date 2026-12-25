@@ -424,8 +424,17 @@ class ArtifactUploader:
         self._changed()
 
     async def _send_files(self, run: _Run) -> None:
+        # Those in memory are through before one on disk is even prepared, which can
+        # take minutes: a log is not lost if the worker has to leave meanwhile.
+        in_memory = [file for file in run.files if isinstance(file, ArtifactFile)]
+        on_disk = [file for file in run.files if isinstance(file, StoredFile)]
+        for files in (in_memory, on_disk):
+            await self._send_together(run, files)
+
+    async def _send_together(self, run: _Run, offered: Sequence[RunFile]) -> None:
+        """Send files whose links are asked for in one request."""
         described: dict[str, JobArtifactFile] = {}
-        for file in run.files:
+        for file in offered:
             try:
                 described[file.kind] = await in_background(file.describe)
             except Exception as error:  # noqa: BLE001  (the others are still good)
@@ -435,7 +444,7 @@ class ArtifactUploader:
                 file.discard()
             finally:
                 file.release()
-        files = tuple(file for file in run.files if file.kind in described)
+        files = tuple(file for file in offered if file.kind in described)
         if not files:
             return
         for attempt in range(TRIES):
@@ -462,7 +471,7 @@ class ArtifactUploader:
             failed: list[RunFile] = []
             for file in files:
                 if await self._upload(links[file.kind], file):
-                    # Each at once: a log is not lost with the trace that follows it.
+                    # Each at once: it is not lost with one that follows it.
                     large = isinstance(file, StoredFile)
                     await self._ask(
                         MessageType.JOB_ARTIFACTS_UPLOADED,

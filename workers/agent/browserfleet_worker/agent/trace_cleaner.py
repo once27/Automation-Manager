@@ -50,7 +50,10 @@ class _Hider:
         words: set[bytes] = set()  # one of them is in every match, in small letters
         patterns: list[bytes] = []
         for folder in _FOLDERS:
-            for text in {json.dumps(str(folder))[1:-1], str(folder), folder.as_posix()}:
+            name = str(folder)
+            # The driver writes a letter such as "\u00f6" as it is, Python's JSON does not.
+            in_json = {json.dumps(name, ensure_ascii=only) for only in (True, False)}
+            for text in {name, folder.as_posix(), *(text[1:-1] for text in in_json)}:
                 words.add(text.encode().lower())
                 patterns.append(re.escape(text.encode()))
         for host, port in proxies:
@@ -118,13 +121,15 @@ def clean_trace(
     """Copy the zip file, piece by piece. Raises if it fails or takes too long."""
     stop_at = time.monotonic() + REWRITE_SECONDS
 
+    def check_limits() -> None:
+        if time.monotonic() > stop_at:
+            raise TimeoutError("the trace took too long to copy")
+        if target.tell() > max_bytes:
+            raise ValueError("the trace is too large")
+
     def read(entry: IO[bytes]) -> Iterator[bytes]:
         while piece := entry.read(_PIECE_BYTES):
-            if time.monotonic() > stop_at:
-                raise TimeoutError("the trace took too long to copy")
             yield piece
-            if target.tell() > max_bytes:
-                raise ValueError("the trace is too large")
 
     hiders: dict[bool, Callable[[Iterator[bytes]], Iterator[bytes]]] = {
         records: _Hider(proxies, records).pieces for records in (True, False)
@@ -142,7 +147,8 @@ def clean_trace(
                 # only break them.
                 if records or b"\0" not in first[:1024]:
                     pieces = hiders[records](pieces)
-                for piece in pieces:
+                for piece in pieces:  # at least one, also of an empty file
+                    check_limits()
                     written.write(piece)
     if target.tell() > max_bytes:
         raise ValueError("the trace is too large")

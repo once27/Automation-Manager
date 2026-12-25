@@ -786,17 +786,19 @@ def test_a_trace_follows_the_log_and_its_folder_is_removed(
     log, trace = storage.files
     assert "trace.saved" in events(log)
     assert trace == RecordingEnvironment().trace
-    [ready] = socket.messages(READY)
-    assert [file["kind"] for file in ready.payload["files"]] == ["log", "trace"]
-    assert ready.payload["files"][1] == {
-        "kind": "trace",
-        "size_bytes": len(trace),
-        "checksum": f"sha256:{hashlib.sha256(trace).hexdigest()}",
-    }
-    # Each as soon as it is there: the log is safe while a large trace goes up.
-    assert [m.payload["files"] for m in socket.messages(UPLOADED)] == [
-        [file] for file in ready.payload["files"]
+    # The log is through before the trace is prepared, which can take long.
+    asked = [t for t in socket.types() if t in (READY, UPLOADED)]
+    assert asked == [READY, UPLOADED, READY, UPLOADED]
+    ready = [message.payload["files"] for message in socket.messages(READY)]
+    assert [[file["kind"] for file in files] for files in ready] == [["log"], ["trace"]]
+    assert ready[1] == [
+        {
+            "kind": "trace",
+            "size_bytes": len(trace),
+            "checksum": f"sha256:{hashlib.sha256(trace).hexdigest()}",
+        }
     ]
+    assert [m.payload["files"] for m in socket.messages(UPLOADED)] == ready
     assert list(temp.iterdir()) == []
 
 
@@ -957,26 +959,63 @@ def test_a_trace_that_waits_too_long_is_removed(
     drive(client, steps)
 
 
-def test_a_trace_without_a_link_does_not_wait_for_the_log(
-    storage: Storage, temp: Path
+def test_the_log_does_not_wait_for_the_trace_to_be_cleaned(
+    storage: Storage, temp: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Nor is it lost if the worker is told to stop meanwhile."""
+    monkeypatch.setattr(uploader_module, "LEAVING_SECONDS", 0.1)
+    cleaning, go_on = threading.Event(), threading.Event()
+
+    def slow(*_: Any, **__: Any) -> None:
+        cleaning.set()
+        go_on.wait(10)
+        raise TimeoutError
+
+    monkeypatch.setattr(trace_recorder, "clean_trace", slow)
     worker = config()
-    socket = Server(registered(worker.worker_id), traced(worker), kinds=("log",))
-    storage.free.clear()
+    socket = Server(
+        registered(worker.worker_id), traced(worker), kinds=("log", "trace")
+    )
     client = tracing_client(worker, Connections(socket))
 
     async def steps(running: asyncio.Task[None]) -> None:
-        await until(lambda: len(storage.urls) == 1)
-        assert on_disk(temp) == []
-        assert not idle(client)
-        storage.free.set()
-        await until(lambda: idle(client))
-        await stop(client, running)
+        await until(cleaning.is_set)
+        socket.incoming.put_nowait(
+            server_message(
+                worker.worker_id, MessageType.WORKER_SHUTDOWN, ServerControlPayload()
+            )
+        )
+        await running
 
     try:
         drive(client, steps)
     finally:
-        storage.free.set()
+        go_on.set()
+
+    [log] = storage.files
+    assert "trace.saved" in events(log)
+    [uploaded] = socket.messages(UPLOADED)
+    assert [file["kind"] for file in uploaded.payload["files"]] == ["log"]
+    assert on_disk(temp) == []
+
+
+def test_a_trace_without_a_link_does_not_cost_the_log(
+    storage: Storage, temp: Path
+) -> None:
+    worker = config()
+    socket = Server(registered(worker.worker_id), traced(worker), kinds=("log",))
+    client = tracing_client(worker, Connections(socket))
+
+    async def steps(running: asyncio.Task[None]) -> None:
+        await until(lambda: len(socket.messages(READY)) == 2 and idle(client))
+        assert on_disk(temp) == []
+        await stop(client, running)
+
+    drive(client, steps)
+
+    assert len(storage.files) == 1
+    [uploaded] = socket.messages(UPLOADED)
+    assert [file["kind"] for file in uploaded.payload["files"]] == ["log"]
 
 
 def test_a_trace_that_cannot_be_cleaned_is_not_sent(
@@ -990,9 +1029,8 @@ def test_a_trace_that_cannot_be_cleaned_is_not_sent(
     client = tracing_client(worker, Connections(socket), environment=environment)
 
     async def steps(running: asyncio.Task[None]) -> None:
-        await until(lambda: READY in socket.types())
+        await until(lambda: UPLOADED in socket.types() and idle(client))
         assert on_disk(temp) == []
-        await until(lambda: idle(client))
         await stop(client, running)
 
     drive(client, steps)
@@ -1089,7 +1127,7 @@ def test_heartbeats_and_results_do_not_wait_for_a_trace_to_be_hashed(
         assert MessageType.JOB_COMPLETED in socket.types()
         socket.incoming.put_nowait(control(worker, MessageType.SERVER_PING))
         await until(lambda: MessageType.WORKER_HEARTBEAT in socket.types())
-        assert READY not in socket.types()
+        assert len(socket.messages(READY)) == 1  # for the log
         go_on.set()
         await until(lambda: len(socket.messages(UPLOADED)) == 2)
         await stop(client, running)
