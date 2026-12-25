@@ -146,7 +146,7 @@ EOF
 
 # systemd only logs it when the kernel refuses IPAddressDeny, and starts the
 # service anyway. So try it: listen on this machine's loopback, and connect from
-# inside the unit.
+# inside the unit. It also tries to send to the cloud metadata addresses.
 check_blocked() {
     local release=$1 port status=0
     PORT_FILE="$(mktemp)"
@@ -197,8 +197,8 @@ verify_release() {
         "\"Chromium sandboxing failed\", the AppArmor profile $PROFILE is not in" \
         "effect: sudo apparmor_parser -r $PROFILE. $UNCHANGED"
     check_blocked "$release" || fail "systemd does not keep this service off the" \
-        "machine's own loopback (IPAddressDeny is not enforced here), so job pages" \
-        "could reach its services. $UNCHANGED"
+        "machine's own loopback or off cloud metadata addresses (IPAddressDeny is not" \
+        "fully enforced here), so job pages could reach them. $UNCHANGED"
     if grep -Eq '^nameserver[[:space:]]+(127\.|::1)' /etc/resolv.conf &&
         ! grep -Eq '^nameserver[[:space:]]+127\.0\.0\.53([[:space:]]|$)' /etc/resolv.conf; then
         echo "WARNING: /etc/resolv.conf uses a local resolver other than 127.0.0.53," \

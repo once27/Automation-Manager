@@ -1,19 +1,22 @@
 """Stop the runs of a worker that is cut off, as its socket is closed.
 
-A disabled worker, or one whose credential was revoked, cannot reconnect, so it can
-never report what it still runs, and its job is ended when the lease runs out. Told
-nothing, it would go on acting on the website until the job's own deadline, perhaps
-beside a retry. So the process that holds the socket sends ``job.cancel`` for each run
-and closes at once, without waiting for an answer. Best effort: it does not reach a
-worker that does not know ``job.cancel``, or one whose socket no process holds.
+A disabled worker, or one whose credential was revoked or whose tenant was suspended,
+cannot reconnect, so it cannot report what it still runs, and its job is ended when the
+lease runs out. Told nothing, it would go on acting on the website until the job's own
+deadline, perhaps beside a retry. So the process that holds the socket sends
+``job.cancel`` for each run and closes at once, without waiting for an answer. Best
+effort: it does not reach a worker that does not know ``job.cancel``, or one whose
+socket no process holds.
 """
 
 import logging
 from uuid import UUID
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 from starlette.concurrency import run_in_threadpool
 
+from browserfleet_api.db.models import Tenant
 from browserfleet_api.workers.connections import WorkerConnectionRegistry
 from browserfleet_api.workers.protocol import (
     WORKER_DISABLED_REASON,
@@ -27,6 +30,7 @@ logger = logging.getLogger(__name__)
 # A socket that cannot take a message in this time is closed without the rest.
 SEND_TIMEOUT_SECONDS = 2.0
 CREDENTIAL_REVOKED_REASON = "credential_revoked"
+TENANT_SUSPENDED_REASON = "tenant_suspended"
 
 
 async def disconnect_disabled_worker(
@@ -65,23 +69,25 @@ async def disconnect_ended_credential(
     tenant_id: UUID,
     worker_id: UUID,
 ) -> None:
-    """Cut off this process's socket for the worker if its credential has ended.
+    """Cut off this process's socket for the worker if it may no longer be open.
 
-    Call it after the revocation has been committed. A socket on a credential that
-    still works is left alone, so this is safe to repeat and to call for any worker.
-    Only the socket that was checked is closed: the worker may have come back with its
-    new credential meanwhile. Raises if the credential cannot be read.
+    That is when its credential has ended or its tenant is not active. Call it after
+    that has been committed. A socket that may stay is left alone, so this is safe to
+    repeat and to call for any worker. Only the socket that was checked is closed: the
+    worker may have come back with its new credential meanwhile. Raises if the tenant
+    or the credential cannot be read.
     """
     held = registry.held(worker_id)
     if held is None:
         return
-    if await run_in_threadpool(
-        _works,
+    reason = await run_in_threadpool(
+        _reason_to_close,
         session_factory,
         tenant_id=tenant_id,
         worker_id=worker_id,
         credential_id=held.credential_id,
-    ):
+    )
+    if reason is None:
         return
     try:
         await _stop_runs(
@@ -90,26 +96,32 @@ async def disconnect_ended_credential(
             tenant_id=tenant_id,
             worker_id=worker_id,
             connection_id=held.connection_id,
-            reason=CREDENTIAL_REVOKED_REASON,
+            reason=reason,
         )
     finally:
         await registry.disconnect_if_current(worker_id, held.connection_id)
 
 
-def _works(
+def _reason_to_close(
     session_factory: sessionmaker[Session],
     *,
     tenant_id: UUID,
     worker_id: UUID,
     credential_id: UUID,
-) -> bool:
+) -> str | None:
+    """Why the socket has to be closed; ``None`` if it may stay."""
     with session_factory() as session:
-        return credential_works(
+        status = session.scalar(select(Tenant.status).where(Tenant.id == tenant_id))
+        if status != "active":
+            return TENANT_SUSPENDED_REASON
+        if not credential_works(
             session,
             tenant_id=tenant_id,
             worker_id=worker_id,
             credential_id=credential_id,
-        )
+        ):
+            return CREDENTIAL_REVOKED_REASON
+    return None
 
 
 async def _stop_runs(

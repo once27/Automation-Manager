@@ -1,6 +1,7 @@
 # ruff: noqa: F811
 # pyright: reportPrivateUsage=false, reportUnusedImport=false
-"""Phase 11: no route shows, changes or gives away another tenant's data.
+"""Phase 11: no route shows, changes or gives away another tenant's data, and each
+needs exactly one scope.
 
 The routes come from the real app, and each one needs a line in ``CASES``. A new
 route without one fails ``test_every_route_has_a_case``, which says what to add:
@@ -10,6 +11,9 @@ route without one fails ``test_every_route_has_a_case``, which says what to add:
 * ``Listed``: a list or a count. B's answer is the same before and after A exists.
 * ``Created``: makes something. B can use A's names and keys, and A's rows stay as
   they are.
+
+Each kind starts with the scope the route needs. Take it from the decision (the API
+guide, ADR-0014), not from the route's code, which it is there to check.
 
 Every case is also sent for tenant A, where it has to work: a request that is wrong
 for everyone would prove nothing. An id a new route needs goes into ``Side.ids``
@@ -119,6 +123,7 @@ class Side:
 class Hidden:
     """The request names resources by id. The ids in the path are found by name."""
 
+    scope: str
     # Where a name in the request is another one in ``Side.ids``.
     seeded: Mapping[str, str] = field(default_factory=dict[str, str])
     body_ids: tuple[str, ...] = ()
@@ -130,6 +135,7 @@ class Hidden:
 class Listed:
     """A list or a count."""
 
+    scope: str
     # Every filter that takes an id, with the name in ``Side.ids``.
     filters: Mapping[str, str] = field(default_factory=dict[str, str])
     ignore: tuple[str, ...] = ()  # answer fields that differ each time
@@ -139,6 +145,7 @@ class Listed:
 class Created:
     """Makes something. ``json`` and ``headers`` get tenant A, to reuse its names."""
 
+    scope: str
     json: Callable[[Side], dict[str, Any]]
     headers: Callable[[Side], dict[str, str]] = lambda _: {}
 
@@ -159,66 +166,79 @@ def _submission(**changes: Any) -> dict[str, Any]:
 
 
 CASES: dict[str, Case] = {
-    "GET /api/v1/workflows": Listed(),
-    "POST /api/v1/workflows": Created(lambda a: {"name": a.only_workflow, **VERSION}),
-    "GET /api/v1/workflows/{workflow_id}": Hidden(),
-    "POST /api/v1/workflows/{workflow_id}/versions": Hidden(json=VERSION),
-    "POST /api/v1/workflows/{workflow_id}/disable": Hidden(),
+    "GET /api/v1/workflows": Listed("workflow:read"),
+    "POST /api/v1/workflows": Created(
+        "workflow:write", lambda a: {"name": a.only_workflow, **VERSION}
+    ),
+    "GET /api/v1/workflows/{workflow_id}": Hidden("workflow:read"),
+    "POST /api/v1/workflows/{workflow_id}/versions": Hidden(
+        "workflow:write", json=VERSION
+    ),
+    "POST /api/v1/workflows/{workflow_id}/disable": Hidden("workflow:write"),
     "GET /api/v1/jobs": Listed(
-        filters={"workflow_id": "workflow_id", "active_worker_id": "worker_id"}
+        "job:read",
+        filters={"workflow_id": "workflow_id", "active_worker_id": "worker_id"},
     ),
     "POST /api/v1/jobs": Created(
-        lambda _: _submission(), lambda a: {"Idempotency-Key": a.idempotency_key}
+        "job:write",
+        lambda _: _submission(),
+        lambda a: {"Idempotency-Key": a.idempotency_key},
     ),
-    "GET /api/v1/jobs/stats": Listed(ignore=("as_of",)),
-    "GET /api/v1/jobs/{job_id}": Hidden(),
-    "GET /api/v1/jobs/{job_id}/events": Hidden(),
-    "GET /api/v1/jobs/{job_id}/attempts": Hidden(),
-    "GET /api/v1/jobs/{job_id}/artifacts": Hidden(),
-    "POST /api/v1/jobs/{job_id}/cancel": Hidden(if_match="job_id"),
+    "GET /api/v1/jobs/stats": Listed("job:read", ignore=("as_of",)),
+    "GET /api/v1/jobs/{job_id}": Hidden("job:read"),
+    "GET /api/v1/jobs/{job_id}/events": Hidden("job:read"),
+    "GET /api/v1/jobs/{job_id}/attempts": Hidden("job:read"),
+    "GET /api/v1/jobs/{job_id}/artifacts": Hidden("job:read"),
+    "POST /api/v1/jobs/{job_id}/cancel": Hidden("job:write", if_match="job_id"),
     "POST /api/v1/jobs/{job_id}/retry": Hidden(
-        seeded={"job_id": "failed_job_id"}, if_match="failed_job_id"
+        "job:write", seeded={"job_id": "failed_job_id"}, if_match="failed_job_id"
     ),
-    "GET /api/v1/artifacts/{artifact_id}/download-url": Hidden(),
-    "GET /api/v1/workers": Listed(),
+    "GET /api/v1/artifacts/{artifact_id}/download-url": Hidden("job:read"),
+    "GET /api/v1/workers": Listed("worker:read"),
     "POST /api/v1/workers/register": Created(
+        "worker:provision",
         lambda a: {
             "worker_name": a.worker_name,
             "platform": "linux",
             "environment": "docker",
             "max_concurrency": 1,
-        }
+        },
     ),
-    "GET /api/v1/workers/{worker_id}": Hidden(),
-    "POST /api/v1/workers/{worker_id}/disable": Hidden(),
-    "POST /api/v1/workers/{worker_id}/enable": Hidden(),
-    "POST /api/v1/workers/{worker_id}/drain": Hidden(),
-    "GET /api/v1/workers/{worker_id}/credentials": Hidden(),
+    "GET /api/v1/workers/{worker_id}": Hidden("worker:read"),
+    "POST /api/v1/workers/{worker_id}/disable": Hidden("worker:write"),
+    "POST /api/v1/workers/{worker_id}/enable": Hidden("worker:write"),
+    "POST /api/v1/workers/{worker_id}/drain": Hidden("worker:write"),
+    "GET /api/v1/workers/{worker_id}/credentials": Hidden("worker:read"),
     "POST /api/v1/workers/{worker_id}/credentials/rotate": Hidden(
-        json={"overlap_seconds": 0}
+        "worker:provision", json={"overlap_seconds": 0}
     ),
-    "POST /api/v1/workers/{worker_id}/credentials/{credential_id}/revoke": Hidden(),
-    "PUT /api/v1/workers/{worker_id}/pool": Hidden(body_ids=("pool_id",)),
-    "GET /api/v1/worker-pools": Listed(),
+    "POST /api/v1/workers/{worker_id}/credentials/{credential_id}/revoke": Hidden(
+        "worker:provision"
+    ),
+    "PUT /api/v1/workers/{worker_id}/pool": Hidden("pool:write", body_ids=("pool_id",)),
+    "GET /api/v1/worker-pools": Listed("worker:read"),
     "POST /api/v1/worker-pools": Created(
-        lambda a: {"name": a.pool_name, "max_concurrency": 1}
+        "pool:write", lambda a: {"name": a.pool_name, "max_concurrency": 1}
     ),
-    "GET /api/v1/worker-pools/{pool_id}": Hidden(),
+    "GET /api/v1/worker-pools/{pool_id}": Hidden("worker:read"),
     "PATCH /api/v1/worker-pools/{pool_id}": Hidden(
-        json={"max_concurrency": 9}, if_match="pool_id"
+        "pool:write", json={"max_concurrency": 9}, if_match="pool_id"
     ),
     "GET /api/v1/audit-logs": Listed(
-        filters={"target_id": "worker_id", "actor_api_key_id": "api_key_id"}
+        "audit:read",
+        filters={"target_id": "worker_id", "actor_api_key_id": "api_key_id"},
     ),
-    "GET /api/v1/api-keys": Listed(),
+    "GET /api/v1/api-keys": Listed("key:read"),
     "POST /api/v1/api-keys": Created(
-        lambda _: {"name": "k", "scopes": ["job:read"], "expires_at": None}
+        "key:write", lambda _: {"name": "k", "scopes": ["job:read"], "expires_at": None}
     ),
-    "GET /api/v1/api-keys/{api_key_id}": Hidden(),
-    "POST /api/v1/api-keys/{api_key_id}/rotate": Hidden(json={"overlap_seconds": 0}),
+    "GET /api/v1/api-keys/{api_key_id}": Hidden("key:read"),
+    "POST /api/v1/api-keys/{api_key_id}/rotate": Hidden(
+        "key:write", json={"overlap_seconds": 0}
+    ),
     # A key cannot revoke itself.
     "POST /api/v1/api-keys/{api_key_id}/revoke": Hidden(
-        seeded={"api_key_id": "other_api_key_id"}
+        "key:write", seeded={"api_key_id": "other_api_key_id"}
     ),
 }
 
@@ -260,10 +280,10 @@ def _path_ids(route: str) -> list[str]:
 
 def _suggestion(route: str) -> str:
     if _path_ids(route):
-        return f'    "{route}": Hidden(),'
+        return f'    "{route}": Hidden("<scope>"),'
     if route.startswith("GET "):
-        return f'    "{route}": Listed(),'
-    return f'    "{route}": Created(lambda a: {{...}}),'
+        return f'    "{route}": Listed("<scope>"),'
+    return f'    "{route}": Created("<scope>", lambda a: {{...}}),'
 
 
 def test_every_route_has_a_case() -> None:
@@ -272,11 +292,13 @@ def test_every_route_has_a_case() -> None:
     missing = sorted(routes - known)
     assert not missing, (
         "these routes have no tenant isolation case. Add a line for each to CASES in "
-        "test_phase11_tenant_isolation.py (its docstring explains the three kinds):\n"
-        + "\n".join(_suggestion(route) for route in missing)
+        "test_phase11_tenant_isolation.py (its docstring explains the three kinds and "
+        "the scope):\n" + "\n".join(_suggestion(route) for route in missing)
     )
     gone = sorted(known - routes)
     assert not gone, f"these cases are for routes the app does not have: {gone}"
+    unknown = {r: c.scope for r, c in CASES.items() if c.scope not in _AVAILABLE_SCOPES}
+    assert not unknown, f"these cases name a scope that does not exist: {unknown}"
 
 
 def _uuid_fields(schema: Any, components: dict[str, Any], name: str = "") -> set[str]:
@@ -691,6 +713,50 @@ def test_creating_with_another_tenants_names_makes_an_own_resource(
     assert not [id_ for id_ in _ids(before) if id_ in response.text]
     assert _rows(migrated_engine, a) == before
     assert _ids(_rows(migrated_engine, b)) > _ids(own)
+
+
+# ---------------------------------------------------------------- the scope of a route
+
+
+def test_every_route_needs_exactly_the_scope_of_its_case(
+    client: TestClient, migrated_engine: Engine
+) -> None:
+    """Refused with every scope but its own, and let through with its own alone.
+
+    The scope is checked before the rest of the request. So random ids and no body are
+    enough, and change nothing where a wrong scope lets the request through.
+    """
+    alone = {scope: f"bf_{uuid4().hex}" for scope in _AVAILABLE_SCOPES}
+    others = {scope: f"bf_{uuid4().hex}" for scope in _AVAILABLE_SCOPES}
+    with Session(migrated_engine) as session, session.begin():
+        tenant_id = make_tenant(session).id
+        for scope in _AVAILABLE_SCOPES:
+            rest = [other for other in _AVAILABLE_SCOPES if other != scope]
+            for key, scopes in ((alone[scope], [scope]), (others[scope], rest)):
+                session.add(
+                    ApiKey(tenant_id=tenant_id, name="k", scopes=scopes, **_digest(key))
+                )
+
+    wrong: list[str] = []
+    for route, case in CASES.items():
+        method, path = route.split(" ")
+        url = re.sub(r"{[^}]*}", lambda _: str(uuid4()), path)
+
+        def ask(key: str, method: str = method, url: str = url) -> tuple[int, Any]:
+            headers = {"Authorization": f"Bearer {key}"}
+            response = client.request(method, url, headers=headers)
+            code = None if response.is_success else response.json()["error"]["code"]
+            return response.status_code, code
+
+        refused = ask(others[case.scope])
+        if refused != (403, "INSUFFICIENT_SCOPE"):
+            wrong.append(f"{route}: {refused} without {case.scope}")
+        passed = ask(alone[case.scope])
+        if passed[0] in (401, 403):
+            wrong.append(f"{route}: {passed} with {case.scope} alone")
+    assert not wrong, "these routes do not need exactly their scope:\n" + "\n".join(
+        wrong
+    )
 
 
 # ------------------------------------------------------- what a job submission can name

@@ -196,7 +196,7 @@ All errors the SDK raises for a call derive from `BrowserFleetError`.
 | Error | When |
 |---|---|
 | `AuthenticationError`, `PermissionDeniedError`, `NotFoundError`, `ConflictError`, `PreconditionFailedError`, `UnprocessableError`, `ServerError` | 401, 403, 404, 409, 412, 422, 5xx |
-| `APIError` | the base of those, and any other error status |
+| `APIError` | the base of those, and any other error status, such as 413 (the request is over the API's size limit). If sending such a request takes longer than about 5 seconds, the connection can close first: then it is a `TransportError` with `outcome_unknown`, and nothing was stored |
 | `TransportError` | no response |
 | `ResponseError` | a success status with a body that is not the API's |
 | `WaitTimeoutError` | `wait` reached its deadline |

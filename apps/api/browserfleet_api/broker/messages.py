@@ -2,9 +2,10 @@
 
 An outbox row becomes one of three things. A ``job.dispatched`` row that has a
 ``dispatch_id`` is a dispatch; a worker row asking for a drain or a disable or
-telling that a credential was revoked, and a ``job.cancel_requested`` row that names
-the run to stop, is a control message; everything else is an event for later consumers
-(D48). Rows written before they carried those identifiers are only ever events (D18).
+telling that a credential was revoked or the tenant suspended, and a
+``job.cancel_requested`` row that names the run to stop, is a control message;
+everything else is an event for later consumers (D48). Rows written before they
+carried those identifiers are only ever events (D18).
 """
 
 import json
@@ -17,10 +18,14 @@ JOB_CANCEL_REQUESTED = "job.cancel_requested"
 WORKER_DRAIN_REQUESTED = "worker.drain_requested"
 WORKER_DISABLED = "worker.disabled"
 WORKER_CREDENTIAL_REVOKED = "worker.credential_revoked"
+WORKER_TENANT_SUSPENDED = "worker.tenant_suspended"
 _CONTROL_KINDS = {
     WORKER_DRAIN_REQUESTED: "drain",
     WORKER_DISABLED: "disable",
     WORKER_CREDENTIAL_REVOKED: "credential_revoked",
+    # The same question for the process that holds the socket: may it stay? It reads
+    # the answer from the database, so one kind is enough.
+    WORKER_TENANT_SUSPENDED: "credential_revoked",
 }
 
 
