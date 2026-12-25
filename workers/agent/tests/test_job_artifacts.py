@@ -895,7 +895,8 @@ def test_a_trace_that_is_given_up_is_removed(
                 await super().send(data)
 
         sockets = [Older(registered(worker.worker_id), *offers)]
-        sockets += [Older(registered(worker.worker_id)) for _ in range(3)]
+        # Three for each run: the first can be given up before the second has ended.
+        sockets += [Older(registered(worker.worker_id)) for _ in range(6)]
     client = tracing_client(worker, Connections(*sockets))
 
     async def steps(running: asyncio.Task[None]) -> None:
