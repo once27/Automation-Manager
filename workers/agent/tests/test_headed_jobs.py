@@ -7,6 +7,7 @@ real Docker one that must refuse before it starts a driver.
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -45,6 +46,7 @@ class _Displayed(FakeEnvironment):
         browser_name: str = "chromium",
         headless: bool = True,
         extra_args: list[str] | None = None,
+        traces_dir: Path | None = None,
     ) -> Any:
         self.modes.append(headless)
         if self.launch_error is not None:

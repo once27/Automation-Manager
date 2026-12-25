@@ -404,6 +404,11 @@ def _cli_retention(world: World) -> tuple[UUID, dict[str, Any]]:
     }
 
 
+def _cli_capture(world: World) -> tuple[UUID, dict[str, Any]]:
+    world.cli("set-artifact-capture", "--traces", "on")
+    return world.tenant_id, {"old_traces": False, "new_traces": True}
+
+
 def _cli_key(world: World) -> tuple[UUID, dict[str, Any]]:
     """For a tenant that exists, so that this is the only row."""
     world.cli(
@@ -493,6 +498,7 @@ CLI_CASES: dict[Action, Case] = {
     Action.API_KEY_REVOKED: _cli_revoke_key,
     Action.TENANT_JOB_LIMIT_CHANGED: _cli_limit,
     Action.TENANT_ARTIFACT_RETENTION_CHANGED: _cli_retention,
+    Action.TENANT_ARTIFACT_CAPTURE_CHANGED: _cli_capture,
     Action.API_KEY_CREATED: _cli_key,
     Action.WORKER_REGISTERED: _cli_provision,
     Action.WORKER_POOL_CHANGED: _cli_move,
@@ -602,7 +608,12 @@ def _state(world: World) -> list[tuple[Any, ...]]:
             for f in session.scalars(select(WorkflowFamily).order_by(WorkflowFamily.id))
         ]
         found += [
-            (t.id, t.max_concurrent_jobs, t.artifact_retention_days)
+            (
+                t.id,
+                t.max_concurrent_jobs,
+                t.artifact_retention_days,
+                t.capture_traces,
+            )
             for t in session.scalars(select(Tenant).order_by(Tenant.id))
         ]
         for model in (OutboxEvent, Workflow, ApiKey, AuditLog):
@@ -733,8 +744,10 @@ def test_an_unchanged_setting_leaves_no_row(world: World) -> None:
     world.http("POST", f"/workflows/{family_id}/disable", 204)
     world.cli("set-tenant-limit", "--max-concurrent-jobs", "3")
     world.cli("set-artifact-retention", "--days", "5")
+    world.cli("set-artifact-capture", "--traces", "off")  # as it is from the start
+    world.cli("set-artifact-capture", "--traces", "on")
     before = [row.id for row in world.rows()]
-    assert len(before) == 3
+    assert len(before) == 4
 
     world.http("POST", f"/workflows/{family_id}/disable", 204)
     world.http("PUT", f"/workers/{worker_id}/pool", 200, json={"pool_id": str(pool_id)})
@@ -744,6 +757,7 @@ def test_an_unchanged_setting_leaves_no_row(world: World) -> None:
     world.cli("set-worker-region", *worker, "--region", "eu")
     world.cli("set-tenant-limit", "--max-concurrent-jobs", "3")
     world.cli("set-artifact-retention", "--days", "5", "--apply-to-existing")
+    world.cli("set-artifact-capture", "--traces", "on")
     assert [row.id for row in world.rows()] == before
 
 

@@ -45,8 +45,7 @@ from browserfleet_api.workers.connections import WorkerConnectionRegistry
 from browserfleet_api.workers.disabling import disconnect_disabled_worker
 from browserfleet_api.workers.job_artifacts import (
     JobArtifacts,
-    make_links,
-    record_uploads,
+    steps_for,
 )
 from browserfleet_api.workers.protocol import (
     FEATURE_ARTIFACT_CHECKSUM,
@@ -684,10 +683,8 @@ async def connect_worker(websocket: WebSocket) -> None:
                 # Answered on this connection, whenever that is.
                 current = connection_id
                 _job_artifacts(websocket.app).start(
-                    partial(
-                        make_links
-                        if envelope.message_type == "job.artifacts.ready"
-                        else record_uploads,
+                    steps_for(
+                        envelope.message_type,
                         session_factory,
                         principal,
                         artifact_store,

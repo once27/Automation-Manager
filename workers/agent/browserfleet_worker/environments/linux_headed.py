@@ -47,10 +47,13 @@ class LinuxHeadedEnvironment(DockerLinuxEnvironment):
         browser_name: str = "chromium",
         headless: bool = True,
         extra_args: list[str] | None = None,
+        traces_dir: Path | None = None,
     ) -> Browser:
         """Launch a browser; a headed one together with its display."""
         if headless:
-            return await super().launch_browser(browser_name, True, extra_args)
+            return await super().launch_browser(
+                browser_name, True, extra_args, traces_dir
+            )
         await self.start()
         display = VirtualDisplay(
             framebuffer_in_file=self._framebuffer_in_file,
@@ -60,7 +63,11 @@ class LinuxHeadedEnvironment(DockerLinuxEnvironment):
         try:
             await display.start()
             browser = await self._launch(
-                browser_name, False, extra_args, env=display.browser_environment()
+                browser_name,
+                False,
+                extra_args,
+                traces_dir=traces_dir,
+                env=display.browser_environment(),
             )
         except BaseException:
             await self._end(display)

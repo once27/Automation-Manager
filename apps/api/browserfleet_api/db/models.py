@@ -59,6 +59,11 @@ class Tenant(UUIDPrimaryKey, CreatedUpdatedAt, Base):
     # How long a new artifact is kept: null means the API's default, 0 forever. Set by
     # an operator (the CLI), written to ``Artifact.retention_until`` when recorded.
     artifact_retention_days: Mapped[int | None] = mapped_column(Integer)
+    # Whether jobs may record Playwright traces, which hold passwords and cookies. Set by
+    # an operator (the CLI), read by ``artifacts.kinds.artifact_kinds``.
+    capture_traces: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
 
 
 class User(UUIDPrimaryKey, CreatedAt, Base):

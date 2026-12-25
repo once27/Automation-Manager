@@ -7,13 +7,26 @@ import asyncio
 import hashlib
 import json
 import logging
+import tempfile
 import threading
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
+from pathlib import Path
 from typing import Any
 from uuid import UUID
 
 import pytest
 from browserfleet_worker.agent import artifact_uploader as uploader_module
+from browserfleet_worker.agent.artifact_uploader import (
+    ArtifactFile,
+    RunFile,
+    StoredFile,
+)
+from browserfleet_worker.agent.execution_manager import ExecutionManager
+from browserfleet_worker.capture_folder import CaptureFolders
 from browserfleet_worker.client import WorkerClient
 from browserfleet_worker.config import WorkerConfig
 from browserfleet_worker.protocol import (
@@ -24,6 +37,7 @@ from browserfleet_worker.protocol import (
     encode_message,
     make_envelope,
 )
+from browserfleet_worker.workflows.registry import WorkflowRegistry
 from server_replies import ack, grant
 from test_cancellation import cancel
 from test_client import registered, server_message
@@ -32,6 +46,7 @@ from test_concurrent_jobs import (
     Gated,
     Immediate,
     Socket,
+    _no_wait,
     client_for,
     config,
     control,
@@ -40,6 +55,7 @@ from test_concurrent_jobs import (
     until,
 )
 from test_execution import dispatch_payload_for
+from trace_fakes import PASSWORD, RecordingEnvironment
 
 READY = MessageType.JOB_ARTIFACTS_READY
 UPLOADED = MessageType.JOB_ARTIFACTS_UPLOADED
@@ -56,13 +72,18 @@ class Storage:
         self.free = threading.Event()
         self.free.set()
 
-    def put(self, url: str, data: bytes) -> None:
+    def put(self, url: str, file: RunFile) -> None:
         self.urls.append(url)
-        assert self.free.wait(5)
-        if self.failures:
-            self.failures -= 1
-            raise OSError(f"refused {url}")
-        self.files.append(data)
+        with (
+            BytesIO(file.data)
+            if isinstance(file, ArtifactFile)
+            else file.open() as body
+        ):
+            assert self.free.wait(5)
+            if self.failures:
+                self.failures -= 1
+                raise OSError(f"refused {url}")
+            self.files.append(body.read())
 
 
 @pytest.fixture
@@ -651,3 +672,422 @@ def test_the_files_do_not_keep_the_input_of_the_job(storage: Storage) -> None:
     [text] = held
     assert decode_message(offer).payload["input"]["url"] not in text
     assert str(UUID(decode_message(offer).payload["job_id"])) in text
+
+
+# -------------------------------------------------------------------------- traces
+
+
+@pytest.fixture
+def temp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    return tmp_path
+
+
+def on_disk(temp: Path) -> list[str]:
+    return sorted(path.name for path in temp.rglob("*") if path.is_file())
+
+
+def traced(worker: WorkerConfig) -> str:
+    payload = dispatch_payload_for()
+    payload.artifact_kinds = ["log", "trace"]
+    payload.artifact_policy.trace = "always"
+    return encode_message(
+        make_envelope(
+            message_type=MessageType.JOB_DISPATCH,
+            worker_id=worker.worker_id,
+            payload=payload,
+        )
+    )
+
+
+def tracing_client(
+    worker: WorkerConfig,
+    connections: Connections,
+    workflow: Gated | None = None,
+    environment: RecordingEnvironment | None = None,
+    sleep: Callable[[float], Any] = _no_wait,
+) -> WorkerClient:
+    registry = WorkflowRegistry()
+    registry.register("demo_extraction", "1.0.0", workflow or Immediate())
+    return WorkerClient(
+        worker,
+        connector=connections,
+        sleep=sleep,
+        execution_manager=ExecutionManager(
+            environment or RecordingEnvironment(), registry
+        ),
+    )
+
+
+def test_a_trace_follows_the_log_and_its_folder_is_removed(
+    storage: Storage, temp: Path
+) -> None:
+    worker = config()
+    offer = traced(worker)
+    socket = Server(registered(worker.worker_id), offer, kinds=("log", "trace"))
+    client = tracing_client(worker, Connections(socket))
+
+    async def steps(running: asyncio.Task[None]) -> None:
+        await until(lambda: len(socket.messages(UPLOADED)) == 2 and idle(client))
+        # At once, not only when the worker leaves.
+        assert on_disk(temp) == []
+        await stop(client, running)
+
+    drive(client, steps)
+
+    log, trace = storage.files
+    assert "trace.saved" in events(log)
+    assert trace == RecordingEnvironment().trace
+    [ready] = socket.messages(READY)
+    assert [file["kind"] for file in ready.payload["files"]] == ["log", "trace"]
+    assert ready.payload["files"][1] == {
+        "kind": "trace",
+        "size_bytes": len(trace),
+        "checksum": f"sha256:{hashlib.sha256(trace).hexdigest()}",
+    }
+    # Each as soon as it is there: the log is safe while a large trace goes up.
+    assert [m.payload["files"] for m in socket.messages(UPLOADED)] == [
+        [file] for file in ready.payload["files"]
+    ]
+    assert list(temp.iterdir()) == []
+
+
+class _Bucket(BaseHTTPRequestHandler):
+    """Storage that takes a signed upload: it needs the length, and no chunks."""
+
+    received: list[tuple[dict[str, str], int, str]]
+
+    def do_PUT(self) -> None:
+        digest, size = hashlib.sha256(), 0
+        left = int(self.headers.get("Content-Length", "0"))
+        while left and (part := self.rfile.read(min(left, 65536))):
+            digest.update(part)
+            size += len(part)
+            left -= len(part)
+        self.received.append((dict(self.headers), size, digest.hexdigest()))
+        self.send_response(200)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def log_message(self, format: str, *args: Any) -> None:
+        pass
+
+
+@contextmanager
+def bucket() -> Generator[tuple[str, list[tuple[dict[str, str], int, str]]]]:
+    received: list[tuple[dict[str, str], int, str]] = []
+    handler = type("Bucket", (_Bucket,), {"received": received})
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}/x", received
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_a_file_from_disk_is_sent_in_pieces(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The real upload: never whole in memory, and with its length."""
+    import tracemalloc
+
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    path = tmp_path / "trace.zip"
+    content = b"0123456789abcdef" * (1024**2)  # 16 MB
+    path.write_bytes(content)
+    digest = hashlib.sha256(content).hexdigest()
+    file = StoredFile("trace", path, len(content), path.unlink)
+    del content
+
+    with bucket() as (url, received):
+        tracemalloc.start()
+        try:
+            described = file.describe()
+            uploader_module._put(url, file)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+
+    assert described.checksum == f"sha256:{digest}"
+    [(headers, size, received_digest)] = received
+    assert (size, received_digest) == (file.size_bytes, digest)
+    assert headers["Content-Length"] == str(file.size_bytes)
+    assert "Transfer-Encoding" not in headers
+    assert peak < 4 * 1024**2
+    file.discard()
+    assert not path.exists()
+
+
+@pytest.mark.parametrize(
+    "how", ["no link", "storage is down", "no answer", "the connection is refused"]
+)
+def test_a_trace_that_is_given_up_is_removed(
+    storage: Storage, temp: Path, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    worker = config()
+    offers = [traced(worker), traced(worker)]
+    links_for = ("log",) if how == "no link" else ("log", "trace")
+    sockets = [Server(registered(worker.worker_id), *offers, kinds=links_for)]
+    if how == "storage is down":
+        storage.failures = 99
+    elif how == "no answer":
+        monkeypatch.setattr(uploader_module, "ANSWER_SECONDS", 0.02)
+        sockets[0].unanswered = {READY}
+    elif how == "the connection is refused":
+
+        class Older(Server):
+            async def send(self, data: str) -> None:
+                if decode_message(data).message_type is READY:
+                    self.drop()
+                    return
+                await super().send(data)
+
+        sockets = [Older(registered(worker.worker_id), *offers)]
+        sockets += [Older(registered(worker.worker_id)) for _ in range(3)]
+    client = tracing_client(worker, Connections(*sockets))
+
+    async def steps(running: asyncio.Task[None]) -> None:
+        # Both runs were recorded, and none is left while the worker goes on.
+        await until(
+            lambda: (
+                sum(len(s.messages(MessageType.JOB_COMPLETED)) for s in sockets) >= 2
+            )
+        )
+        await until(lambda: idle(client) and client.unconfirmed_reports_count == 0)
+        assert on_disk(temp) == []
+        await stop(client, running)
+
+    drive(client, steps)
+
+    assert not any(PASSWORD in content for content in storage.files)
+
+
+def test_a_trace_waits_on_disk_until_its_result_is_acknowledged(
+    storage: Storage, temp: Path
+) -> None:
+    """And is gone once the uploader gives up on that."""
+    worker = config()
+    socket = Server(registered(worker.worker_id), traced(worker))
+    socket.unanswered = {MessageType.JOB_COMPLETED}
+    client = tracing_client(worker, Connections(socket))
+
+    async def steps(running: asyncio.Task[None]) -> None:
+        await until(lambda: MessageType.JOB_COMPLETED in socket.types())
+        assert on_disk(temp) == ["trace.zip"]
+        client._artifacts.close()
+        assert on_disk(temp) == []
+        await stop(client, running)
+
+    drive(client, steps)
+
+    assert list(temp.iterdir()) == []
+
+
+def test_traces_that_wait_have_a_limit_together(
+    storage: Storage, temp: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    size = len(RecordingEnvironment().trace)
+    monkeypatch.setattr(uploader_module, "MAX_WAITING_BYTES", size)
+    worker = config(max_concurrency=1)
+    first = traced(worker)
+    socket = Server(registered(worker.worker_id), first, kinds=("log", "trace"))
+    storage.free.clear()
+    client = tracing_client(worker, Connections(socket))
+
+    async def steps(running: asyncio.Task[None]) -> None:
+        await until(lambda: len(storage.urls) == 1)
+        socket.incoming.put_nowait(traced(worker))
+        await until(lambda: len(socket.messages(MessageType.JOB_COMPLETED)) == 2)
+        await until(lambda: client.unconfirmed_reports_count == 0)
+        assert on_disk(temp) == ["trace.zip"]
+        storage.free.set()
+        await until(lambda: idle(client))
+        # There is room again.
+        socket.incoming.put_nowait(traced(worker))
+        await until(lambda: len(socket.messages(MessageType.JOB_COMPLETED)) == 3)
+        await until(lambda: client.unconfirmed_reports_count == 0 and idle(client))
+        await stop(client, running)
+
+    drive(client, steps)
+
+    first_log, first_trace, second_log, _, third_trace = storage.files
+    assert first_trace == third_trace == RecordingEnvironment().trace
+    assert "trace.dropped" not in events(first_log)
+    said = [json.loads(line) for line in second_log.splitlines()]
+    assert [line["message"] for line in said if line["event"] == "trace.dropped"] == [
+        "trace not kept: too many files wait for upload"
+    ]
+
+
+def test_heartbeats_and_results_do_not_wait_for_a_trace_to_be_hashed(
+    storage: Storage, temp: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hashing, go_on = threading.Event(), threading.Event()
+    real = StoredFile.describe
+
+    def slow(file: StoredFile) -> Any:
+        hashing.set()
+        assert go_on.wait(5)
+        return real(file)
+
+    monkeypatch.setattr(StoredFile, "describe", slow)
+    worker = config()
+    socket = Server(
+        registered(worker.worker_id), traced(worker), kinds=("log", "trace")
+    )
+    client = tracing_client(worker, Connections(socket))
+
+    async def steps(running: asyncio.Task[None]) -> None:
+        await until(hashing.is_set)
+        assert MessageType.JOB_COMPLETED in socket.types()
+        socket.incoming.put_nowait(control(worker, MessageType.SERVER_PING))
+        await until(lambda: MessageType.WORKER_HEARTBEAT in socket.types())
+        assert READY not in socket.types()
+        go_on.set()
+        await until(lambda: len(socket.messages(UPLOADED)) == 2)
+        await stop(client, running)
+
+    try:
+        drive(client, steps)
+    finally:
+        go_on.set()
+
+
+def test_an_upload_that_takes_too_long_is_ended_before_the_next(
+    temp: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One at a time: the thread cannot be stopped, but its file can be closed."""
+    monkeypatch.setattr(uploader_module, "UPLOAD_SECONDS", 0.3)
+    monkeypatch.setattr(uploader_module, "RETRY_SECONDS", 0.01)
+    ended: list[str] = []
+
+    def trickle(url: str, file: RunFile) -> None:
+        if isinstance(file, ArtifactFile):
+            return
+        with file.open() as body:
+            try:
+                for _ in range(500):
+                    body.read(1)
+                    body.seek(0)
+                    time.sleep(0.01)
+            except ValueError as error:
+                ended.append(str(error))
+
+    monkeypatch.setattr(uploader_module, "_put", trickle)
+    worker = config()
+    socket = Server(
+        registered(worker.worker_id), traced(worker), kinds=("log", "trace")
+    )
+    client = tracing_client(worker, Connections(socket))
+
+    async def steps(running: asyncio.Task[None]) -> None:
+        await until(lambda: len(ended) == 3 and idle(client))
+        assert on_disk(temp) == []
+        await stop(client, running)
+
+    drive(client, steps)
+
+    assert len(socket.messages(UPLOADED)) == 1  # the log
+
+
+def test_a_shutdown_during_an_upload_removes_the_trace(
+    storage: Storage, temp: Path
+) -> None:
+    """Windows does not remove a file that the upload still has open."""
+    worker = config()
+    socket = Server(
+        registered(worker.worker_id), traced(worker), kinds=("log", "trace")
+    )
+    client = tracing_client(worker, Connections(socket))
+
+    async def steps(running: asyncio.Task[None]) -> None:
+        await until(lambda: len(storage.files) == 1)
+        storage.free.clear()
+        await until(lambda: len(storage.urls) == 2)
+        loop = asyncio.get_running_loop()
+        before = loop.time()
+        await stop(client, running)
+        assert loop.time() - before < 1
+
+    # The log is through before the storage is held up.
+    real_put = storage.put
+
+    def put(url: str, file: RunFile) -> None:
+        if isinstance(file, StoredFile):
+            time.sleep(0.2)
+        real_put(url, file)
+
+    uploader_module._put = put  # put back by the fixture
+    try:
+        drive(client, steps)
+        assert list(temp.iterdir()) == []
+    finally:
+        storage.free.set()
+
+
+def test_a_run_whose_outcome_cannot_be_encoded_leaves_no_trace(
+    storage: Storage, temp: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worker = config()
+    socket = Server(registered(worker.worker_id), traced(worker))
+    client = tracing_client(worker, Connections(socket))
+
+    async def broken(*_: Any) -> None:
+        raise RuntimeError("no")
+
+    monkeypatch.setattr(client, "_encode_outcome", broken)
+
+    async def steps(running: asyncio.Task[None]) -> None:
+        await until(lambda: MessageType.JOB_FAILED in socket.types())
+        assert on_disk(temp) == []
+        await stop(client, running)
+
+    drive(client, steps)
+
+
+def test_what_an_uploader_does_not_take_is_removed(
+    storage: Storage, temp: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(uploader_module, "MAX_WAITING_RUNS", 0)
+    worker = config()
+    socket = Server(registered(worker.worker_id), traced(worker))
+    client = tracing_client(worker, Connections(socket))
+
+    async def steps(running: asyncio.Task[None]) -> None:
+        await until(lambda: MessageType.JOB_COMPLETED in socket.types())
+        assert on_disk(temp) == []
+        await stop(client, running)
+
+    drive(client, steps)
+
+    assert storage.urls == []
+
+
+def test_a_trace_that_vanished_does_not_cost_the_log(
+    storage: Storage, temp: Path
+) -> None:
+    worker = config()
+    socket = Server(
+        registered(worker.worker_id), traced(worker), kinds=("log", "trace")
+    )
+    socket.unanswered = {MessageType.JOB_COMPLETED}
+    client = tracing_client(worker, Connections(socket))
+
+    async def steps(running: asyncio.Task[None]) -> None:
+        await until(lambda: MessageType.JOB_COMPLETED in socket.types())
+        CaptureFolders(worker.worker_id).sweep()  # as a second worker would
+        [text] = [
+            sent
+            for sent in socket.sent
+            if decode_message(sent).message_type is MessageType.JOB_COMPLETED
+        ]
+        socket.incoming.put_nowait(ack(text))
+        await until(lambda: UPLOADED in socket.types() and idle(client))
+        await stop(client, running)
+
+    drive(client, steps)
+
+    [ready] = socket.messages(READY)
+    assert [file["kind"] for file in ready.payload["files"]] == ["log"]

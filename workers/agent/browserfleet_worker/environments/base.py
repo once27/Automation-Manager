@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from pathlib import Path
 from typing import Any
 from uuid import UUID
 
@@ -42,8 +43,13 @@ class BrowserEnvironment(ABC):
         browser_name: str = "chromium",
         headless: bool = True,
         extra_args: list[str] | None = None,
+        traces_dir: Path | None = None,
     ) -> Any:
-        """Launch a browser process."""
+        """Launch a browser process.
+
+        ``traces_dir`` is where traces are recorded. The caller has to empty it:
+        Playwright removes only a folder of its own choosing.
+        """
         raise NotImplementedError
 
     @abstractmethod

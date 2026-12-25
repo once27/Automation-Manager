@@ -8,6 +8,7 @@ import logging
 import os
 from contextlib import suppress
 from contextvars import Context
+from pathlib import Path
 from typing import Any, cast
 
 # Private, because ``async_playwright()`` hands out nothing that can stop a driver
@@ -111,6 +112,7 @@ class DockerLinuxEnvironment(BrowserEnvironment):
         browser_name: str = "chromium",
         headless: bool = True,
         extra_args: list[str] | None = None,
+        traces_dir: Path | None = None,
     ) -> Browser:
         """Launch a Chromium browser process inside container.
 
@@ -123,17 +125,23 @@ class DockerLinuxEnvironment(BrowserEnvironment):
             )
         if self._playwright is None:
             await self.start()
-        return await self._launch(browser_name, headless, extra_args)
+        return await self._launch(
+            browser_name, headless, extra_args, traces_dir=traces_dir
+        )
 
     async def _launch(
         self,
         browser_name: str,
         headless: bool,
         extra_args: list[str] | None = None,
+        *,
+        traces_dir: Path | None = None,
         **options: Any,
     ) -> Browser:
         """Launch with the started driver; ``options`` go to every browser type."""
         assert self._playwright is not None
+        if traces_dir is not None:
+            options["traces_dir"] = traces_dir
 
         sandbox = self._sandbox_enabled()
         args = ["--disable-dev-shm-usage"]

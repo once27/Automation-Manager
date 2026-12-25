@@ -7,9 +7,11 @@ from uuid import UUID
 
 import pytest
 from browserfleet_api import cli
+from browserfleet_api.db.models import Artifact
 from browserfleet_api.main import app
 from browserfleet_api.scopes import ROLE_SCOPES, SCOPES, Role
 from database_support import migrated_engine  # noqa: F401  (fixture)
+from retention_support import RecordingStore, make_run
 from test_phase11_api_keys import (
     MARK,
     UNKNOWN,
@@ -34,6 +36,8 @@ DECIDED = {
     "workflow:write": ADMIN,
     "job:read": ALL,
     "job:write": CHANGERS,
+    # Passwords and cookies of the sites a job visited: named for each key.
+    "trace:read": set[str](),
     "worker:read": ALL,
     "worker:write": CHANGERS,
     "worker:provision": ADMIN,
@@ -49,6 +53,7 @@ PROBES = {
     "workflow:write": ("POST", "/workflows", 422),
     "job:read": ("GET", "/jobs", 200),
     "job:write": ("POST", "/jobs", 422),
+    "trace:read": ("GET", "/artifacts/{trace}/download-url", 200),
     "worker:read": ("GET", "/workers", 200),
     "worker:write": ("POST", f"/workers/{UNKNOWN}/drain", 404),
     "worker:provision": ("POST", "/workers/register", 422),
@@ -74,6 +79,14 @@ def made_by_cli(world: World, command: str, *arguments: str) -> Key:
     return Key(UUID(item["id"]), printed.split()[-1])
 
 
+def _trace(world: World) -> UUID:
+    run = make_run(world.factory, world.tenant_id)
+    run.record(world.factory, RecordingStore())
+    with world.factory.begin() as session:
+        session.get_one(Artifact, run.artifact_id).artifact_type = "trace"
+    return run.artifact_id
+
+
 def _list(world: World) -> Any:
     return world.http("GET", "/api-keys", 200).json()["items"]
 
@@ -96,9 +109,13 @@ def test_a_role_from_the_cli_can_do_exactly_its_part(
     # The log says what was given out, not the name of the list.
     assert world.rows()[-1].metadata_json["scopes"] == list(ROLE_SCOPES[role])
     assert set(PROBES) == set(SCOPES)
+    trace = _trace(world)
     for scope, (method, path, status) in PROBES.items():
         allowed = role in DECIDED[scope]
         options: dict[str, Any] = {"json": {}} if status == 422 else {}
+        path = path.format(trace=trace)
+        # The probe is a good one: the key with every scope gets past the check.
+        call(world, None, method, path, status, **options)
         answer = call(world, key, method, path, status if allowed else 403, **options)
         if not allowed:
             assert answer.json()["error"]["code"] == "INSUFFICIENT_SCOPE"
@@ -221,3 +238,33 @@ def test_the_api_description_offers_only_the_roles_http_can_grant() -> None:
     schema = app.openapi()["components"]["schemas"]["ApiKeyCreate"]
     assert schema["required"] == ["name", "expires_at"]
     assert schema["properties"]["role"]["anyOf"][0]["enum"] == ["viewer", "operator"]
+
+
+def test_trace_read_is_given_by_name_and_only_by_a_key_that_has_it(
+    world: World,
+) -> None:
+    """No role has it, not even ``admin``: that key can neither give it nor take it."""
+    trace = _trace(world)
+    path = f"/artifacts/{trace}/download-url"
+    named = {"name": "n", "scopes": ["job:read", "trace:read"], "expires_at": None}
+    code = "API_KEY_SCOPE_NOT_HELD"
+
+    admin = made_by_cli(world, "create-api-key", "--role", "admin")
+    refused(world, admin, "/api-keys", 403, code, named)
+    call(world, admin, "GET", path, 403)
+    reader = made_by_cli(
+        world, "create-api-key", "--scope", "job:read", "--scope", "trace:read"
+    )
+    call(world, reader, "GET", path, 200)
+    # Rotating another's key would hand its scopes to the caller.
+    rotate = f"/api-keys/{reader.id}/rotate"
+    refused(world, admin, rotate, 403, code, {"overlap_seconds": 0})
+    refused(world, admin, f"/api-keys/{reader.id}/revoke", 403, code)
+
+    holder = add_key(world, "key:write", "job:read", "trace:read")
+    made = issued(call(world, holder, "POST", "/api-keys", 201, json=named))
+    call(world, made, "GET", path, 200)
+    # Its own rotation keeps what it had and adds nothing.
+    own = f"/api-keys/{admin.id}/rotate"
+    successor = call(world, admin, "POST", own, 201, json={"overlap_seconds": 0})
+    assert "trace:read" not in stored(world, issued(successor).id).scopes

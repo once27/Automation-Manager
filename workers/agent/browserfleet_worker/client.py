@@ -6,6 +6,7 @@ import asyncio
 import contextvars
 import hashlib
 import logging
+import time
 import urllib.request
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Coroutine
@@ -30,6 +31,8 @@ from browserfleet_worker.agent.artifact_uploader import (
     KIND_LOG,
     ArtifactFile,
     ArtifactUploader,
+    RunFile,
+    StoredFile,
     in_background,
 )
 from browserfleet_worker.agent.execution_manager import (
@@ -38,6 +41,7 @@ from browserfleet_worker.agent.execution_manager import (
     finishes_in_time,
     frames_only,
 )
+from browserfleet_worker.capture_folder import CaptureFolders
 from browserfleet_worker.config import WorkerConfig
 from browserfleet_worker.environments.docker_linux import DockerLinuxEnvironment
 from browserfleet_worker.job_log import current_job_log, log_step, start_job_log
@@ -90,11 +94,15 @@ logger = logging.getLogger(__name__)
 # screenshot 1.5, context 1 and browser 1 (execution_manager), then the four
 # below: upload 1.5, pending dispatches 0.5, socket 1, browser driver 1. Jobs
 # wind down side by side, so more of them do not add up. Sending a report has no
-# bound of its own; the hard exit covers it.
+# bound of its own; the hard exit covers it. A trace adds nothing: it is given up.
+# Removing recordings takes what is left of these seconds, and the next start of the
+# worker removes the rest.
 _UPLOAD_GRACE_SECONDS = 1.5
 _PENDING_TOTAL_SECONDS = 0.5
 _CLOSE_TIMEOUT_SECONDS = 1
 _BROWSER_STOP_TIMEOUT_SECONDS = 1
+_REMOVE_UNTIL_SECONDS = 7.8  # after the shutdown was requested
+_REMOVE_MIN_SECONDS = 0.1
 # Without a job: abandoning a connect, a receive or a backoff.
 _CANCEL_TIMEOUT_SECONDS = 1
 _PENDING_MESSAGE_SECONDS = 0.2
@@ -301,6 +309,8 @@ class WorkerClient:
         self._executions: dict[UUID, UUID] = {}  # lease_id -> execution_id, granted
         self._send_failed = False
         self._wake = asyncio.Event()  # something other than a message to act on
+        self._captures = CaptureFolders(config.worker_id)
+        self._shutdown_at: float | None = None
         # What the jobs leave to upload once their results are acknowledged.
         self._artifacts = ArtifactUploader(
             encode=self._encode_with_id, send=self._send_for_job, changed=self._wake.set
@@ -335,6 +345,7 @@ class WorkerClient:
         """
         logger.info("shutdown requested; stopping")
         self._stop_requested = True
+        self._shutdown_at = self._shutdown_at or time.monotonic()
         self._shutdown.set()
         self._wake.set()
 
@@ -368,6 +379,19 @@ class WorkerClient:
                     len(self._unsent),
                 )
             await self._stop_browser_runtime()
+            await self._remove_captures()
+
+    async def _remove_captures(self) -> None:
+        """Last, when the browser driver can write no more."""
+        spent = time.monotonic() - (self._shutdown_at or time.monotonic())
+        removing = in_background(self._captures.close)
+        await asyncio.wait(
+            {removing}, timeout=max(_REMOVE_MIN_SECONDS, _REMOVE_UNTIL_SECONDS - spent)
+        )
+        if not removing.done():
+            logger.warning(
+                "not all recordings were removed in time; the next start removes them"
+            )
 
     def _done(self) -> bool:
         """Whether there is nothing left that needs a connection.
@@ -881,11 +905,16 @@ class WorkerClient:
             )
 
         result = await self._execution_manager.execute_job(
-            dispatch, report, self._shutdown, cancel
+            dispatch, report, self._shutdown, cancel, self._captures
         )
-        message_id, report_text, error_code = await self._encode_outcome(
-            dispatch, execution_id, result
-        )
+        try:
+            message_id, report_text, error_code = await self._encode_outcome(
+                dispatch, execution_id, result
+            )
+        except BaseException:
+            if result.trace is not None:
+                result.trace.discard()
+            raise
         outcome = (
             "cancelled" if result.cancelled else "failed" if error_code else "completed"
         )
@@ -907,11 +936,15 @@ class WorkerClient:
             error_code=error_code,
             duration_ms=result.duration_ms,
         )
-        self._hold_files(message_id, dispatch, execution_id)
+        self._hold_files(message_id, dispatch, execution_id, result.trace)
         await self._deliver(message_id, report_text)
 
     def _hold_files(
-        self, report_id: UUID, dispatch: JobDispatchPayload, execution_id: UUID
+        self,
+        report_id: UUID,
+        dispatch: JobDispatchPayload,
+        execution_id: UUID,
+        trace: StoredFile | None = None,
     ) -> None:
         """Keep what the run leaves until this report, its outcome, is acknowledged."""
         log = current_job_log()
@@ -921,10 +954,18 @@ class WorkerClient:
             or dispatch.lease_id not in self._executions
             or self._shutdown.is_set()
         ):
+            if trace is not None:
+                trace.discard()
             return
-        self._artifacts.hold(
-            report_id, dispatch, execution_id, [ArtifactFile(KIND_LOG, log.content())]
-        )
+        if trace is not None and not self._artifacts.has_room(trace):
+            log_step("trace.dropped", "trace not kept: too many files wait for upload")
+            trace.discard()
+            trace = None
+        # After the line above. The log goes first: it is small.
+        files: list[RunFile] = [ArtifactFile(KIND_LOG, log.content())]
+        if trace is not None:
+            files.append(trace)
+        self._artifacts.hold(report_id, dispatch, execution_id, files)
 
     async def _wait_for_grant(
         self, grant: asyncio.Future[JobLeaseRenewPayload], cancel: asyncio.Event

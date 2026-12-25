@@ -752,6 +752,7 @@ class _Probe(FakeEnvironment):
         browser_name: str = "chromium",
         headless: bool = True,
         extra_args: list[str] | None = None,
+        traces_dir: Path | None = None,
     ) -> Any:
         self.calls.append(("launch", (browser_name, headless)))
         if self.on_launch is not None:
