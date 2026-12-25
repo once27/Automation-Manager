@@ -1,7 +1,8 @@
 """Check what a natively installed worker needs, without connecting to anything.
 
 check.py                   open Chromium headless and headed, sandboxed
-check.py --blocked <port>  this machine's own loopback must be out of reach
+check.py --blocked <port>  this machine's own loopback and the cloud metadata
+                           addresses must be out of reach
 check.py --config <path>   the worker must accept this worker.json
 
 install.sh runs the first two inside a unit with the service's hardening, and the
@@ -12,6 +13,7 @@ script is piped to ``python -``).
 import asyncio
 import errno
 import importlib
+import ipaddress
 import os
 import socket
 import sys
@@ -28,6 +30,8 @@ importlib.import_module("browserfleet_worker.main")
 
 _REASON_CHARACTERS = 600  # Playwright's launch errors run to a page
 _CONNECT_SECONDS = 3
+_UNIT = Path(__file__).with_name("browserfleet-worker.service")
+_DISCARD_PORT = 9
 
 
 def _renderers() -> list[bytes]:
@@ -117,6 +121,51 @@ def check_blocked(port: int) -> bool:
     return passed
 
 
+def _metadata_addresses() -> list[str]:
+    """The single addresses the unit denies, and one that ``link-local`` covers."""
+    addresses = ["169.254.169.254"]
+    for line in _UNIT.read_text(encoding="utf-8").splitlines():
+        key, _, value = line.partition("=")
+        if key == "IPAddressDeny":
+            for word in value.split():
+                with suppress(ValueError):  # a name, such as link-local
+                    addresses.append(str(ipaddress.ip_address(word)))
+    return addresses
+
+
+def check_metadata_blocked() -> bool:
+    """True if no cloud metadata address can be sent to.
+
+    Nothing answers there on most machines, so a connection that fails shows
+    nothing. A datagram does: the kernel refuses to send it if it is filtered.
+    """
+    passed = True
+    for host in _metadata_addresses():
+        family = socket.AF_INET6 if ":" in host else socket.AF_INET
+        try:
+            with socket.socket(family, socket.SOCK_DGRAM) as sender:
+                sender.sendto(b"", (host, _DISCARD_PORT))
+        except PermissionError:
+            print(f"ok: {host} is blocked", flush=True)
+        except OSError as error:
+            # The route is looked up before the filter.
+            if error.errno in (
+                errno.EINVAL,  # a "blackhole" route
+                errno.EAFNOSUPPORT,
+                errno.EADDRNOTAVAIL,
+                errno.ENETUNREACH,
+                errno.EHOSTUNREACH,
+            ):
+                print(f"not tried: {host} cannot be routed to here", flush=True)
+            else:
+                print(f"FAILED: {host} was not blocked: {error}", flush=True)
+                passed = False
+        else:
+            print(f"FAILED: {host} was not blocked", flush=True)
+            passed = False
+    return passed
+
+
 def check_config(path: Path) -> bool:
     """Names the fields that are wrong and never their values: one is a credential."""
     try:
@@ -136,7 +185,8 @@ def main(arguments: list[str]) -> int:
     if arguments[:1] == ["--config"]:
         return 0 if check_config(Path(arguments[1])) else 1
     if arguments[:1] == ["--blocked"]:
-        return 0 if check_blocked(int(arguments[1])) else 1
+        results = [check_blocked(int(arguments[1])), check_metadata_blocked()]
+        return 0 if all(results) else 1
     return 0 if asyncio.run(check_browsers()) else 1
 
 

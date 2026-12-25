@@ -327,6 +327,7 @@ def test_an_id_that_is_not_a_uuid_never_reaches_the_url() -> None:
         (404, "JOB_NOT_FOUND", NotFoundError),
         (409, "JOB_TERMINAL", ConflictError),
         (412, "JOB_VERSION_MISMATCH", PreconditionFailedError),
+        (413, "PAYLOAD_TOO_LARGE", APIError),
         (422, "VALIDATION_ERROR", UnprocessableError),
         (500, "INTERNAL_ERROR", ServerError),
         (428, "PRECONDITION_REQUIRED", APIError),

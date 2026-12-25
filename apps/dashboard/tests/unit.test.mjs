@@ -23,6 +23,7 @@ import {
   show,
   statusTone,
 } from "../app/lib/format.ts";
+import { sendsKeyInClear } from "../app/lib/api-address.ts";
 import { LANE_CAP, finishedAfter, flightPath } from "../app/lib/flight-path.ts";
 import {
   FLEET_CARD_CAP,
@@ -792,4 +793,38 @@ test("sizes are written in binary units, and anything impossible as a placeholde
     "5.0 GiB",
   ]);
   for (const bad of [null, -1, Number.NaN, Number.POSITIVE_INFINITY]) assert.equal(formatBytes(bad), PLACEHOLDER);
+});
+
+test("plain http is only for this machine, however its address is written", () => {
+  for (const url of [
+    "http://127.0.0.1:8000",
+    "HTTP://LOCALHOST:8000",
+    "http://127.8.9.10",
+    "http://127.1",
+    "http://127.0.0.1.",
+    "http://[::1]:8000",
+    "http://[0:0:0:0:0:0:0:1]",
+    "https://fleet.example",
+    "https://10.0.0.5:8443/fleet",
+  ]) {
+    assert.equal(sendsKeyInClear(new URL(url)), false, url);
+  }
+  for (const url of [
+    "http://fleet.example",
+    "HTTP://API:8000",
+    "http://10.0.0.5:8000",
+    "http://128.0.0.1",
+    "http://0.0.0.0:8000",
+    "http://[::]:8000",
+    "http://[fd00::1]",
+    "http://[::ffff:127.0.0.1]",
+    "http://host.docker.internal:8000",
+    "http://localhost.:8000",
+    "http://api.localhost",
+    "http://localhost.example.com",
+    "http://127.0.0.1.example.com",
+    "http://127.0.0.1@fleet.example",
+  ]) {
+    assert.equal(sendsKeyInClear(new URL(url)), true, url);
+  }
 });
