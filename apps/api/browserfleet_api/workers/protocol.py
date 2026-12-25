@@ -1,11 +1,12 @@
 """Versioned, bounded WebSocket message contracts for worker connections."""
 
 import math
+import re
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal, cast
 from uuid import UUID, uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator
 
 PROTOCOL_VERSION = "v1"
 MAX_MESSAGE_BYTES = 64 * 1024
@@ -15,6 +16,7 @@ MAX_MESSAGE_BYTES = 64 * 1024
 FEATURE_JOB_LEASE = "job.lease"  # waits for ``job.lease.renew`` before running
 FEATURE_REPORT_ACK = "job.report.ack"  # holds reports until ``job.report.ack``
 FEATURE_JOB_CANCEL = "job.cancel"  # stops a job on ``job.cancel``
+FEATURE_ARTIFACT_CHECKSUM = "artifact.checksum"  # declares the checksum of an upload
 CANCEL_REQUESTED_REASON = "cancel_requested"
 # The run was declared lost while the worker was away.
 LEASE_LOST_REASON = "lease_lost"
@@ -33,6 +35,25 @@ SUPPORTED_WORKER_MESSAGE_TYPES = frozenset(
         "job.cancelled",
     }
 )
+
+
+_CHECKSUM = re.compile(r"sha256:[0-9a-f]{64}")
+
+
+def _declared_checksum(value: Any) -> str | None:
+    """None, which no file has, for anything that is not a SHA-256.
+
+    Not an error: a bad checksum must not cost a job its outcome.
+    """
+    if isinstance(value, str) and _CHECKSUM.fullmatch(value):
+        return value
+    return None
+
+
+# By artifact ID. A missing one was not declared; None was, and matches nothing.
+ArtifactChecksums = dict[
+    UUID, Annotated[str | None, BeforeValidator(_declared_checksum)]
+]
 
 
 class ProtocolValidationError(ValueError):
@@ -175,6 +196,12 @@ class ArtifactUploadSpec(BaseModel):
 
     artifact_id: UUID
     url: str = Field(min_length=1, max_length=4096)
+    # Asks for the file's checksum in the report. Only for a worker that declared
+    # ``FEATURE_ARTIFACT_CHECKSUM``, and left out for any other, which would refuse
+    # the whole dispatch over a name it does not know, even with null.
+    checksum: Literal["sha256"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class JobDispatchPayload(BaseModel):
@@ -308,6 +335,9 @@ class JobCompletedPayload(BaseModel):
     duration_ms: int = Field(ge=0)
     result: dict[str, Any] = Field(default_factory=dict)
     artifact_ids: list[UUID] = Field(default_factory=lambda: list[UUID]())
+    artifact_checksums: ArtifactChecksums = Field(
+        default_factory=lambda: ArtifactChecksums(), max_length=10
+    )
 
     @field_validator("started_at", "finished_at")
     @classmethod
@@ -336,6 +366,9 @@ class JobFailedPayload(BaseModel):
     error_code: str = Field(min_length=1, max_length=80)
     error_message: str = Field(min_length=1, max_length=2000)
     artifact_ids: list[UUID] = Field(default_factory=lambda: list[UUID](), max_length=10)
+    artifact_checksums: ArtifactChecksums = Field(
+        default_factory=lambda: ArtifactChecksums(), max_length=10
+    )
     workflow_started: bool | None = None
 
     @field_validator("started_at", "finished_at")
