@@ -18,6 +18,7 @@ from typing import Any, cast
 from uuid import UUID, uuid4
 
 import pytest
+from browserfleet_api.audit.log import SYSTEM
 from browserfleet_api.db.models import (
     Job,
     JobAttempt,
@@ -61,6 +62,7 @@ from browserfleet_api.workers.service import (
     record_heartbeat,
     record_worker_job_accepted,
     register_worker,
+    set_worker_enabled,
 )
 from browserfleet_api.workflow_locks import FAMILY_LOCK_NAMESPACE
 from fastapi.testclient import TestClient
@@ -1400,27 +1402,33 @@ def _row_to_hold(seed: Seed, row: str) -> Any:
     }[row].with_for_update()
 
 
-def _accept_behind_lock(
-    engine: Engine, seed: Seed, row: str, *, lease_left: timedelta | None = None
-) -> tuple[GrantDecision, datetime]:
-    """Accept a placed job while ``row`` is held: the answer, and when it was let go."""
+def _placed(engine: Engine, seed: Seed) -> JobAcceptedPayload:
+    """Place the seeded job on the worker: the accept that the worker would send."""
     make_schedulable(engine, seed.worker_id)
     factory = create_session_factory(engine)
     assert assign(factory, seed.job_id, seed.worker_id) is Outcome.PLACED
     attempt = _attempts(engine, seed.job_id)[0]
     assert attempt.dispatch_id is not None and attempt.lease_id is not None
-    payload = JobAcceptedPayload(
+    return JobAcceptedPayload(
         job_id=seed.job_id,
         dispatch_id=attempt.dispatch_id,
         lease_id=attempt.lease_id,
         execution_id=uuid4(),
     )
+
+
+def _accept_behind_lock(
+    engine: Engine, seed: Seed, row: str, *, lease_left: timedelta | None = None
+) -> tuple[GrantDecision, datetime]:
+    """Accept a placed job while ``row`` is held: the answer, and when it was let go."""
+    payload = _placed(engine, seed)
+    factory = create_session_factory(engine)
     principal = _principal(engine)
     if lease_left is not None:
         with Session(engine) as session:
             session.execute(
                 update(JobAttempt)
-                .where(JobAttempt.id == attempt.id)
+                .where(JobAttempt.dispatch_id == payload.dispatch_id)
                 .values(lease_expires_at=func.clock_timestamp() + lease_left)
             )
             session.commit()
@@ -1464,6 +1472,60 @@ def test_a_dispatch_that_ran_out_during_the_wait_is_not_granted(
     assert decision.reason == "the lease has run out"
     assert _job(migrated_engine, seed.job_id).status == "DISPATCHED"
     assert _attempts(migrated_engine, seed.job_id)[0].status == "DISPATCHED"
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ("disable", "the worker is disabled"),
+        ("suspend", "the tenant is not active"),
+        ("nothing", "granted"),
+    ],
+)
+def test_a_disable_or_suspension_during_the_wait_is_seen(
+    seed: Seed, migrated_engine: Engine, change: str, reason: str
+) -> None:
+    """It commits while the accept waits for the workflow, the last lock it takes."""
+    payload = _placed(migrated_engine, seed)
+    factory = create_session_factory(migrated_engine)
+    principal = _principal(migrated_engine)
+    decisions: list[GrantDecision] = []
+    accepting = threading.Thread(
+        target=lambda: decisions.append(
+            record_worker_job_accepted(factory, principal, payload)
+        ),
+        daemon=True,
+    )
+    with Session(migrated_engine) as holder:
+        holder.execute(_row_to_hold(seed, "workflow"))
+        blocker = _backend_pid(holder)
+        accepting.start()
+        _wait_until(
+            migrated_engine, lambda _: _lock_waiters(migrated_engine, blocker) == 1
+        )
+        if change == "disable":
+            set_worker_enabled(
+                factory,
+                tenant_id=principal.tenant_id,
+                worker_id=seed.worker_id,
+                enabled=False,
+                actor=SYSTEM,
+            )
+        elif change == "suspend":
+            with factory.begin() as session:
+                session.get_one(Tenant, principal.tenant_id).status = "suspended"
+        holder.commit()
+    accepting.join(10)
+    assert not accepting.is_alive()
+
+    granted = change == "nothing"
+    assert [(each.granted, each.reason) for each in decisions] == [(granted, reason)]
+    status = "RUNNING" if granted else "DISPATCHED"
+    assert _job(migrated_engine, seed.job_id).status == status
+    attempt = _attempts(migrated_engine, seed.job_id)[0]
+    assert attempt.status == status
+    assert attempt.execution_id == (payload.execution_id if granted else None)
+    assert ("job.accepted" in _events(migrated_engine, seed.job_id)) is granted
 
 
 @pytest.mark.parametrize("row", ["family lock", "workflow", "worker"])

@@ -491,7 +491,24 @@ def _cli_revoke_credential(world: World) -> tuple[UUID, dict[str, Any]]:
     return worker_id, {"credential_id": credential_id}
 
 
+def _cli_suspend(world: World) -> tuple[UUID, dict[str, Any]]:
+    world.worker(status="ONLINE", connection_id=uuid4())
+    world.worker()  # not connected
+    world.cli("suspend-tenant")
+    return world.tenant_id, {"open_connections": 1}
+
+
+def _cli_resume(world: World) -> tuple[UUID, dict[str, Any]]:
+    """Suspended with SQL, so that this is the only row."""
+    with world.factory.begin() as session:
+        session.execute(update(Tenant).values(status="suspended"))
+    world.cli("resume-tenant")
+    return world.tenant_id, {}
+
+
 CLI_CASES: dict[Action, Case] = {
+    Action.TENANT_SUSPENDED: _cli_suspend,
+    Action.TENANT_RESUMED: _cli_resume,
     Action.WORKER_CREDENTIAL_ROTATED: _cli_rotate_credential,
     Action.WORKER_CREDENTIAL_REVOKED: _cli_revoke_credential,
     Action.API_KEY_ROTATED: _cli_rotate_key,
@@ -537,8 +554,9 @@ def test_every_administrative_action_writes_one_row(
 
 
 def test_every_action_has_a_case() -> None:
-    # A new tenant has two rows, so it has a test of its own, below.
-    cases = {*HTTP_CASES, *CLI_CASES, Action.TENANT_CREATED}
+    # A new tenant has two rows, so it has a test of its own, below. Old jobs are deleted
+    # by the scheduler: ``test_phase9_log_expiry.py``.
+    cases = {*HTTP_CASES, *CLI_CASES, Action.TENANT_CREATED, Action.JOB_DELETED}
     assert set(Action) == cases == set(SPECS)
 
 

@@ -12,6 +12,7 @@ from enum import StrEnum
 from typing import Any, cast
 from uuid import UUID
 
+from browserfleet_api.jobs.stats import ENDED_STATES
 from browserfleet_api.scopes import SCOPES
 from browserfleet_api.workers.provisioning import (
     WORKER_ENVIRONMENTS,
@@ -33,6 +34,8 @@ POOL_FIELDS = ("description", "labels", "max_concurrency")
 
 class Action(StrEnum):
     TENANT_CREATED = "tenant.created"
+    TENANT_SUSPENDED = "tenant.suspended"
+    TENANT_RESUMED = "tenant.resumed"
     TENANT_JOB_LIMIT_CHANGED = "tenant.job_limit_changed"
     TENANT_ARTIFACT_RETENTION_CHANGED = "tenant.artifact_retention_changed"
     TENANT_ARTIFACT_CAPTURE_CHANGED = "tenant.artifact_capture_changed"
@@ -54,6 +57,7 @@ class Action(StrEnum):
     WORKFLOW_DISABLED = "workflow.disabled"
     JOB_CANCEL_REQUESTED = "job.cancel_requested"
     JOB_RETRY_REQUESTED = "job.retry_requested"
+    JOB_DELETED = "job.deleted"
     ARTIFACT_LINK_ISSUED = "artifact.link_issued"
 
 
@@ -137,6 +141,11 @@ _WORKFLOW_VERSION: Mapping[str, Check] = {"version_id": _id, "retry_safe": _flag
 
 SPECS: Mapping[Action, ActionSpec] = {
     Action.TENANT_CREATED: ActionSpec(TargetType.TENANT, {}),
+    # The worker connections that were open, and are closed.
+    Action.TENANT_SUSPENDED: ActionSpec(
+        TargetType.TENANT, {"open_connections": _number}
+    ),
+    Action.TENANT_RESUMED: ActionSpec(TargetType.TENANT, {}),
     # Null means no limit.
     Action.TENANT_JOB_LIMIT_CHANGED: ActionSpec(
         TargetType.TENANT, {"old_limit": _number, "new_limit": _number}
@@ -209,6 +218,16 @@ SPECS: Mapping[Action, ActionSpec] = {
     # What the caller sent, whether or not the retry needed it.
     Action.JOB_RETRY_REQUESTED: ActionSpec(
         TargetType.JOB, {"confirmed_unknown_outcome": _flag}
+    ),
+    # By the clean-up of old jobs (``jobs/retention.py``). Nothing the job held: that is
+    # what was deleted.
+    Action.JOB_DELETED: ActionSpec(
+        TargetType.JOB,
+        {
+            "final_status": _word(*ENDED_STATES),
+            "ended_at": _time,
+            "retention_days": _number,
+        },
     ),
     # The job, because an artifact's row is deleted when it expires. Nothing of the
     # link: whoever has it can fetch the file.

@@ -22,6 +22,7 @@ import httpx2
 import pytest
 import uvicorn
 from browserfleet import (
+    APIError,
     AuthenticationError,
     BrowserFleet,
     ConflictError,
@@ -174,6 +175,26 @@ class _LoseFirstAnswer(httpx2.BaseTransport):
 
     def close(self) -> None:
         self.inner.close()
+
+
+def test_a_job_that_is_too_large_is_refused_and_says_so(server: Server) -> None:
+    """The client is still sending when the answer comes, and must not lose it."""
+    _register_workflow(server)
+    with server.client() as client, pytest.raises(APIError) as caught:
+        _create(client, input={"text": "x" * 20_000_000}, idempotency_key="record-1")
+
+    error = caught.value
+    assert (error.status_code, error.code) == (413, "PAYLOAD_TOO_LARGE")
+    assert error.details == {"max_bytes": 1024 * 1024}
+    assert error.request_id
+    assert not error.outcome_unknown
+    assert error.idempotency_key == "record-1"
+    assert _job_count(server) == 0
+
+    # The key was not used up, and the client goes on working.
+    with server.client() as client:
+        _create(client, idempotency_key="record-1")
+    assert _job_count(server) == 1
 
 
 def test_submit_replay_and_key_reuse(server: Server) -> None:

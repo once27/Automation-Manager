@@ -359,16 +359,17 @@ def record_job_accepted(
             session, job, attempt, now=database_now(session), source="worker"
         )
         return _refused("cancellation was requested", changed=True)
-    if not _tenant_is_active(session, tenant_id):
-        return _refused("the tenant is not active")
-    if _worker_is_disabled(session, tenant_id, worker_id):
-        return _refused("the worker is disabled")
     try:
         _require_workflow_enabled(session, tenant_id=tenant_id, job=job, shared=True)
     except WorkflowDisabledError:
         return _refused("the workflow is disabled")
-    # After the last wait for a lock, and without one of its own: whoever ends the
+    # After the last wait for a lock, so that a change committed meanwhile is seen,
+    # and without locks of their own: whoever disables the worker or ends the
     # credential holds the worker row, which comes after the job (ADR-0008).
+    if not _tenant_is_active(session, tenant_id):
+        return _refused("the tenant is not active")
+    if _worker_is_disabled(session, tenant_id, worker_id):
+        return _refused("the worker is disabled")
     if not credential_works(
         session, tenant_id=tenant_id, worker_id=worker_id, credential_id=credential_id
     ):

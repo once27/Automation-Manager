@@ -1,5 +1,6 @@
 import "server-only";
 import { connection } from "next/server";
+import { sendsKeyInClear } from "./api-address";
 
 export type ProblemKind =
   | "config"
@@ -85,6 +86,13 @@ export async function apiGet<T>(
       return fail({
         kind: "config",
         message: "BROWSERFLEET_DASHBOARD_API_URL must not contain a query string or a fragment.",
+      });
+    }
+    if (sendsKeyInClear(parsed)) {
+      return fail({
+        kind: "config",
+        message:
+          "BROWSERFLEET_DASHBOARD_API_URL uses http:// to a host that is not this machine, which would send the API key unencrypted. Use https://.",
       });
     }
     origin = parsed.origin;
