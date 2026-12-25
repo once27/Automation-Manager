@@ -10,12 +10,13 @@ import getpass
 import json
 import logging
 import socket
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
-from sqlalchemy import func
+from sqlalchemy import func, insert
 from sqlalchemy.orm import Session
 
 from browserfleet_api.audit.actions import (
@@ -78,33 +79,66 @@ def record(
 
     Raises ``AuditDetailError`` for details the action does not have. Never commits.
     """
+    session.flush()  # the change first, as it stands in the session
+    record_all(
+        session,
+        actor,
+        tenant_id=tenant_id,
+        action=action,
+        entries=[(target_id, details)],
+    )
+
+
+def record_all(
+    session: Session,
+    actor: Actor,
+    *,
+    tenant_id: UUID,
+    action: Action,
+    entries: Sequence[tuple[UUID, Mapping[str, Any]]],
+) -> None:
+    """``record`` for one action on several targets, each with its details.
+
+    One statement for all of them, so keep the number small.
+    """
     target_type = SPECS[action].target_type
-    stored = checked_details(action, details)
-    entry_id = uuid4()
-    session.add(
-        AuditLog(
-            id=entry_id,
-            # The clock now: the start of the transaction may be before a wait for
-            # the lock, and would put two changes of one worker in the wrong order.
-            created_at=func.clock_timestamp(),
-            tenant_id=tenant_id,
-            actor_type=actor.type,
-            actor_api_key_id=actor.api_key_id,
-            actor_label=actor.label,
-            request_id=actor.request_id,
-            action=action.value,
-            target_type=target_type.value,
-            target_id=target_id,
-            metadata_json=stored,
+    # All are checked before the first is written.
+    rows = [
+        (uuid4(), target_id, checked_details(action, details))
+        for target_id, details in entries
+    ]
+    if not rows:
+        return
+    session.execute(
+        insert(AuditLog).values(
+            [
+                {
+                    AuditLog.id: entry_id,
+                    # The clock now: the start of the transaction may be before a wait
+                    # for the lock, and would put two changes of one worker in the
+                    # wrong order.
+                    AuditLog.created_at: func.clock_timestamp(),
+                    AuditLog.tenant_id: tenant_id,
+                    AuditLog.actor_type: actor.type,
+                    AuditLog.actor_api_key_id: actor.api_key_id,
+                    AuditLog.actor_label: actor.label,
+                    AuditLog.request_id: actor.request_id,
+                    AuditLog.action: action.value,
+                    AuditLog.target_type: target_type.value,
+                    AuditLog.target_id: target_id,
+                    AuditLog.metadata_json: stored,
+                }
+                for entry_id, target_id, stored in rows
+            ]
         )
     )
-    session.flush()
-    run_after_commit(
-        session,
-        lambda: _log(
-            entry_id, actor, tenant_id, action, target_type, target_id, stored
-        ),
-    )
+    for entry_id, target_id, stored in rows:
+        run_after_commit(
+            session,
+            partial(
+                _log, entry_id, actor, tenant_id, action, target_type, target_id, stored
+            ),
+        )
 
 
 def _log(

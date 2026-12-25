@@ -12,6 +12,7 @@ from enum import StrEnum
 from typing import Any, cast
 from uuid import UUID
 
+from browserfleet_api.jobs.stats import ENDED_STATES
 from browserfleet_api.scopes import SCOPES
 from browserfleet_api.workers.provisioning import (
     WORKER_ENVIRONMENTS,
@@ -55,6 +56,7 @@ class Action(StrEnum):
     WORKFLOW_DISABLED = "workflow.disabled"
     JOB_CANCEL_REQUESTED = "job.cancel_requested"
     JOB_RETRY_REQUESTED = "job.retry_requested"
+    JOB_DELETED = "job.deleted"
     ARTIFACT_LINK_ISSUED = "artifact.link_issued"
 
 
@@ -212,6 +214,16 @@ SPECS: Mapping[Action, ActionSpec] = {
     # What the caller sent, whether or not the retry needed it.
     Action.JOB_RETRY_REQUESTED: ActionSpec(
         TargetType.JOB, {"confirmed_unknown_outcome": _flag}
+    ),
+    # By the clean-up of old jobs (``jobs/retention.py``). Nothing the job held: that is
+    # what was deleted.
+    Action.JOB_DELETED: ActionSpec(
+        TargetType.JOB,
+        {
+            "final_status": _word(*ENDED_STATES),
+            "ended_at": _time,
+            "retention_days": _number,
+        },
     ),
     # The job, because an artifact's row is deleted when it expires. Nothing of the
     # link: whoever has it can fetch the file.

@@ -1,10 +1,14 @@
 """Delete jobs that ended long ago, with their history (off unless a period is set).
 
 A job goes whole or not at all: its events, its attempts and the job itself, in one
-transaction. It goes only if it ended before the period, and nothing else names it:
-an artifact row must have been removed first by the artifact clean-up, which deletes
-the stored object before the row (ADR-0012). Audit entries and outbox rows name a job
-without a foreign key and are left alone.
+transaction, which also writes its entry in the audit log. It goes only if it ended
+before the period, and nothing else names it: an artifact row must have been removed
+first by the artifact clean-up, which deletes the stored object before the row
+(ADR-0012). Audit entries and outbox rows name a job without a foreign key and are left
+alone.
+
+Nearly every job has a log, so a log goes with its job: if nothing but logs keeps an old
+job, they expire now, and a later pass finds the job free.
 
 The age is that of ``updated_at``: it is on the database clock, and nothing changes a
 job after it ended except a manual retry (``jobs/stats.py``). Several schedulers may
@@ -25,16 +29,20 @@ from sqlalchemy import (
     ColumnElement,
     Select,
     String,
+    and_,
     bindparam,
     delete,
     func,
     literal,
     select,
     tuple_,
-    union,
 )
 from sqlalchemy.orm import Session, sessionmaker
 
+from browserfleet_api.artifacts.kinds import ArtifactKind
+from browserfleet_api.artifacts.retention import expire_logs, not_expired
+from browserfleet_api.audit.actions import Action
+from browserfleet_api.audit.log import SYSTEM, record_all
 from browserfleet_api.db.models import (
     Artifact,
     Job,
@@ -116,6 +124,8 @@ class Batch:
     found: int  # jobs that ended before the period, on this page
     deleted: int
     last: Position | None  # the page's last job
+    kept: int = 0  # because an artifact or a session lease names them
+    expiring: int = 0  # those of them whose logs expire now
 
 
 def _expired(tenant_id: UUID, days: int) -> tuple[ColumnElement[bool], ...]:
@@ -156,17 +166,33 @@ def _page(
 
 def _still_named(
     session: Session, tenant_id: UUID, job_ids: Sequence[UUID]
-) -> set[UUID]:
-    """The jobs that an artifact or a session lease names. They stay."""
-    named = union(
-        *(
-            select(table.job_id).where(
-                table.tenant_id == tenant_id, table.job_id.in_(job_ids)
+) -> tuple[set[UUID], set[UUID]]:
+    """The jobs that an artifact or a session lease names. They stay.
+
+    And those of them that only logs name, of which one has not expired yet.
+    """
+    is_log = Artifact.artifact_type == ArtifactKind.LOG.value
+    named: set[UUID] = set()
+    only_logs: set[UUID] = set()
+    for job_id, may_expire in session.execute(
+        select(
+            Artifact.job_id,
+            and_(func.bool_and(is_log), func.bool_or(not_expired())),
+        )
+        .where(Artifact.tenant_id == tenant_id, Artifact.job_id.in_(job_ids))
+        .group_by(Artifact.job_id)
+    ):
+        named.add(job_id)
+        if may_expire:
+            only_logs.add(job_id)
+    leased = set(
+        session.scalars(
+            select(SessionLease.job_id).where(
+                SessionLease.tenant_id == tenant_id, SessionLease.job_id.in_(job_ids)
             )
-            for table in (Artifact, SessionLease)
         )
     )
-    return set(session.scalars(named))
+    return named | leased, only_logs - leased
 
 
 def _delete_page(
@@ -184,28 +210,52 @@ def _delete_page(
         return Batch(0, 0, None)
     ids = [job_id for job_id, _ in page]
     # Before any lock: jobs that stay would be locked, and so written, at every pass.
-    named = _still_named(session, tenant_id, ids)
-    free = [job_id for job_id in ids if job_id not in named]
-    held: list[UUID] = []
-    if free:
+    named, only_logs = _still_named(session, tenant_id, ids)
+    wanted = [job_id for job_id in ids if job_id not in named or job_id in only_logs]
+    held: dict[UUID, tuple[str, datetime]] = {}
+    expiring = 0
+    if wanted:
         # The job before its attempts, as everywhere else (ADR-0008). Asked again
         # whether it ended: it may have been retried since. A locked one is left for
         # the next pass.
-        held = list(
-            session.scalars(
-                select(Job.id)
-                .where(*_expired(tenant_id, days), Job.id.in_(free))
+        held = {
+            job_id: (status, ended_at)
+            for job_id, status, ended_at in session.execute(
+                select(Job.id, Job.status, Job.updated_at)
+                .where(*_expired(tenant_id, days), Job.id.in_(wanted))
                 .with_for_update(skip_locked=True)
             )
-        )
+        }
     if held:
         # Whoever adds a row that names a job locks the job first, so from here on
         # nothing new can. This also sees what was added before the lock.
-        named = _still_named(session, tenant_id, held)
-        held = [job_id for job_id in held if job_id not in named]
-    if held:
-        _delete_jobs(session, tenant_id, held, days=days)
-    return Batch(len(page), len(held), (page[-1][1], page[-1][0]))
+        still_named, only_logs = _still_named(session, tenant_id, list(held))
+        named = (named - held.keys()) | still_named
+        if only_logs:
+            expiring = expire_logs(session, tenant_id, list(only_logs))
+    gone = {job_id: ended for job_id, ended in held.items() if job_id not in named}
+    if gone:
+        _delete_jobs(session, tenant_id, list(gone), days=days)
+        # Last, as everywhere: it locks the tenant's key.
+        record_all(
+            session,
+            SYSTEM,
+            tenant_id=tenant_id,
+            action=Action.JOB_DELETED,
+            entries=[
+                (
+                    job_id,
+                    {
+                        "final_status": status,
+                        "ended_at": ended_at,
+                        "retention_days": days,
+                    },
+                )
+                for job_id, (status, ended_at) in gone.items()
+            ],
+        )
+    last = (page[-1][1], page[-1][0])
+    return Batch(len(page), len(gone), last, kept=len(named), expiring=expiring)
 
 
 def _delete_jobs(
@@ -279,6 +329,7 @@ def delete_expired_jobs(
     """
     state = state or PassState()
     deleted = logged = failed = 0
+    kept = expiring = 0
     try:
         with session_factory() as session:
             tenants = session.scalars(select(Tenant.id).order_by(Tenant.id)).all()
@@ -294,7 +345,10 @@ def delete_expired_jobs(
                     batch = delete_batch(
                         session_factory, tenant_id, days=days, after=after, limit=limit
                     )
+                    # Only what is committed: a page that fails is in no count.
                     deleted += batch.deleted
+                    kept += batch.kept
+                    expiring += batch.expiring
                     after = batch.last
                     if deleted - logged >= _LOGGED_EVERY:
                         logger.info("%d old jobs deleted so far", deleted)
@@ -338,6 +392,15 @@ def delete_expired_jobs(
                 "events and attempts",
                 deleted,
                 days,
+            )
+        if kept:
+            logger.info(
+                "%d job(s) that ended more than %d day(s) ago stay for now, because an "
+                "artifact or a session lease still names them; the logs of %d of them "
+                "expire now",
+                kept,
+                days,
+                expiring,
             )
     return deleted
 
