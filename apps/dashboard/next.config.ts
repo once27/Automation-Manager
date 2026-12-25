@@ -1,6 +1,9 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
+  // `next dev` prints every address with its query, and this one holds the provider's code. A production server
+  // prints none.
+  logging: { incomingRequests: { ignore: [/^\/auth\/callback/] } },
   // Lets the build-output test write to its own directory instead of .next, so
   // it cannot collide with a running `next dev`. Unset in normal use.
   distDir: process.env.DASHBOARD_DIST_DIR || ".next",

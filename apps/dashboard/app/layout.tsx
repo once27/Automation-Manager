@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import type { ReactNode } from "react";
+import { Account } from "./components/account";
 import { MainNav } from "./components/main-nav";
 import { ThemeToggle } from "./components/theme-toggle";
 import "./globals.css";
@@ -11,8 +12,9 @@ export const metadata: Metadata = {
   description: "BrowserFleet read-only operations dashboard.",
 };
 
-// The root layout fetches nothing and cannot throw on API data, so no global-error.tsx is needed: app/error.tsx
-// (which renders inside this layout and keeps the navigation) catches everything the pages can throw.
+// The root layout cannot throw on API data, so no global-error.tsx is needed: app/error.tsx (which renders inside
+// this layout and keeps the navigation) catches everything the pages can throw. It asks the API one thing, and only
+// when login is on: who is logged in (Account).
 export default function RootLayout({ children }: Readonly<{ children: ReactNode }>) {
   return (
     // The head script may set data-theme before React takes over, so this one element's attributes may differ.
@@ -43,7 +45,8 @@ export default function RootLayout({ children }: Readonly<{ children: ReactNode 
             </span>
             <MainNav />
             <span className="top-right">
-              <span>Refreshes every 5 s</span>
+              <span className="ticks">Refreshes every 5 s</span>
+              <Account />
               <ThemeToggle />
             </span>
           </div>

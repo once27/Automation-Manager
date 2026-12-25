@@ -6,8 +6,9 @@ import { join } from "node:path";
 import test from "node:test";
 import { API_KEY, JOB_ID, MISSING_ID, WORKER_ID, WORKFLOW_ID, defaultHandler, startFakeApi } from "./support/fake-api.mjs";
 import { appDirectory, startDashboard } from "./support/dashboard.mjs";
-import { assertBuiltFilesChecked, assertHostCheck } from "./support/hosts.mjs";
+import { ask, assertBuiltFilesChecked, assertHostCheck } from "./support/hosts.mjs";
 import { h1Count, testid, titleOf } from "./support/html.mjs";
+import { openBrowser, startLoginApi } from "./support/login-api.mjs";
 
 // A separate directory, so this test never touches (or is touched by) `next dev`'s .next.
 const DIST_DIR = ".next-build-check";
@@ -15,7 +16,7 @@ const DIST_DIR = ".next-build-check";
 // throwaway file (which extends the real one) so the checked-in tsconfig.json is never rewritten, even if the
 // test run is killed. It is git-ignored.
 const BUILD_TSCONFIG = "tsconfig.build-check.json";
-const ROUTES = ["/", "/jobs", "/jobs/[id]", "/workers", "/workers/[id]", "/pools", "/workflows", "/workflows/[id]"];
+const ROUTES = ["/", "/jobs", "/jobs/[id]", "/workers", "/workers/[id]", "/pools", "/workflows", "/workflows/[id]", "/login", "/auth/start", "/auth/callback", "/auth/logout"];
 
 function files(directory) {
   const found = [];
@@ -47,6 +48,61 @@ async function build(env) {
   const [code] = await once(child, "exit");
   assert.equal(code, 0, output);
   return output;
+}
+
+/** Every class on a page has a rule. Tailwind says nothing about a class it cannot build, such as a colour that is not one of the tokens. */
+function assertClassesBuilt(body, css, page) {
+  const markup = body.replace(/<script[\s\S]*?<\/script>/g, "");
+  for (const [, list] of markup.matchAll(/ class="([^"]+)"/g)) {
+    for (const name of list.replaceAll("&#x27;", "'").split(/\s+/).filter(Boolean)) {
+      const selector = `.${name.replace(/[^a-zA-Z0-9_-]/g, "\\$&")}`;
+      assert(css.includes(selector), `${page}: the class ${name} has no rule in the built CSS`);
+    }
+  }
+}
+
+/** The same build with login: the settings are read at the start, and no session reaches a page, a file or a log. */
+async function assertLoginInProduction(css) {
+  const api = await startLoginApi();
+  const origin = "https://fleet.example";
+  const server = await startDashboard(
+    {
+      BROWSERFLEET_DASHBOARD_AUTH: "oidc",
+      BROWSERFLEET_DASHBOARD_API_URL: api.url,
+      BROWSERFLEET_DASHBOARD_URL: origin,
+      DASHBOARD_DIST_DIR: DIST_DIR,
+    },
+    { command: "start" },
+  );
+  try {
+    await server.get("/login"); // waits until it listens
+    const browser = openBrowser(ask, server.base, origin);
+    assert.equal((await browser.get("/jobs")).location, `${origin}/login?next=%2Fjobs`);
+    assertClassesBuilt((await browser.get("/login?problem=busy&notice=logged_out")).body, css, "/login");
+    assert.equal((await browser.logIn("ada", { next: "/jobs" })).location, `${origin}/jobs`);
+    const token = browser.jar.get("__Host-bf_session").value;
+    for (const page of ["/", "/jobs", `/jobs/${JOB_ID}`, "/workers", "/login"]) {
+      for (const headers of [{}, { RSC: "1" }]) {
+        const { status, body } = await browser.get(page, { headers });
+        assert.equal(status, 200, page);
+        assert.equal(body.includes(token), false, `${page} contains the session`);
+        if (!headers.RSC) assertClassesBuilt(body, css, page);
+      }
+    }
+    assert.equal(testid((await browser.get("/jobs")).body, "account-name"), "ada@acme.example");
+    assert.equal((await browser.post("/auth/logout", { from: "https://evil.example" })).status, 403);
+    assert.equal((await browser.post("/auth/logout")).location, `${origin}/login?notice=logged_out`);
+    assert.equal(api.state.sessions.size, 0);
+    assert.deepEqual(api.state.violations, []);
+    for (const file of files(join(appDirectory, DIST_DIR))) {
+      assert.equal(readFileSync(file).includes(token), false, `${file} contains the session`);
+    }
+    const secrets = [token, ...api.state.starts.flatMap((start) => Object.values(start)), "code=ada"];
+    for (const secret of secrets) assert.equal(server.output().includes(secret), false, "a secret of the login is logged");
+  } finally {
+    await server.stop();
+    await api.close();
+  }
 }
 
 test("a production build makes no API calls, bundles no key and renders every route per request", { timeout: 400_000 }, async () => {
@@ -112,19 +168,11 @@ test("a production build makes no API calls, bundles no key and renders every ro
     );
     try {
       const pages = ["/", "/jobs", "/workers", `/jobs/${JOB_ID}`, `/workers/${WORKER_ID}`, "/pools", "/workflows", `/workflows/${WORKFLOW_ID}`];
-      // Every class on a page has a rule. Tailwind says nothing about a class it cannot build, such as a
-      // colour that is not one of the tokens, so this is where that shows.
       const views = ["/jobs?workflow_id=33333333-3333-4333-8333-333333333333", `/jobs/${JOB_ID}?events=200`];
       for (const page of [...pages, ...views, "/no-such-page"]) {
         const { body } = await server.get(page);
         assert.doesNotMatch(body, /<(link|script|img)[^>]*(href|src)="(https?:)?\/\//, `${page} loads from another host`);
-        const markup = body.replace(/<script[\s\S]*?<\/script>/g, "");
-        for (const [, list] of markup.matchAll(/ class="([^"]+)"/g)) {
-          for (const name of list.replaceAll("&#x27;", "'").split(/\s+/).filter(Boolean)) {
-            const selector = `.${name.replace(/[^a-zA-Z0-9_-]/g, "\\$&")}`;
-            assert(css.includes(selector), `${page}: the class ${name} has no rule in the built CSS`);
-          }
-        }
+        assertClassesBuilt(body, css, page);
       }
       for (const page of pages) {
         for (const rsc of [false, true]) {
@@ -152,6 +200,8 @@ test("a production build makes no API calls, bundles no key and renders every ro
     } finally {
       await server.stop();
     }
+
+    await assertLoginInProduction(css);
 
     const password = "PASSWORD-SENTINEL-9f3";
     const credentialed = await startDashboard(
