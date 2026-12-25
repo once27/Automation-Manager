@@ -8,6 +8,7 @@ SCOPES = (
     "workflow:write",
     "job:read",
     "job:write",
+    "trace:read",
     "worker:read",
     "worker:write",
     "worker:provision",
@@ -22,6 +23,8 @@ Role = Literal["viewer", "operator", "admin"]
 # What each role gives a new key. The key stores the scopes, not the role, so a change
 # here reaches later keys only. What a role leaves out hands out a secret, decides what
 # may run or where, or shows who may do what (ADR-0014).
+# ``trace:read`` is in none of them: a trace holds the passwords and cookies of the sites
+# a job visited, so it is given to a key by name.
 _VIEWER = ("workflow:read", "job:read", "worker:read")
 _OPERATOR = (*_VIEWER, "job:write", "worker:write")
 _ADMIN = (

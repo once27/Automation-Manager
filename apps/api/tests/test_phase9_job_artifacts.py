@@ -1,5 +1,5 @@
 # pyright: reportPrivateUsage=false, reportUnusedImport=false
-"""The job log, uploaded once the job has its result, and the path it takes."""
+"""The job log and the trace, uploaded once the job has its result, and their path."""
 
 import asyncio
 import hashlib
@@ -30,7 +30,9 @@ from browserfleet_api.artifacts.storage import (
     UploadRefusedError,
 )
 from browserfleet_api.db.models import (
+    ApiKey,
     Artifact,
+    AuditLog,
     Job,
     JobAttempt,
     JobEvent,
@@ -40,11 +42,12 @@ from browserfleet_api.db.models import (
 from browserfleet_api.db.session import create_session_factory
 from browserfleet_api.jobs.dispatch_message import build_payload, reserve_upload_room
 from browserfleet_api.workers import job_artifacts
-from browserfleet_api.workers.job_artifacts import JobArtifacts, record_uploads
+from browserfleet_api.workers.job_artifacts import JobArtifacts, Step, record_uploads
 from browserfleet_api.workers.protocol import JobArtifactsPayload, server_envelope
 from browserfleet_api.workers.service import WorkerPrincipal
 from fastapi.testclient import TestClient
 from log_support import Lines, clean_logging, lines
+from scheduling_support import make_tenant
 from sqlalchemy import Engine, delete, func, select, update
 from sqlalchemy.orm import Session
 from test_phase4_dispatch import (
@@ -78,6 +81,8 @@ UPLOADS = [*FEATURES, "job.artifacts"]
 LOG = '{"event":"run.accepted","message":"é"}\n'.encode()
 OTHER = LOG.replace(b"accepted", b"ACCEPTED")  # as long
 RULES = KIND_RULES[ArtifactKind.LOG]
+TRACE = b"PK\x03\x04" + bytes(range(256)) * 300  # more than one read
+TRACE_RULES = KIND_RULES[ArtifactKind.TRACE]
 Execution = dict[str, Any]
 
 
@@ -102,6 +107,22 @@ def _files(execution: Execution, data: bytes = LOG, **changes: Any) -> dict[str,
         **changes,
     }
     return {**execution, "files": [file]}
+
+
+def _traces(engine: Engine, *, allowed: bool = True, **tenant: Any) -> None:
+    """Switch traces on or off for the seeded tenant."""
+    with Session(engine) as session, session.begin():
+        session.execute(update(Tenant).values(capture_traces=allowed, **tenant))
+
+
+def _trace(execution: Execution, data: bytes = TRACE, **changes: Any) -> dict[str, Any]:
+    return _files(execution, data, **{"kind": "trace", **changes})
+
+
+def _both(execution: Execution) -> dict[str, Any]:
+    """The trace first: the order must not matter."""
+    files = _trace(execution)["files"] + _files(execution)["files"]
+    return {**execution, "files": files}
 
 
 def _finish(client: TestClient, websocket: Any, seed: Seed) -> Execution:
@@ -151,13 +172,13 @@ def _principal(engine: Engine, seed: Seed) -> WorkerPrincipal:
         )
 
 
-def _key(engine: Engine, seed: Seed) -> str:
+def _key(engine: Engine, seed: Seed, kind: ArtifactKind = ArtifactKind.LOG) -> str:
     [attempt] = _attempts(engine, seed.job_id)
     return artifact_object_key(
         tenant_id=attempt.tenant_id,
         job_id=attempt.job_id,
         attempt_id=attempt.id,
-        artifact_id=kind_artifact_id(attempt.id, ArtifactKind.LOG),
+        artifact_id=kind_artifact_id(attempt.id, kind),
     )
 
 
@@ -327,6 +348,7 @@ def _file(**changes: Any) -> Callable[[Engine, Seed, dict[str, Any]], None]:
         _file(size_bytes=0),
         _file(size_bytes=RULES.max_bytes + 1),
         _file(kind="trace"),
+        _file(kind="video"),
         _file(kind="screenshot"),
     ],
     ids=[
@@ -341,6 +363,7 @@ def _file(**changes: Any) -> Callable[[Engine, Seed, dict[str, Any]], None]:
         "revoked",
         "empty",
         "large",
+        "trace-not-allowed",
         "unknown-kind",
         "screenshot",
     ],
@@ -361,6 +384,55 @@ def test_a_worker_gets_links_only_for_its_own_runs(
         change(migrated_engine, seed, asked)
 
         assert _ask(websocket, seed, asked) == []
+
+
+@pytest.mark.parametrize(
+    ("change", "recorded", "logged"),
+    [
+        (_suspended, False, 1),
+        (_revoked, False, 1),
+        (_file(size_bytes=0), False, 1),
+        (_file(size_bytes=RULES.max_bytes + 1), False, 1),
+        (_file(kind="trace"), False, 0),
+        (_file(), True, 0),
+        (_suspended, True, 0),
+    ],
+    ids=[
+        "suspended",
+        "revoked",
+        "empty",
+        "large",
+        "unknown-kind",
+        "recorded",
+        "recorded-suspended",
+    ],
+)
+def test_a_refused_link_is_logged(
+    api_client: TestClient,
+    seed: Seed,
+    migrated_engine: Engine,
+    bucket: Bucket,
+    lines: Lines,
+    change: Callable[[Engine, Seed, dict[str, Any]], None],
+    recorded: bool,
+    logged: int,
+) -> None:
+    """But not a repeated request, nor a kind that only a newer worker knows."""
+    _use(api_client, bucket.store())
+    with _connect(api_client) as websocket:
+        execution = _finish(api_client, websocket, seed)
+        asked = _files(execution)
+        if recorded:
+            [link] = _ask(websocket, seed, asked)
+            put(link["url"], LOG)
+            _confirm(websocket, seed, asked)
+        change(migrated_engine, seed, asked)
+        assert _ask(websocket, seed, asked) == []
+
+    refused = _events(lines, "artifact.refused")
+    assert [line["job_id"] for line in refused] == [str(seed.job_id)] * logged
+    if not logged:
+        assert "gets no upload link" not in lines.text
 
 
 def test_switching_off_stops_waiting_uploads(
@@ -848,7 +920,9 @@ def test_an_api_that_stops_does_not_wait_or_write(
 
     async def scenario() -> float:
         requests = JobArtifacts()
-        requests.start(check, answer, worker_id=seed.worker_id, job_id=seed.job_id)
+        requests.start(
+            [Step(check)], answer, worker_id=seed.worker_id, job_id=seed.job_id
+        )
         assert await asyncio.to_thread(store.reading.wait, 5)
         before = time.monotonic()
         await requests.close()
@@ -910,3 +984,448 @@ def test_the_answer_with_every_link_fits_in_one_message() -> None:
         ),
     )
     assert len(json.dumps(answer.model_dump(mode="json"))) < MAX_MESSAGE_BYTES
+
+
+# ------------------------------------------------------------------------- traces
+
+
+def _give_key(engine: Engine, *scopes: str, tenant_id: UUID | None = None) -> Any:
+    raw = f"bf_{uuid4().hex}"
+    with Session(engine) as session, session.begin():
+        session.add(
+            ApiKey(
+                tenant_id=tenant_id or session.scalars(select(Tenant.id)).one(),
+                name="n",
+                key_prefix=raw[:16],
+                secret_hash=hashlib.sha256(raw.encode()).hexdigest(),
+                scopes=list(scopes),
+            )
+        )
+    return {"Authorization": f"Bearer {raw}"}
+
+
+def _recorded_trace(
+    client: TestClient, engine: Engine, seed: Seed, bucket: Bucket, **tenant: Any
+) -> Artifact:
+    _use(client, bucket.store())
+    _traces(engine, **tenant)
+    with _connect(client) as websocket:
+        execution = _finish(client, websocket, seed)
+        [link] = _ask(websocket, seed, _trace(execution))
+        assert link["kind"] == "trace"
+        assert put(link["url"], TRACE) == 200
+        _confirm(websocket, seed, _trace(execution))
+    [row] = _rows(engine)
+    return row
+
+
+def _download(client: TestClient, artifact_id: UUID, auth: Any) -> httpx2.Response:
+    return client.get(f"/api/v1/artifacts/{artifact_id}/download-url", headers=auth)
+
+
+@pytest.mark.parametrize(
+    ("allowed", "policy", "kinds"),
+    [
+        (False, {"trace": "always"}, ["log"]),
+        (True, {"trace": "always"}, ["log", "trace"]),
+        (True, {"trace": "on_failure"}, ["log", "trace"]),
+        (True, {}, ["log", "trace"]),  # the default is on_failure
+        (True, {"trace": "never"}, ["log"]),
+    ],
+    ids=["not-allowed", "always", "on-failure", "default", "never"],
+)
+def test_a_trace_needs_the_operator_and_the_job(
+    api_client: TestClient,
+    seed: Seed,
+    migrated_engine: Engine,
+    bucket: Bucket,
+    allowed: bool,
+    policy: dict[str, str],
+    kinds: list[str],
+) -> None:
+    """Asked at the dispatch, and again for the links."""
+    _use(api_client, bucket.store())
+    _traces(migrated_engine, allowed=allowed)
+    with Session(migrated_engine) as session, session.begin():
+        # Another tenant's switch decides nothing.
+        make_tenant(session).capture_traces = not allowed
+        session.execute(update(Job).values(artifact_policy=policy))
+    with _connect(api_client) as websocket:
+        _register(websocket, seed.worker_id, features=UPLOADS)
+        dispatch = _dispatch(api_client, websocket, seed.job_id)
+        execution, _ = _accept(websocket, seed, dispatch)
+        _send(websocket, seed, "job.completed", _report("job.completed", execution))
+        _answer(websocket, "job.report.ack")
+        links = _ask(websocket, seed, _both(execution))
+
+    assert dispatch["artifact_kinds"] == kinds
+    assert sorted(link["kind"] for link in links) == kinds
+
+
+def test_no_tenant_has_traces_until_it_is_allowed(
+    seed: Seed, migrated_engine: Engine
+) -> None:
+    del seed
+    with Session(migrated_engine) as session:
+        assert session.scalars(select(Tenant.capture_traces)).all() == [False]
+
+
+def test_traces_switched_off_after_the_dispatch_get_no_link(
+    api_client: TestClient, seed: Seed, migrated_engine: Engine, bucket: Bucket
+) -> None:
+    _use(api_client, bucket.store())
+    _traces(migrated_engine)
+    with _connect(api_client) as websocket:
+        _register(websocket, seed.worker_id, features=UPLOADS)
+        dispatch = _dispatch(api_client, websocket, seed.job_id)
+        assert dispatch["artifact_kinds"] == ["log", "trace"]
+        execution, _ = _accept(websocket, seed, dispatch)
+        _send(websocket, seed, "job.completed", _report("job.completed", execution))
+        _answer(websocket, "job.report.ack")
+        _traces(migrated_engine, allowed=False)
+
+        links = _ask(websocket, seed, _both(execution))
+
+    assert [link["kind"] for link in links] == ["log"]
+
+
+def test_a_trace_is_recorded_beside_the_log(
+    api_client: TestClient, seed: Seed, migrated_engine: Engine, bucket: Bucket
+) -> None:
+    _use(api_client, bucket.store())
+    _traces(migrated_engine)
+    with _connect(api_client) as websocket:
+        execution = _finish(api_client, websocket, seed)
+        links = {
+            link["kind"]: link["url"]
+            for link in _ask(websocket, seed, _both(execution))
+        }
+        assert put(links["trace"], TRACE) == put(links["log"], LOG) == 200
+        _confirm(websocket, seed, _both(execution))
+        # Said twice, as by a worker that got no answer.
+        _confirm(websocket, seed, _both(execution))
+
+    rows = {row.artifact_type: row for row in _rows(migrated_engine)}
+    assert rows.keys() == {"log", "trace"}
+    row = rows["trace"]
+    assert (row.size_bytes, row.checksum) == (len(TRACE), _sha256(TRACE))
+    assert row.object_key == _key(migrated_engine, seed, ArtifactKind.TRACE)
+    auth = _give_key(migrated_engine, "job:read", "trace:read")
+    served = httpx2.get(_download(api_client, row.id, auth).json()["url"])
+    assert served.content == TRACE
+    assert served.headers["content-type"] == "application/zip"
+    assert served.headers["content-disposition"] == "attachment"
+
+
+@pytest.mark.parametrize("size", [0, TRACE_RULES.max_bytes + 1])
+def test_a_trace_of_an_impossible_size_gets_no_link(
+    api_client: TestClient,
+    seed: Seed,
+    migrated_engine: Engine,
+    bucket: Bucket,
+    size: int,
+) -> None:
+    _use(api_client, bucket.store())
+    _traces(migrated_engine)
+    with _connect(api_client) as websocket:
+        execution = _finish(api_client, websocket, seed)
+        assert _ask(websocket, seed, _trace(execution, size_bytes=size)) == []
+        largest = _trace(execution, size_bytes=50 * 1024 * 1024)
+        assert len(_ask(websocket, seed, largest)) == 1
+
+
+@pytest.mark.parametrize(
+    "data",
+    [LOG, b"PK\x03", b"PK\x05\x06" + bytes(18), b"\x89PNG\r\n\x1a\n", b" " + TRACE],
+    ids=["text", "cut-short", "empty-zip", "picture", "shifted"],
+)
+def test_a_trace_that_is_not_a_zip_is_not_recorded(
+    api_client: TestClient,
+    seed: Seed,
+    migrated_engine: Engine,
+    bucket: Bucket,
+    lines: Lines,
+    data: bytes,
+) -> None:
+    _use(api_client, bucket.store())
+    _traces(migrated_engine)
+    with _connect(api_client) as websocket:
+        execution = _finish(api_client, websocket, seed)
+        [link] = _ask(websocket, seed, _trace(execution, data))
+        assert put(link["url"], data) == 200
+        _confirm(websocket, seed, _trace(execution, data))
+
+    assert _rows(migrated_engine) == []
+    assert _key(migrated_engine, seed, ArtifactKind.TRACE) not in bucket.names()
+    [line] = _events(lines, "artifact.refused")
+    assert "not of its kind" in line["message"]
+
+
+@pytest.mark.parametrize("size", [1, 2, 3, 4, 5, 100])
+def test_the_start_of_a_zip_is_found_however_it_arrives(size: int) -> None:
+    def kept(data: bytes) -> bool:
+        check = TRACE_RULES.content_check()
+        parts = [data[at : at + size] for at in range(0, len(data), size)]
+        return all([*(check(part, False) for part in parts), check(b"", True)])
+
+    assert kept(b"PK\x03\x04 and more")
+    assert not kept(b"PK\x03\x05 and more")
+    assert not kept(b"PK")
+    assert not kept(b"")
+
+
+def test_a_trace_link_needs_its_scope(
+    api_client: TestClient, seed: Seed, migrated_engine: Engine, bucket: Bucket
+) -> None:
+    row = _recorded_trace(api_client, migrated_engine, seed, bucket)
+
+    # Whoever may read the job sees that there is one.
+    listed = api_client.get(f"/api/v1/jobs/{seed.job_id}/artifacts", headers=AUTH)
+    [item] = listed.json()["items"]
+    assert (item["id"], item["artifact_type"]) == (str(row.id), "trace")
+    assert item["content_type"] == "application/zip"
+
+    for scopes in (("job:read",), ("trace:read",), ("job:read", "job:write")):
+        refused = _download(api_client, row.id, _give_key(migrated_engine, *scopes))
+        assert refused.status_code == 403, scopes
+        assert refused.json()["error"]["code"] == "INSUFFICIENT_SCOPE"
+        assert "http" not in refused.text
+    with Session(migrated_engine) as session:
+        assert session.scalar(select(func.count()).select_from(AuditLog)) == 0
+
+    auth = _give_key(migrated_engine, "job:read", "trace:read")
+    assert _download(api_client, row.id, auth).status_code == 200
+    with Session(migrated_engine) as session:
+        [entry] = session.scalars(select(AuditLog))
+    assert (entry.action, entry.target_id) == ("artifact.link_issued", row.id)
+
+
+def test_a_log_link_does_not_need_the_scope_of_traces(
+    api_client: TestClient, seed: Seed, migrated_engine: Engine, bucket: Bucket
+) -> None:
+    _use(api_client, bucket.store())
+    with _connect(api_client) as websocket:
+        execution = _finish(api_client, websocket, seed)
+        [link] = _ask(websocket, seed, _files(execution))
+        put(link["url"], LOG)
+        _confirm(websocket, seed, _files(execution))
+    [row] = _rows(migrated_engine)
+    auth = _give_key(migrated_engine, "job:read")
+    assert _download(api_client, row.id, auth).status_code == 200
+
+
+def test_another_tenant_gets_404(
+    api_client: TestClient, seed: Seed, migrated_engine: Engine, bucket: Bucket
+) -> None:
+    """With and without the scope: a 403 would say that the trace exists."""
+    row = _recorded_trace(api_client, migrated_engine, seed, bucket)
+    with Session(migrated_engine) as session, session.begin():
+        other = make_tenant(session).id
+    for scopes in (("job:read", "trace:read"), ("job:read",)):
+        auth = _give_key(migrated_engine, *scopes, tenant_id=other)
+        answer = _download(api_client, row.id, auth)
+        assert answer.status_code == 404
+        assert answer.json()["error"]["code"] == "ARTIFACT_NOT_FOUND"
+        listed = api_client.get(f"/api/v1/jobs/{seed.job_id}/artifacts", headers=auth)
+        assert listed.status_code == 404
+
+
+@pytest.mark.parametrize(
+    ("tenant_days", "setting", "kept"),
+    [(0, None, 7), (None, None, 7), (30, None, 7), (3, None, 3), (0, "2", 2)],
+    ids=["forever", "default", "longer", "shorter", "setting"],
+)
+def test_a_trace_expires_even_if_the_tenant_keeps_forever(
+    api_client: TestClient,
+    seed: Seed,
+    migrated_engine: Engine,
+    bucket: Bucket,
+    monkeypatch: pytest.MonkeyPatch,
+    tenant_days: int | None,
+    setting: str | None,
+    kept: int,
+) -> None:
+    monkeypatch.delenv(retention.RETENTION_DAYS_ENV, raising=False)
+    monkeypatch.delenv(retention.TRACE_RETENTION_DAYS_ENV, raising=False)
+    if setting is not None:
+        monkeypatch.setenv(retention.TRACE_RETENTION_DAYS_ENV, setting)
+    row = _recorded_trace(
+        api_client, migrated_engine, seed, bucket, artifact_retention_days=tenant_days
+    )
+    assert row.retention_until is not None
+    assert row.retention_until - row.created_at == timedelta(days=kept)
+
+    with Session(migrated_engine) as session, session.begin():
+        session.execute(
+            update(Artifact).values(retention_until=func.now() - timedelta(minutes=11))
+        )
+    auth = _give_key(migrated_engine, "job:read", "trace:read")
+    assert _download(api_client, row.id, auth).status_code == 404
+    ArtifactCleanUp(create_session_factory(migrated_engine), bucket.store())()
+    assert _rows(migrated_engine) == []
+    assert row.object_key not in bucket.names()
+
+
+def test_a_trace_nobody_confirmed_is_cleaned_up(
+    api_client: TestClient,
+    seed: Seed,
+    migrated_engine: Engine,
+    bucket: Bucket,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = bucket.store()
+    _use(api_client, store)
+    _traces(migrated_engine)
+    with _connect(api_client) as websocket:
+        execution = _finish(api_client, websocket, seed)
+        [link] = _ask(websocket, seed, _trace(execution))
+        put(link["url"], TRACE)
+    clean_up = ArtifactCleanUp(create_session_factory(migrated_engine), store)
+    clean_up()
+    assert len(bucket.names()) == 1  # it may still be confirmed
+
+    monkeypatch.setattr(retention, "UPLOAD_KEPT_FOR", timedelta(seconds=-60))
+    clean_up()
+
+    assert bucket.names() == set()
+
+
+class _SlowTraces(_Slow):
+    """Only reading a trace waits."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.at_once = 0
+        self.most = 0
+        self.lock = threading.Lock()
+
+    def take(
+        self, key: str, *args: Any, size_bytes: int, checksum: str
+    ) -> StoredObject:
+        if args[0] is not TRACE_RULES:
+            return StoredObject(size_bytes, checksum, "artifacts")
+        with self.lock:
+            self.at_once += 1
+            self.most = max(self.most, self.at_once)
+        try:
+            return super().take(key, *args, size_bytes=size_bytes, checksum=checksum)
+        finally:
+            with self.lock:
+                self.at_once -= 1
+
+
+def test_traces_hold_up_neither_each_others_log_nor_the_other_requests(
+    api_client: TestClient, seed: Seed, migrated_engine: Engine
+) -> None:
+    """Four traces are being checked, two at a time, and storage is slow."""
+    store = _SlowTraces()
+    _use(api_client, store)
+    _traces(migrated_engine)
+    requests = cast(Any, api_client.app).state
+    with _connect(api_client) as websocket:
+        execution = _finish(api_client, websocket, seed)
+        # Not from this worker, which may have only four requests open.
+        portal = api_client.portal
+        assert portal is not None
+
+        def occupy() -> None:
+            for _ in range(4):
+                requests.job_artifacts.start(
+                    job_artifacts.steps_for(
+                        "job.artifacts.uploaded",
+                        create_session_factory(migrated_engine),
+                        _principal(migrated_engine, seed),
+                        cast(ArtifactStore, store),
+                        uuid4(),
+                        JobArtifactsPayload.model_validate(_trace(execution)),
+                    ),
+                    _ignore,
+                    worker_id=uuid4(),
+                    job_id=seed.job_id,
+                )
+
+        requests.job_artifacts = JobArtifacts()
+        portal.call(occupy)
+        _wait_until(migrated_engine, lambda _: store.at_once == 2)
+
+        # A log on its own is recorded, and answered.
+        sent = _send(websocket, seed, "job.artifacts.uploaded", _both(execution))
+        _wait_until(
+            migrated_engine,
+            lambda _: [row.artifact_type for row in _rows(migrated_engine)] == ["log"],
+        )
+        _confirm(websocket, seed, _files(execution))
+        assert store.most == 2
+
+        store.answers.set()
+        assert _answer(websocket, "job.report.ack")["message_id"] == sent
+        _wait_until(migrated_engine, lambda _: requests.job_artifacts.pending == 0)
+
+    assert store.most == 2
+    assert {row.artifact_type for row in _rows(migrated_engine)} == {"log", "trace"}
+
+
+async def _ignore(message: object) -> None:
+    del message
+
+
+def test_a_trace_that_could_not_be_read_is_not_answered(
+    api_client: TestClient, seed: Seed, migrated_engine: Engine, lines: Lines
+) -> None:
+    """Its log is recorded all the same, and the worker says both again."""
+    store = _SlowTraces()
+    store.answers.set()
+    store.error = StorageUnavailableError("down")
+    _use(api_client, store)
+    _traces(migrated_engine)
+    with _connect(api_client) as websocket:
+        execution = _finish(api_client, websocket, seed)
+        _send(websocket, seed, "job.artifacts.uploaded", _both(execution))
+        _wait_until(
+            migrated_engine, lambda _: "its worker will ask again" in lines.text
+        )
+        assert [row.artifact_type for row in _rows(migrated_engine)] == ["log"]
+        store.error = None
+        # The next message from the server is the answer to this one.
+        _confirm(websocket, seed, _both(execution))
+
+    assert len(_rows(migrated_engine)) == 2
+
+
+class _LogsUnreadable(_SlowTraces):
+    def take(
+        self, key: str, *args: Any, size_bytes: int, checksum: str
+    ) -> StoredObject:
+        if self.error is not None and args[0] is RULES:
+            raise self.error
+        return StoredObject(size_bytes, checksum, "artifacts")
+
+
+def test_a_log_that_could_not_be_read_is_not_answered_for_by_the_trace(
+    api_client: TestClient, seed: Seed, migrated_engine: Engine, lines: Lines
+) -> None:
+    """An answer would make the worker forget both."""
+    store = _LogsUnreadable()
+    store.error = StorageUnavailableError("down")
+    _use(api_client, store)
+    _traces(migrated_engine)
+    requests = cast(Any, api_client.app).state
+    with _connect(api_client) as websocket:
+        execution = _finish(api_client, websocket, seed)
+        _send(websocket, seed, "job.artifacts.uploaded", _both(execution))
+        _wait_until(
+            migrated_engine, lambda _: "its worker will ask again" in lines.text
+        )
+        _wait_until(migrated_engine, lambda _: requests.job_artifacts.pending == 0)
+        store.error = None
+        # The next message from the server is the answer to this one.
+        _confirm(websocket, seed, _both(execution))
+
+    assert len(_rows(migrated_engine)) == 2
+
+
+def test_the_rules_of_a_trace() -> None:
+    """The numbers the owner approved."""
+    assert TRACE_RULES.max_bytes == 50 * 1024 * 1024
+    assert TRACE_RULES.deadline_seconds == 120
+    assert job_artifacts.CONCURRENT_LARGE_FILES == 2

@@ -22,6 +22,7 @@ import httpx2
 import pytest
 import uvicorn
 from browserfleet import (
+    APIError,
     AuthenticationError,
     BrowserFleet,
     ConflictError,
@@ -174,6 +175,26 @@ class _LoseFirstAnswer(httpx2.BaseTransport):
 
     def close(self) -> None:
         self.inner.close()
+
+
+def test_a_job_that_is_too_large_is_refused_and_says_so(server: Server) -> None:
+    """The client is still sending when the answer comes, and must not lose it."""
+    _register_workflow(server)
+    with server.client() as client, pytest.raises(APIError) as caught:
+        _create(client, input={"text": "x" * 20_000_000}, idempotency_key="record-1")
+
+    error = caught.value
+    assert (error.status_code, error.code) == (413, "PAYLOAD_TOO_LARGE")
+    assert error.details == {"max_bytes": 1024 * 1024}
+    assert error.request_id
+    assert not error.outcome_unknown
+    assert error.idempotency_key == "record-1"
+    assert _job_count(server) == 0
+
+    # The key was not used up, and the client goes on working.
+    with server.client() as client:
+        _create(client, idempotency_key="record-1")
+    assert _job_count(server) == 1
 
 
 def test_submit_replay_and_key_reuse(server: Server) -> None:
@@ -433,13 +454,35 @@ def test_artifacts_without_storage_say_so(server: Server) -> None:
     assert caught.value.code == "ARTIFACT_STORAGE_UNAVAILABLE"
 
 
-def _add_artifact(server: Server, job_id: Any, data: bytes, key: str) -> Any:
+def test_a_trace_needs_a_key_with_its_scope(server: Server) -> None:
+    """The permission is asked for before storage, which this server does not have."""
+    _register_workflow(server)
+    with Session(server.engine) as session:
+        for key in session.scalars(select(ApiKey).where(ApiKey.name == READER_KEY)):
+            key.scopes = ["job:read", "trace:read"]
+        session.commit()
+    with server.client() as client:
+        job = _create(client)
+        trace_id = _add_artifact(server, job.id, b"PK", "tenants/unused", kind="trace")
+        [trace] = client.artifacts.list(job.id)
+        assert (trace.id, trace.artifact_type) == (trace_id, "trace")
+        with pytest.raises(PermissionDeniedError) as refused:
+            client.artifacts.download_url(trace_id)
+    assert refused.value.code == "INSUFFICIENT_SCOPE"
+    with server.client(READER_KEY) as reader, pytest.raises(ServerError) as caught:
+        reader.artifacts.download_url(trace_id)
+    assert caught.value.code == "ARTIFACT_STORAGE_UNAVAILABLE"
+
+
+def _add_artifact(
+    server: Server, job_id: Any, data: bytes, key: str, *, kind: str = "screenshot"
+) -> Any:
     with Session(server.engine) as session:
         job = session.scalars(select(Job).where(Job.id == job_id)).one()
         artifact = Artifact(
             tenant_id=job.tenant_id,
             job_id=job.id,
-            artifact_type="screenshot",
+            artifact_type=kind,
             object_key=key,
             content_type="image/png",
             size_bytes=len(data),

@@ -47,14 +47,18 @@ class Artifacts:
     def list(self, job_id: UUID | str) -> builtins.list[Artifact]:
         """All artifacts of a job.
 
-        A screenshot and the job log are recorded shortly after the job finishes,
-        so they can be missing just after ``jobs.wait`` returns.
+        A screenshot, the job log and a trace are recorded shortly after the job
+        finishes, so they can be missing just after ``jobs.wait`` returns.
         """
         path = f"api/v1/jobs/{resource_id(job_id)}/artifacts"
         return parse_body(self._transport.request("GET", path), ArtifactList).items
 
     def download_url(self, artifact_id: UUID | str) -> DownloadLink:
-        """A short-lived link. It needs no API key, so treat it as a secret."""
+        """A short-lived link. It needs no API key, so treat it as a secret.
+
+        For a trace, the client's API key must have ``trace:read`` as well as
+        ``job:read``; otherwise this raises ``PermissionDeniedError``.
+        """
         path = f"api/v1/artifacts/{resource_id(artifact_id)}/download-url"
         return parse_body(self._transport.request("GET", path), DownloadLink)
 

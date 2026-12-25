@@ -22,6 +22,7 @@ from typing import Any
 import psutil
 
 from browserfleet_worker.agent.execution_manager import ExecutionManager
+from browserfleet_worker.capture_folder import CaptureFolders
 from browserfleet_worker.client import WorkerClient
 from browserfleet_worker.config import WorkerConfig, load_config
 from browserfleet_worker.debug_switches import remove_debug_switches
@@ -344,6 +345,8 @@ def _on_windows() -> bool:
 async def _run(config_path: Path, shutdown: _Shutdown) -> None:
     config = load_config(config_path)
     set_worker_identity(config.worker_id, config.credential.get_secret_value())
+    # Before anything can fail: they can hold passwords.
+    CaptureFolders(config.worker_id).sweep()
     log = logging.getLogger(__name__)
     viewer = os.environ.get("BROWSERFLEET_VIEWER") == "1"
     if config.environment == "windows_native":

@@ -7,13 +7,17 @@ import logging
 import traceback
 from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from playwright.async_api import Browser, BrowserContext, Page
 
+from browserfleet_worker.agent.artifact_uploader import StoredFile
 from browserfleet_worker.agent.run_steps import begin_step, fail_open_steps
+from browserfleet_worker.agent.trace_recorder import TraceRecorder, trace_wanted
+from browserfleet_worker.capture_folder import CaptureFolders
 from browserfleet_worker.environments.base import (
     BrowserEnvironment,
     DisplayUnavailable,
@@ -134,6 +138,7 @@ class ExecutionResult:
     cancelled: bool = False  # stopped on request: neither a result nor a failure
     workflow_started: bool = False
     browser_launch_ms: int | None = None  # None if the browser did not start
+    trace: StoredFile | None = None  # whoever gets the result has to discard it
 
 
 class ExecutionManager:
@@ -162,6 +167,7 @@ class ExecutionManager:
         report: ProgressReporter | None = None,
         shutdown: asyncio.Event | None = None,
         cancel: asyncio.Event | None = None,
+        captures: CaptureFolders | None = None,
     ) -> ExecutionResult:
         """Execute a dispatched job to completion or structured failure.
 
@@ -178,6 +184,8 @@ class ExecutionManager:
         Whichever of ``shutdown``, ``cancel`` and the job's deadline comes first is
         the one reported. However the job ends, a browser that does not close within
         ``_CLOSE_SECONDS`` is killed, so that the job is reported.
+
+        A trace is recorded in a folder of ``captures``, if the dispatch wants one.
         """
         started_at = datetime.now(UTC)
         workflow_started = False
@@ -228,10 +236,29 @@ class ExecutionManager:
         context: BrowserContext | None = None
         page: Page | None = None
         launching: asyncio.Task[Browser] | None = None
+        trace: TraceRecorder | None = None
+        traces_dir: Path | None = None
         came_first: list[asyncio.Event] = []
         timeout_seconds = dispatch.execution.timeout_seconds
         policy = dispatch.artifact_policy.screenshots
         deadline = asyncio.timeout(timeout_seconds)
+
+        async def with_trace(ended: ExecutionResult) -> ExecutionResult:
+            """The outcome, already settled, with the trace if it is to be kept."""
+            if trace is None:
+                return ended
+            if dispatch.artifact_policy.trace != "always" and (
+                ended.cancelled or ended.success
+            ):
+                trace.not_wanted(
+                    # Not "the run": its result can still be refused as too large.
+                    "the run was cancelled"
+                    if ended.cancelled
+                    else "the workflow succeeded"
+                )
+                return ended
+            return replace(ended, trace=await trace.save(shutdown))
+
         try:
             # The cancel is named first: set together, it wins.
             async with (
@@ -240,6 +267,11 @@ class ExecutionManager:
                 ),
                 deadline,
             ):
+                if captures is not None and trace_wanted(dispatch):
+                    trace = TraceRecorder(
+                        captures, self._environment.browser_proxies()
+                    )
+                    traces_dir = await trace.prepare()
                 launch = begin_step("browser_launch")
                 await self._environment.start()
                 # Its own task: interrupted, the driver may still finish the launch,
@@ -248,6 +280,7 @@ class ExecutionManager:
                     self._environment.launch_browser(
                         browser_name=dispatch.execution.browser,
                         headless=dispatch.execution.mode == "headless",
+                        traces_dir=traces_dir,
                     )
                 )
                 browser = await asyncio.shield(launching)
@@ -266,6 +299,8 @@ class ExecutionManager:
                     )
                 context = await self._environment.create_context(browser)
                 assert context is not None
+                if trace is not None:
+                    await trace.start(context)
                 page = await context.new_page()
                 if report is not None:
                     await report(25, "browser ready")
@@ -279,7 +314,7 @@ class ExecutionManager:
             screenshot = (
                 await self._screenshot(page, shutdown) if policy == "always" else None
             )
-            return outcome(result=result, screenshot=screenshot)
+            return await with_trace(outcome(result=result, screenshot=screenshot))
         except Exception as error:
             fail_open_steps()
             # Decided here, before any await: a shutdown or a cancel that arrives
@@ -296,7 +331,7 @@ class ExecutionManager:
                     f"execution exceeded deadline of {timeout_seconds} seconds",
                 )
             elif cancelled:
-                return outcome(error=_CANCELLED, cancelled=True)
+                return await with_trace(outcome(error=_CANCELLED, cancelled=True))
             elif stopping:
                 # Includes a browser that Ctrl+C killed before the cancel landed.
                 failure = (
@@ -350,13 +385,15 @@ class ExecutionManager:
             screenshot = None
             if policy != "never" and failure[0] != "WORKER_SHUTDOWN":
                 screenshot = await self._screenshot(page, shutdown)
-            return outcome(error=failure, screenshot=screenshot)
+            return await with_trace(outcome(error=failure, screenshot=screenshot))
         finally:
             if browser is not None:
                 closing = begin_step("browser_close")
                 closing.done(ok=await self._close_browser(context, browser, shutdown))
             elif launching is not None:
                 await self._close_late_browser(launching, shutdown)
+            if trace is not None:
+                await trace.clean(shutdown)
 
     async def _close_late_browser(
         self, launching: asyncio.Task[Browser], shutdown: asyncio.Event | None

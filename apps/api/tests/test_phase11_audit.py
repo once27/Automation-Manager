@@ -404,6 +404,11 @@ def _cli_retention(world: World) -> tuple[UUID, dict[str, Any]]:
     }
 
 
+def _cli_capture(world: World) -> tuple[UUID, dict[str, Any]]:
+    world.cli("set-artifact-capture", "--traces", "on")
+    return world.tenant_id, {"old_traces": False, "new_traces": True}
+
+
 def _cli_key(world: World) -> tuple[UUID, dict[str, Any]]:
     """For a tenant that exists, so that this is the only row."""
     world.cli(
@@ -486,13 +491,31 @@ def _cli_revoke_credential(world: World) -> tuple[UUID, dict[str, Any]]:
     return worker_id, {"credential_id": credential_id}
 
 
+def _cli_suspend(world: World) -> tuple[UUID, dict[str, Any]]:
+    world.worker(status="ONLINE", connection_id=uuid4())
+    world.worker()  # not connected
+    world.cli("suspend-tenant")
+    return world.tenant_id, {"open_connections": 1}
+
+
+def _cli_resume(world: World) -> tuple[UUID, dict[str, Any]]:
+    """Suspended with SQL, so that this is the only row."""
+    with world.factory.begin() as session:
+        session.execute(update(Tenant).values(status="suspended"))
+    world.cli("resume-tenant")
+    return world.tenant_id, {}
+
+
 CLI_CASES: dict[Action, Case] = {
+    Action.TENANT_SUSPENDED: _cli_suspend,
+    Action.TENANT_RESUMED: _cli_resume,
     Action.WORKER_CREDENTIAL_ROTATED: _cli_rotate_credential,
     Action.WORKER_CREDENTIAL_REVOKED: _cli_revoke_credential,
     Action.API_KEY_ROTATED: _cli_rotate_key,
     Action.API_KEY_REVOKED: _cli_revoke_key,
     Action.TENANT_JOB_LIMIT_CHANGED: _cli_limit,
     Action.TENANT_ARTIFACT_RETENTION_CHANGED: _cli_retention,
+    Action.TENANT_ARTIFACT_CAPTURE_CHANGED: _cli_capture,
     Action.API_KEY_CREATED: _cli_key,
     Action.WORKER_REGISTERED: _cli_provision,
     Action.WORKER_POOL_CHANGED: _cli_move,
@@ -531,8 +554,9 @@ def test_every_administrative_action_writes_one_row(
 
 
 def test_every_action_has_a_case() -> None:
-    # A new tenant has two rows, so it has a test of its own, below.
-    cases = {*HTTP_CASES, *CLI_CASES, Action.TENANT_CREATED}
+    # A new tenant has two rows, so it has a test of its own, below. Old jobs are deleted
+    # by the scheduler: ``test_phase9_log_expiry.py``.
+    cases = {*HTTP_CASES, *CLI_CASES, Action.TENANT_CREATED, Action.JOB_DELETED}
     assert set(Action) == cases == set(SPECS)
 
 
@@ -602,7 +626,12 @@ def _state(world: World) -> list[tuple[Any, ...]]:
             for f in session.scalars(select(WorkflowFamily).order_by(WorkflowFamily.id))
         ]
         found += [
-            (t.id, t.max_concurrent_jobs, t.artifact_retention_days)
+            (
+                t.id,
+                t.max_concurrent_jobs,
+                t.artifact_retention_days,
+                t.capture_traces,
+            )
             for t in session.scalars(select(Tenant).order_by(Tenant.id))
         ]
         for model in (OutboxEvent, Workflow, ApiKey, AuditLog):
@@ -733,8 +762,10 @@ def test_an_unchanged_setting_leaves_no_row(world: World) -> None:
     world.http("POST", f"/workflows/{family_id}/disable", 204)
     world.cli("set-tenant-limit", "--max-concurrent-jobs", "3")
     world.cli("set-artifact-retention", "--days", "5")
+    world.cli("set-artifact-capture", "--traces", "off")  # as it is from the start
+    world.cli("set-artifact-capture", "--traces", "on")
     before = [row.id for row in world.rows()]
-    assert len(before) == 3
+    assert len(before) == 4
 
     world.http("POST", f"/workflows/{family_id}/disable", 204)
     world.http("PUT", f"/workers/{worker_id}/pool", 200, json={"pool_id": str(pool_id)})
@@ -744,6 +775,7 @@ def test_an_unchanged_setting_leaves_no_row(world: World) -> None:
     world.cli("set-worker-region", *worker, "--region", "eu")
     world.cli("set-tenant-limit", "--max-concurrent-jobs", "3")
     world.cli("set-artifact-retention", "--days", "5", "--apply-to-existing")
+    world.cli("set-artifact-capture", "--traces", "on")
     assert [row.id for row in world.rows()] == before
 
 

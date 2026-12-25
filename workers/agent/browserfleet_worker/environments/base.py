@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from pathlib import Path
 from typing import Any
 from uuid import UUID
 
@@ -42,8 +43,13 @@ class BrowserEnvironment(ABC):
         browser_name: str = "chromium",
         headless: bool = True,
         extra_args: list[str] | None = None,
+        traces_dir: Path | None = None,
     ) -> Any:
-        """Launch a browser process."""
+        """Launch a browser process.
+
+        ``traces_dir`` is where traces are recorded. The caller has to empty it:
+        Playwright removes only a folder of its own choosing.
+        """
         raise NotImplementedError
 
     @abstractmethod
@@ -86,6 +92,14 @@ class BrowserEnvironment(ABC):
         Optional: by default the whole text.
         """
         return str(error)
+
+    def browser_proxies(self) -> list[tuple[str, int | None]]:
+        """The host and port of each proxy that job pages may go through, in every
+        spelling: a trace is cleared of them before the tenant gets it.
+
+        Optional: by default there is none.
+        """
+        return []
 
     @abstractmethod
     async def capture_screenshot(self, page: Any) -> bytes | None:

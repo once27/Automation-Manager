@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+import io
 import json
 import logging
 import os
@@ -9,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+import zipfile
 from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
@@ -78,8 +80,11 @@ class _RecordingEnvironment(DockerLinuxEnvironment):
         browser_name: str = "chromium",
         headless: bool = True,
         extra_args: list[str] | None = None,
+        traces_dir: Path | None = None,
     ) -> Browser:
-        browser = await super().launch_browser(browser_name, headless, extra_args)
+        browser = await super().launch_browser(
+            browser_name, headless, extra_args, traces_dir
+        )
         self.browsers.append(browser)
         return browser
 
@@ -787,6 +792,61 @@ def test_every_run_leaves_a_log_the_tenant_can_download(
     assert demo_url.encode() not in content
     assert b"div[" not in content
     assert b"BrowserFleet demo" not in content
+
+
+def test_an_allowed_tenant_gets_a_trace_of_a_failed_job(
+    api: httpx2.Client, worker: UUID, demo_url: str, database_url: str
+) -> None:
+    del worker
+    if not os.environ.get("BROWSERFLEET_TEST_ARTIFACT_ENDPOINT"):
+        pytest.skip("set BROWSERFLEET_TEST_ARTIFACT_ENDPOINT to run the MinIO test")
+    reader = f"bf_{uuid4().hex}"
+    broken = {"extract_selector": "div["}
+
+    def types(job: dict[str, Any]) -> list[str]:
+        items = api.get(f"/api/v1/jobs/{job['id']}/artifacts").json()["items"]
+        return sorted(item["artifact_type"] for item in items)
+
+    # Nobody has allowed it, so the policy's default, on_failure, records nothing.
+    before, _ = _run_job(api, "demo_extraction", demo_url, extra_input=broken)
+    _wait_for(lambda: types(before) == ["log", "screenshot"], "the log")
+
+    engine = create_engine(database_url)
+    with Session(engine) as session, session.begin():
+        tenant = session.scalars(select(Tenant)).one()
+        tenant.capture_traces = True
+        session.add(
+            ApiKey(
+                tenant_id=tenant.id,
+                name="reader",
+                key_prefix=reader[:16],
+                secret_hash=hashlib.sha256(reader.encode()).hexdigest(),
+                scopes=["job:read", "trace:read"],
+            )
+        )
+    engine.dispose()
+    succeeded, _ = _run_job(api, "demo_extraction", demo_url)
+    failed, attempt = _run_job(api, "demo_extraction", demo_url, extra_input=broken)
+
+    assert (succeeded["status"], failed["status"]) == ("SUCCEEDED", "FAILED")
+    _wait_for(lambda: types(failed) == ["log", "screenshot", "trace"], "the trace")
+    # Its files were sent before those of the failed job.
+    assert types(succeeded) == ["log"]
+    assert types(before) == ["log", "screenshot"]
+    items = api.get(f"/api/v1/jobs/{failed['id']}/artifacts").json()["items"]
+    [trace] = [item for item in items if item["artifact_type"] == "trace"]
+    assert trace["attempt_id"] == attempt["id"]
+    assert trace["retention_until"] is not None
+    link = f"/api/v1/artifacts/{trace['id']}/download-url"
+    assert api.get(link).status_code == 403
+    answer = api.get(link, headers={"Authorization": f"Bearer {reader}"})
+    content = httpx2.get(answer.json()["url"]).content
+    assert trace["checksum"] == f"sha256:{hashlib.sha256(content).hexdigest()}"
+    with zipfile.ZipFile(io.BytesIO(content)) as archive:
+        assert archive.testzip() is None
+        names = archive.namelist()
+        steps = b"".join(archive.read(n) for n in names if n.endswith(".trace"))
+    assert demo_url.encode() in steps  # it is a trace of this run
 
 
 def test_source_code_in_the_input_is_only_data(

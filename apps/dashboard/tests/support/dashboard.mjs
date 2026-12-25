@@ -101,5 +101,5 @@ export async function startDashboard(env = {}, { command = "dev" } = {}) {
     );
   }
 
-  return { get, stop, output };
+  return { base, get, stop, output };
 }

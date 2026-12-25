@@ -7,6 +7,7 @@ one that is younger than the period, one that something still names, and the who
 history of every job that stays.
 """
 
+import json
 import logging
 import os
 import signal
@@ -26,6 +27,7 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from alembic.script import ScriptDirectory
+from browserfleet_api import structured_logs
 from browserfleet_api.audit.actions import Action
 from browserfleet_api.audit.log import SYSTEM, record
 from browserfleet_api.db.models import (
@@ -481,7 +483,8 @@ def test_a_retry_that_waited_for_the_delete_is_answered_not_found(
     assert answer.status_code == 404, answer.text
     assert answer.json()["error"]["code"] == "JOB_NOT_FOUND"
     assert _history(world.factory) == {}
-    assert world.rows() == []  # nothing was changed, so no audit entry
+    # The retry changed nothing, so it has no audit entry.
+    assert [row.action for row in world.rows()] == ["job.deleted"]
 
 
 def test_a_deleted_job_is_not_found_and_frees_its_idempotency_key(
@@ -651,11 +654,17 @@ def test_a_pass_goes_on_past_pages_of_jobs_that_stay(
         assert _one_pass(factory, limit=2) == 10
         assert _one_pass(factory, limit=2) == 0
     assert _jobs(factory) == named
+    stay = (
+        "5 job(s) that ended more than 7 day(s) ago stay for now, because an artifact "
+        "or a session lease still names them; the logs of 0 of them expire now"
+    )
     assert [r.getMessage() for r in caplog.records] == [
         (
             "deleted 10 job(s) that ended more than 7 day(s) ago, with their events and "
             "attempts"
-        )
+        ),
+        stay,
+        stay,
     ]
 
 
@@ -684,37 +693,264 @@ def _until(condition: Callable[[], bool], what: str) -> None:
         time.sleep(0.02)
 
 
+@contextmanager
+def _running(factory: Factory, **values: Any) -> Generator[None]:
+    """``run_retention`` on a thread; leaving must not wait out the interval."""
+    stop = threading.Event()
+    options: dict[str, Any] = {"days": 7, "interval": 30, "retry": 0.02, "pause": 0}
+    thread = threading.Thread(
+        target=run_retention, args=(factory, stop), kwargs={**options, **values}
+    )
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join(5)
+    assert not thread.is_alive()
+
+
+def _makers(factory: Factory, count: int) -> list[Maker]:
+    """Tenants with one old job each, in the order a pass takes them."""
+    makers = sorted(
+        (Maker.new(factory) for _ in range(count)), key=lambda maker: maker.tenant_id
+    )
+    for maker in makers:
+        maker.job()
+    return makers
+
+
+def _named(caplog: pytest.LogCaptureFixture) -> list[UUID]:
+    """The tenants the log names, one for each line that does."""
+    return [
+        record.__dict__["tenant_id"]
+        for record in caplog.records
+        if "tenant_id" in record.__dict__
+    ]
+
+
 def test_it_survives_an_outage(
-    maker: Maker,
     factory: Factory,
+    migrated_engine: Engine,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    maker.job()
-    failures = [0]
+    """It begins during a batch: one try and one line, not one for each tenant."""
+    _makers(factory, 3)
+    away = threading.Event()
+    tried: list[UUID] = []
+    refused: list[str] = []
 
-    def failing(*args: Any, **values: Any) -> Any:
-        if failures[0] < 3:
-            failures[0] += 1
+    def failing(factory: Factory, tenant_id: UUID, **values: Any) -> Any:
+        tried.append(tenant_id)
+        if len(tried) == 1:
+            away.set()
             raise RuntimeError("database is away")
-        return delete_batch(*args, **values)
+        return delete_batch(factory, tenant_id, **values)
+
+    def refuse(_c: Any, _cur: Any, sql: str, *_: Any) -> None:
+        if away.is_set():
+            refused.append(sql)
+            raise RuntimeError("database is away")
 
     monkeypatch.setattr(retention, "delete_batch", failing)
-    stop = threading.Event()
-    options = {"days": 7, "interval": 30, "retry": 0.02, "pause": 0}
-    thread = threading.Thread(
-        target=run_retention, args=(factory, stop), kwargs=options
-    )
-    with caplog.at_level(logging.INFO, logger=retention.__name__):
-        thread.start()
-        _until(lambda: "works again" in caplog.text, "a pass that works")
-        stop.set()
-        thread.join(5)
-    assert not thread.is_alive()  # it does not wait out the interval
+    event.listen(migrated_engine, "before_cursor_execute", refuse)
+    try:
+        with (
+            caplog.at_level(logging.INFO, logger=retention.__name__),
+            _running(factory),
+        ):
+            _until(lambda: len(refused) >= 4, "a few passes in the outage")
+            assert len(tried) == 1
+            away.clear()
+            _until(lambda: "works again" in caplog.text, "a pass that works")
+    finally:
+        event.remove(migrated_engine, "before_cursor_execute", refuse)
     assert _jobs(factory) == set()
     messages = [r.getMessage() for r in caplog.records]
     assert messages[0].startswith("deleting old jobs failed; scheduling goes on")
     assert len(messages) == 3
+    assert _named(caplog) == []
+
+
+def test_a_tenant_that_always_fails_does_not_stop_the_others(
+    factory: Factory,
+    migrated_engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The first one's statement runs into the time limit, at every pass."""
+    monkeypatch.setattr(retention, "STATEMENT_SECONDS", 1.0)
+    first, *_ = _makers(factory, 3)
+    [stuck] = [job for job in _jobs(factory) if _owner(factory, job) == first.tenant_id]
+    with (
+        caplog.at_level(logging.INFO, logger=retention.__name__),
+        migrated_engine.connect() as blocker,
+    ):
+        blocker.execute(
+            text("SELECT id FROM job_events WHERE tenant_id = :tenant FOR UPDATE"),
+            {"tenant": first.tenant_id},
+        )
+        with _running(factory):
+            _until(lambda: _jobs(factory) == {stuck}, "the other tenants' jobs to go")
+            _until(lambda: "for some tenants" in caplog.text, "the end of the pass")
+            assert _history(factory) == {stuck: (2, 1)}
+            blocker.rollback()
+            _until(lambda: "works again" in caplog.text, "a pass that works")
+    assert _jobs(factory) == set()
+    assert _named(caplog) == [first.tenant_id]
+    [line] = [r for r in caplog.records if "tenant_id" in r.__dict__]
+    written = json.loads(structured_logs._JsonFormatter("scheduler").format(line))
+    assert written["tenant_id"] == str(first.tenant_id)
+    assert written["exception"][0]["sqlstate"] == "57014"  # the time limit
+    assert "message" not in written["exception"][0]  # it would quote the statement
+
+
+def _owner(factory: Factory, job_id: UUID) -> UUID:
+    with factory() as session:
+        return session.get_one(Job, job_id).tenant_id
+
+
+def test_many_failing_tenants_end_a_pass_but_keep_nobody_from_a_turn(
+    factory: Factory, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(retention, "MAX_FAILED_TENANTS", 2)
+    a, b, c, d = (maker.tenant_id for maker in _makers(factory, 4))
+    bad = {a, b, c}
+    tried: list[UUID] = []
+
+    def failing(factory: Factory, tenant_id: UUID, **values: Any) -> Any:
+        tried.append(tenant_id)
+        if tenant_id in bad:
+            raise RuntimeError("too slow")
+        return delete_batch(factory, tenant_id, **values)
+
+    monkeypatch.setattr(retention, "delete_batch", failing)
+    state = retention.PassState()
+
+    def failed_pass() -> list[UUID]:
+        tried.clear()
+        with pytest.raises(retention.TenantsFailedError):
+            _one_pass(factory, state=state)
+        return list(tried)
+
+    with caplog.at_level(logging.INFO, logger=retention.__name__):
+        assert failed_pass() == [a, b]
+        assert failed_pass() == [c, d, a]
+        assert failed_pass() == [b, c]
+        assert _named(caplog) == [a, b]  # each once, and no more than two
+        bad.clear()
+        assert _one_pass(factory, state=state) == 3
+        assert _jobs(factory) == set()
+        bad.add(c)
+        failed_pass()
+        assert _named(caplog) == [a, b, c]
+
+
+def test_a_stop_during_a_failure_tries_no_other_tenant(
+    factory: Factory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    makers = _makers(factory, 3)
+    stop = threading.Event()
+    tried: list[UUID] = []
+
+    def failing(_factory: Factory, tenant_id: UUID, **_: Any) -> Any:
+        tried.append(tenant_id)
+        stop.set()
+        raise RuntimeError("cut off")
+
+    monkeypatch.setattr(retention, "delete_batch", failing)
+    with pytest.raises(retention.TenantsFailedError):
+        delete_expired_jobs(factory, stop, days=7, pause=0)
+    assert tried == [makers[0].tenant_id]
+
+
+@pytest.mark.parametrize("failing", [1, 2])
+def test_a_few_failing_tenants_do_not_hide_that_all_fail(
+    factory: Factory,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    failing: int,
+) -> None:
+    """The database answers, but no tenant can be cleaned, as with a locked table."""
+    monkeypatch.setattr(retention, "MAX_FAILED_TENANTS", 2)
+    tenants = [maker.tenant_id for maker in _makers(factory, 4)]
+    bad = set(tenants[-failing:])
+
+    def batch(factory: Factory, tenant_id: UUID, **values: Any) -> Any:
+        if tenant_id in bad:
+            raise RuntimeError("no permission")
+        return delete_batch(factory, tenant_id, **values)
+
+    # What happens after each pass; two of each kind, the second says nothing.
+    after = [lambda: None, lambda: bad.update(tenants), lambda: None, bad.clear]
+    stop = threading.Event()
+
+    class Stop:
+        def is_set(self) -> bool:
+            return stop.is_set()
+
+        def wait(self, seconds: float) -> None:
+            if seconds == 0:  # between two batches
+                return
+            if after:
+                after.pop(0)()
+            else:
+                stop.set()
+
+    monkeypatch.setattr(retention, "delete_batch", batch)
+    ending: Any = Stop()
+    with caplog.at_level(logging.INFO, logger=retention.__name__):
+        run_retention(factory, ending, days=7, pause=0)
+    tail = "; scheduling goes on, retrying every 300 s"
+    lines = [r for r in caplog.records if "tenant_id" not in r.__dict__]
+    assert [m for r in lines if "job(s)" not in (m := r.getMessage())] == [
+        f"deleting old jobs failed for some tenants{tail}",
+        f"deleting old jobs failed for many tenants, perhaps all{tail}",
+        "deleting old jobs works again",
+    ]
+    assert len(_named(caplog)) == 2
+    assert _jobs(factory) == set()
+
+
+@pytest.mark.parametrize("stopped", [False, True])
+def test_a_failing_tenant_does_not_hide_an_outage(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, stopped: bool
+) -> None:
+    some, all_ = retention.TenantsFailedError("one"), RuntimeError("database is away")
+    passes: list[Exception | None] = [some, some, all_, all_, some, None]
+    stop = threading.Event()
+
+    def one_pass(*_: Any, **__: Any) -> int:
+        result = passes.pop(0)
+        if result is not None:
+            raise result
+        if stopped:  # cut short, so it proves nothing about the tenant
+            stop.set()
+        return 0
+
+    class Stop:
+        """Ends the loop after the last pass, and waits for nothing."""
+
+        def is_set(self) -> bool:
+            return stop.is_set()
+
+        def wait(self, _seconds: float) -> None:
+            if not passes:
+                stop.set()
+
+    monkeypatch.setattr(retention, "delete_expired_jobs", one_pass)
+    unused: Any = None
+    ending: Any = Stop()
+    with caplog.at_level(logging.INFO, logger=retention.__name__):
+        run_retention(unused, ending, days=7)
+    tail = "; scheduling goes on, retrying every 300 s"
+    assert [r.getMessage() for r in caplog.records] == [
+        f"deleting old jobs failed for some tenants{tail}",
+        f"deleting old jobs failed{tail}",
+        f"deleting old jobs failed for some tenants{tail}",
+        *([] if stopped else ["deleting old jobs works again"]),
+    ]
 
 
 def test_scheduling_goes_on_while_a_batch_hangs_and_the_stop_does_not_wait_long(
