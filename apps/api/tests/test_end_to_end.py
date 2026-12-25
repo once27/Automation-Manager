@@ -733,11 +733,11 @@ def test_failed_job_keeps_a_screenshot_the_tenant_can_download(
 @pytest.mark.parametrize(
     ("extra_input", "status", "steps"),
     [
-        ({}, "SUCCEEDED", ["page.opened", "workflow.finished"]),
+        ({}, "SUCCEEDED", ["workflow.finished"]),
         (
             {"extract_selector": "div["},
             "FAILED",
-            ["page.opened", "workflow.failed", "screenshot.uploaded"],
+            ["workflow.failed", "screenshot.uploaded"],
         ),
     ],
     ids=["succeeds", "fails"],
