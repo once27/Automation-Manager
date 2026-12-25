@@ -16,7 +16,7 @@ import os
 import threading
 from collections.abc import Generator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID
@@ -65,6 +65,10 @@ STATEMENT_SECONDS = 5.0
 # How long a stopping scheduler waits for the batch in progress. What is not committed
 # by then is rolled back when the process ends.
 STOP_SECONDS = 5.0
+# A pass ends after this many tenants failed, and the next one goes on behind them: what
+# breaks every tenant, such as a locked table, must not cost a try for each. Also how
+# many failing tenants are named in the log at a time.
+MAX_FAILED_TENANTS = 5
 _LOGGED_EVERY = 100_000
 
 # When a job of a page was last changed, and its ID.
@@ -88,6 +92,23 @@ def job_retention_days() -> int | None:
             f"{MAX_DAYS}, or 0 to keep jobs forever"
         )
     return days
+
+
+class TenantsFailedError(RuntimeError):
+    """The pass went on, but the old jobs of some tenants are still there."""
+
+
+class PassStoppedError(TenantsFailedError):
+    """So many tenants failed that the pass left out the ones after them."""
+
+
+@dataclass(slots=True)
+class PassState:
+    """What one pass leaves for the next."""
+
+    last_failed: UUID | None = None
+    # Failing tenants the log has named; one that works again is taken out.
+    named: set[UUID] = field(default_factory=set[UUID])
 
 
 @dataclass(frozen=True, slots=True)
@@ -248,29 +269,68 @@ def delete_expired_jobs(
     days: int,
     pause: float = PAUSE_SECONDS,
     limit: int = BATCH_SIZE,
+    state: PassState | None = None,
 ) -> int:
-    """One pass over the ended jobs of every tenant, active or not."""
-    deleted = logged = 0
+    """One pass over the ended jobs of every tenant, active or not.
+
+    A tenant that fails does not keep the others from their turn. The pass still ends
+    with ``TenantsFailedError``, or with the database's own error if that does not
+    answer any more.
+    """
+    state = state or PassState()
+    deleted = logged = failed = 0
     try:
         with session_factory() as session:
             tenants = session.scalars(select(Tenant.id).order_by(Tenant.id)).all()
-        for tenant_id in tenants:
+        last = state.last_failed
+        if last is not None:
+            # Behind the one that failed last, so that every tenant gets its turn
+            # however many before it fail.
+            tenants = sorted(tenants, key=lambda tenant_id: tenant_id <= last)
+        for number, tenant_id in enumerate(tenants, 1):
             after: Position | None = None
-            while not stop.is_set():
-                batch = delete_batch(
-                    session_factory, tenant_id, days=days, after=after, limit=limit
-                )
-                deleted += batch.deleted
-                after = batch.last
-                if deleted - logged >= _LOGGED_EVERY:
-                    logger.info("%d old jobs deleted so far", deleted)
-                    logged = deleted
-                if batch.found:
-                    stop.wait(pause)
-                # Unlike old outbox rows, a page of jobs that stay says nothing about
-                # the ones after it.
-                if batch.found < limit:
-                    break
+            try:
+                while not stop.is_set():
+                    batch = delete_batch(
+                        session_factory, tenant_id, days=days, after=after, limit=limit
+                    )
+                    deleted += batch.deleted
+                    after = batch.last
+                    if deleted - logged >= _LOGGED_EVERY:
+                        logger.info("%d old jobs deleted so far", deleted)
+                        logged = deleted
+                    if batch.found:
+                        stop.wait(pause)
+                    # Unlike old outbox rows, a page of jobs that stay says nothing
+                    # about the ones after it.
+                    if batch.found < limit:
+                        state.named.discard(tenant_id)
+                        break
+            except Exception:
+                failed += 1
+                state.last_failed = tenant_id
+                if not stop.is_set():
+                    # Raises in an outage, which is not this tenant's failure.
+                    with session_factory() as session:
+                        session.execute(select(1))
+                if tenant_id not in state.named and (
+                    len(state.named) < MAX_FAILED_TENANTS
+                ):
+                    state.named.add(tenant_id)
+                    logger.exception(
+                        "deleting the old jobs of a tenant failed; not said again "
+                        "until it works",
+                        extra={"tenant_id": tenant_id},
+                    )
+                if failed >= MAX_FAILED_TENANTS and number < len(tenants):
+                    # From inside the handler, so that the log shows the last cause.
+                    raise PassStoppedError(
+                        f"{failed} tenants failed; {len(tenants) - number} not tried"
+                    )
+        if failed:
+            raise TenantsFailedError(
+                f"the old jobs of {failed} tenant(s) could not be deleted"
+            )
     finally:
         if deleted:
             logger.info(
@@ -296,23 +356,31 @@ def run_retention(
 
     A failed pass never ends the loop.
     """
-    failing = False
+    state = PassState()
+    failing: str | None = None
     while not stop.is_set():
         try:
             delete_expired_jobs(
-                session_factory, stop, days=days, pause=pause, limit=limit
+                session_factory, stop, days=days, pause=pause, limit=limit, state=state
             )
-        except Exception:
-            if not failing:  # said once per outage
+        except Exception as error:
+            what = "deleting old jobs failed"
+            if isinstance(error, PassStoppedError):
+                what += " for many tenants, perhaps all"
+            elif isinstance(error, TenantsFailedError):
+                what += " for some tenants"
+            # Said once, and again when it changes: a few tenants that always fail must
+            # not hide what stops all of them, or an outage.
+            if what != failing:
                 logger.exception(
-                    "deleting old jobs failed; scheduling goes on, retrying every %g s",
-                    retry,
+                    "%s; scheduling goes on, retrying every %g s", what, retry
                 )
-            failing = True
+            failing = what
         else:
-            if failing:
+            # A pass that was stopped may not have reached the tenant that failed.
+            if failing and not stop.is_set():
                 logger.info("deleting old jobs works again")
-            failing = False
+            failing = None
         stop.wait(retry if failing else interval)
 
 
