@@ -68,6 +68,7 @@ def default_retention_days() -> int | None:
         days = int(raw)
     except ValueError:
         days = 0
+    # At least a day: the metrics exporter counts the artifacts of the day (ADR-0011).
     if not 1 <= days <= MAX_ARTIFACT_RETENTION_DAYS:
         raise ValueError(
             f"{RETENTION_DAYS_ENV} must be a whole number of days from 1 to "

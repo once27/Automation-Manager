@@ -26,6 +26,7 @@ def _days(value: str) -> int:
         days = int(value)
     except ValueError as error:
         raise argparse.ArgumentTypeError("must be an integer") from error
+    # At least a day: the metrics exporter counts the artifacts of the day (ADR-0011).
     if not 1 <= days <= MAX_ARTIFACT_RETENTION_DAYS:
         raise argparse.ArgumentTypeError(
             f"must be from 1 to {MAX_ARTIFACT_RETENTION_DAYS}"
