@@ -183,13 +183,16 @@ def sockets(targets: str) -> None:
         print(json.dumps(list(pool.map(_connect, found))))
 
 
-def names() -> None:
+def names(also: str = "") -> None:
+    """`also`: a file to add, such as the one that says whom this container asks."""
     found = {}
     for name in NAMES:
         try:
             found[name] = socket.gethostbyname(name)
         except OSError as error:
             found[name] = str(error)
+    if also:
+        found[also] = Path(also).read_text()
     print(json.dumps(found))
 
 
@@ -648,8 +651,24 @@ def faults(check: Check, may_open: "list[tuple[str, int]]") -> None:
     load(text)
 
 
+def without_dns(settings: str) -> str:
+    """Docker's daemon.json without name servers of its own."""
+    kept = json.loads(settings)
+    kept.pop("dns", None)
+    return json.dumps(kept)
+
+
 def loopback_resolver(check: Check) -> None:
-    """A host whose own resolver listens on its loopback, as with dnsmasq."""
+    """A host whose own resolver listens on its loopback, as with dnsmasq.
+
+    Docker asks the host's resolvers only if it has no servers of its own. Some of
+    GitHub's runners give it Azure's, 168.63.129.16, which the stand-in has taken over
+    and where it answers no names (actions/runner-images#15583).
+    """
+    daemon = Path("/etc/docker/daemon.json")
+    settings = daemon.read_text() if daemon.exists() else None
+    own = json.loads(settings).get("dns") if settings is not None else None
+    print(f"note: this runner's Docker has name servers of its own: {own}", flush=True)
     path = Path("/etc/resolv.conf")
     link = os.readlink(path) if path.is_symlink() else None
     before = path.read_bytes()
@@ -658,22 +677,29 @@ def loopback_resolver(check: Check) -> None:
     try:
         # The second one keeps the runner itself working.
         path.write_text("nameserver 127.0.0.1\nnameserver 127.0.0.53\n")
+        if settings is not None:
+            daemon.write_text(without_dns(settings))
         check.restart_docker()
         found = json.loads(
             run(
                 *("docker", "run", "--rm", "--network", network.NETWORK),
                 *("-v", f"{HERE}:/check:ro", "--entrypoint", PYTHON),
-                *(check.image, INSIDE, "names"),
+                *(check.image, INSIDE, "names", "/etc/resolv.conf"),
             )
         )
     finally:
+        # Docker reads it at its next start.
+        if settings is not None:
+            daemon.write_text(settings)
         path.unlink(missing_ok=True)
         if link is not None:
             path.symlink_to(link)
         else:
             path.write_bytes(before)
+    # Docker's comments in it name the servers that it asks for the container.
+    asks = found.pop("/etc/resolv.conf")
     if found != NAMES:
-        fail(f"a resolver on the host's loopback: {found}")
+        fail(f"a resolver on the host's loopback: {found}\n{asks}")
     ok("names resolve with a resolver on the host's loopback")
 
 
@@ -846,7 +872,7 @@ if __name__ == "__main__":
     elif mode == "sockets":
         sockets(*rest)
     elif mode == "names":
-        names()
+        names(*rest)
     elif mode == "hold":
         hold(*rest)
     elif mode == "pages":

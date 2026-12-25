@@ -562,19 +562,31 @@ def test_the_workflow_is_pinned_read_only_and_checks_both_systems() -> None:
     assert "workers/docker/check_network.py" in text
 
 
-def test_the_check_tries_an_address_of_every_blocked_network() -> None:
+def load_check() -> Any:
     monkey = sys.path.copy()
     sys.path.insert(0, str(DOCKER))
     try:
-        check = load_script("check_network")
+        return load_script("check_network")
     finally:
         sys.path[:] = monkey
 
+
+def test_the_check_tries_an_address_of_every_blocked_network() -> None:
+    check = load_check()
     # Addresses no packet can be sent to: this host, loopback, multicast, reserved.
     skipped = {"0.0.0.0/8", "127.0.0.0/8", "224.0.0.0/3"}
     assert set(check.SAMPLES) == set(network.BLOCKED4) - skipped
     for net, address in check.SAMPLES.items():
         assert ipaddress.ip_address(address) in ipaddress.ip_network(net)
+
+
+def test_the_check_takes_only_the_name_servers_out_of_dockers_settings() -> None:
+    """Some of GitHub's runners have them, and Docker then ignores resolv.conf."""
+    check = load_check()
+
+    given = '{"dns": ["168.63.129.16"], "cgroup-parent": "/actions_job"}'
+    assert json.loads(check.without_dns(given)) == {"cgroup-parent": "/actions_job"}
+    assert json.loads(check.without_dns("{}")) == {}
 
 
 @pytest.mark.parametrize("name", ["network", "check_network"])
