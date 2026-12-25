@@ -16,6 +16,7 @@ import type {
   JobStats,
   JobSummary,
   Page,
+  Person,
   Worker,
   WorkerPool,
   WorkflowDetail,
@@ -234,4 +235,20 @@ export function parseJobStats(value: unknown): JobStats | undefined {
     last_hour: lastHour,
     last_day: lastDay,
   };
+}
+
+/** Who is logged in. A tenant without a slug or a name cannot be chosen, so it is left out. */
+export function parsePerson(value: unknown): Person | undefined {
+  if (!isRecord(value)) return undefined;
+  const user = record(value.user);
+  const name = text(user.email) || text(user.subject);
+  const tenant = text(record(value.tenant).name);
+  const role = text(value.role);
+  if (!name || !tenant || !role || !Array.isArray(value.other_tenants)) return undefined;
+  const others: Person["others"] = [];
+  for (const other of value.other_tenants) {
+    const { slug, name: title } = record(other);
+    if (typeof slug === "string" && slug && typeof title === "string" && title) others.push({ slug, name: title });
+  }
+  return { name, tenant, role, others };
 }

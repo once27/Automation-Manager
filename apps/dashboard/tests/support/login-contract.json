@@ -1,0 +1,164 @@
+{
+  "about": [
+    "The answers of the four login routes of the API (Phase 11 slice 13). Slice 13e (dashboard) was built against this file; slice 13d (API) must match it.",
+    "The dashboard's fake API (login-api.mjs) serves these answers and accepts only these requests. An API test reads this file and compares it with the real answers.",
+    "The same means: the same method, path and status; the same names at every level, no more and no fewer; the same JSON types; and for errors the same `code` and the same names inside `details`.",
+    "Free: every value that is only an example, which is each string that `formats` does not describe, and each error `message`.",
+    "`nullable` lists the only fields that may be null. A field is never left out instead of being null."
+  ],
+  "formats": {
+    "state": "^[A-Za-z0-9_-]{43}$",
+    "nonce": "^[A-Za-z0-9_-]{43}$",
+    "code_verifier": "^[A-Za-z0-9_-]{43}$",
+    "session_token": "^bf_session_[A-Za-z0-9_-]{43}$",
+    "request_id": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    "expires_at": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|\\+00:00)$",
+    "role": "^(viewer|operator|admin)$",
+    "tenant": "^[a-z0-9]+(?:-[a-z0-9]+)*$"
+  },
+  "headers": {
+    "every_answer": ["X-Request-ID"],
+    "every_401": { "WWW-Authenticate": "Bearer" }
+  },
+  "routes": {
+    "start": {
+      "method": "POST",
+      "path": "/api/v1/auth/login/start",
+      "login": "none; an Authorization header is not read",
+      "request": { "body": null },
+      "ok": {
+        "status": 200,
+        "body": {
+          "authorization_url": "https://login.example/authorize?response_type=code&client_id=browserfleet&state=c3RhdGUtc3RhdGUtc3RhdGUtc3RhdGUtc3RhdGUtMDE",
+          "state": "c3RhdGUtc3RhdGUtc3RhdGUtc3RhdGUtc3RhdGUtMDE",
+          "nonce": "bm9uY2Utbm9uY2Utbm9uY2Utbm9uY2Utbm9uY2UtMDE",
+          "code_verifier": "dmVyaWZpZXItdmVyaWZpZXItdmVyaWZpZXItdmVyMDE"
+        },
+        "nullable": [],
+        "notes": "authorization_url is https, or http to this machine. Nothing is stored."
+      },
+      "errors": ["LOGIN_NOT_CONFIGURED", "PROVIDER_UNAVAILABLE", "LOGIN_BUSY"]
+    },
+    "complete": {
+      "method": "POST",
+      "path": "/api/v1/auth/login/complete",
+      "login": "none; an Authorization header is not read",
+      "request": {
+        "body": {
+          "code": "the-code-of-the-provider",
+          "nonce": "bm9uY2Utbm9uY2Utbm9uY2Utbm9uY2Utbm9uY2UtMDE",
+          "code_verifier": "dmVyaWZpZXItdmVyaWZpZXItdmVyaWZpZXItdmVyMDE",
+          "iss": "https://login.example",
+          "tenant": "acme"
+        },
+        "nullable": ["iss", "tenant"],
+        "notes": "All five names are always sent, and no others. `state` is not sent: the dashboard has compared it. `iss` is the callback's `iss` as it came (RFC 9207), null if the callback had none. `tenant` is the slug the person chose, null for no wish: then the last used, else the first by slug. A wish the rules do not allow is LOGIN_REFUSED, never another tenant."
+      },
+      "ok": {
+        "status": 200,
+        "body": {
+          "session_token": "bf_session_c2Vzc2lvbi1zZXNzaW9uLXNlc3Npb24tc2Vzc2lvMDE",
+          "expires_at": "2026-12-25T18:00:00Z"
+        },
+        "nullable": [],
+        "notes": "The only time the token is shown. expires_at is the latest end; the session ends earlier after an hour without a request."
+      },
+      "errors": [
+        "LOGIN_FAILED",
+        "LOGIN_REFUSED",
+        "LOGIN_NOT_CONFIGURED",
+        "PROVIDER_UNAVAILABLE",
+        "LOGIN_BUSY",
+        "VALIDATION_ERROR"
+      ]
+    },
+    "session": {
+      "method": "GET",
+      "path": "/api/v1/auth/session",
+      "login": "Authorization: Bearer <session_token>",
+      "request": { "body": null },
+      "ok": {
+        "status": 200,
+        "body": {
+          "user": {
+            "id": "99999999-0000-4000-8000-000000000001",
+            "subject": "1076915035",
+            "email": "ada@acme.example"
+          },
+          "tenant": {
+            "id": "99999999-0000-4000-8000-000000000002",
+            "slug": "acme",
+            "name": "Acme"
+          },
+          "role": "operator",
+          "scopes": ["job:read", "worker:read", "workflow:read"],
+          "expires_at": "2026-12-25T18:00:00Z",
+          "other_tenants": [{ "slug": "globex", "name": "Globex" }]
+        },
+        "nullable": ["user.email"],
+        "notes": "other_tenants holds the active tenants this person can choose, without the one of this session, ordered by slug; it may be empty."
+      },
+      "errors": ["AUTHENTICATION_REQUIRED", "INVALID_API_KEY", "INVALID_SESSION", "SESSION_REQUIRED"]
+    },
+    "logout": {
+      "method": "DELETE",
+      "path": "/api/v1/auth/session",
+      "login": "Authorization: Bearer <session_token>",
+      "request": { "body": null },
+      "ok": { "status": 204, "body": null, "nullable": [] },
+      "errors": ["AUTHENTICATION_REQUIRED", "INVALID_API_KEY", "INVALID_SESSION", "SESSION_REQUIRED"]
+    }
+  },
+  "errors": {
+    "LOGIN_NOT_CONFIGURED": {
+      "status": 404,
+      "details": null,
+      "when": "The API has no issuer."
+    },
+    "LOGIN_FAILED": {
+      "status": 400,
+      "details": null,
+      "when": "The provider's answer did not pass the checks: also a code used twice. The reason is only in the API's log."
+    },
+    "LOGIN_REFUSED": {
+      "status": 403,
+      "details": { "subject": "1076915035" },
+      "when": "The person is known to the provider, but no rule lets them in, they are disabled, or the wished tenant is not theirs. One answer for all of these; no tenant is named. subject is the person's own, printable ASCII, at most 255 characters."
+    },
+    "PROVIDER_UNAVAILABLE": {
+      "status": 503,
+      "details": null,
+      "when": "The provider does not answer, or not usefully."
+    },
+    "LOGIN_BUSY": {
+      "status": 503,
+      "details": null,
+      "when": "Too many logins are waiting for the provider."
+    },
+    "VALIDATION_ERROR": {
+      "status": 422,
+      "details": { "errors": [{ "location": ["body", "nonce"], "code": "string_pattern_mismatch" }] },
+      "when": "The API's usual answer to a body that does not fit."
+    },
+    "AUTHENTICATION_REQUIRED": {
+      "status": 401,
+      "details": null,
+      "when": "No bearer token, as on every route."
+    },
+    "INVALID_API_KEY": {
+      "status": 401,
+      "details": null,
+      "when": "A bearer token that does not have the form of a session token and is no valid API key, as on every route."
+    },
+    "INVALID_SESSION": {
+      "status": 401,
+      "details": null,
+      "when": "A session token that is unknown or has ended, or whose person or tenant is not active. Every other route answers a session token like this too."
+    },
+    "SESSION_REQUIRED": {
+      "status": 403,
+      "details": null,
+      "when": "A valid API key on a route that is about a person's own session."
+    }
+  }
+}

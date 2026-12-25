@@ -32,7 +32,8 @@ async function availablePort() {
 /**
  * Start `next dev` (or `next start`) with an explicit environment. The shell's own BROWSERFLEET_DASHBOARD_*
  * variables are removed first so that a test never depends on the developer's machine. The server's output is
- * kept (last 200 lines) and attached to every failure message.
+ * kept (last 200 lines) and attached to every failure message. `env` may be a function of the server's address,
+ * which login needs in its settings.
  */
 export async function startDashboard(env = {}, { command = "dev" } = {}) {
   const port = await availablePort();
@@ -49,7 +50,8 @@ export async function startDashboard(env = {}, { command = "dev" } = {}) {
     childEnv.DASHBOARD_DIST_DIR = TEST_DIST_DIR;
     childEnv.DASHBOARD_TSCONFIG = TEST_TSCONFIG;
   }
-  Object.assign(childEnv, env);
+  const base = `http://127.0.0.1:${port}`;
+  Object.assign(childEnv, typeof env === "function" ? env(base) : env);
 
   const server = spawn(
     process.execPath,
@@ -67,7 +69,6 @@ export async function startDashboard(env = {}, { command = "dev" } = {}) {
   server.stdout.on("data", keep);
   server.stderr.on("data", keep);
   const output = () => [...lines, partial].filter(Boolean).join("\n");
-  const base = `http://127.0.0.1:${port}`;
 
   async function get(path, { rsc = false } = {}) {
     const deadline = Date.now() + 55_000;

@@ -5,7 +5,7 @@ import { connect } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 
 /** One request with exactly this `Host` header, which fetch() does not promise to send as given. */
-async function ask(base, path, { host, method = "GET", headers = {}, body } = {}) {
+export async function ask(base, path, { host, method = "GET", headers = {}, body } = {}) {
   const outgoing = request(`${base}${path}`, {
     method,
     headers: { ...headers, ...(host === undefined ? {} : { Host: host }) },

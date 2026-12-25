@@ -1,15 +1,17 @@
 "use client";
 
-import { useRouter } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useRef, useTransition } from "react";
 import { startAutoRefresh } from "./lib/refresh-logic";
 
 /**
  * Re-renders the server components every 5 s. A tick is skipped while the tab is hidden or while the
- * previous refresh is still pending, and a hidden tab that becomes visible refreshes at once.
+ * previous refresh is still pending, and a hidden tab that becomes visible refreshes at once. The login page has
+ * nothing to refresh.
  */
 export function AutoRefresh() {
   const router = useRouter();
+  const idle = usePathname() === "/login";
   const [isPending, startTransition] = useTransition();
   // The interval callback must see the current value, not the one from the render that created it.
   const pending = useRef(false);
@@ -18,6 +20,7 @@ export function AutoRefresh() {
   }, [isPending]);
 
   useEffect(() => {
+    if (idle) return;
     return startAutoRefresh({
       visibility: () => document.visibilityState,
       pending: () => pending.current,
@@ -27,6 +30,6 @@ export function AutoRefresh() {
       addVisibilityListener: (callback) => document.addEventListener("visibilitychange", callback),
       removeVisibilityListener: (callback) => document.removeEventListener("visibilitychange", callback),
     });
-  }, [router]);
+  }, [router, idle]);
   return null;
 }

@@ -136,3 +136,12 @@ export type WorkerPool = {
 };
 
 export type Page<T> = { items: T[] };
+
+/** Who is logged in, as the header shows it. */
+export type Person = {
+  /** The email address, or the provider's ID of the person if there is none. */
+  name: string;
+  tenant: string;
+  role: string;
+  others: Array<{ slug: string; name: string }>;
+};
