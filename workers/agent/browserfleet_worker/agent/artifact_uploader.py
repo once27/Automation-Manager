@@ -404,10 +404,18 @@ class ArtifactUploader:
                 [described[file.kind] for file in files],
                 ANSWER_SECONDS,
             )
+            # Those without a link are not wanted.
+            unwanted = [file.kind for file in files if file.kind not in links]
+            if unwanted:
+                logger.warning(
+                    "the files of job %s are dropped: no upload link for %s",
+                    run.job_id,
+                    ", ".join(unwanted),
+                )
             failed: list[RunFile] = []
             for file in files:
                 if file.kind not in links:
-                    continue  # it is not wanted
+                    continue
                 if await self._upload(links[file.kind], file):
                     # Each at once: a log is not lost with the trace that follows it.
                     large = isinstance(file, StoredFile)

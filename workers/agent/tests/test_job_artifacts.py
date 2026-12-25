@@ -277,14 +277,21 @@ def test_nothing_new_is_sent_unless_offered(
     assert storage.urls == []
 
 
-def test_a_file_without_a_link_is_given_up(storage: Storage) -> None:
+def test_a_file_without_a_link_is_given_up(
+    storage: Storage, caplog: pytest.LogCaptureFixture
+) -> None:
     worker = config()
-    socket = Server(registered(worker.worker_id), dispatch(worker, ["log"]), kinds=())
+    offer = dispatch(worker, ["log"])
+    socket = Server(registered(worker.worker_id), offer, kinds=())
 
-    _run(socket, worker, lambda client: READY in socket.types() and idle(client))
+    with caplog.at_level(logging.WARNING):
+        _run(socket, worker, lambda client: READY in socket.types() and idle(client))
 
     assert storage.urls == []
     assert UPLOADED not in socket.types()
+    job_id = decode_message(offer).payload["job_id"]
+    dropped = f"the files of job {job_id} are dropped: no upload link for log"
+    assert caplog.messages.count(dropped) == 1
 
 
 # -------------------------------------------------------------- which runs have one

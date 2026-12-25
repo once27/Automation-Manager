@@ -270,16 +270,26 @@ def make_links(
     wanted: list[tuple[ArtifactKind, str]] = []
     with session_factory() as session:
         run = _ended_run(session, principal, payload)
-        if run is not None and _may_upload(session, principal):
+        if run is not None:
             job, attempt_id = run
+            may_upload = _may_upload(session, principal)
             allowed = artifact_kinds(session, job)
             for kind, file in _by_kind(payload).items():
                 artifact_id = kind_artifact_id(attempt_id, kind)
-                if (
-                    kind in allowed
-                    and 0 < file.size_bytes <= KIND_RULES[kind].max_bytes
-                    and not _recorded(session, principal, artifact_id)
-                ):
+                if kind not in allowed or _recorded(session, principal, artifact_id):
+                    continue  # a newer worker, or a repeated request
+                size_ok = 0 < file.size_bytes <= KIND_RULES[kind].max_bytes
+                if not may_upload or not size_ok:
+                    logger.warning(
+                        "the %s of job %s gets no upload link: %s",
+                        kind.value,
+                        payload.job_id,
+                        "it is empty or too large"
+                        if may_upload
+                        else "its worker was cut off",
+                        extra={"event": "artifact.refused"},
+                    )
+                else:
                     key = artifact_object_key(
                         tenant_id=principal.tenant_id,
                         job_id=payload.job_id,
