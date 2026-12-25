@@ -20,6 +20,10 @@ from browserfleet_api.artifacts.retention import (
 from browserfleet_api.artifacts.router import router as artifacts_router
 from browserfleet_api.artifacts.storage import load_artifact_store
 from browserfleet_api.audit.router import router as audit_router
+from browserfleet_api.body_size import (
+    BodySizeLimitMiddleware,
+    max_request_body_bytes,
+)
 from browserfleet_api.broker.config import load_broker_settings
 from browserfleet_api.broker.consumer import DeliveryRuntime
 from browserfleet_api.broker.transport import aio_pika_consumer
@@ -77,6 +81,7 @@ async def lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
     configure_request_logging()
     job_lease_seconds()  # a bad setting stops the start, not the first dispatch
     default_retention_days()
+    max_request_body_bytes()
     # A missing or unsafe broker setting stops the start (D17): a forgotten variable
     # must not give workers that never receive jobs. A broker that is merely down
     # does not: REST is served and delivery resumes when it is back (D16).
@@ -152,6 +157,8 @@ app = FastAPI(
     },
 )
 
+app.add_middleware(BodySizeLimitMiddleware)
+# Added last, so it is outermost: a refused body is logged and gets its ID too.
 app.add_middleware(RequestIdMiddleware)
 
 app.include_router(workflows_router)
