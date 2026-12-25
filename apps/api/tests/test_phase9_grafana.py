@@ -19,6 +19,7 @@ from typing import Any
 import pytest
 from browserfleet_api.db.session import create_session_factory
 from browserfleet_api.metrics.app import MetricsApp
+from browserfleet_api.metrics.artifacts import ArtifactBytes
 from browserfleet_api.metrics.history import JobHistory
 from browserfleet_api.metrics.main import read_metrics
 from scheduling_support import make_tenant, make_worker
@@ -127,11 +128,25 @@ def known(
     with Session(migrated_engine) as session, session.begin():
         worker = make_worker(session, make_tenant(session))
         worker.resource_usage = {"cpu": 0.5, "memory": 0.5}
-    factory, history = create_session_factory(exporter_engine), JobHistory()
-    status, _, body = _call(
-        MetricsApp(lambda: read_metrics(factory, history), token=TOKEN)
+    factory = create_session_factory(exporter_engine)
+    history, stored = JobHistory(), ArtifactBytes()
+    app = MetricsApp(
+        lambda: read_metrics(factory, history, None, stored),
+        token=TOKEN,
+        max_age_seconds=0,
     )
-    assert status == 200
+    # On a busy machine the day so far can take more than one reading.
+    for _ in range(20):
+        status, _, body = _call(app)
+        assert status == 200
+        names = {name for name, _ in _samples(body)}
+        if {
+            "browserfleet_jobs_submitted_total",
+            "browserfleet_artifact_upload_bytes_total",
+        } <= names:
+            break
+    else:
+        pytest.fail("the counters were never ready")
     series: dict[str, dict[str, set[str]]] = {
         "up": {"instance": set(), "job": {_job_name("infra/prometheus.yml")}}
     }
@@ -139,7 +154,6 @@ def known(
         found = series.setdefault(name, {label: set() for label in TARGET_LABELS})
         for label, value in labels:
             found.setdefault(label, set()).add(value)
-    assert "browserfleet_jobs_submitted_total" in series  # the history was ready
     return series
 
 

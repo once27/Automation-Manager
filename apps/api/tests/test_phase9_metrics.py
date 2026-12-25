@@ -23,6 +23,7 @@ from browserfleet_api.jobs.categories import ErrorCategory
 from browserfleet_api.jobs.state_machine import JobState, StateTransition
 from browserfleet_api.liveness import record_alive
 from browserfleet_api.metrics import history as history_module
+from browserfleet_api.metrics.artifacts import ArtifactBytes
 from browserfleet_api.metrics.history import (
     QUEUEING_EVENTS,
     RUN_BUCKETS,
@@ -945,6 +946,8 @@ def test_a_failed_history_reading_keeps_the_gauges(
         "job_events": "tenant_id, job_id, attempt_id, event_type, created_at",
         "job_attempts": "id, error_code",
     }
+    artifact_grant = {"artifacts": "created_at, artifact_type, size_bytes"}
+    artifact_bytes = "artifact_upload_bytes_total"
 
     def grant(tables: dict[str, str]) -> None:
         with migrated_engine.begin() as connection:
@@ -966,18 +969,38 @@ def test_a_failed_history_reading_keeps_the_gauges(
         grant(grants)
         factory = create_session_factory(engine)
         history = JobHistory(_at(NOON + timedelta(hours=1)))
+        stored = ArtifactBytes(_at(DAY + timedelta(minutes=10)))
+
+        def read() -> Samples:
+            return _samples(read_metrics(factory, history, None, stored))
+
         for _ in range(2):
-            samples = _samples(read_metrics(factory, history))
+            samples = read()
             assert _get(samples, "queue_depth", status="QUEUED") == 1
             assert _get(samples, "metrics_history_ready") == 0
             assert _get(samples, "jobs_submitted_total") is None
-        errors = [r for r in caplog.records if r.levelno >= logging.WARNING]
-        assert len(errors) == 1  # once for the outage
+            assert _get(samples, artifact_bytes, type="log") is None
+        errors = [r.name for r in caplog.records if r.levelno >= logging.WARNING]
+        # Once for each outage.
+        assert errors == [
+            f"browserfleet_api.metrics.{module}" for module in ("history", "artifacts")
+        ]
 
+        # Without the newest grant only the newest series is missing.
         grant(new_grants)
-        samples = _samples(read_metrics(factory, history))
+        samples = read()
         assert _get(samples, "metrics_history_ready") == 1
         assert _get(samples, "jobs_submitted_total") == 1
+        assert _get(samples, "outbox_oldest_published_seconds") == 0
+        assert _get(samples, artifact_bytes, type="log") is None
+
+        grant(artifact_grant)
+        complete = read()
+        assert _get(complete, artifact_bytes, type="log") == 0
+        assert {name for name, _ in complete.keys() - samples.keys()} == {
+            f"browserfleet_{artifact_bytes}"
+        }
+        assert len(_complaints(caplog)) == 2
     finally:
         engine.dispose()
         with migrated_engine.begin() as connection:
@@ -1004,9 +1027,17 @@ def test_slow_gauges_leave_the_history_less_time(
             left.append(seconds)
             return []
 
+    class _RecordedBytes(ArtifactBytes):
+        def read(
+            self, session_factory: sessionmaker[Session], seconds: float
+        ) -> list[Metric]:
+            last.append(seconds)
+            return []
+
     left: list[float] = []
-    # Of each reading: its start, after the gauges, after the history.
-    ticks = iter([0.0, 0.5, 2.0, 10.0, 15.5, 16.5, 20.0, 29.0, 29.0])
+    last: list[float] = []
+    # Of each reading: its start, after the gauges, the history and the outbox's age.
+    ticks = iter([0.0, 0.5, 2.0, 2.5, 10.0, 15.5, 16.5, 16.75, 20.0, 29.0, 29.0, 29.0])
     monkeypatch.setattr(
         "browserfleet_api.metrics.main.time.monotonic", lambda: next(ticks)
     )
@@ -1018,12 +1049,14 @@ def test_slow_gauges_leave_the_history_less_time(
     monkeypatch.setattr("browserfleet_api.metrics.main.collect", collect)
     factory = create_session_factory(exporter_engine)
     for _ in range(3):
-        read_metrics(factory, _Recorded(), _RecordedAge())
+        read_metrics(factory, _Recorded(), _RecordedAge(), _RecordedBytes())
     assert given == [3.0, 1.5, -2.0]
     assert left == [5.0, 0.5, -2.0]
+    assert last == [4.5, 0.25, -2.0]
     # With no time left nothing is asked of the database.
     monkeypatch.undo()
     assert OutboxAge().read(factory, -2.0) == []
+    assert ArtifactBytes().read(factory, -2.0) == []
     assert _samples(JobHistory().read(factory, -2.0)) == {
         ("browserfleet_metrics_history_ready", ()): 0
     }

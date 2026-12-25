@@ -203,7 +203,7 @@ class _OutOfTimeError(Exception):
     """This reading's time is used up; the next one goes on from here."""
 
 
-def _database_now(session: Session) -> datetime:
+def database_now(session: Session) -> datetime:
     now = session.scalar(select(func.now()))
     assert isinstance(now, datetime)
     return now
@@ -212,7 +212,7 @@ def _database_now(session: Session) -> datetime:
 class JobHistory:
     """The day so far. Used by one reading at a time (``MetricsApp`` sees to that)."""
 
-    def __init__(self, now: Callable[[Session], datetime] = _database_now) -> None:
+    def __init__(self, now: Callable[[Session], datetime] = database_now) -> None:
         self._now = now
         self._day: datetime | None = None
         self._settled = _Totals()
