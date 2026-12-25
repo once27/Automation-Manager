@@ -264,16 +264,52 @@ def test_steps_do_not_cross_runs() -> None:
 
 
 class OldApi(Socket):
-    """It ends the connection over ``job.steps`` and has not read what follows."""
+    """It ends the connection over ``job.steps`` or an outcome with the launch time.
+
+    It has not read what follows. The API's half is in
+    ``apps/api/tests/test_phase9_trace_flow.py``.
+    """
 
     async def send(self, data: str) -> None:
         await super().send(data)
-        if decode_message(data).message_type is MessageType.JOB_STEPS:
+        message = decode_message(data)
+        if (
+            message.message_type is MessageType.JOB_STEPS
+            or "browser_launch_ms" in message.payload
+        ):
             self.drop()
 
 
+def test_an_older_api_holds_up_all_later_reports() -> None:
+    """Rolled back before the workers, which is the wrong order (ADR-0015)."""
+    worker = config()
+    refused, later = _payload(traced=False), _payload(traced=False)
+    later.attempt_id = None  # so its outcome has nothing an older API refuses
+    first = Socket(registered(worker.worker_id), _offer(worker, refused))
+    first.unanswered = {MessageType.JOB_COMPLETED}
+    old = [OldApi(registered(worker.worker_id)) for _ in range(2)]
+    new = Socket(registered(worker.worker_id))
+    client = _client(worker, Connections(first, *old, new), Works())
+
+    async def play(running: asyncio.Task[None]) -> None:
+        await until(lambda: len(first.messages(*OUTCOMES)) == 1)
+        first.incoming.put_nowait(_offer(worker, later))
+        await until(lambda: len(first.messages(*OUTCOMES)) == 2)
+        first.drop()
+        await until(lambda: len(new.messages(*OUTCOMES)) == 2)
+        await stop(client, running)
+
+    drive(client, play)
+    held = first.messages(*OUTCOMES)
+    assert "browser_launch_ms" in held[0].payload
+    assert "browser_launch_ms" not in held[1].payload
+    for api in old:
+        assert api.messages(*OUTCOMES) == held[:1]  # the same message each time
+    assert new.messages(*OUTCOMES) == held
+
+
 def test_lost_steps_do_not_affect_the_outcome() -> None:
-    """The API's half is in ``apps/api/tests/test_phase9_trace_flow.py``."""
+    """If the next API knows the launch time: ``OldApi`` would refuse this outcome."""
     worker = config()
     payload = _payload()
     first = OldApi(registered(worker.worker_id), _offer(worker, payload))
@@ -290,6 +326,7 @@ def test_lost_steps_do_not_affect_the_outcome() -> None:
     outcome = second.messages(*OUTCOMES)[0]
     assert outcome.message_type is MessageType.JOB_COMPLETED
     assert outcome.payload["job_id"] == str(payload.job_id)
+    assert "browser_launch_ms" in outcome.payload
     assert not second.messages(MessageType.JOB_STEPS)  # sent once
 
 

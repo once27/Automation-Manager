@@ -1537,7 +1537,7 @@
       "id": 18,
       "type": "timeseries",
       "title": "Browser start, p50 and p95",
-      "description": "How long the browser of each run took to start, measured by its worker and counted when the run ended. Not in it: browsers that did not start, lost runs, and workers or servers that do not send or ask for the time (it needs artifact storage). Estimated from the histogram's buckets; 1 minute is the highest value it can show. A gap means that there was none.",
+      "description": "How long the browser of each run took to start, measured by its worker and counted when the run ended. Not in it: browsers that did not start, lost runs, and workers or servers that do not send or ask for the time. Estimated from the histogram's buckets; 1 minute is the highest value it can show. A gap means that there was none.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"

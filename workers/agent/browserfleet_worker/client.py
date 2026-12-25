@@ -1022,7 +1022,7 @@ class WorkerClient:
         arrives. The server ignores a repeat it has already dealt with.
 
         ``first`` goes out before it, once, and may be lost. The report is kept before
-        that: a server that ends the connection over it still gets the report.
+        that: a server that ends the connection over it is still sent the report.
         """
         self._unsent[message_id] = message
         if first is not None:

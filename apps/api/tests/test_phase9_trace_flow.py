@@ -32,6 +32,7 @@ from log_support import (
     clean_logging,  # noqa: F401  (fixture)
     lines,  # noqa: F401  (fixture)
 )
+from pydantic import model_validator
 from scheduling_support import (
     assign,
     credential_of,
@@ -893,11 +894,58 @@ def test_an_invalid_steps_message_is_refused(
         assert session.scalars(select(Job)).one().status == "RUNNING"
 
 
-def test_an_api_without_the_message_still_gets_the_outcome(
+class OlderCompleted(protocol.JobCompletedPayload):
+    """As before slice 8c: every name it does not know is an error."""
+
+    @model_validator(mode="before")
+    @classmethod
+    def refuse_the_new_name(cls, data: dict[str, Any]) -> dict[str, Any]:
+        if "browser_launch_ms" in data:
+            raise ValueError("extra inputs are not permitted")
+        return data
+
+
+def test_an_older_api_refuses_an_outcome_with_the_launch_time(
     client: TestClient, factory: Factory, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Rolled back while the job ran. The worker's half is in ``test_job_steps.py``."""
+    """Rolled back before the workers, which is the wrong order (ADR-0015).
+
+    Refused on every connection, until the worker reaches a newer API. That its later
+    reports wait meanwhile is shown in ``test_job_steps.py``.
+    """
+    tenant = _tenant(factory)
+    with monkeypatch.context() as rolled_back:
+        with (
+            pytest.raises(WebSocketDisconnect) as closed,
+            _held_run(client, factory, tenant, CONTEXT) as (worker, run),
+        ):
+            rolled_back.setattr(protocol, "JobCompletedPayload", OlderCompleted)
+            worker.complete(run, browser_launch_ms=812)
+        assert closed.value.code == 1008
+        with (
+            pytest.raises(WebSocketDisconnect) as closed,
+            _connect(client, tenant) as socket,
+        ):
+            worker = Worker(socket, tenant)
+            worker.register(CONTEXT)
+            worker.complete(run, browser_launch_ms=812)
+        assert closed.value.code == 1008
+        with factory() as session:
+            assert session.scalars(select(Job)).one().status == "RUNNING"
+    with _connect(client, tenant) as socket:
+        worker = Worker(socket, tenant)
+        worker.register(CONTEXT)
+        worker.complete(run, browser_launch_ms=812)
+    with factory() as session:
+        assert session.scalars(select(Job)).one().status == "SUCCEEDED"
+
+
+def test_refusing_the_steps_alone_costs_one_connection(
+    client: TestClient, factory: Factory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The outcome here has no launch time, as when it did not fit in the message."""
     known = protocol.SUPPORTED_WORKER_MESSAGE_TYPES
+    monkeypatch.setattr(protocol, "JobCompletedPayload", OlderCompleted)
     tenant = _tenant(factory)
     with (
         pytest.raises(WebSocketDisconnect) as closed,

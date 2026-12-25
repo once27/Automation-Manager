@@ -268,7 +268,7 @@ class Worker:
         self.send("job.rejected", {**ids, "reason": "none"})
         assert self.next("job.report.ack")["job_id"] == ids["job_id"]
 
-    def complete(self, run: dict[str, Any]) -> None:
+    def complete(self, run: dict[str, Any], **more: Any) -> None:
         now = datetime.now(UTC).isoformat()
         self.send("job.started", {**run, "started_at": now})
         self.send(
@@ -279,6 +279,7 @@ class Worker:
                 "finished_at": now,
                 "duration_ms": 1,
                 "result": {"page": SECRET},
+                **more,
             },
         )
         self.next("job.report.ack")
