@@ -108,9 +108,10 @@ def test_only_the_workers_user_can_read_a_folder(folders: CaptureFolders) -> Non
         assert folder.path.stat().st_mode & 0o777 == 0o700
         assert folders.root.stat().st_mode & 0o777 == 0o700
         return
-    read = "(Get-Acl -LiteralPath $args[0]).Sddl"
+    # Not Get-Acl: started from PowerShell 7, as in CI, Windows PowerShell cannot load it.
+    read = f"[IO.Directory]::GetAccessControl('{folder.path}').Sddl"
     done = subprocess.run(
-        ["powershell", "-NoProfile", "-Command", f"& {{{read}}} '{folder.path}'"],
+        ["powershell", "-NoProfile", "-Command", read],
         check=True,
         capture_output=True,
         text=True,
@@ -892,7 +893,9 @@ def test_a_trace_does_not_name_the_browser_proxy(
     kind: type[DockerLinuxEnvironment]
     if sys.platform == "win32":
         kind = WindowsNativeEnvironment
-        monkeypatch.setenv("BROWSERFLEET_BROWSER_PROXY_URL", f"http://127.0.0.1:{proxy}")
+        monkeypatch.setenv(
+            "BROWSERFLEET_BROWSER_PROXY_URL", f"http://127.0.0.1:{proxy}"
+        )
     else:  # where Chromium takes the variable itself
         kind = DockerLinuxEnvironment
         monkeypatch.setenv("http_proxy", f"http://127.0.0.1:{proxy}")
@@ -1020,7 +1023,9 @@ def test_a_mention_across_two_pieces_is_found(monkeypatch: pytest.MonkeyPatch) -
     entry = b'{"serverIPAddress":"10.0.0.7","_serverPort":3128,"v":"proxy.corp:3128"}\n'
     clean = b'{"serverIPAddress":"","_serverPort":0,"v":"redacted"}\n'
 
-    trace = cleaned(trace_network=entry * 500, page_txt=b"xproxy.corp proxy.corp " * 500)
+    trace = cleaned(
+        trace_network=entry * 500, page_txt=b"xproxy.corp proxy.corp " * 500
+    )
 
     assert trace["trace.network"] == clean * 500
     assert trace["page.txt"] == b"xproxy.corp redacted " * 500
