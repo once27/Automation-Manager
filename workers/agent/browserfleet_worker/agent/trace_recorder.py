@@ -10,10 +10,17 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Sequence
+from functools import partial
 from pathlib import Path
 from typing import Any
 
-from browserfleet_worker.agent.artifact_uploader import StoredFile, in_background
+from browserfleet_worker.agent.artifact_uploader import (
+    MAX_AGE_SECONDS,
+    StoredFile,
+    in_background,
+)
+from browserfleet_worker.agent.trace_cleaner import clean_trace
 from browserfleet_worker.capture_folder import CaptureFolders, NoCaptureError
 from browserfleet_worker.job_log import log_step
 from browserfleet_worker.protocol import JobDispatchPayload
@@ -44,8 +51,13 @@ class TraceRecorder:
     """In order: ``prepare``, ``start``, ``save`` unless the trace is not wanted, and
     always ``clean``, once the browser has closed. None of them raises."""
 
-    def __init__(self, folders: CaptureFolders) -> None:
+    def __init__(
+        self,
+        folders: CaptureFolders,
+        proxies: Sequence[tuple[str, int | None]] = (),
+    ) -> None:
         self._folder = folders.reserve()
+        self._proxies = proxies
         self._context: Any = None
         self._recording = False  # and not given up
         self._dropped = False
@@ -149,9 +161,18 @@ class TraceRecorder:
             return None
         self._kept = True
         log_step("trace.saved", "the trace was saved", size_bytes=size)
-        return StoredFile(
-            KIND_TRACE, self._folder.trace_file, size, self._folder.remove
+        file = StoredFile(
+            KIND_TRACE,
+            self._folder.trace_file,
+            size,
+            self._folder.remove,
+            # Before the upload, and not here, where it would hold up the result.
+            rewrite=partial(
+                clean_trace, proxies=self._proxies, max_bytes=MAX_UPLOAD_BYTES
+            ),
         )
+        file.expire_in(MAX_AGE_SECONDS)
+        return file
 
     async def clean(self, shutdown: asyncio.Event | None) -> None:
         """Remove all but a trace that ``save`` returned.

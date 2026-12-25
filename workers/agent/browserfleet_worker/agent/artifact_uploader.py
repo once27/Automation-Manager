@@ -15,6 +15,7 @@ import asyncio
 import contextvars
 import hashlib
 import logging
+import os
 import threading
 import urllib.request
 from collections import deque
@@ -24,6 +25,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from io import BufferedReader
 from pathlib import Path
+from typing import BinaryIO
 from uuid import UUID
 
 from browserfleet_worker.protocol import (
@@ -51,6 +53,8 @@ RETRY_SECONDS = 5.0
 MAX_WAITING_RUNS = 100
 # Files on disk that wait. A further one is not kept.
 MAX_WAITING_BYTES = 500 * 1024**2
+# How long a file may lie on disk. The server takes none of a run older than this.
+MAX_AGE_SECONDS = 24 * 3600.0
 # How long a worker that the server told to stop waits for its uploads.
 LEAVING_SECONDS = 60.0
 
@@ -89,18 +93,38 @@ class StoredFile:
     """
 
     def __init__(
-        self, kind: str, path: Path, size_bytes: int, remove: Callable[[], None]
+        self,
+        kind: str,
+        path: Path,
+        size_bytes: int,
+        remove: Callable[[], None],
+        rewrite: Callable[[BinaryIO, BinaryIO], None] | None = None,
     ) -> None:
+        """``rewrite`` copies the file into the one that is sent. It runs once, on
+        a thread; if it fails, the file is not sent."""
         self.kind = kind
         self.size_bytes = size_bytes
         self._path = path
         self._remove = remove  # the file, and the folder it is in
         self._lock = threading.Lock()
-        self._opened: BufferedReader | None = None
+        self._rewrite = rewrite
+        self._opened: list[BinaryIO] = []
         self._discarded = False
+        self._expiry: asyncio.TimerHandle | None = None
+
+    def expire_in(self, seconds: float) -> None:
+        """Discard the file after that time, wherever it then waits."""
+        self._expiry = asyncio.get_running_loop().call_later(seconds, self._expire)
+
+    def _expire(self) -> None:
+        logger.warning("a file is dropped (%s): it waited too long", self.kind)
+        self.discard()
 
     def describe(self) -> JobArtifactFile:
-        """Reads the file: call it on a thread."""
+        """Reads the file, and writes it anew first: call it on a thread."""
+        if self._rewrite is not None:
+            self._write_anew(self._rewrite)
+            self._rewrite = None
         with self.open() as content:
             digest = hashlib.file_digest(content, "sha256")
         return JobArtifactFile(
@@ -109,24 +133,40 @@ class StoredFile:
             checksum=f"sha256:{digest.hexdigest()}",
         )
 
+    def _write_anew(self, rewrite: Callable[[BinaryIO, BinaryIO], None]) -> None:
+        # In the same folder, so that whatever removes the one removes the other.
+        new = self._path.with_name(f"new-{self._path.name}")
+        with self.open() as content, self._opening(lambda: new.open("xb")) as target:
+            rewrite(content, target)
+        with self._lock:  # or it could come back after it was discarded
+            if self._discarded:
+                raise FileNotFoundError("the file was discarded")
+            os.replace(new, self._path)
+            self.size_bytes = self._path.stat().st_size
+
     @property
     def bytes_on_disk(self) -> int:
         return 0 if self._discarded else self.size_bytes
 
     def open(self) -> BufferedReader:
         """Open the file. Whoever does closes it, or ``release`` does."""
+        return self._opening(lambda: self._path.open("rb"))
+
+    def _opening[F: BinaryIO](self, open_file: Callable[[], F]) -> F:
         with self._lock:
             if self._discarded:
                 raise FileNotFoundError("the file was discarded")
-            self._opened = self._path.open("rb")
-            return self._opened
+            opened = open_file()
+            self._opened.append(opened)
+            return opened
 
     def release(self) -> None:
-        """Close the file under a thread that still reads it, which then fails."""
+        """Close the file under a thread that still uses it, which then fails."""
         with self._lock:
-            if self._opened is not None:
-                self._opened.close()
-                self._opened = None
+            for opened in self._opened:
+                with suppress(OSError):  # what is left to write, on a full disk
+                    opened.close()
+            self._opened.clear()
 
     def discard(self) -> None:
         """Remove the file and its folder. May be called again."""
@@ -134,6 +174,8 @@ class StoredFile:
             if self._discarded:
                 return
             self._discarded = True
+        if self._expiry is not None:
+            self._expiry.cancel()
         self.release()  # Windows does not remove an open file
         self._remove()
 
@@ -390,6 +432,7 @@ class ArtifactUploader:
                 logger.warning(
                     "a file is dropped (%s): %s", file.kind, type(error).__name__
                 )
+                file.discard()
             finally:
                 file.release()
         files = tuple(file for file in run.files if file.kind in described)
@@ -405,17 +448,19 @@ class ArtifactUploader:
                 ANSWER_SECONDS,
             )
             # Those without a link are not wanted.
-            unwanted = [file.kind for file in files if file.kind not in links]
+            unwanted = [file for file in files if file.kind not in links]
             if unwanted:
                 logger.warning(
                     "the files of job %s are dropped: no upload link for %s",
                     run.job_id,
-                    ", ".join(unwanted),
+                    ", ".join(file.kind for file in unwanted),
                 )
+                # Now: an answer about the others can take long to come.
+                for file in unwanted:
+                    file.discard()
+                files = tuple(file for file in files if file.kind in links)
             failed: list[RunFile] = []
             for file in files:
-                if file.kind not in links:
-                    continue
                 if await self._upload(links[file.kind], file):
                     # Each at once: a log is not lost with the trace that follows it.
                     large = isinstance(file, StoredFile)

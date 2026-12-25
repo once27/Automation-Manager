@@ -248,7 +248,10 @@ class ExecutionManager:
                 ended.cancelled or ended.success
             ):
                 trace.not_wanted(
-                    "the run was cancelled" if ended.cancelled else "the run succeeded"
+                    # Not "the run": its result can still be refused as too large.
+                    "the run was cancelled"
+                    if ended.cancelled
+                    else "the workflow succeeded"
                 )
                 return ended
             return replace(ended, trace=await trace.save(shutdown))
@@ -262,7 +265,9 @@ class ExecutionManager:
                 deadline,
             ):
                 if captures is not None and trace_wanted(dispatch):
-                    trace = TraceRecorder(captures)
+                    trace = TraceRecorder(
+                        captures, self._environment.browser_proxies()
+                    )
                     traces_dir = await trace.prepare()
                 starting = time.monotonic()
                 await self._environment.start()

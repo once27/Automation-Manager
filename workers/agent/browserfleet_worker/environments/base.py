@@ -93,6 +93,14 @@ class BrowserEnvironment(ABC):
         """
         return str(error)
 
+    def browser_proxies(self) -> list[tuple[str, int | None]]:
+        """The host and port of each proxy that job pages may go through, in every
+        spelling: a trace is cleared of them before the tenant gets it.
+
+        Optional: by default there is none.
+        """
+        return []
+
     @abstractmethod
     async def capture_screenshot(self, page: Any) -> bytes | None:
         """Capture screenshot bytes from the active page if available."""

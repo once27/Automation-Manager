@@ -201,6 +201,13 @@ class WindowsNativeEnvironment(DockerLinuxEnvironment):
             )
         return text
 
+    def browser_proxies(self) -> list[tuple[str, int | None]]:
+        """Not the bypassed names: those are sites, which a job may well visit."""
+        if self._proxy is None:
+            return []
+        host, port = self._proxy["server"].removeprefix("http://").rsplit(":", 1)
+        return [(name, int(port)) for name in sorted(_spellings(host.strip("[]")))]
+
     def _sandbox_enabled(self) -> bool:
         return True  # whatever BROWSERFLEET_CHROMIUM_SANDBOX says
 

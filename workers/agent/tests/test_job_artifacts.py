@@ -20,6 +20,7 @@ from uuid import UUID
 
 import pytest
 from browserfleet_worker.agent import artifact_uploader as uploader_module
+from browserfleet_worker.agent import trace_recorder
 from browserfleet_worker.agent.artifact_uploader import (
     ArtifactFile,
     RunFile,
@@ -930,6 +931,103 @@ def test_a_trace_waits_on_disk_until_its_result_is_acknowledged(
     drive(client, steps)
 
     assert list(temp.iterdir()) == []
+
+
+@pytest.mark.parametrize("waits_for", [MessageType.JOB_COMPLETED, READY])
+def test_a_trace_that_waits_too_long_is_removed(
+    storage: Storage,
+    temp: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    waits_for: MessageType,
+) -> None:
+    """For the acknowledgement of its result, or for a connection."""
+    monkeypatch.setattr(trace_recorder, "MAX_AGE_SECONDS", 0.4)
+    worker = config()
+    socket = Server(registered(worker.worker_id), traced(worker))
+    socket.unanswered = {waits_for}
+    client = tracing_client(worker, Connections(socket))
+
+    async def steps(running: asyncio.Task[None]) -> None:
+        await until(lambda: waits_for in socket.types())
+        assert on_disk(temp) == ["trace.zip"]
+        await until(lambda: on_disk(temp) == [])
+        assert not idle(client)  # nothing else has given it up
+        await stop(client, running)
+
+    drive(client, steps)
+
+
+def test_a_trace_without_a_link_does_not_wait_for_the_log(
+    storage: Storage, temp: Path
+) -> None:
+    worker = config()
+    socket = Server(registered(worker.worker_id), traced(worker), kinds=("log",))
+    storage.free.clear()
+    client = tracing_client(worker, Connections(socket))
+
+    async def steps(running: asyncio.Task[None]) -> None:
+        await until(lambda: len(storage.urls) == 1)
+        assert on_disk(temp) == []
+        assert not idle(client)
+        storage.free.set()
+        await until(lambda: idle(client))
+        await stop(client, running)
+
+    try:
+        drive(client, steps)
+    finally:
+        storage.free.set()
+
+
+def test_a_trace_that_cannot_be_cleaned_is_not_sent(
+    storage: Storage, temp: Path
+) -> None:
+    worker = config()
+    socket = Server(
+        registered(worker.worker_id), traced(worker), kinds=("log", "trace")
+    )
+    environment = RecordingEnvironment(trace=b"not a zip file")
+    client = tracing_client(worker, Connections(socket), environment=environment)
+
+    async def steps(running: asyncio.Task[None]) -> None:
+        await until(lambda: READY in socket.types())
+        assert on_disk(temp) == []
+        await until(lambda: idle(client))
+        await stop(client, running)
+
+    drive(client, steps)
+
+    [ready] = socket.messages(READY)
+    assert [file["kind"] for file in ready.payload["files"]] == ["log"]
+    assert len(storage.files) == 1
+
+
+def test_the_log_does_not_call_a_run_with_a_refused_result_a_success(
+    storage: Storage, temp: Path
+) -> None:
+    worker = config()
+    offer = decode_message(traced(worker))
+    offer.payload["artifact_policy"]["trace"] = "on_failure"
+    socket = Server(registered(worker.worker_id), encode_message(offer))
+
+    class TooMuch:
+        async def run(self, page: Any, payload: dict[str, Any]) -> dict[str, Any]:
+            return {"blob": "x" * 100_000}
+
+    client = tracing_client(worker, Connections(socket), TooMuch())  # type: ignore[arg-type]
+
+    async def steps(running: asyncio.Task[None]) -> None:
+        await until(lambda: idle(client) and len(storage.files) == 1)
+        await stop(client, running)
+
+    drive(client, steps)
+
+    [failed] = socket.messages(MessageType.JOB_FAILED)
+    assert failed.payload["error_code"] == "RESULT_TOO_LARGE"
+    said = [json.loads(line) for line in storage.files[0].splitlines()]
+    assert [line["message"] for line in said if line["event"] == "trace.dropped"] == [
+        "trace not kept: the workflow succeeded"
+    ]
 
 
 def test_traces_that_wait_have_a_limit_together(

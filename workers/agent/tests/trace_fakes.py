@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import io
+import zipfile
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,6 +13,17 @@ from typing import Any
 from test_execution import FakeBrowserContext, FakeEnvironment, FakePage
 
 PASSWORD = b"typed-password"
+
+
+def zipped(**files: bytes) -> bytes:
+    """A trace as the driver leaves it; ``x_y`` becomes the file ``x.y``."""
+    content = io.BytesIO()
+    with zipfile.ZipFile(content, "w") as archive:
+        for name, data in files.items():
+            info = zipfile.ZipInfo(name.replace("_", "."))
+            info.external_attr = 0o600 << 16
+            archive.writestr(info, data)
+    return content.getvalue()
 
 
 class FakeTracing:
@@ -59,7 +72,7 @@ class RecordingContext(FakeBrowserContext):
 class RecordingEnvironment(FakeEnvironment):
     """``on_start`` and ``on_stop`` are awaited, and may hang or raise."""
 
-    def __init__(self, trace: bytes = b"PK\x03\x04" + PASSWORD) -> None:
+    def __init__(self, trace: bytes = zipped(trace_trace=PASSWORD)) -> None:
         super().__init__()
         self.trace = trace
         self.context = RecordingContext(self.page, self)
