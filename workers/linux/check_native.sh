@@ -15,6 +15,9 @@ PROFILE=/etc/apparmor.d/browserfleet-chromium
 DROP_IN=/etc/systemd/system/$SERVICE.d
 SMOKE=/usr/local/lib/browserfleet-check/smoke.py
 CREDENTIAL=not-a-real-native-check-credential
+# The single addresses that the unit denies.
+read -ra METADATA < <(sed -n 's/^IPAddressDeny=localhost link-local //p' \
+    "$ROOT/workers/linux/browserfleet-worker.service") || true
 LOG="$(mktemp)"
 WORK="$(mktemp -d)"
 
@@ -28,7 +31,13 @@ fail() {
 [ "$(id -u)" -eq 0 ] || fail "run as root"
 if [ -e "$PREFIX" ] || [ -e "$CONFIG" ]; then fail "something is already installed here"; fi
 
-trap 'rm -rf "$LOG" "$WORK"' EXIT
+cleanup() {
+    rm -rf "$LOG" "$WORK"
+    for address in "${METADATA[@]}"; do
+        ip address del "$address" dev lo 2>/dev/null || true
+    done
+}
+trap cleanup EXIT
 
 property() { systemctl show -p "$1" --value "$SERVICE"; }
 expect() { [ "$2" = "$3" ] || fail "$1 is '$2', not '$3'"; }
@@ -130,6 +139,19 @@ runs_release() { # <releases/name>
         "/etc/systemd/system/$SERVICE" || fail "the unit file is not that release's"
 }
 
+echo "== the metadata addresses can be sent to without the unit's block"
+[ "${#METADATA[@]}" -gt 0 ] || fail "the unit denies no single address"
+# This machine's own for now, or the installer's check would find no route to them.
+sysctl -q -w net.ipv6.conf.lo.disable_ipv6=0
+for address in "${METADATA[@]}"; do
+    ip address add "$address" dev lo
+    /usr/bin/python3 -I -c '
+import socket, sys
+family = socket.AF_INET6 if ":" in sys.argv[1] else socket.AF_INET
+socket.socket(family, socket.SOCK_DGRAM).sendto(b"", (sys.argv[1], 9))
+' "$address" || fail "$address cannot be sent to, so its block would prove nothing"
+done
+
 echo "== a first release that does not stay running has nothing to go back to"
 refused "$WORK/dies" "no earlier release to go back to"
 
@@ -138,6 +160,9 @@ bash "$ROOT/workers/linux/install.sh" 2>&1 | tee "$LOG"
 for line in "ok: worker.json loads" "ok: headless Chromium" "ok: headed Chromium" "ok: 127.0.0.1 is blocked" \
     "ok: 0.0.0.0 is blocked" "installed: release"; do
     grep -qF "$line" "$LOG" || fail "the installer did not say: $line"
+done
+for address in 169.254.169.254 "${METADATA[@]}"; do
+    grep -qxF "ok: $address is blocked" "$LOG" || fail "$address was not shown to be blocked"
 done
 FIRST="$(readlink "$PREFIX/current")"
 expect enabled "$(systemctl is-enabled "$SERVICE")" enabled
