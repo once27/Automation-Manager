@@ -23,6 +23,7 @@ from browserfleet_api.artifacts.keys import (
     UploadIdentity,
     parse_upload_key,
 )
+from browserfleet_api.artifacts.kinds import ArtifactKind
 from browserfleet_api.artifacts.storage import (
     ArtifactStore,
     BucketMissingError,
@@ -112,6 +113,39 @@ def not_expired() -> ColumnElement[bool]:
     return or_(
         Artifact.retention_until.is_(None), Artifact.retention_until > func.now()
     )
+
+
+def expire_logs(session: Session, tenant_id: UUID, job_ids: Sequence[UUID]) -> int:
+    """Let the logs of these jobs expire now; return of how many jobs.
+
+    The caller holds the job rows, so no other artifact of theirs can be recorded. Never
+    puts an expiry off, and waits for no artifact: one that is locked is left out.
+    """
+    artifacts = session.execute(
+        select(Artifact.id, Artifact.job_id)
+        .where(
+            Artifact.tenant_id == tenant_id,
+            Artifact.job_id.in_(job_ids),
+            Artifact.artifact_type == ArtifactKind.LOG.value,
+            not_expired(),
+        )
+        .with_for_update(skip_locked=True, key_share=True)
+    ).all()
+    if not artifacts:
+        return 0
+    session.execute(
+        update(Artifact)
+        .where(
+            Artifact.tenant_id == tenant_id,
+            Artifact.id.in_([artifact_id for artifact_id, _ in artifacts]),
+        )
+        # The clock now, for links given out until this moment. LEAST ignores a null.
+        .values(
+            retention_until=func.least(Artifact.retention_until, func.clock_timestamp())
+        )
+        .execution_options(synchronize_session=False)
+    )
+    return len({job_id for _, job_id in artifacts})
 
 
 class ArtifactCleanUp:

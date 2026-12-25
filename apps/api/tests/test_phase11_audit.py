@@ -573,8 +573,9 @@ def test_every_administrative_action_writes_one_row(
 
 
 def test_every_action_has_a_case() -> None:
-    # A new tenant has two rows, so it has a test of its own, below.
-    cases = {*HTTP_CASES, *CLI_CASES, Action.TENANT_CREATED}
+    # A new tenant has two rows, so it has a test of its own, below. Old jobs are deleted
+    # by the scheduler: ``test_phase9_log_expiry.py``.
+    cases = {*HTTP_CASES, *CLI_CASES, Action.TENANT_CREATED, Action.JOB_DELETED}
     assert set(Action) == cases == set(SPECS)
 
 

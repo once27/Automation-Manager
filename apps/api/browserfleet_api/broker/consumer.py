@@ -22,6 +22,7 @@ from sqlalchemy.exc import InterfaceError, OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeout
 from sqlalchemy.orm import Session, sessionmaker
 
+from browserfleet_api.artifacts.kinds import ArtifactKind, artifact_kinds
 from browserfleet_api.artifacts.storage import ArtifactStore
 from browserfleet_api.broker.messages import (
     CancelMessage,
@@ -51,6 +52,7 @@ from browserfleet_api.jobs.dispatch_message import (
     declares_feature,
     encode,
     runs_with_leases,
+    uploads_after_result,
 )
 from browserfleet_api.jobs.service import seconds_until_deadline
 from browserfleet_api.structured_logs import bind_log_context, log_context
@@ -93,6 +95,7 @@ class _Plan:
     input_payload: dict[str, Any]
     artifact_policy: dict[str, Any]
     ask_checksum: bool
+    artifact_kinds: tuple[ArtifactKind, ...]
 
 
 def plan_dispatch(
@@ -189,6 +192,9 @@ def plan_dispatch(
             input_payload=dict(job.input_payload),
             artifact_policy=dict(job.artifact_policy),
             ask_checksum=declares_checksums(worker),
+            artifact_kinds=artifact_kinds(session, job)
+            if uploads_after_result(worker)
+            else (),
         )
 
 
@@ -217,6 +223,8 @@ def build_message(plan: _Plan, store: ArtifactStore | None) -> str:
             attempt_id=plan.attempt_id,
             ask_checksum=plan.ask_checksum,
         )
+        if plan.artifact_kinds:
+            payload.artifact_kinds = [kind.value for kind in plan.artifact_kinds]
     return encode(plan.message.worker_id, payload)
 
 

@@ -6,12 +6,12 @@ import asyncio
 import contextvars
 import hashlib
 import logging
-import threading
 import urllib.request
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Coroutine
 from contextlib import suppress
 from datetime import UTC, datetime
+from functools import partial
 from typing import Any, Protocol
 from uuid import UUID, uuid4
 
@@ -26,6 +26,12 @@ from websockets.exceptions import (
 )
 from websockets.uri import get_proxy, parse_proxy, parse_uri
 
+from browserfleet_worker.agent.artifact_uploader import (
+    KIND_LOG,
+    ArtifactFile,
+    ArtifactUploader,
+    in_background,
+)
 from browserfleet_worker.agent.execution_manager import (
     ExecutionManager,
     ExecutionResult,
@@ -34,13 +40,17 @@ from browserfleet_worker.agent.execution_manager import (
 )
 from browserfleet_worker.config import WorkerConfig
 from browserfleet_worker.environments.docker_linux import DockerLinuxEnvironment
+from browserfleet_worker.job_log import current_job_log, log_step, start_job_log
 from browserfleet_worker.protocol import (
     FEATURE_ARTIFACT_CHECKSUM,
+    FEATURE_JOB_ARTIFACTS,
     FEATURE_JOB_CANCEL,
     FEATURE_JOB_LEASE,
     FEATURE_REPORT_ACK,
     HeartbeatPayload,
     JobAcceptedPayload,
+    JobArtifactsPayload,
+    JobArtifactUploadUrlPayload,
     JobCancelledPayload,
     JobCancelPayload,
     JobCompletedPayload,
@@ -122,6 +132,7 @@ _Payload = (
     | JobCompletedPayload
     | JobFailedPayload
     | JobCancelledPayload
+    | JobArtifactsPayload
 )
 
 
@@ -233,37 +244,7 @@ def _put(url: str, data: bytes) -> None:
 
 
 def _put_in_background(url: str, data: bytes) -> asyncio.Future[None]:
-    """Upload on a daemon thread, which an exiting process does not wait for.
-
-    ``asyncio.to_thread`` would hold up the exit for as long as the upload hangs.
-    """
-    loop = asyncio.get_running_loop()
-    done: asyncio.Future[None] = loop.create_future()
-
-    def finish(error: Exception | None) -> None:
-        if done.cancelled():
-            return
-        if error is None:
-            done.set_result(None)
-        else:
-            done.set_exception(error)
-
-    def upload() -> None:
-        failure: Exception | None = None
-        try:
-            _put(url, data)
-        except Exception as error:  # noqa: BLE001
-            failure = error
-        # The loop is already closed if the worker gave up on this upload.
-        with suppress(RuntimeError):
-            loop.call_soon_threadsafe(finish, failure)
-
-    # A thread starts without a context: give it a copy of the job's.
-    context = contextvars.copy_context()
-    threading.Thread(
-        target=context.run, args=(upload,), name="artifact-upload", daemon=True
-    ).start()
-    return done
+    return in_background(partial(_put, url, data))
 
 
 def _run_context(dispatch: JobDispatchPayload) -> contextvars.Context:
@@ -320,6 +301,10 @@ class WorkerClient:
         self._executions: dict[UUID, UUID] = {}  # lease_id -> execution_id, granted
         self._send_failed = False
         self._wake = asyncio.Event()  # something other than a message to act on
+        # What the jobs leave to upload once their results are acknowledged.
+        self._artifacts = ArtifactUploader(
+            encode=self._encode_with_id, send=self._send_for_job, changed=self._wake.set
+        )
 
     @property
     def draining(self) -> bool:
@@ -376,6 +361,7 @@ class WorkerClient:
                 )
         finally:
             await self._cancel_jobs()
+            self._artifacts.close()
             if self._unsent:
                 logger.warning(
                     "%d job report(s) were not confirmed by the server",
@@ -387,11 +373,17 @@ class WorkerClient:
         """Whether there is nothing left that needs a connection.
 
         A local shutdown ends at once. A worker that is stopping for any other
-        reason first finishes its jobs and delivers their reports.
+        reason first finishes its jobs and delivers their reports and, for a
+        limited time, their files.
         """
         if self._shutdown.is_set():
             return True
-        return self._stopping() and not self._jobs and not self._unsent
+        return (
+            self._stopping()
+            and not self._jobs
+            and not self._unsent
+            and self._artifacts.finished()
+        )
 
     def _stopping(self) -> bool:
         """Whether the worker takes no more work and is on its way out."""
@@ -513,6 +505,7 @@ class WorkerClient:
                 FEATURE_REPORT_ACK,
                 FEATURE_JOB_CANCEL,
                 FEATURE_ARTIFACT_CHECKSUM,
+                FEATURE_JOB_ARTIFACTS,
             ],
             workflows=[
                 WorkflowRef(name=name, version=version)
@@ -540,6 +533,8 @@ class WorkerClient:
 
     async def _serve_connection(self, transport: WorkerTransport) -> None:
         self._transport = transport
+        # At once: what is sent from here on is on this connection.
+        self._artifacts.connected()
         self._send_failed = False
         heartbeat = asyncio.create_task(self._heartbeat_loop(transport))
         try:
@@ -658,7 +653,11 @@ class WorkerClient:
             case MessageType.JOB_REPORT_ACK:
                 assert isinstance(payload, JobReportAckPayload)
                 self._unsent.pop(payload.message_id, None)
+                self._artifacts.acknowledged(payload.message_id)
                 self._wake.set()
+            case MessageType.JOB_ARTIFACT_UPLOAD_URL:
+                assert isinstance(payload, JobArtifactUploadUrlPayload)
+                self._artifacts.links(payload)
             case MessageType.JOB_CANCEL:
                 assert isinstance(payload, JobCancelPayload)
                 with log_context(job_id=payload.job_id, dispatch_id=payload.dispatch_id):
@@ -746,6 +745,13 @@ class WorkerClient:
         """Run one dispatched job, whatever goes wrong inside the task."""
         execution_id = uuid4()
         bind_log_context(execution_id=execution_id)
+        start_job_log(
+            job_id=dispatch.job_id,
+            attempt_number=dispatch.attempt_number,
+            dispatch_id=dispatch.dispatch_id,
+            execution_id=execution_id,
+            worker_id=self._config.worker_id,
+        )
         try:
             await self._run_granted_job(dispatch, execution_id, cancel)
         except Exception as error:  # noqa: BLE001
@@ -783,6 +789,13 @@ class WorkerClient:
                 ),
                 correlation_id=dispatch.job_id,
             )
+            log_step(
+                "run.finished",
+                "the worker failed while running the job",
+                outcome="failed",
+                error_code="EXECUTION_ERROR",
+            )
+            self._hold_files(message_id, dispatch, execution_id)
             await self._deliver(message_id, text)
         except Exception:  # noqa: BLE001
             logger.error("job %s could not be reported as failed", dispatch.job_id)
@@ -791,6 +804,14 @@ class WorkerClient:
         self, dispatch: JobDispatchPayload, execution_id: UUID, cancel: asyncio.Event
     ) -> None:
         """Accept, wait for the server's grant, run, and report one job."""
+        log_step(
+            "run.accepted",
+            "the worker accepted the job",
+            workflow=dispatch.workflow.name,
+            workflow_version=dispatch.workflow.version,
+            mode=dispatch.execution.mode,
+            timeout_seconds=dispatch.execution.timeout_seconds,
+        )
         accepted = self._encode(
             MessageType.JOB_ACCEPTED,
             JobAcceptedPayload(
@@ -829,6 +850,7 @@ class WorkerClient:
             return
 
         self._executions[dispatch.lease_id] = execution_id
+        log_step("run.granted", "the server let the run begin")
         logger.info("job %s started", dispatch.job_id, extra={"event": "run.started"})
         # Advisory: the job is running whether or not this arrives.
         await self._send_for_job(
@@ -880,7 +902,31 @@ class WorkerClient:
                 "duration_ms": result.duration_ms,
             },
         )
+        log_step(
+            "run.finished",
+            f"the run ended: {outcome}",
+            outcome=outcome,
+            error_code=error_code,
+            duration_ms=result.duration_ms,
+        )
+        self._hold_files(message_id, dispatch, execution_id)
         await self._deliver(message_id, report_text)
+
+    def _hold_files(
+        self, report_id: UUID, dispatch: JobDispatchPayload, execution_id: UUID
+    ) -> None:
+        """Keep what the run leaves until this report, its outcome, is acknowledged."""
+        log = current_job_log()
+        # Only of a run that began, and there is no time for it in a shutdown.
+        if (
+            log is None
+            or dispatch.lease_id not in self._executions
+            or self._shutdown.is_set()
+        ):
+            return
+        self._artifacts.hold(
+            report_id, dispatch, execution_id, [ArtifactFile(KIND_LOG, log.content())]
+        )
 
     async def _wait_for_grant(
         self, grant: asyncio.Future[JobLeaseRenewPayload], cancel: asyncio.Event
@@ -1057,13 +1103,16 @@ class WorkerClient:
                 logger.warning(
                     "gave up on the screenshot upload for job %s", dispatch.job_id
                 )
+                log_step("screenshot.dropped", "the screenshot was not uploaded")
                 return [], {}
             sending.result()
         except Exception:  # noqa: BLE001
             # Best effort, whatever the storage or a proxy sends back.
             # The URL carries a signature, so it is not logged.
             logger.warning("screenshot upload failed for job %s", dispatch.job_id)
+            log_step("screenshot.dropped", "the screenshot could not be uploaded")
             return [], {}
+        log_step("screenshot.uploaded", "the screenshot was uploaded")
         return [upload.artifact_id], checksums
 
     def _apply_server_config(self, payload: RegisteredPayload) -> None:

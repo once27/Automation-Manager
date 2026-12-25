@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 import traceback
 from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine
 from contextlib import asynccontextmanager
@@ -17,6 +18,7 @@ from browserfleet_worker.environments.base import (
     BrowserEnvironment,
     DisplayUnavailable,
 )
+from browserfleet_worker.job_log import log_step
 from browserfleet_worker.protocol import JobDispatchPayload
 from browserfleet_worker.workflows.base import (
     WorkflowError,
@@ -235,6 +237,7 @@ class ExecutionManager:
                 ),
                 deadline,
             ):
+                starting = time.monotonic()
                 await self._environment.start()
                 # Its own task: interrupted, the driver may still finish the launch,
                 # and only the answer to this call gives us the browser to close.
@@ -245,6 +248,11 @@ class ExecutionManager:
                     )
                 )
                 browser = await asyncio.shield(launching)
+                log_step(
+                    "browser.started",
+                    "the browser started",
+                    duration_ms=int((time.monotonic() - starting) * 1000),
+                )
                 try:
                     self._environment.label_browser(browser, dispatch.job_id)
                 except Exception as error:  # noqa: BLE001
@@ -261,7 +269,9 @@ class ExecutionManager:
                     await report(25, "browser ready")
                     await report(50, "running workflow")
                 workflow_started = True
+                log_step("workflow.started", "the workflow started")
                 result = await workflow.run(page, dispatch.input)
+                log_step("workflow.finished", "the workflow finished")
             screenshot = (
                 await self._screenshot(page, shutdown) if policy == "always" else None
             )
@@ -301,6 +311,7 @@ class ExecutionManager:
                     failure_reason(cause),
                     frames_only(cause),
                 )
+                log_step("workflow.failed", failure_reason(cause))
                 failure = ("WORKFLOW_ERROR", str(error))
             elif workflow_started:
                 name = type(error).__name__
@@ -310,6 +321,7 @@ class ExecutionManager:
                     name,
                     frames_only(error),
                 )
+                log_step("workflow.failed", name)
                 failure = (
                     "EXECUTION_ERROR",
                     f"unexpected browser execution error: {name}",
@@ -323,6 +335,8 @@ class ExecutionManager:
                     str(error),
                     exc_info=error,
                 )
+                # Not even that text: it can name the host's proxy or display.
+                log_step("browser.failed", "the browser could not be made ready")
                 text = self._environment.public_error(error)
                 failure = (
                     "EXECUTION_ERROR",
@@ -457,4 +471,5 @@ class ExecutionManager:
                 failure_reason(error),
                 frames_only(error),
             )
+            log_step("screenshot.dropped", "no screenshot could be taken")
             return None

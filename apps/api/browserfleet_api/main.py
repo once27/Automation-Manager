@@ -46,6 +46,7 @@ from browserfleet_api.workers.connections import WorkerConnectionRegistry
 from browserfleet_api.workers.credentials_router import (
     router as worker_credentials_router,
 )
+from browserfleet_api.workers.job_artifacts import JobArtifacts
 from browserfleet_api.workers.pools_router import router as worker_pools_router
 from browserfleet_api.workers.router import router as workers_router
 from browserfleet_api.workers.screenshots import ScreenshotChecks
@@ -98,6 +99,7 @@ async def lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
     application.state.worker_connections = WorkerConnectionRegistry()
     application.state.artifact_store = load_artifact_store()
     application.state.screenshot_checks = ScreenshotChecks()
+    application.state.job_artifacts = JobArtifacts()
     delivery = DeliveryRuntime(
         connect=aio_pika_consumer(broker_settings),
         session_factory=application.state.session_factory,
@@ -141,6 +143,7 @@ async def lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
         with suppress(asyncio.CancelledError):
             await expiry_task
         await application.state.screenshot_checks.close()
+        await application.state.job_artifacts.close()
         engine.dispose()
         await asyncio.to_thread(stop_tracing)
 

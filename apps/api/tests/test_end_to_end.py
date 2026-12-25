@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+import json
 import logging
 import os
 import subprocess
@@ -706,10 +707,14 @@ def test_failed_job_keeps_a_screenshot_the_tenant_can_download(
     assert job["status"] == "FAILED", attempt
     environment.assert_everything_closed()
     artifacts = f"/api/v1/jobs/{job['id']}/artifacts"
+
+    def screenshots() -> list[dict[str, Any]]:
+        items = api.get(artifacts).json()["items"]
+        return [item for item in items if item["artifact_type"] == "screenshot"]
+
     # Recorded after the job finishes, once the upload has been read back.
-    _wait_for(lambda: api.get(artifacts).json()["items"], "the screenshot")
-    [artifact] = api.get(artifacts).json()["items"]
-    assert artifact["artifact_type"] == "screenshot"
+    _wait_for(screenshots, "the screenshot")
+    [artifact] = screenshots()
     assert artifact["attempt_id"] == attempt["id"]
     link = api.get(f"/api/v1/artifacts/{artifact['id']}/download-url").json()
     image = httpx2.get(link["url"]).content
@@ -718,6 +723,63 @@ def test_failed_job_keeps_a_screenshot_the_tenant_can_download(
     assert artifact["checksum"] == f"sha256:{hashlib.sha256(image).hexdigest()}"
     # The worker said so before it was read back.
     assert declared == [{UUID(artifact["id"]): artifact["checksum"]}]
+
+
+@pytest.mark.parametrize(
+    ("extra_input", "status", "steps"),
+    [
+        ({}, "SUCCEEDED", ["workflow.finished"]),
+        (
+            {"extract_selector": "div["},
+            "FAILED",
+            ["workflow.failed", "screenshot.uploaded"],
+        ),
+    ],
+    ids=["succeeds", "fails"],
+)
+def test_every_run_leaves_a_log_the_tenant_can_download(
+    api: httpx2.Client,
+    worker: UUID,
+    demo_url: str,
+    extra_input: dict[str, str],
+    status: str,
+    steps: list[str],
+) -> None:
+    if not os.environ.get("BROWSERFLEET_TEST_ARTIFACT_ENDPOINT"):
+        pytest.skip("set BROWSERFLEET_TEST_ARTIFACT_ENDPOINT to run the MinIO test")
+
+    job, attempt = _run_job(api, "demo_extraction", demo_url, extra_input=extra_input)
+
+    assert job["status"] == status, attempt
+    artifacts = f"/api/v1/jobs/{job['id']}/artifacts"
+
+    def logs() -> list[dict[str, Any]]:
+        items = api.get(artifacts).json()["items"]
+        return [item for item in items if item["artifact_type"] == "log"]
+
+    _wait_for(logs, "the job log")
+    [artifact] = logs()
+    assert artifact["attempt_id"] == attempt["id"]
+    link = api.get(f"/api/v1/artifacts/{artifact['id']}/download-url").json()
+    content = httpx2.get(link["url"]).content
+    assert artifact["checksum"] == f"sha256:{hashlib.sha256(content).hexdigest()}"
+    lines = [json.loads(line) for line in content.splitlines()]
+    assert [line["event"] for line in lines] == [
+        "run.accepted",
+        "run.granted",
+        "browser.started",
+        "workflow.started",
+        *steps,
+        "run.finished",
+    ]
+    for line in lines:
+        assert line["job_id"] == job["id"]
+        assert line["worker_id"] == str(worker)
+        assert line["attempt_number"] == attempt["attempt_number"]
+    # Neither what the job was given nor what the page showed.
+    assert demo_url.encode() not in content
+    assert b"div[" not in content
+    assert b"BrowserFleet demo" not in content
 
 
 def test_source_code_in_the_input_is_only_data(
@@ -846,7 +908,8 @@ def test_slow_storage_delays_only_the_screenshot(
         return api.get(f"/api/v1/jobs/{job['id']}").json()["status"]
 
     def artifacts(job: dict[str, Any]) -> int:
-        return len(api.get(f"/api/v1/jobs/{job['id']}/artifacts").json()["items"])
+        items = api.get(f"/api/v1/jobs/{job['id']}/artifacts").json()["items"]
+        return len([one for one in items if one["artifact_type"] == "screenshot"])
 
     jobs: list[dict[str, Any]] = []
     for _ in range(2):
@@ -904,7 +967,8 @@ def test_duplicate_broker_delivery_executes_once(
             while reached < expected and time.monotonic() < deadline:
                 await asyncio.sleep(0.01)
         sent = await original(*args, **kwargs)
-        if sent:
+        # Other answers to the worker, such as upload links, go this way too.
+        if sent and '"job.dispatch"' in text:
             sends.append(text)
         return sent  # type: ignore[no-any-return]
 
