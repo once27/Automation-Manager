@@ -9,8 +9,8 @@ so every field is read defensively: a missing or malformed one makes the worker
 ineligible for the rule that needs it, and never raises.
 """
 
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 from uuid import UUID
@@ -20,10 +20,13 @@ from browserfleet_api.jobs.requirements import Requirements
 from browserfleet_api.scheduler.capacity import capacity_limit
 from browserfleet_api.workers.protocol import FEATURE_JOB_LEASE
 from browserfleet_api.workers.usage import read_usage
+from browserfleet_api.workflow_checksums import reported_checksums
 
 NO_WORKER_ONLINE = "NO_WORKER_ONLINE"
 NO_COMPATIBLE_WORKER = "NO_COMPATIBLE_WORKER"
 WORKFLOW_NOT_ADVERTISED = "WORKFLOW_NOT_ADVERTISED"
+# Only with ``enforce``: a worker has the workflow, but not the registered code of it.
+WORKFLOW_CHECKSUM_MISMATCH = "WORKFLOW_CHECKSUM_MISMATCH"
 NO_FREE_CAPACITY = "NO_FREE_CAPACITY"
 REQUIREMENTS_UNSUPPORTED = "REQUIREMENTS_UNSUPPORTED"
 WORKFLOW_DISABLED = "WORKFLOW_DISABLED"
@@ -84,6 +87,10 @@ class WorkerView:
     pool: PoolState | None
     memory_headroom: float = 1 - _UNKNOWN_USAGE
     cpu_headroom: float = 1 - _UNKNOWN_USAGE
+    # What it reports for a workflow's (name, version), if that is a checksum at all.
+    checksums: Mapping[tuple[str, str], str] = field(
+        default_factory=dict[tuple[str, str], str]
+    )
 
     @property
     def free(self) -> int:
@@ -98,6 +105,8 @@ class JobNeeds:
     mode: str
     session_mode: str
     requirements: Requirements
+    # The registered one, if only a worker that reports the same may take the job.
+    checksum: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,7 +124,8 @@ def _strings(value: Any) -> frozenset[str]:
     return frozenset(item for item in items if isinstance(item, str))
 
 
-def _workflows(value: Any) -> frozenset[tuple[str, str]]:
+def advertised_workflows(value: Any) -> frozenset[tuple[str, str]]:
+    """The (name, version) pairs in a worker's ``capabilities.workflows``."""
     if not isinstance(value, list):
         return frozenset()
     items: list[Any] = list(value)  # pyright: ignore[reportUnknownArgumentType]
@@ -175,7 +185,7 @@ def view_of(
         session_modes=_strings(capabilities.get("session_modes")),
         tags=_strings(capabilities.get("workflow_tags")),
         memory_mb=_memory(resources),
-        workflows=_workflows(capabilities.get("workflows")),
+        workflows=advertised_workflows(capabilities.get("workflows")),
         limit=capacity_limit(worker.max_concurrency, capabilities),
         active=active,
         last_assigned_at=worker.last_assigned_at,
@@ -183,6 +193,7 @@ def view_of(
         pool=pool,
         memory_headroom=_headroom(usage, "memory"),
         cpu_headroom=_headroom(usage, "cpu"),
+        checksums=reported_checksums(capabilities),
     )
 
 
@@ -234,7 +245,7 @@ def _rank_key(worker: WorkerView) -> tuple[float, datetime, str]:
 
 
 def match_workers(needs: JobNeeds, workers: Sequence[WorkerView]) -> Match:
-    """Filter in five stages; the reason is the first one that left nothing."""
+    """Filter in six stages; the reason is the first one that left nothing."""
     left = [
         worker
         for worker in workers
@@ -252,6 +263,14 @@ def match_workers(needs: JobNeeds, workers: Sequence[WorkerView]) -> Match:
     left = [worker for worker in left if needs.workflow in worker.workflows]
     if not left:
         return Match((), WORKFLOW_NOT_ADVERTISED)
+    if needs.checksum is not None:
+        left = [
+            worker
+            for worker in left
+            if worker.checksums.get(needs.workflow) == needs.checksum
+        ]
+        if not left:
+            return Match((), WORKFLOW_CHECKSUM_MISMATCH)
     left = [worker for worker in left if worker.free > 0]
     if not left:
         return Match((), NO_FREE_CAPACITY)

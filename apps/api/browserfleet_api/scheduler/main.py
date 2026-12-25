@@ -32,6 +32,7 @@ from browserfleet_api.scheduler.promotion import promote_due_retries
 from browserfleet_api.scheduler.sign_of_life import SignOfLife
 from browserfleet_api.structured_logs import configure_logging
 from browserfleet_api.tracing import start_tracing, stop_tracing
+from browserfleet_api.workflow_checksums import checksum_mode
 
 logger = logging.getLogger(__name__)
 
@@ -102,6 +103,7 @@ def main() -> int:
         interval = poll_seconds()
         lease = job_lease_seconds()
         retention = job_retention_days()
+        checksums = checksum_mode()
         engine = create_engine(get_database_url())
         start_tracing("scheduler")
     except (ValueError, RuntimeError) as error:
@@ -112,7 +114,11 @@ def main() -> int:
     try:
         verify_schema_is_current(engine)
         logger.info(
-            "scheduler started: polling every %.2f s, job lease %d s", interval, lease
+            "scheduler started: polling every %.2f s, job lease %d s, "
+            "workflow checksums: %s",
+            interval,
+            lease,
+            checksums,
         )
         session_factory = create_session_factory(engine)
         with job_retention(session_factory, stop, days=retention):

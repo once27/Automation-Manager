@@ -32,6 +32,7 @@ from browserfleet_api.workers.provisioning import (
     check_compatible,
     create_worker,
 )
+from browserfleet_api.workflow_checksums_cli import add_workflow_checksum_commands
 
 _BOOTSTRAP_SCOPES = ("workflow:read", "workflow:write")
 _AVAILABLE_SCOPES = SCOPES
@@ -104,6 +105,7 @@ def _parser() -> argparse.ArgumentParser:
     add_pool_commands(
         commands, tenant_slug=_tenant_slug, positive_int=_positive_int
     )
+    add_workflow_checksum_commands(commands, tenant_slug=_tenant_slug)
     add_artifact_commands(commands, tenant_slug=_tenant_slug)
     add_audit_commands(commands, tenant_slug=_tenant_slug)
     add_api_key_commands(commands, tenant_slug=_tenant_slug)
