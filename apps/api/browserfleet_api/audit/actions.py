@@ -33,6 +33,8 @@ POOL_FIELDS = ("description", "labels", "max_concurrency")
 
 class Action(StrEnum):
     TENANT_CREATED = "tenant.created"
+    TENANT_SUSPENDED = "tenant.suspended"
+    TENANT_RESUMED = "tenant.resumed"
     TENANT_JOB_LIMIT_CHANGED = "tenant.job_limit_changed"
     TENANT_ARTIFACT_RETENTION_CHANGED = "tenant.artifact_retention_changed"
     API_KEY_CREATED = "api_key.created"
@@ -136,6 +138,11 @@ _WORKFLOW_VERSION: Mapping[str, Check] = {"version_id": _id, "retry_safe": _flag
 
 SPECS: Mapping[Action, ActionSpec] = {
     Action.TENANT_CREATED: ActionSpec(TargetType.TENANT, {}),
+    # The worker connections that were open, and are closed.
+    Action.TENANT_SUSPENDED: ActionSpec(
+        TargetType.TENANT, {"open_connections": _number}
+    ),
+    Action.TENANT_RESUMED: ActionSpec(TargetType.TENANT, {}),
     # Null means no limit.
     Action.TENANT_JOB_LIMIT_CHANGED: ActionSpec(
         TargetType.TENANT, {"old_limit": _number, "new_limit": _number}

@@ -22,6 +22,7 @@ from browserfleet_api.db.config import get_database_url
 from browserfleet_api.db.models import Tenant
 from browserfleet_api.db.session import create_engine, create_session_factory
 from browserfleet_api.scopes import SCOPES
+from browserfleet_api.tenants_cli import add_tenant_commands
 from browserfleet_api.workers.credentials_cli import add_worker_credential_commands
 from browserfleet_api.workers.pools import MAX_CONCURRENCY, find_pool
 from browserfleet_api.workers.pools_cli import add_pool_commands, pool_name, region
@@ -107,6 +108,7 @@ def _parser() -> argparse.ArgumentParser:
     add_audit_commands(commands, tenant_slug=_tenant_slug)
     add_api_key_commands(commands, tenant_slug=_tenant_slug)
     add_worker_credential_commands(commands, tenant_slug=_tenant_slug)
+    add_tenant_commands(commands, tenant_slug=_tenant_slug)
     tenant_limit = commands.add_parser(
         "set-tenant-limit",
         help="limit how many of a tenant's jobs may be on workers at once",
