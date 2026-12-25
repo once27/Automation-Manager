@@ -24,6 +24,7 @@ from browserfleet_api.db.config import get_database_url
 from browserfleet_api.db.schema_version import verify_schema_is_current
 from browserfleet_api.db.session import create_engine, create_session_factory
 from browserfleet_api.metrics.app import MetricsApp
+from browserfleet_api.metrics.artifacts import ArtifactBytes
 from browserfleet_api.metrics.collect import collect
 from browserfleet_api.metrics.config import MetricsSettings, load_metrics_settings
 from browserfleet_api.metrics.deadline import DeadlineConnection
@@ -38,8 +39,8 @@ logger = logging.getLogger(__name__)
 # that a slow query is ended by the server, and under the time a scrape waits, so
 # that a connection lost before a reading is replaced within that scrape.
 ANSWER_SECONDS = 7.0
-# How long the gauges, the job history and the outbox's age may take together, under the
-# time a scrape waits: slow gauges leave the others less, and never cost the scrape all.
+# How long the gauges and what is read after them may take together, under the time a
+# scrape waits: slow gauges leave the others less, and never cost the scrape all.
 READING_SECONDS = 7.0
 # For TLS 1.2; TLS 1.3 has only such suites. Uvicorn's default offers only CBC.
 TLS_CIPHERS = "ECDHE+AESGCM:ECDHE+CHACHA20"
@@ -86,6 +87,7 @@ def read_metrics(
     session_factory: sessionmaker[Session],
     history: JobHistory,
     outbox_age: OutboxAge | None = None,
+    artifact_bytes: ArtifactBytes | None = None,
 ) -> list[Metric]:
     """One reading of everything. Raises if the gauges cannot be read."""
     began = time.monotonic()
@@ -94,7 +96,9 @@ def read_metrics(
     counted = history.read(session_factory, min(BUDGET_SECONDS, left))
     left = READING_SECONDS - (time.monotonic() - began)
     age = (outbox_age or OutboxAge()).read(session_factory, left)
-    return [*gauges, *counted, *age]
+    left = READING_SECONDS - (time.monotonic() - began)
+    stored = (artifact_bytes or ArtifactBytes()).read(session_factory, left)
+    return [*gauges, *counted, *age, *stored]
 
 
 def open_socket(host: str, port: int) -> socket.socket:
@@ -173,9 +177,10 @@ def main() -> int:
             )
             return 2
         factory = create_session_factory(engine)
-        history, outbox_age = JobHistory(), OutboxAge()
+        history, outbox_age, stored = JobHistory(), OutboxAge(), ArtifactBytes()
         app = MetricsApp(
-            lambda: read_metrics(factory, history, outbox_age), token=settings.token
+            lambda: read_metrics(factory, history, outbox_age, stored),
+            token=settings.token,
         )
         logger.info(
             "metrics exporter listening on %s port %d (%s, token required)",
