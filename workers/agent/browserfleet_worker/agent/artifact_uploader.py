@@ -278,6 +278,13 @@ class ArtifactUploader:
                 await asyncio.sleep(RETRY_SECONDS)
             links = await self._ask(MessageType.JOB_ARTIFACTS_READY, run, files)
             # Those without a link are not wanted.
+            unwanted = [file.kind for file in files if file.kind not in links]
+            if unwanted:
+                logger.warning(
+                    "the files of job %s are dropped: no upload link for %s",
+                    run.job_id,
+                    ", ".join(unwanted),
+                )
             files = tuple(file for file in files if file.kind in links)
             sent = [
                 file for file in files if await self._upload(links[file.kind], file)

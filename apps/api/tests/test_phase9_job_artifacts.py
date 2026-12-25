@@ -363,6 +363,55 @@ def test_a_worker_gets_links_only_for_its_own_runs(
         assert _ask(websocket, seed, asked) == []
 
 
+@pytest.mark.parametrize(
+    ("change", "recorded", "logged"),
+    [
+        (_suspended, False, 1),
+        (_revoked, False, 1),
+        (_file(size_bytes=0), False, 1),
+        (_file(size_bytes=RULES.max_bytes + 1), False, 1),
+        (_file(kind="trace"), False, 0),
+        (_file(), True, 0),
+        (_suspended, True, 0),
+    ],
+    ids=[
+        "suspended",
+        "revoked",
+        "empty",
+        "large",
+        "unknown-kind",
+        "recorded",
+        "recorded-suspended",
+    ],
+)
+def test_a_refused_link_is_logged(
+    api_client: TestClient,
+    seed: Seed,
+    migrated_engine: Engine,
+    bucket: Bucket,
+    lines: Lines,
+    change: Callable[[Engine, Seed, dict[str, Any]], None],
+    recorded: bool,
+    logged: int,
+) -> None:
+    """But not a repeated request, nor a kind that only a newer worker knows."""
+    _use(api_client, bucket.store())
+    with _connect(api_client) as websocket:
+        execution = _finish(api_client, websocket, seed)
+        asked = _files(execution)
+        if recorded:
+            [link] = _ask(websocket, seed, asked)
+            put(link["url"], LOG)
+            _confirm(websocket, seed, asked)
+        change(migrated_engine, seed, asked)
+        assert _ask(websocket, seed, asked) == []
+
+    refused = _events(lines, "artifact.refused")
+    assert [line["job_id"] for line in refused] == [str(seed.job_id)] * logged
+    if not logged:
+        assert "gets no upload link" not in lines.text
+
+
 def test_switching_off_stops_waiting_uploads(
     api_client: TestClient,
     seed: Seed,
