@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 from typing import Any
+from uuid import uuid4
 
 import pytest
 from browserfleet_worker.protocol import (
@@ -60,12 +61,14 @@ class Workflow:
 def _outcome(
     workflow: Workflow,
     environment: FakeEnvironment | None = None,
-    kinds: list[str] | None = None,
+    *,
+    knows: bool = True,
 ) -> MessageEnvelope:
     """The report of one run, which is stopped on request if it does not end."""
     worker = config()
     payload: JobDispatchPayload = dispatch_payload_for()
-    payload.artifact_kinds = kinds
+    payload.artifact_kinds = ["log"]  # says nothing about the field
+    payload.attempt_id = uuid4() if knows else None
     offer = encode_message(
         make_envelope(
             message_type=MessageType.JOB_DISPATCH,
@@ -97,23 +100,23 @@ ENDINGS = {
 
 @pytest.mark.parametrize("ending", ENDINGS)
 def test_each_outcome_carries_the_time_of_the_launch(ending: MessageType) -> None:
-    report = _outcome(Workflow(ENDINGS[ending]), kinds=["log"])
+    report = _outcome(Workflow(ENDINGS[ending]))
 
     assert report.message_type is ending
     assert LAUNCH_SECONDS * 1000 <= report.payload["browser_launch_ms"] < 5000
 
 
 @pytest.mark.parametrize("ending", ENDINGS)
-def test_a_server_that_did_not_send_kinds_is_not_told(ending: MessageType) -> None:
+def test_a_server_that_did_not_name_the_attempt_is_not_told(ending: MessageType) -> None:
     """An older one refuses the whole outcome over a name it does not know."""
-    report = _outcome(Workflow(ENDINGS[ending]))
+    report = _outcome(Workflow(ENDINGS[ending]), knows=False)
 
     assert report.message_type is ending
     assert "browser_launch_ms" not in report.payload
 
 
 def test_a_launch_that_failed_has_no_time() -> None:
-    report = _outcome(Workflow({}), Broken(), kinds=["log"])
+    report = _outcome(Workflow({}), Broken())
 
     assert report.message_type is MessageType.JOB_FAILED
     assert "browser_launch_ms" not in report.payload
@@ -124,12 +127,12 @@ def test_a_launch_that_failed_has_no_time() -> None:
 )
 def test_a_result_at_the_limit_keeps_its_success(room: int, sent: bool) -> None:
     """The time is left out when only that makes the result fit."""
-    empty = _outcome(Workflow({"x": ""}), kinds=["log"])
+    empty = _outcome(Workflow({"x": ""}))
     del empty.payload["browser_launch_ms"]
     plain = len(encode_message(empty))
     result = {"x": "y" * (MAX_MESSAGE_BYTES - plain - room)}
 
-    report = _outcome(Workflow(result), kinds=["log"])
+    report = _outcome(Workflow(result))
 
     assert report.message_type is MessageType.JOB_COMPLETED
     assert report.payload["result"] == result

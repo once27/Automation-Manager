@@ -1042,10 +1042,8 @@ class WorkerClient:
         result: ExecutionResult,
     ) -> tuple[UUID, str, str | None]:
         """The report as ``_encode_with_id`` gives it, and the error code it carries."""
-        # A server that sends kinds knows the field (slice 8c); another refuses it.
-        launch_ms = (
-            None if dispatch.artifact_kinds is None else result.browser_launch_ms
-        )
+        # A server that names the attempt knows the field; another refuses it.
+        launch_ms = None if dispatch.attempt_id is None else result.browser_launch_ms
         if result.cancelled:
             message_id, text = self._encode_with_id(
                 MessageType.JOB_CANCELLED,

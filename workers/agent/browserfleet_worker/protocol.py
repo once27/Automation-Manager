@@ -389,7 +389,7 @@ class JobCompletedPayload(BaseModel):
         max_length=10,
         exclude_if=lambda value: not value,
     )
-    # Only for a server that sent ``artifact_kinds``: an older one refuses the name.
+    # Only for a server that sent ``attempt_id``: an older one refuses the name.
     browser_launch_ms: int | None = Field(
         default=None, ge=0, exclude_if=lambda value: value is None
     )
