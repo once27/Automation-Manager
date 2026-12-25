@@ -99,8 +99,9 @@ def _assert_silent(error: BaseException, value: str = VALUE) -> None:
 
 
 def _link(link: Path, target: Path | str, *, folder: bool = False) -> None:
+    """Through ``Path``: Windows does not follow a link whose target is written with ``/``."""
     try:
-        link.symlink_to(target, target_is_directory=folder)
+        link.symlink_to(Path(target), target_is_directory=folder)
     except OSError:
         if sys.platform != "win32":
             raise
