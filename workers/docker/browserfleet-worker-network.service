@@ -1,0 +1,27 @@
+# The firewall rules of BrowserFleet's Docker workers. workers/docker/network.py
+# installs this file and replaces it on every install.
+#
+# A stop keeps the rules: `network.py remove` takes them away. If loading fails,
+# Docker starts all the same, so watch for it: systemctl is-failed <this unit>.
+
+[Unit]
+Description=Firewall rules for BrowserFleet's Docker workers
+Before=docker.service
+# Ubuntu's nftables.service empties every table, this one too, when it starts, stops
+# or reloads. A drop-in for it, from network.py, restarts this unit after each, and
+# no limit on restarts may then keep the rules away.
+After=nftables.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/python3 -I /usr/local/lib/browserfleet/network.py load
+ExecReload=/usr/bin/python3 -I /usr/local/lib/browserfleet/network.py load
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+
+[Install]
+WantedBy=multi-user.target
