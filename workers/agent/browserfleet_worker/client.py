@@ -557,6 +557,8 @@ class WorkerClient:
 
     async def _serve_connection(self, transport: WorkerTransport) -> None:
         self._transport = transport
+        # At once: what is sent from here on is on this connection.
+        self._artifacts.connected()
         self._send_failed = False
         heartbeat = asyncio.create_task(self._heartbeat_loop(transport))
         try:
@@ -1025,7 +1027,6 @@ class WorkerClient:
         await self._send_for_job(message)
 
     async def _send_held_reports(self) -> None:
-        self._artifacts.connected()
         for message in list(self._unsent.values()):
             if not await self._send_for_job(message):
                 return

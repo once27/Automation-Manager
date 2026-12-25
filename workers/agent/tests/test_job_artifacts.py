@@ -424,6 +424,46 @@ def test_an_upload_continues_after_a_reconnect(
         )
 
 
+@pytest.mark.parametrize("connected", [False, True], ids=["before", "just-after"])
+def test_an_upload_that_ends_around_a_reconnect_is_confirmed_once(
+    storage: Storage, monkeypatch: pytest.MonkeyPatch, connected: bool
+) -> None:
+    """It waits for a connection, and what it sends on a new one is not lost."""
+    storage.free.clear()
+    worker = config()
+    first = Server(registered(worker.worker_id), dispatch(worker, ["log"]))
+    second = Server(registered(worker.worker_id))
+    connections = Connections(first)
+    client = client_for(worker, connections, Immediate())
+    send_held_reports = client._send_held_reports
+
+    async def after_the_upload() -> None:
+        if client._transport is second:
+            storage.free.set()
+            await until(lambda: UPLOADED in second.types())
+        await send_held_reports()
+
+    async def steps(running: asyncio.Task[None]) -> None:
+        await until(lambda: len(storage.urls) == 1)
+        if connected:
+            monkeypatch.setattr(client, "_send_held_reports", after_the_upload)
+        first.drop()
+        await until(lambda: connections.attempts == 2)
+        if not connected:
+            storage.free.set()
+            await until(lambda: bool(client._artifacts._answers))
+        connections.offer(second)
+        await until(lambda: UPLOADED in second.types() and idle(client))
+        await stop(client, running)
+
+    try:
+        drive(client, steps)
+    finally:
+        storage.free.set()
+
+    assert len(second.messages(UPLOADED)) == 1
+
+
 def test_files_survive_a_new_socket_while_another_job_runs(storage: Storage) -> None:
     """A worker that registers again on a new socket, with a job that goes on."""
     worker = config()
