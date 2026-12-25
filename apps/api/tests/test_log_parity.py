@@ -12,10 +12,12 @@ from uuid import UUID, uuid4
 
 import pytest
 from browserfleet_api import structured_logs as api
+from browserfleet_api.tracing import trace_id_for, use_sender
 from browserfleet_worker import structured_logs as worker
+from trace_support import Spans
 
 SECRET = "zqsecret"
-# The worker knows neither the attempt's ID nor the job's status.
+# The worker does not know the job's status, among others.
 WORKER_ONLY = {"attempt_number", "outcome"}
 
 TEXTS = [
@@ -73,7 +75,9 @@ class _Unprintable:
 
 IDS: dict[str, Any] = {
     "event": "test",
+    "tenant_id": uuid4(),
     "job_id": UUID(int=1),
+    "attempt_id": uuid4(),
     "worker_id": uuid4(),
     "execution_id": uuid4(),
     "dispatch_id": f"token={SECRET}",
@@ -131,6 +135,22 @@ def test_the_same_record_gives_the_same_line(
             "logger",
             "message",
         ]
+
+
+def test_a_traced_run_has_the_same_trace_id_on_both_sides() -> None:
+    """The control plane works it out; the worker writes what it was sent."""
+    record = logging.LogRecord("x", 20, __file__, 7, "ran", (), None)
+    record.__dict__.update({name: IDS[name] for name in ("job_id", "tenant_id")})
+    sent = logging.makeLogRecord(
+        {**record.__dict__, "trace_id": trace_id_for(IDS["job_id"])}
+    )
+    use_sender(Spans())
+    try:
+        line = api._JsonFormatter("same").format(record)
+    finally:
+        use_sender(None)
+    assert "trace_id" in line
+    assert worker._JsonFormatter("same").format(sent) == line
 
 
 @pytest.mark.parametrize("value", ["", "json", " JSON ", "text", "Text", "yaml", "1"])

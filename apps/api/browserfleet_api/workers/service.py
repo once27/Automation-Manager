@@ -48,6 +48,7 @@ from browserfleet_api.jobs.state_machine import (
     JobVersionConflictError,
 )
 from browserfleet_api.structured_logs import bind_log_context
+from browserfleet_api.tracing import is_traced, record_span, span_of_step
 from browserfleet_api.workers.protocol import (
     CANCEL_REQUESTED_REASON,
     FEATURE_JOB_CANCEL,
@@ -62,6 +63,7 @@ from browserfleet_api.workers.protocol import (
     JobProgressPayload,
     JobRejectedPayload,
     JobStartedPayload,
+    JobStepsPayload,
     RegistrationPayload,
 )
 from browserfleet_api.workers.usage import read_usage
@@ -652,6 +654,71 @@ def record_worker_job_progress(
             execution_id=payload.execution_id,
             percent=payload.percent,
             message=payload.message,
+        )
+
+
+def record_worker_job_steps(
+    session_factory: sessionmaker[Session],
+    principal: WorkerPrincipal,
+    payload: JobStepsPayload,
+) -> None:
+    """Make a span of each step, if this worker holds the run. Stores nothing.
+
+    The worker says only how long after its grant a step began and how long it took.
+    The grant is on the database clock, as the attempt's span is, and no step is shown
+    as going on after now.
+    """
+    if not is_traced(payload.job_id):
+        return
+    with session_factory() as session:
+        run = session.execute(
+            select(
+                JobAttempt.id,
+                JobAttempt.attempt_number,
+                Job.started_at,
+                func.clock_timestamp(),
+            )
+            .join(
+                Job,
+                (Job.tenant_id == JobAttempt.tenant_id)
+                & (Job.id == JobAttempt.job_id)
+                & (Job.current_lease_id == JobAttempt.lease_id),
+            )
+            .where(
+                JobAttempt.tenant_id == principal.tenant_id,
+                JobAttempt.worker_id == principal.worker_id,
+                JobAttempt.job_id == payload.job_id,
+                JobAttempt.dispatch_id == payload.dispatch_id,
+                JobAttempt.lease_id == payload.lease_id,
+                JobAttempt.execution_id == payload.execution_id,
+                JobAttempt.status == "RUNNING",
+                Job.started_at.is_not(None),
+            )
+        ).one_or_none()
+    if run is None:
+        logger.info(
+            "ignored the steps of job %s: the worker does not hold that run",
+            payload.job_id,
+        )
+        return
+    attempt_id, attempt_number, granted_at, now = run
+    longest = max(0, int((now - granted_at) / timedelta(milliseconds=1)))
+    for step in payload.steps:
+        start = min(step.start_ms, longest)
+        end = min(step.start_ms + step.duration_ms, longest)
+        record_span(
+            span_of_step(step.name),
+            payload.job_id,
+            started=granted_at + timedelta(milliseconds=start),
+            ended=granted_at + timedelta(milliseconds=end),
+            dispatch_id=payload.dispatch_id,
+            failed=not step.ok,
+            tenant_id=principal.tenant_id,
+            worker_id=principal.worker_id,
+            attempt_id=attempt_id,
+            attempt_number=attempt_number,
+            execution_id=payload.execution_id,
+            ok=step.ok,
         )
 
 

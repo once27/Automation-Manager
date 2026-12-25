@@ -3,9 +3,10 @@
 """The spans of real jobs: one trace each, with the right parents and IDs."""
 
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import Any
@@ -18,9 +19,12 @@ from browserfleet_api.broker.publisher import publish_pass
 from browserfleet_api.db.models import ApiInstance, Job, JobAttempt, OutboxEvent
 from browserfleet_api.db.session import create_session_factory
 from browserfleet_api.jobs import router, service
+from browserfleet_api.jobs.dispatch_message import build_payload, reserve_upload_room
 from browserfleet_api.jobs.leases import MAX_DISPATCH_FAILURES
 from browserfleet_api.scheduler.dispatch import Outcome
 from browserfleet_api.tracing import span_id_for
+from browserfleet_api.workers import protocol
+from browserfleet_api.workers.provisioning import create_worker
 from fastapi.testclient import TestClient
 from log_support import (
     SECRET,
@@ -40,7 +44,9 @@ from scheduling_support import (
 )
 from sqlalchemy import Engine, select, update
 from sqlalchemy.orm import Session, sessionmaker
+from starlette.websockets import WebSocketDisconnect
 from test_phase9_log_correlation import (
+    Tenant,
     Worker,
     _api,  # pyright: ignore[reportPrivateUsage]
     _connect,  # pyright: ignore[reportPrivateUsage]
@@ -49,6 +55,7 @@ from test_phase9_log_correlation import (
     _wait,  # pyright: ignore[reportPrivateUsage]
 )
 from trace_support import (
+    Span,
     Spans,
     spans,  # noqa: F401  (fixture)
 )
@@ -57,6 +64,13 @@ JOBS = "/api/v1/jobs"
 Factory = sessionmaker[Session]
 # The database in a container can be a little ahead of or behind this machine.
 SLACK = 5_000_000_000
+MS = 1_000_000
+CONTEXT = "job.context"
+
+
+def _nanoseconds(moment: datetime) -> int:
+    since = moment - datetime(1970, 1, 1, tzinfo=UTC)
+    return since // timedelta(microseconds=1) * 1000
 
 
 @pytest.fixture
@@ -81,14 +95,22 @@ def test_spans_name_request_job_attempt_and_worker(
     job_id, request_id = _submit(client, tenant)
     with _connect(client, tenant) as socket:
         worker = Worker(socket, tenant)
-        worker.register()
+        worker.register(CONTEXT)
         assert run_dispatch_pass(factory) == 1
         run = worker.accept()
+        time.sleep(0.05)  # the steps below are of a run that took this long
+        worker.steps(run, ("browser_launch", 0, 10, True), ("workflow", 12, 20, True))
         worker.complete(run)
-        _wait(lambda: len(spans.all) >= 5, "the spans")
+        _wait(lambda: len(spans.all) >= 7, "the spans")
 
     with factory() as session:
         attempt = session.scalars(select(JobAttempt)).one()
+        granted = session.get_one(Job, job_id).started_at
+    assert granted is not None
+    sent = worker.dispatch
+    assert sent["tenant_id"] == str(tenant.id)
+    assert sent["attempt_id"] == str(attempt.id)
+    assert sent["trace_id"] == job_id.hex
     root, of_run = span_id_for(job_id), span_id_for(attempt.dispatch_id)
     assert {span.trace_id for span in spans.all} == {job_id.int}
     parents = {span.name: (span.span_id, span.parent_id) for span in spans.all}
@@ -98,6 +120,8 @@ def test_spans_name_request_job_attempt_and_worker(
         "job.publish": (None, of_run),
         "job.deliver": (None, of_run),
         "job.attempt": (of_run, root),
+        "worker.browser_launch": (None, of_run),
+        "worker.workflow": (None, of_run),
     }
     assert not any(span.failed for span in spans.all)
     for span in spans.all:
@@ -107,12 +131,25 @@ def test_spans_name_request_job_attempt_and_worker(
     submit = spans.one("job.submit")
     assert submit.attributes["request_id"] == request_id
     assert submit.attributes["api_key_id"]
-    for name in ("job.place", "job.publish", "job.deliver", "job.attempt"):
+    for name in set(parents) - {"job.submit"}:
         attributes = spans.one(name).attributes
         assert attributes["worker_id"] == str(tenant.worker_id), name
         assert attributes["dispatch_id"] == str(attempt.dispatch_id), name
         if name != "job.publish":
             assert attributes["attempt_id"] == str(attempt.id), name
+    # Counted from the grant, on the database's clock, as the attempt's own span is.
+    grant = _nanoseconds(granted)
+    for name, start, end in (
+        ("worker.browser_launch", 0, 10),
+        ("worker.workflow", 12, 32),
+    ):
+        span = spans.one(name)
+        assert abs(span.started - grant - start * MS) < MS
+        assert abs(span.ended - grant - end * MS) < MS
+        assert span.attributes["ok"] is True
+        assert span.attributes["execution_id"] == run["execution_id"]
+        assert span.attributes["attempt_number"] == 1
+    assert spans.one("job.attempt").started <= grant + MS
     done = spans.one("job.attempt").attributes
     assert done["execution_id"] == run["execution_id"]
     assert (done["attempt_number"], done["attempt_status"]) == (1, "SUCCEEDED")
@@ -653,3 +690,252 @@ def test_nothing_is_asked_of_the_database_when_off(
     monkeypatch.setattr(service, "database_clock", asked.append)
     _complete(factory, run)
     assert asked == []
+
+
+# -------------------------------------------------------------- the worker's steps
+
+STEP = ("workflow", 0, 1, True)
+
+
+@contextmanager
+def _held_run(
+    client: TestClient, factory: Factory, tenant: Tenant, *features: str
+) -> Generator[tuple[Worker, dict[str, Any]]]:
+    """One granted run of a worker with these features."""
+    _submit(client, tenant)
+    with _connect(client, tenant) as socket:
+        worker = Worker(socket, tenant)
+        worker.register(*features)
+        assert run_dispatch_pass(factory) == 1
+        yield worker, worker.accept()
+
+
+def _steps(spans: Spans) -> list[Span]:
+    return [span for span in spans.all if span.name.startswith("worker.")]
+
+
+@pytest.mark.parametrize("traced", [True, False])
+@pytest.mark.parametrize("declares", [True, False])
+def test_an_older_worker_is_sent_no_new_field(
+    client: TestClient, factory: Factory, declares: bool, traced: bool
+) -> None:
+    """It would refuse the whole dispatch over a name it does not know, even ``null``."""
+    if not traced:
+        tracing.use_sender(None)
+    tenant = _tenant(factory)
+    with _held_run(client, factory, tenant, *([CONTEXT] if declares else [])) as (
+        worker,
+        run,
+    ):
+        worker.complete(run)
+    expected = {"tenant_id", "attempt_id"} if declares else set[str]()
+    if declares and traced:
+        expected.add("trace_id")
+    assert {"tenant_id", "attempt_id", "trace_id"} & set(worker.dispatch) == expected
+
+
+def _other_tenants_worker(factory: Factory, tenant: Tenant) -> tuple[Tenant, str]:
+    del tenant
+    return _tenant(factory), "linux-01"
+
+
+def _same_tenants_worker(factory: Factory, tenant: Tenant) -> tuple[Tenant, str]:
+    with factory.begin() as session:
+        worker, credential = create_worker(
+            session,
+            tenant_id=tenant.id,
+            worker_name="linux-02",
+            platform="linux",
+            environment="docker",
+            hostname=None,
+            max_concurrency=1,
+        )
+        auth = {"Authorization": f"Worker {credential}"}
+        return replace(tenant, worker_id=worker.id, worker_auth=auth), "linux-02"
+
+
+@pytest.mark.parametrize("other_of", [_other_tenants_worker, _same_tenants_worker])
+def test_steps_of_another_workers_run_are_dropped(
+    client: TestClient,
+    factory: Factory,
+    spans: Spans,
+    other_of: Callable[[Factory, Tenant], tuple[Tenant, str]],
+) -> None:
+    tenant = _tenant(factory)
+    with _held_run(client, factory, tenant, CONTEXT) as (worker, run):
+        other, name = other_of(factory, tenant)
+        with _connect(client, other) as socket:
+            stranger = Worker(socket, other, name)
+            stranger.register(CONTEXT)
+            stranger.steps(run, STEP)
+            stranger.still_connected()
+        assert not _steps(spans)
+        worker.steps(run, STEP)
+        worker.complete(run)
+    assert len(_steps(spans)) == 1
+
+
+@pytest.mark.parametrize("wrong", ["job_id", "dispatch_id", "lease_id", "execution_id"])
+def test_steps_for_a_run_it_does_not_hold_are_dropped(
+    client: TestClient, factory: Factory, spans: Spans, lines: Lines, wrong: str
+) -> None:
+    tenant = _tenant(factory)
+    with _held_run(client, factory, tenant, CONTEXT) as (worker, run):
+        worker.steps({**run, wrong: str(uuid4())}, STEP)
+        worker.still_connected()
+        assert not _steps(spans)
+        worker.complete(run)
+        worker.steps(run, STEP)  # and not once the run has ended
+        worker.still_connected()
+    assert not _steps(spans)
+    ignored = [x for x in lines.all() if "ignored the steps" in x["message"]]
+    assert len(ignored) == 2
+    assert {line["worker_id"] for line in ignored} == {str(tenant.worker_id)}
+    with factory() as session:
+        assert session.scalars(select(Job)).one().status == "SUCCEEDED"
+
+
+def test_steps_of_a_run_that_lost_its_lease_are_dropped(
+    client: TestClient, factory: Factory, spans: Spans
+) -> None:
+    tenant = _tenant(factory)
+    with _held_run(client, factory, tenant, CONTEXT) as (worker, run):
+        with factory.begin() as session:
+            session.execute(update(Job).values(current_lease_id=None))
+        worker.steps(run, STEP)
+        worker.still_connected()
+    assert not _steps(spans)
+
+
+def test_steps_nobody_asked_for_are_dropped(
+    client: TestClient, factory: Factory, spans: Spans, lines: Lines
+) -> None:
+    """Before the run is even looked up: this one is not the worker's."""
+    tracing.use_sender(None)
+    tenant = _tenant(factory)
+    with _held_run(client, factory, tenant, CONTEXT) as (worker, run):
+        worker.steps({**run, "lease_id": str(uuid4())}, STEP)
+        worker.steps(run, STEP)
+        worker.complete(run)
+    assert not spans.all and "ignored the steps" not in lines.text
+
+
+def test_an_unknown_step_is_other(
+    client: TestClient, factory: Factory, spans: Spans, lines: Lines
+) -> None:
+    """A newer worker's, or a hostile one's: its text goes nowhere."""
+    tenant = _tenant(factory)
+    with _held_run(client, factory, tenant, CONTEXT) as (worker, run):
+        worker.steps(run, (SECRET, 0, 1, False), ("screenshot", 0, 1, False))
+        worker.complete(run)
+    assert [(span.name, span.failed) for span in _steps(spans)] == [
+        ("worker.other", True),
+        ("worker.screenshot", True),
+    ]
+    assert {span.attributes["ok"] for span in _steps(spans)} == {False}
+    assert SECRET not in str(spans.all) and SECRET not in lines.text
+
+
+def test_steps_are_bounded(client: TestClient, factory: Factory, spans: Spans) -> None:
+    """However long they are said to be, none begins or ends after now."""
+    tenant = _tenant(factory)
+    huge = 10**300
+    with _held_run(client, factory, tenant, CONTEXT) as (worker, run):
+        worker.steps(
+            run,
+            *[("workflow", 0, huge, True)] * 18,
+            ("upload", huge, huge, True),
+            ("upload", huge, 0, True),
+        )
+        worker.complete(run)
+        _wait(lambda: bool(spans.named("job.attempt")), "the end")
+    attempt = spans.one("job.attempt")
+    assert len(_steps(spans)) == 20
+    for span in _steps(spans):
+        assert attempt.started - MS <= span.started <= span.ended <= attempt.ended
+
+
+REFUSED: dict[str, Any] = {
+    "too many": {
+        "steps": [{"name": "a", "start_ms": 0, "duration_ms": 0, "ok": True}] * 21
+    },
+    "none": {"steps": []},
+    "negative": {
+        "steps": [{"name": "a", "start_ms": -1, "duration_ms": 0, "ok": True}]
+    },
+    "text": {
+        "steps": [
+            {"name": "a", "start_ms": 0, "duration_ms": 0, "ok": True, "text": SECRET}
+        ]
+    },
+}
+
+
+@pytest.mark.parametrize("payload", REFUSED.values(), ids=REFUSED)
+def test_an_invalid_steps_message_is_refused(
+    client: TestClient,
+    factory: Factory,
+    spans: Spans,
+    lines: Lines,
+    payload: dict[str, Any],
+) -> None:
+    """As any other invalid message: the connection ends, the job goes on."""
+    tenant = _tenant(factory)
+    with (
+        pytest.raises(WebSocketDisconnect) as closed,
+        _held_run(client, factory, tenant, CONTEXT) as (worker, run),
+    ):
+        worker.send("job.steps", {**run, **payload})
+        worker.next("nothing")
+    assert closed.value.code == 1008
+    assert not _steps(spans) and SECRET not in lines.text
+    with factory() as session:
+        assert session.scalars(select(Job)).one().status == "RUNNING"
+
+
+def test_an_api_without_the_message_still_gets_the_outcome(
+    client: TestClient, factory: Factory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Rolled back while the job ran. The worker's half is in ``test_job_steps.py``."""
+    known = protocol.SUPPORTED_WORKER_MESSAGE_TYPES
+    tenant = _tenant(factory)
+    with (
+        pytest.raises(WebSocketDisconnect) as closed,
+        _held_run(client, factory, tenant, CONTEXT) as (worker, run),
+    ):
+        monkeypatch.setattr(
+            protocol, "SUPPORTED_WORKER_MESSAGE_TYPES", known - {"job.steps"}
+        )
+        worker.steps(run, STEP)
+        worker.next("nothing")
+    assert closed.value.code == 1008
+    with _connect(client, tenant) as socket:
+        worker = Worker(socket, tenant)
+        worker.register(CONTEXT)
+        worker.complete(run)
+    with factory() as session:
+        assert session.scalars(select(Job)).one().status == "SUCCEEDED"
+
+
+def test_the_size_check_leaves_room_for_the_ids() -> None:
+    """Else a job accepted at the limit could not be sent to a newer worker."""
+    payload = build_payload(
+        job_id=uuid4(),
+        attempt_number=1,
+        dispatch_id=uuid4(),
+        lease_id=uuid4(),
+        lease_expires_at=datetime.now(UTC),
+        workflow_name="demo_extraction",
+        workflow_version="1.0.0",
+        execution_config={},
+        timeout_seconds=30,
+        input_payload={},
+        artifact_policy={},
+    )
+    assert not {"tenant_id", "attempt_id", "trace_id"} & set(payload.model_dump())
+
+    reserve_upload_room(payload)
+
+    sent = payload.model_dump(mode="json")
+    assert len(sent["tenant_id"]) == len(sent["attempt_id"]) == 36
+    assert len(sent["trace_id"]) == 32

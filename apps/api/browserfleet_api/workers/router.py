@@ -65,6 +65,7 @@ from browserfleet_api.workers.protocol import (
     JobRejectedPayload,
     JobReportAckPayload,
     JobStartedPayload,
+    JobStepsPayload,
     MessageEnvelope,
     ProtocolValidationError,
     RegistrationPayload,
@@ -95,6 +96,7 @@ from browserfleet_api.workers.service import (
     record_worker_job_progress,
     record_worker_job_rejected,
     record_worker_job_started,
+    record_worker_job_steps,
     register_worker,
     request_worker_drain,
     set_worker_enabled,
@@ -613,6 +615,10 @@ async def connect_worker(websocket: WebSocket) -> None:
                     session_factory,
                     principal,
                     payload,
+                )
+            elif isinstance(payload, JobStepsPayload):
+                await run_in_threadpool(
+                    record_worker_job_steps, session_factory, principal, payload
                 )
             elif envelope.message_type == "job.started" and isinstance(
                 payload, JobStartedPayload

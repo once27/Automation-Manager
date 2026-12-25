@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import time
 import traceback
 from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine
 from contextlib import asynccontextmanager
@@ -14,6 +13,7 @@ from typing import Any
 
 from playwright.async_api import Browser, BrowserContext, Page
 
+from browserfleet_worker.agent.run_steps import begin_step, fail_open_steps
 from browserfleet_worker.environments.base import (
     BrowserEnvironment,
     DisplayUnavailable,
@@ -240,7 +240,7 @@ class ExecutionManager:
                 ),
                 deadline,
             ):
-                starting = time.perf_counter()
+                launch = begin_step("browser_launch")
                 await self._environment.start()
                 # Its own task: interrupted, the driver may still finish the launch,
                 # and only the answer to this call gives us the browser to close.
@@ -251,7 +251,7 @@ class ExecutionManager:
                     )
                 )
                 browser = await asyncio.shield(launching)
-                launch_ms = int((time.perf_counter() - starting) * 1000)
+                launch_ms = launch.done()
                 log_step(
                     "browser.started", "the browser started", duration_ms=launch_ms
                 )
@@ -272,13 +272,16 @@ class ExecutionManager:
                     await report(50, "running workflow")
                 workflow_started = True
                 log_step("workflow.started", "the workflow started")
+                running = begin_step("workflow")
                 result = await workflow.run(page, dispatch.input)
+                running.done()
                 log_step("workflow.finished", "the workflow finished")
             screenshot = (
                 await self._screenshot(page, shutdown) if policy == "always" else None
             )
             return outcome(result=result, screenshot=screenshot)
         except Exception as error:
+            fail_open_steps()
             # Decided here, before any await: a shutdown or a cancel that arrives
             # later, say during the screenshot, does not change why the job failed.
             if came_first:
@@ -350,7 +353,8 @@ class ExecutionManager:
             return outcome(error=failure, screenshot=screenshot)
         finally:
             if browser is not None:
-                await self._close_browser(context, browser, shutdown)
+                closing = begin_step("browser_close")
+                closing.done(ok=await self._close_browser(context, browser, shutdown))
             elif launching is not None:
                 await self._close_late_browser(launching, shutdown)
 
@@ -390,8 +394,10 @@ class ExecutionManager:
         context: BrowserContext | None,
         browser: Browser,
         shutdown: asyncio.Event | None,
-    ) -> None:
+    ) -> bool:
         """Close a job's context and browser, or kill the browser if it hangs.
+
+        Returns whether it closed by itself.
 
         After a shutdown nothing is killed here: each close gets its grace, and the
         browsers end with the driver.
@@ -416,7 +422,7 @@ class ExecutionManager:
                 max(0, close_by - loop.time()),
             )
         if closed or stopping():
-            return
+            return closed
 
         logger.warning("killing a browser that did not close in %s s", _CLOSE_SECONDS)
         killing = asyncio.create_task(self._environment.kill_browser(browser))
@@ -426,6 +432,7 @@ class ExecutionManager:
             logger.error("gave up killing a browser; it may still be running")
         elif error := killing.exception():
             logger.error("could not kill a browser: %s", error)
+        return False
 
     async def _close(
         self,
@@ -454,6 +461,7 @@ class ExecutionManager:
         """Best effort: a hung or broken page must not hold up the report."""
         if page is None:
             return None
+        taking = begin_step("screenshot")
 
         async def capture() -> bytes | None:
             async with asyncio.timeout(_SCREENSHOT_TIMEOUT_SECONDS):
@@ -461,11 +469,15 @@ class ExecutionManager:
 
         task = asyncio.create_task(capture())
         if not await finishes_in_time(task, shutdown, _SCREENSHOT_GRACE_SECONDS):
+            taking.done(ok=False)
             logger.warning("gave up on the screenshot to shut down")
             return None
         try:
-            return task.result()
+            picture = task.result()
+            taking.done(ok=picture is not None)
+            return picture
         except Exception as error:  # noqa: BLE001
+            taking.done(ok=False)
             # Without its text, which can quote the page, and without its context:
             # that is why the job failed, which can quote the job's input.
             logger.warning(

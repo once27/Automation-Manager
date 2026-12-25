@@ -37,7 +37,10 @@ FORMAT_ENV = "BROWSERFLEET_LOG_FORMAT"
 # In the control plane's order. ``attempt_number`` and ``outcome`` are the worker's own.
 FIELDS = (
     "event",
+    "tenant_id",
     "job_id",
+    "trace_id",
+    "attempt_id",
     "attempt_number",
     "worker_id",
     "execution_id",

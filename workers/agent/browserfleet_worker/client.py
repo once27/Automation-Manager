@@ -38,6 +38,11 @@ from browserfleet_worker.agent.execution_manager import (
     finishes_in_time,
     frames_only,
 )
+from browserfleet_worker.agent.run_steps import (
+    begin_step,
+    finished_steps,
+    start_steps,
+)
 from browserfleet_worker.config import WorkerConfig
 from browserfleet_worker.environments.docker_linux import DockerLinuxEnvironment
 from browserfleet_worker.job_log import current_job_log, log_step, start_job_log
@@ -45,6 +50,7 @@ from browserfleet_worker.protocol import (
     FEATURE_ARTIFACT_CHECKSUM,
     FEATURE_JOB_ARTIFACTS,
     FEATURE_JOB_CANCEL,
+    FEATURE_JOB_CONTEXT,
     FEATURE_JOB_LEASE,
     FEATURE_REPORT_ACK,
     HeartbeatPayload,
@@ -61,6 +67,7 @@ from browserfleet_worker.protocol import (
     JobRejectedPayload,
     JobReportAckPayload,
     JobStartedPayload,
+    JobStepsPayload,
     MessageEnvelope,
     MessageType,
     ProtocolError,
@@ -129,6 +136,7 @@ _Payload = (
     | JobRejectedPayload
     | JobStartedPayload
     | JobProgressPayload
+    | JobStepsPayload
     | JobCompletedPayload
     | JobFailedPayload
     | JobCancelledPayload
@@ -247,13 +255,20 @@ def _put_in_background(url: str, data: bytes) -> asyncio.Future[None]:
     return in_background(partial(_put, url, data))
 
 
+def _log_ids(dispatch: JobDispatchPayload) -> dict[str, object]:
+    """An older server leaves out the last three; a line then does not have them."""
+    return {
+        "job_id": dispatch.job_id,
+        "dispatch_id": dispatch.dispatch_id,
+        "tenant_id": dispatch.tenant_id,
+        "attempt_id": dispatch.attempt_id,
+        "trace_id": dispatch.trace_id,
+    }
+
+
 def _run_context(dispatch: JobDispatchPayload) -> contextvars.Context:
     """The context of one run: its IDs, on every line and in every task it starts."""
-    return new_log_context(
-        job_id=dispatch.job_id,
-        dispatch_id=dispatch.dispatch_id,
-        attempt_number=dispatch.attempt_number,
-    )
+    return new_log_context(**_log_ids(dispatch), attempt_number=dispatch.attempt_number)
 
 
 class WorkerClient:
@@ -506,6 +521,7 @@ class WorkerClient:
                 FEATURE_JOB_CANCEL,
                 FEATURE_ARTIFACT_CHECKSUM,
                 FEATURE_JOB_ARTIFACTS,
+                FEATURE_JOB_CONTEXT,
             ],
             workflows=[
                 WorkflowRef(name=name, version=version)
@@ -640,7 +656,7 @@ class WorkerClient:
                 self._stop_requested = True
             case MessageType.JOB_DISPATCH:
                 assert isinstance(payload, JobDispatchPayload)
-                with log_context(job_id=payload.job_id, dispatch_id=payload.dispatch_id):
+                with log_context(**_log_ids(payload)):
                     await self._handle_job_dispatch(transport, payload)
             case MessageType.JOB_LEASE_RENEW:
                 assert isinstance(payload, JobLeaseRenewPayload)
@@ -848,6 +864,8 @@ class WorkerClient:
             return
 
         self._executions[dispatch.lease_id] = execution_id
+        if dispatch.trace_id is not None:
+            start_steps()
         log_step("run.granted", "the server let the run begin")
         logger.info("job %s started", dispatch.job_id, extra={"event": "run.started"})
         # Advisory: the job is running whether or not this arrives.
@@ -908,7 +926,28 @@ class WorkerClient:
             duration_ms=result.duration_ms,
         )
         self._hold_files(message_id, dispatch, execution_id)
-        await self._deliver(message_id, report_text)
+        await self._deliver(
+            message_id, report_text, first=self._encode_steps(dispatch, execution_id)
+        )
+
+    def _encode_steps(
+        self, dispatch: JobDispatchPayload, execution_id: UUID
+    ) -> str | None:
+        """The times of the run's steps, or None if the server did not ask for them."""
+        steps = finished_steps()
+        if not steps:
+            return None
+        return self._encode(
+            MessageType.JOB_STEPS,
+            JobStepsPayload(
+                job_id=dispatch.job_id,
+                dispatch_id=dispatch.dispatch_id,
+                lease_id=dispatch.lease_id,
+                execution_id=execution_id,
+                steps=steps,
+            ),
+            correlation_id=dispatch.job_id,
+        )
 
     def _hold_files(
         self, report_id: UUID, dispatch: JobDispatchPayload, execution_id: UUID
@@ -973,14 +1012,21 @@ class WorkerClient:
             return False
         return True
 
-    async def _deliver(self, message_id: UUID, message: str) -> None:
+    async def _deliver(
+        self, message_id: UUID, message: str, first: str | None = None
+    ) -> None:
         """Send a report and keep it until the server acknowledges it.
 
         A send that succeeds says only that the bytes left. The report goes out
         again after a reconnect, as the same message, until its acknowledgement
         arrives. The server ignores a repeat it has already dealt with.
+
+        ``first`` goes out before it, once, and may be lost. The report is kept before
+        that: a server that ends the connection over it still gets the report.
         """
         self._unsent[message_id] = message
+        if first is not None:
+            await self._send_for_job(first)
         await self._send_for_job(message)
 
     async def _send_held_reports(self) -> None:
@@ -1103,6 +1149,7 @@ class WorkerClient:
         if upload.checksum is not None:
             digest = hashlib.sha256(screenshot).hexdigest()
             checksums[upload.artifact_id] = f"sha256:{digest}"
+        uploading = begin_step("upload")
         try:
             sending = _put_in_background(upload.url, screenshot)
             if not await finishes_in_time(
@@ -1111,6 +1158,7 @@ class WorkerClient:
                 logger.warning(
                     "gave up on the screenshot upload for job %s", dispatch.job_id
                 )
+                uploading.done(ok=False)
                 log_step("screenshot.dropped", "the screenshot was not uploaded")
                 return [], {}
             sending.result()
@@ -1118,8 +1166,10 @@ class WorkerClient:
             # Best effort, whatever the storage or a proxy sends back.
             # The URL carries a signature, so it is not logged.
             logger.warning("screenshot upload failed for job %s", dispatch.job_id)
+            uploading.done(ok=False)
             log_step("screenshot.dropped", "the screenshot could not be uploaded")
             return [], {}
+        uploading.done()
         log_step("screenshot.uploaded", "the screenshot was uploaded")
         return [upload.artifact_id], checksums
 

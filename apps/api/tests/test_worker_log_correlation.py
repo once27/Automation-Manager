@@ -30,6 +30,10 @@ from test_end_to_end import (
     database_url,  # noqa: F401  (fixture)
     demo_url,  # noqa: F401  (fixture)
 )
+from trace_support import (
+    Spans,
+    spans,  # noqa: F401  (fixture)
+)
 
 # Only TLS is left out: the configuration insists on wss, and a copy replaces it.
 _COMMAND = """
@@ -141,7 +145,7 @@ def _submit(api: httpx2.Client, url: str) -> str:
 
 
 def test_a_run_can_be_followed_into_the_worker(
-    api: httpx2.Client, worker: _Worker, lines: Lines, demo_url: str
+    api: httpx2.Client, worker: _Worker, lines: Lines, demo_url: str, spans: Spans
 ) -> None:
     api.post(
         "/api/v1/workflows",
@@ -185,8 +189,6 @@ def test_a_run_can_be_followed_into_the_worker(
             outcome,
             error_code,
         )
-        # The control plane's lines about the same dispatch name the tenant and the
-        # attempt, which the worker does not know.
         sent = [
             line
             for line in control_plane
@@ -199,9 +201,24 @@ def test_a_run_can_be_followed_into_the_worker(
             assert line["worker_id"] == worker.id == dispatched["worker_id"]
             assert line["dispatch_id"] == dispatched["dispatch_id"]
             assert line["execution_id"] == started["execution_id"]
+            for name in ("tenant_id", "attempt_id", "trace_id"):
+                assert line[name] == dispatched[name]
+        # What the run spent its time on, inside the attempt.
+        mine = [span for span in spans.all if span.attributes["job_id"] == job]
+        [attempt] = [span for span in mine if span.name == "job.attempt"]
+        steps = {span.name: span for span in mine if span.name.startswith("worker.")}
+        assert {"worker.browser_launch", "worker.workflow", "worker.browser_close"} <= (
+            set(steps)
+        )
+        assert steps["worker.workflow"].failed is (outcome != "completed")
+        for span in steps.values():
+            assert span.parent_id == attempt.span_id
+            assert attempt.started <= span.started <= span.ended <= attempt.ended
+            assert span.attributes["execution_id"] == started["execution_id"]
     [connected] = worker.lines(event="worker.connected")
     assert connected["connection_id"] in {x.get("connection_id") for x in control_plane}
     assert not [x for x in worker.lines() if x["service"] != "worker"]
     for log in (worker.text, lines.text):
         assert SECRET not in log
         assert worker.credential not in log
+    assert SECRET not in str(spans.all)

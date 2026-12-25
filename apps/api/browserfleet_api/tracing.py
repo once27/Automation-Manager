@@ -53,9 +53,26 @@ SpanName = Literal[
     "job.attempt",
     "job.cancel",
     "job.retry",
+    "worker.browser_launch",
+    "worker.workflow",
+    "worker.screenshot",
+    "worker.upload",
+    "worker.browser_close",
+    "worker.other",
 ]
-_UNDER_ATTEMPT = frozenset({"job.publish", "job.deliver"})
-_OTHER_FIELDS = ("attempt_number", "attempt_status", "outcome_unknown")
+# By the name a worker gives in ``job.steps``.
+_WORKER_STEPS: dict[str, SpanName] = {
+    "browser_launch": "worker.browser_launch",
+    "workflow": "worker.workflow",
+    "screenshot": "worker.screenshot",
+    "upload": "worker.upload",
+    "browser_close": "worker.browser_close",
+}
+_OTHER_STEP: SpanName = "worker.other"
+_UNDER_ATTEMPT = frozenset(
+    {"job.publish", "job.deliver", *_WORKER_STEPS.values(), _OTHER_STEP}
+)
+_OTHER_FIELDS = ("attempt_number", "attempt_status", "outcome_unknown", "ok")
 SPAN_FIELDS = tuple(name for name in FIELDS if name != "trace_id") + _OTHER_FIELDS
 
 _LOW_64 = (1 << 64) - 1
@@ -203,7 +220,7 @@ def use_sender(sender: Sender | None, ratio: float = 1.0) -> None:
     global _current, _failure_logged
     _current = None if sender is None else _Tracing(sender, ratio)
     _failure_logged = False
-    set_trace_lookup(None if sender is None else _trace_id_if_traced)
+    set_trace_lookup(None if sender is None else trace_id_if_traced)
 
 
 def start_tracing(service: str) -> None:
@@ -242,8 +259,13 @@ def is_traced(job_id: UUID) -> bool:
     return tracing is not None and is_sampled(job_id, tracing.ratio)
 
 
-def _trace_id_if_traced(job_id: UUID) -> str | None:
+def trace_id_if_traced(job_id: UUID) -> str | None:
     return trace_id_for(job_id) if is_traced(job_id) else None
+
+
+def span_of_step(name: str) -> SpanName:
+    """The span of a worker's step. The worker's own text is never a name."""
+    return _WORKER_STEPS.get(name, _OTHER_STEP)
 
 
 # -------------------------------------------------------------------------- spans
@@ -286,9 +308,10 @@ def record_span(
     """Make one finished span of a job; do nothing if the job is not traced.
 
     Times are datetimes or nanoseconds since 1970 (``time.time_ns()``); it ends now
-    unless told otherwise. The IDs of the log context are added. ``job.publish`` and
-    ``job.deliver`` belong to the attempt ``dispatch_id`` names, everything else to
-    the submission. Never raises: a trace is a help, not a part of the job.
+    unless told otherwise. The IDs of the log context are added. ``job.publish``,
+    ``job.deliver`` and a worker's steps belong to the attempt ``dispatch_id`` names,
+    everything else to the submission. Never raises: a trace is a help, not a part of
+    the job.
     """
     global _failure_logged
     try:
