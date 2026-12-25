@@ -42,6 +42,8 @@ from browserfleet_api.structured_logs import log_context
 logger = logging.getLogger(__name__)
 
 RETENTION_DAYS_ENV = "BROWSERFLEET_ARTIFACT_RETENTION_DAYS"
+TRACE_RETENTION_DAYS_ENV = "BROWSERFLEET_TRACE_RETENTION_DAYS"
+DEFAULT_TRACE_RETENTION_DAYS = 7
 # In ``tenants.artifact_retention_days``; null there means the platform default.
 KEEP_FOREVER = 0
 
@@ -62,7 +64,19 @@ _FAILURES_LOGGED = 5
 
 def default_retention_days() -> int | None:
     """The platform default in days, or ``None`` to keep artifacts forever."""
-    raw = os.environ.get(RETENTION_DAYS_ENV, "").strip()
+    return _days_setting(RETENTION_DAYS_ENV, unset="to keep artifacts forever")
+
+
+def trace_retention_days() -> int:
+    """The most days a trace is kept, whatever the tenant's own period says."""
+    days = _days_setting(
+        TRACE_RETENTION_DAYS_ENV, unset=f"for {DEFAULT_TRACE_RETENTION_DAYS} days"
+    )
+    return DEFAULT_TRACE_RETENTION_DAYS if days is None else days
+
+
+def _days_setting(name: str, *, unset: str) -> int | None:
+    raw = os.environ.get(name, "").strip()
     if not raw:
         return None
     try:
@@ -72,8 +86,8 @@ def default_retention_days() -> int | None:
     # At least a day: the metrics exporter counts the artifacts of the day (ADR-0011).
     if not 1 <= days <= MAX_ARTIFACT_RETENTION_DAYS:
         raise ValueError(
-            f"{RETENTION_DAYS_ENV} must be a whole number of days from 1 to "
-            f"{MAX_ARTIFACT_RETENTION_DAYS}, or unset to keep artifacts forever"
+            f"{name} must be a whole number of days from 1 to "
+            f"{MAX_ARTIFACT_RETENTION_DAYS}, or unset {unset}"
         )
     return days
 
@@ -92,18 +106,28 @@ def log_retention_default() -> None:
             "retention period",
             days,
         )
+    logger.info("traces are kept for at most %d day(s)", trace_retention_days())
 
 
 def new_artifact_expiry(
-    session: Session, tenant_id: UUID
+    session: Session, tenant_id: UUID, kind: ArtifactKind | None = None
 ) -> ColumnElement[datetime] | None:
-    """When an artifact recorded in this transaction expires, by the database clock."""
+    """When an artifact recorded in this transaction expires, by the database clock.
+
+    A trace always does: it is a store of logins. A shorter period of the tenant, or
+    the platform's, holds for it too.
+    """
     days = session.scalar(
         select(Tenant.artifact_retention_days).where(Tenant.id == tenant_id)
     )
     if days is None:
         days = default_retention_days()
-    if days is None or days == KEEP_FOREVER:
+    if days == KEEP_FOREVER:
+        days = None
+    if kind is ArtifactKind.TRACE:
+        limit = trace_retention_days()
+        days = limit if days is None else min(days, limit)
+    if days is None:
         return None
     return func.now() + timedelta(days=days)
 

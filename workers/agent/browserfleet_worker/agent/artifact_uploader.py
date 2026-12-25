@@ -1,5 +1,8 @@
 """Uploads the files of a run once the server has acknowledged its result.
 
+A log is held in memory. A trace lies in its run's folder, which is removed as soon as
+the file is uploaded or given up, for whatever reason.
+
 It asks for links (``job.artifacts.ready``), sends the files and says so
 (``job.artifacts.uploaded``). The files belong to the worker, not to a connection: each
 request is repeated on the next connection, or after a while, until it is answered.
@@ -12,6 +15,7 @@ import asyncio
 import contextvars
 import hashlib
 import logging
+import os
 import threading
 import urllib.request
 from collections import deque
@@ -19,6 +23,9 @@ from collections.abc import Awaitable, Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from functools import partial
+from io import BufferedReader
+from pathlib import Path
+from typing import BinaryIO
 from uuid import UUID
 
 from browserfleet_worker.protocol import (
@@ -38,10 +45,16 @@ KIND_LOG = "log"
 TRIES = 3
 # Longer than the server may take to read an upload back.
 ANSWER_SECONDS = 60.0
+# The same for a file from disk, which the server gives two minutes.
+LARGE_ANSWER_SECONDS = 150.0
 UPLOAD_SECONDS = 600.0
 RETRY_SECONDS = 5.0
 # Runs with files that wait, in memory. A further one is reported without its files.
 MAX_WAITING_RUNS = 100
+# Files on disk that wait. A further one is not kept.
+MAX_WAITING_BYTES = 500 * 1024**2
+# How long a file may lie on disk. The server takes none of a run older than this.
+MAX_AGE_SECONDS = 24 * 3600.0
 # How long a worker that the server told to stop waits for its uploads.
 LEAVING_SECONDS = 60.0
 
@@ -62,6 +75,113 @@ class ArtifactFile:
             checksum=f"sha256:{hashlib.sha256(self.data).hexdigest()}",
         )
 
+    @property
+    def bytes_on_disk(self) -> int:
+        return 0
+
+    def release(self) -> None:
+        """Nothing is open."""
+
+    def discard(self) -> None:
+        """Nothing is on disk."""
+
+
+class StoredFile:
+    """One file of a run that waits on disk, and is never read whole into memory.
+
+    Whoever has it must see that it is discarded.
+    """
+
+    def __init__(
+        self,
+        kind: str,
+        path: Path,
+        size_bytes: int,
+        remove: Callable[[], None],
+        rewrite: Callable[[BinaryIO, BinaryIO], None] | None = None,
+    ) -> None:
+        """``rewrite`` copies the file into the one that is sent. It runs once, on
+        a thread; if it fails, the file is not sent."""
+        self.kind = kind
+        self.size_bytes = size_bytes
+        self._path = path
+        self._remove = remove  # the file, and the folder it is in
+        self._lock = threading.Lock()
+        self._rewrite = rewrite
+        self._opened: list[BinaryIO] = []
+        self._discarded = False
+        self._expiry: asyncio.TimerHandle | None = None
+
+    def expire_in(self, seconds: float) -> None:
+        """Discard the file after that time, wherever it then waits."""
+        self._expiry = asyncio.get_running_loop().call_later(seconds, self._expire)
+
+    def _expire(self) -> None:
+        logger.warning("a file is dropped (%s): it waited too long", self.kind)
+        self.discard()
+
+    def describe(self) -> JobArtifactFile:
+        """Reads the file, and writes it anew first: call it on a thread."""
+        if self._rewrite is not None:
+            self._write_anew(self._rewrite)
+            self._rewrite = None
+        with self.open() as content:
+            digest = hashlib.file_digest(content, "sha256")
+        return JobArtifactFile(
+            kind=self.kind,
+            size_bytes=self.size_bytes,
+            checksum=f"sha256:{digest.hexdigest()}",
+        )
+
+    def _write_anew(self, rewrite: Callable[[BinaryIO, BinaryIO], None]) -> None:
+        # In the same folder, so that whatever removes the one removes the other.
+        new = self._path.with_name(f"new-{self._path.name}")
+        with self.open() as content, self._opening(lambda: new.open("xb")) as target:
+            rewrite(content, target)
+        with self._lock:  # or it could come back after it was discarded
+            if self._discarded:
+                raise FileNotFoundError("the file was discarded")
+            os.replace(new, self._path)
+            self.size_bytes = self._path.stat().st_size
+
+    @property
+    def bytes_on_disk(self) -> int:
+        return 0 if self._discarded else self.size_bytes
+
+    def open(self) -> BufferedReader:
+        """Open the file. Whoever does closes it, or ``release`` does."""
+        return self._opening(lambda: self._path.open("rb"))
+
+    def _opening[F: BinaryIO](self, open_file: Callable[[], F]) -> F:
+        with self._lock:
+            if self._discarded:
+                raise FileNotFoundError("the file was discarded")
+            opened = open_file()
+            self._opened.append(opened)
+            return opened
+
+    def release(self) -> None:
+        """Close the file under a thread that still uses it, which then fails."""
+        with self._lock:
+            for opened in self._opened:
+                with suppress(OSError):  # what is left to write, on a full disk
+                    opened.close()
+            self._opened.clear()
+
+    def discard(self) -> None:
+        """Remove the file and its folder. May be called again."""
+        with self._lock:
+            if self._discarded:
+                return
+            self._discarded = True
+        if self._expiry is not None:
+            self._expiry.cancel()
+        self.release()  # Windows does not remove an open file
+        self._remove()
+
+
+RunFile = ArtifactFile | StoredFile
+
 
 @dataclass(frozen=True, slots=True)
 class _Run:
@@ -75,7 +195,11 @@ class _Run:
     lease_id: UUID
     execution_id: UUID
     attempt_number: int
-    files: tuple[ArtifactFile, ...]
+    files: tuple[RunFile, ...]
+
+    def discard(self) -> None:
+        for file in self.files:
+            file.discard()
 
 
 class _NoAnswerError(Exception):
@@ -121,16 +245,23 @@ def in_background[T](work: Callable[[], T]) -> asyncio.Future[T]:
     return done
 
 
-def _put(url: str, data: bytes) -> None:
-    request = urllib.request.Request(
-        url,
-        data=data,
-        method="PUT",
-        # The server decides what the file is served as.
-        headers={"Content-Type": "application/octet-stream"},
-    )
-    with urllib.request.urlopen(request, timeout=_CONNECTION_TIMEOUT_SECONDS):
-        pass
+def _put(url: str, file: RunFile) -> None:
+    # The server decides what the file is served as.
+    headers = {"Content-Type": "application/octet-stream"}
+    if isinstance(file, ArtifactFile):
+        data = file.data
+    else:
+        data = file.open()  # sent in pieces
+        # Without it the pieces go out "chunked", which signed links do not take.
+        headers["Content-Length"] = str(file.size_bytes)
+    try:
+        request = urllib.request.Request(url, data=data, method="PUT", headers=headers)
+        with urllib.request.urlopen(request, timeout=_CONNECTION_TIMEOUT_SECONDS):
+            pass
+    finally:
+        if not isinstance(data, bytes):
+            # Its own, not ``file.release``: a later try may have opened it again.
+            data.close()
 
 
 class ArtifactUploader:
@@ -156,14 +287,18 @@ class ArtifactUploader:
         report_id: UUID,
         dispatch: JobDispatchPayload,
         execution_id: UUID,
-        files: Sequence[ArtifactFile],
+        files: Sequence[RunFile],
     ) -> None:
         """Send the files the server wants, once it has acknowledged this report.
 
-        Call it before the report is sent.
+        Call it before the report is sent. The files belong to the uploader from now
+        on, and it discards those it does not send.
         """
         offered = dispatch.artifact_kinds or ()
         wanted = tuple(file for file in files if file.kind in offered)
+        for file in files:
+            if file not in wanted:
+                file.discard()
         if not wanted:
             return
         if len(self._held) + len(self._queue) >= MAX_WAITING_RUNS:
@@ -172,6 +307,8 @@ class ArtifactUploader:
                 dispatch.job_id,
                 MAX_WAITING_RUNS,
             )
+            for file in wanted:
+                file.discard()
             return
         self._held[report_id] = _Run(
             job_id=dispatch.job_id,
@@ -181,6 +318,15 @@ class ArtifactUploader:
             attempt_number=dispatch.attempt_number,
             files=wanted,
         )
+
+    def has_room(self, file: StoredFile) -> bool:
+        """Whether a file may wait here too. Ask before ``hold``."""
+        waiting = sum(
+            other.bytes_on_disk
+            for run in (*self._held.values(), *self._queue)
+            for other in run.files
+        )
+        return waiting + file.bytes_on_disk <= MAX_WAITING_BYTES
 
     def acknowledged(self, message_id: UUID) -> None:
         """The server dealt with a report: an outcome, or that files were uploaded."""
@@ -228,6 +374,8 @@ class ArtifactUploader:
         left = len(self._held) + len(self._queue)
         if left:
             logger.warning("the files of %d run(s) were not uploaded", left)
+        for run in (*self._held.values(), *self._queue):
+            run.discard()
         self._held.clear()
         self._queue.clear()
         if self._sending is not None:
@@ -260,6 +408,8 @@ class ArtifactUploader:
                             "connection",
                             len(self._queue) - 1,
                         )
+                        for dropped in self._queue:
+                            dropped.discard()
                         self._queue.clear()
                         break
                 except Exception as error:  # noqa: BLE001  (the next run has files too)
@@ -268,30 +418,71 @@ class ArtifactUploader:
                         run.job_id,
                         type(error).__name__,
                     )
+                finally:
+                    run.discard()
             self._queue.popleft()
         self._changed()
 
     async def _send_files(self, run: _Run) -> None:
-        files = run.files
+        # Those in memory are through before one on disk is even prepared, which can
+        # take minutes: a log is not lost if the worker has to leave meanwhile.
+        in_memory = [file for file in run.files if isinstance(file, ArtifactFile)]
+        on_disk = [file for file in run.files if isinstance(file, StoredFile)]
+        for files in (in_memory, on_disk):
+            await self._send_together(run, files)
+
+    async def _send_together(self, run: _Run, offered: Sequence[RunFile]) -> None:
+        """Send files whose links are asked for in one request."""
+        described: dict[str, JobArtifactFile] = {}
+        for file in offered:
+            try:
+                described[file.kind] = await in_background(file.describe)
+            except Exception as error:  # noqa: BLE001  (the others are still good)
+                logger.warning(
+                    "a file is dropped (%s): %s", file.kind, type(error).__name__
+                )
+                file.discard()
+            finally:
+                file.release()
+        files = tuple(file for file in offered if file.kind in described)
+        if not files:
+            return
         for attempt in range(TRIES):
             if attempt:
                 await asyncio.sleep(RETRY_SECONDS)
-            links = await self._ask(MessageType.JOB_ARTIFACTS_READY, run, files)
+            links = await self._ask(
+                MessageType.JOB_ARTIFACTS_READY,
+                run,
+                [described[file.kind] for file in files],
+                ANSWER_SECONDS,
+            )
             # Those without a link are not wanted.
-            unwanted = [file.kind for file in files if file.kind not in links]
+            unwanted = [file for file in files if file.kind not in links]
             if unwanted:
                 logger.warning(
                     "the files of job %s are dropped: no upload link for %s",
                     run.job_id,
-                    ", ".join(unwanted),
+                    ", ".join(file.kind for file in unwanted),
                 )
-            files = tuple(file for file in files if file.kind in links)
-            sent = [
-                file for file in files if await self._upload(links[file.kind], file)
-            ]
-            if sent:
-                await self._ask(MessageType.JOB_ARTIFACTS_UPLOADED, run, sent)
-            files = tuple(file for file in files if file not in sent)
+                # Now: an answer about the others can take long to come.
+                for file in unwanted:
+                    file.discard()
+                files = tuple(file for file in files if file.kind in links)
+            failed: list[RunFile] = []
+            for file in files:
+                if await self._upload(links[file.kind], file):
+                    # Each at once: it is not lost with one that follows it.
+                    large = isinstance(file, StoredFile)
+                    await self._ask(
+                        MessageType.JOB_ARTIFACTS_UPLOADED,
+                        run,
+                        [described[file.kind]],
+                        LARGE_ANSWER_SECONDS if large else ANSWER_SECONDS,
+                    )
+                    file.discard()
+                else:
+                    failed.append(file)
+            files = tuple(failed)
             if not files:
                 return
         logger.warning(
@@ -302,7 +493,11 @@ class ArtifactUploader:
         )
 
     async def _ask(
-        self, message_type: MessageType, run: _Run, files: Sequence[ArtifactFile]
+        self,
+        message_type: MessageType,
+        run: _Run,
+        files: Sequence[JobArtifactFile],
+        seconds: float,
     ) -> dict[str, str]:
         """Send a request until it is answered; the same message each time."""
         message_id, message = self._encode(
@@ -312,7 +507,7 @@ class ArtifactUploader:
                 dispatch_id=run.dispatch_id,
                 lease_id=run.lease_id,
                 execution_id=run.execution_id,
-                files=[file.describe() for file in files],
+                files=list(files),
             ),
             run.job_id,
         )
@@ -331,7 +526,7 @@ class ArtifactUploader:
                 try:
                     await asyncio.wait(
                         {answer, reconnected},
-                        timeout=ANSWER_SECONDS,
+                        timeout=seconds,
                         return_when=asyncio.FIRST_COMPLETED,
                     )
                 finally:
@@ -343,15 +538,17 @@ class ArtifactUploader:
             del self._answers[message_id]
         raise _NoAnswerError(connection_lost=lost == TRIES)
 
-    async def _upload(self, url: str, file: ArtifactFile) -> bool:
+    async def _upload(self, url: str, file: RunFile) -> bool:
         if not url.startswith(("http://", "https://")):
             logger.warning("ignoring an upload URL that is not http(s)")
             return False
         try:
             async with asyncio.timeout(UPLOAD_SECONDS):
-                await in_background(partial(_put, url, file.data))
+                await in_background(partial(_put, url, file))
         except Exception as error:  # noqa: BLE001
             # Only its type: the URL carries a signature.
             logger.warning("an upload failed (%s): %s", file.kind, type(error).__name__)
             return False
+        finally:
+            file.release()  # which ends an upload that took too long
         return True

@@ -196,6 +196,7 @@ class _Executions:
         report: Any,
         shutdown: asyncio.Event,
         cancel: asyncio.Event,
+        captures: Any = None,
     ) -> Any:
         from datetime import UTC, datetime
 

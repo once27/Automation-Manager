@@ -8,6 +8,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import textwrap
 import threading
 import time
@@ -33,6 +34,7 @@ from server_replies import reply_to
 from test_client import registered
 from test_config import config_payload
 from test_execution import FakeEnvironment, dispatch_payload_for
+from trace_fakes import RecordingContext, RecordingEnvironment
 
 # Docker sends SIGKILL after 10 seconds; every case here must be far inside that.
 PROMPT_SECONDS = 3
@@ -419,6 +421,85 @@ def test_longest_wind_down_after_a_finished_job_fits_the_deadline(
     assert environment.browsers_closed == 1
     assert environment.stopped is True
     assert transport.closed is True
+
+
+@pytest.mark.parametrize("when", ["the workflow runs", "the trace is saved"])
+def test_a_shutdown_gives_up_a_trace_and_removes_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, when: str
+) -> None:
+    """At once: the wind-down has no time to spare. And no password stays behind."""
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    config = _config()
+    payload = dispatch_payload_for(timeout_seconds=60)
+    payload.artifact_kinds = ["log", "trace"]
+    payload.artifact_policy.trace = "always"
+    transport = _OpenTransport(
+        registered(config.worker_id),
+        make_envelope(
+            message_type=MessageType.JOB_DISPATCH,
+            worker_id=config.worker_id,
+            payload=payload,
+        ).model_dump_json(),
+    )
+    recorder = RecordingEnvironment()
+    environment = _Environment()
+    environment.context = RecordingContext(environment.page, recorder)
+    environment.launch_browser = recorder.launch_browser
+    saving = asyncio.Event()
+
+    async def hangs() -> None:
+        saving.set()
+        await asyncio.Event().wait()
+
+    recorder.on_stop = hangs
+    blocks = _Blocks()
+    finished = when == "the trace is saved"
+
+    async def run() -> None:
+        workflow = _Succeeds() if finished else blocks
+        client = _client(config, transport, workflow, environment)
+        ready = saving if finished else blocks.running
+
+        async def recording() -> None:
+            await ready.wait()
+            assert [path.name for path in tmp_path.rglob("*.trace")] == ["x.trace"]
+
+        await _shut_down_when(client, recording)
+
+    asyncio.run(run())
+
+    outcome = MessageType.JOB_COMPLETED if finished else MessageType.JOB_FAILED
+    assert outcome in transport.types()
+    assert MessageType.JOB_ARTIFACTS_READY not in transport.types()
+    assert len(recorder.stops) == (1 if finished else 0)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_removing_recordings_does_not_hold_up_a_shutdown(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    release = threading.Event()
+    monkeypatch.setattr(client_module, "_REMOVE_UNTIL_SECONDS", 0.5)
+    config = _config()
+    transport = _OpenTransport(registered(config.worker_id))
+
+    async def run() -> None:
+        client = _client(config, transport)
+        monkeypatch.setattr(
+            client._captures,  # pyright: ignore[reportPrivateUsage]
+            "close",
+            lambda: release.wait(30),
+        )
+        await _shut_down_when(client, lambda: _until(transport.incoming.empty))
+
+    started = time.monotonic()
+    try:
+        asyncio.run(run())
+        assert time.monotonic() - started < PROMPT_SECONDS
+    finally:
+        release.set()
+
+    assert "not all recordings were removed in time" in caplog.text
 
 
 def test_shutdown_interrupts_browser_startup() -> None:

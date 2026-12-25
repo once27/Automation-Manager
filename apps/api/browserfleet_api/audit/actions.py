@@ -39,6 +39,7 @@ class Action(StrEnum):
     TENANT_RESUMED = "tenant.resumed"
     TENANT_JOB_LIMIT_CHANGED = "tenant.job_limit_changed"
     TENANT_ARTIFACT_RETENTION_CHANGED = "tenant.artifact_retention_changed"
+    TENANT_ARTIFACT_CAPTURE_CHANGED = "tenant.artifact_capture_changed"
     API_KEY_CREATED = "api_key.created"
     API_KEY_ROTATED = "api_key.rotated"
     API_KEY_REVOKED = "api_key.revoked"
@@ -168,6 +169,9 @@ SPECS: Mapping[Action, ActionSpec] = {
             "changed": _number,
             "expired": _number,
         },
+    ),
+    Action.TENANT_ARTIFACT_CAPTURE_CHANGED: ActionSpec(
+        TargetType.TENANT, {"old_traces": _flag, "new_traces": _flag}
     ),
     Action.API_KEY_CREATED: ActionSpec(
         TargetType.API_KEY, {"scopes": _words(*SCOPES), "expires_at": _time}

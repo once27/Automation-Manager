@@ -17,11 +17,15 @@ from browserfleet_api import main as api_main
 from browserfleet_api.artifacts import cli as artifacts_cli
 from browserfleet_api.artifacts import retention
 from browserfleet_api.artifacts.keys import upload_key
+from browserfleet_api.artifacts.kinds import ArtifactKind
 from browserfleet_api.artifacts.retention import (
     RETENTION_DAYS_ENV,
+    TRACE_RETENTION_DAYS_ENV,
     ArtifactCleanUp,
     CleanUpThread,
     default_retention_days,
+    new_artifact_expiry,
+    trace_retention_days,
 )
 from browserfleet_api.artifacts.storage import (
     ArtifactStore,
@@ -52,7 +56,7 @@ from retention_support import (
     wait_until,
 )
 from scheduling_support import migrated_engine
-from sqlalchemy import Engine, event, select, text, update
+from sqlalchemy import Engine, event, func, select, text, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 
 __all__ = ["bucket", "factory", "migrated_engine"]
@@ -61,6 +65,7 @@ __all__ = ["bucket", "factory", "migrated_engine"]
 @pytest.fixture(autouse=True)
 def no_default(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(RETENTION_DAYS_ENV, raising=False)
+    monkeypatch.delenv(TRACE_RETENTION_DAYS_ENV, raising=False)
 
 
 # ------------------------------------------------------------------------- policy
@@ -108,6 +113,68 @@ def test_default_is_read_from_the_environment(
     monkeypatch.setenv(RETENTION_DAYS_ENV, value)
 
     assert default_retention_days() == days
+
+
+@pytest.mark.parametrize("value", ["0", "3651", "-1", "1.5", "week"])
+def test_a_bad_limit_for_traces_stops_the_start(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv(TRACE_RETENTION_DAYS_ENV, value)
+    with pytest.raises(ValueError, match=TRACE_RETENTION_DAYS_ENV):
+        trace_retention_days()
+
+    with pytest.raises(ValueError, match=TRACE_RETENTION_DAYS_ENV), TestClient(app):
+        pass
+
+
+@pytest.mark.parametrize(("value", "days"), [("", 7), (" 1 ", 1), ("3650", 3650)])
+def test_the_limit_for_traces_is_read_from_the_environment(
+    monkeypatch: pytest.MonkeyPatch, value: str, days: int
+) -> None:
+    monkeypatch.setenv(TRACE_RETENTION_DAYS_ENV, value)
+
+    assert trace_retention_days() == days
+
+
+@pytest.mark.parametrize(
+    ("tenant_days", "default", "limit", "trace", "log"),
+    [
+        (None, None, None, 7, None),
+        (0, "3", None, 7, None),
+        (None, "3", None, 3, 3),
+        (30, None, None, 7, 30),
+        (30, None, "60", 30, 30),
+        (0, None, "60", 60, None),
+    ],
+)
+def test_the_shorter_period_holds_for_a_trace(
+    factory: Factory,
+    monkeypatch: pytest.MonkeyPatch,
+    tenant_days: int | None,
+    default: str | None,
+    limit: str | None,
+    trace: int,
+    log: int | None,
+) -> None:
+    for name, value in (
+        (RETENTION_DAYS_ENV, default),
+        (TRACE_RETENTION_DAYS_ENV, limit),
+    ):
+        if value is not None:
+            monkeypatch.setenv(name, value)
+    run = make_run(factory)
+    set_policy(factory, run.tenant_id, tenant_days)
+
+    def days(kind: ArtifactKind) -> int | None:
+        with factory() as session:
+            expiry = new_artifact_expiry(session, run.tenant_id, kind)
+            if expiry is None:
+                return None
+            left = session.scalar(select(expiry - func.now()))
+            assert left is not None
+            return cast(timedelta, left).days
+
+    assert (days(ArtifactKind.TRACE), days(ArtifactKind.LOG)) == (trace, log)
 
 
 @pytest.mark.parametrize("days", [-1, 3651])
@@ -742,6 +809,7 @@ def test_the_policy_is_logged_at_startup(
 
     assert ("kept forever" in caplog.text) == (days is None)
     assert ("kept for 30 day(s)" in caplog.text) == (days is not None)
+    assert "traces are kept for at most 7 day(s)" in caplog.text
 
 
 # --------------------------------------------------------------------------- CLI
@@ -840,6 +908,73 @@ def test_cli_applies_the_policy_to_existing_artifacts(
     assert "1 existing artifact(s) changed; 0 expired at once" in out
     assert kept_for(factory, fresh) is None
     assert kept_for(factory, old) == timedelta(days=30)
+
+
+def _as_trace(factory: Factory, run: Run, days: int) -> None:
+    """Turn the run's artifact into a trace that was recorded with this expiry."""
+    with factory.begin() as session:
+        artifact = session.get_one(Artifact, run.artifact_id)
+        artifact.artifact_type = "trace"
+        artifact.retention_until = artifact.created_at + timedelta(days=days)
+
+
+def test_cli_never_keeps_an_existing_trace_for_longer(
+    run_cli: Command, factory: Factory
+) -> None:
+    trace = make_run(factory)
+    shot = make_run(factory, trace.tenant_id)
+    for run in (trace, shot):
+        run.record(factory, RecordingStore())
+    _as_trace(factory, trace, 7)
+    slug = _slug(factory, trace)
+
+    def after(*arguments: str) -> tuple[timedelta | None, timedelta | None]:
+        code, out, _ = run_cli(slug, *arguments, "--apply-to-existing")
+        assert code == 0
+        assert "1 existing artifact(s) changed" in out  # the screenshot
+        return kept_for(factory, trace), kept_for(factory, shot)
+
+    week, month = timedelta(days=7), timedelta(days=30)
+    assert after("--days", "30") == (week, month)
+    assert after("--keep-forever") == (week, None)
+    code, out, _ = run_cli(slug, "--days", "2", "--apply-to-existing")
+    assert (code, "2 existing artifact(s) changed" in out) == (0, True)
+    two = timedelta(days=2)
+    assert (kept_for(factory, trace), kept_for(factory, shot)) == (two, two)
+
+
+def test_cli_switches_traces_of_one_tenant(
+    factory: Factory, run_cli: Command, capsys: pytest.CaptureFixture[str]
+) -> None:
+    del run_cli  # it points the command at the test database
+    run, other = make_run(factory), make_run(factory)
+    slug = _slug(factory, run)
+    with factory.begin() as session:  # it is worth switching off all the same
+        session.get_one(Tenant, run.tenant_id).status = "suspended"
+
+    def switch(slug: str, *arguments: str) -> tuple[int, str]:
+        code = cli.main(["set-artifact-capture", "--tenant-slug", slug, *arguments])
+        printed = capsys.readouterr()
+        return code, printed.out + printed.err
+
+    def allowed(run: Run) -> bool:
+        with factory() as session:
+            return session.get_one(Tenant, run.tenant_id).capture_traces
+
+    assert (allowed(run), allowed(other)) == (False, False)
+    code, out = switch(slug, "--traces", "on")
+    assert (code, allowed(run), allowed(other)) == (0, True, False)
+    assert "traces: off -> on" in out and "passwords and cookies" in out
+    code, out = switch(slug, "--traces", "off")
+    assert (code, allowed(run)) == (0, False)
+    assert "traces: on -> off" in out and "until they expire" in out
+
+    code, out = switch("no-such-tenant", "--traces", "on")
+    assert (code, "does not exist" in out) == (1, True)
+    for bad in ((), ("--traces", "yes"), ("--traces",)):
+        with pytest.raises(SystemExit) as refused:
+            switch(slug, *bad)
+        assert refused.value.code == 2
 
 
 def test_cli_refusals(run_cli: Command, factory: Factory) -> None:

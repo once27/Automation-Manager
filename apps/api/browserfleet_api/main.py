@@ -16,6 +16,7 @@ from browserfleet_api.artifacts.retention import (
     CleanUpThread,
     default_retention_days,
     log_retention_default,
+    trace_retention_days,
 )
 from browserfleet_api.artifacts.router import router as artifacts_router
 from browserfleet_api.artifacts.storage import load_artifact_store
@@ -82,6 +83,7 @@ async def lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
     configure_request_logging()
     job_lease_seconds()  # a bad setting stops the start, not the first dispatch
     default_retention_days()
+    trace_retention_days()
     max_request_body_bytes()
     # A missing or unsafe broker setting stops the start (D17): a forgotten variable
     # must not give workers that never receive jobs. A broker that is merely down

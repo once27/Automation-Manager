@@ -4,11 +4,14 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import logging
 import os
 from contextlib import suppress
 from contextvars import Context
+from pathlib import Path
 from typing import Any, cast
+from urllib.parse import urlsplit
 
 # Private, because ``async_playwright()`` hands out nothing that can stop a driver
 # until its start has succeeded. The Playwright version is pinned, and
@@ -37,6 +40,11 @@ _DRIVER_KILL_SECONDS = 0.5  # for a killed driver to be gone; within a worker's 
 # How long one browser may take to launch; normally under a second. Without it the
 # driver allows three minutes, also to a launch whose job has been reported.
 _LAUNCH_SECONDS = 30
+# Playwright records the driver's own errors in a trace with their stacks, which name
+# folders of this host. Without frames nothing else changes, messages included.
+_NO_DRIVER_STACKS = "--stack-trace-limit=0"
+# Where Chromium on Linux looks for a proxy, in small or capital letters.
+_PROXY_VARIABLES = ("http_proxy", "https_proxy", "all_proxy", "socks_server")
 
 
 class DockerLinuxEnvironment(BrowserEnvironment):
@@ -73,6 +81,7 @@ class DockerLinuxEnvironment(BrowserEnvironment):
         await asyncio.shield(self._starting)
 
     async def _start_driver(self) -> None:
+        _leave_out_driver_stacks()
         client = PlaywrightClient()
         seconds = _DRIVER_START_SECONDS  # as when this start began
         limit = asyncio.timeout(seconds)
@@ -111,6 +120,7 @@ class DockerLinuxEnvironment(BrowserEnvironment):
         browser_name: str = "chromium",
         headless: bool = True,
         extra_args: list[str] | None = None,
+        traces_dir: Path | None = None,
     ) -> Browser:
         """Launch a Chromium browser process inside container.
 
@@ -123,17 +133,23 @@ class DockerLinuxEnvironment(BrowserEnvironment):
             )
         if self._playwright is None:
             await self.start()
-        return await self._launch(browser_name, headless, extra_args)
+        return await self._launch(
+            browser_name, headless, extra_args, traces_dir=traces_dir
+        )
 
     async def _launch(
         self,
         browser_name: str,
         headless: bool,
         extra_args: list[str] | None = None,
+        *,
+        traces_dir: Path | None = None,
         **options: Any,
     ) -> Browser:
         """Launch with the started driver; ``options`` go to every browser type."""
         assert self._playwright is not None
+        if traces_dir is not None:
+            options["traces_dir"] = traces_dir
 
         sandbox = self._sandbox_enabled()
         args = ["--disable-dev-shm-usage"]
@@ -166,6 +182,23 @@ class DockerLinuxEnvironment(BrowserEnvironment):
                 )
             case _:
                 raise ValueError(f"unsupported browser: {browser_name}")
+
+    def browser_proxies(self) -> list[tuple[str, int | None]]:
+        """Those in the environment, which Chromium on Linux uses by itself."""
+        found: list[tuple[str, int | None]] = []
+        for name in (*_PROXY_VARIABLES, *map(str.upper, _PROXY_VARIABLES)):
+            value = os.environ.get(name, "").strip()
+            try:
+                url = urlsplit(value if "://" in value else f"//{value}")
+                host, port = url.hostname, url.port
+            except ValueError:
+                continue  # Chromium cannot use it either
+            if not host:
+                continue
+            found.append((host, port))
+            with suppress(ValueError):  # not an address
+                found.append((str(ipaddress.ip_address(host)), port))
+        return list(dict.fromkeys(found))
 
     def _sandbox_enabled(self) -> bool:
         """Whether Chromium is launched with its sandbox."""
@@ -220,6 +253,13 @@ class DockerLinuxEnvironment(BrowserEnvironment):
         except (PlaywrightError, OSError, RuntimeError) as error:
             logger.warning("failed to capture failure screenshot: %s", error)
             return None
+
+
+def _leave_out_driver_stacks() -> None:
+    """For the driver that is started next: it gets a copy of this environment."""
+    options = os.environ.get("NODE_OPTIONS", "")
+    if not options.endswith(_NO_DRIVER_STACKS):  # the last one counts
+        os.environ["NODE_OPTIONS"] = f"{options} {_NO_DRIVER_STACKS}".lstrip()
 
 
 def _read_exit_error(client: PlaywrightClient) -> None:

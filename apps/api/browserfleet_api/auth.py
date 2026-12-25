@@ -99,11 +99,7 @@ def require_api_key(required_scope: str) -> Callable[..., APIKeyPrincipal]:
                 )
         scopes = frozenset(api_key.scopes)
         if required_scope not in scopes:
-            raise APIError(
-                status_code=403,
-                code="INSUFFICIENT_SCOPE",
-                message="The API key does not have the required permission.",
-            )
+            raise insufficient_scope()
 
         return APIKeyPrincipal(
             tenant_id=api_key.tenant_id,
@@ -113,6 +109,15 @@ def require_api_key(required_scope: str) -> Callable[..., APIKeyPrincipal]:
         )
 
     return dependency
+
+
+def insufficient_scope() -> APIError:
+    """The answer for a key that works but lacks a scope the request needs."""
+    return APIError(
+        status_code=403,
+        code="INSUFFICIENT_SCOPE",
+        message="The API key does not have the required permission.",
+    )
 
 
 def invalid_api_key() -> APIError:

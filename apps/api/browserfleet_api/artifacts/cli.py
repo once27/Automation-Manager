@@ -1,14 +1,15 @@
-"""Admin CLI command for how long a tenant's artifacts are kept."""
+"""Admin CLI commands for which artifacts a tenant has and how long they are kept."""
 
 import argparse
 from collections.abc import Callable
 from datetime import timedelta
 from uuid import UUID
 
-from sqlalchemy import func, null, or_, select, update
+from sqlalchemy import case, func, null, or_, select, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
+from browserfleet_api.artifacts.kinds import ArtifactKind
 from browserfleet_api.artifacts.retention import KEEP_FOREVER
 from browserfleet_api.audit.actions import Action
 from browserfleet_api.audit.log import cli_actor, record
@@ -39,10 +40,29 @@ def add_artifact_commands(
     *,
     tenant_slug: Callable[[str], str],
 ) -> None:
-    """Add the command; it sets ``run``, which returns the line to print."""
+    """Add the commands; each sets ``run``, which returns the lines to print."""
+    capture = commands.add_parser(
+        "set-artifact-capture",
+        help=(
+            "allow or stop Playwright traces of a tenant's jobs; a trace holds "
+            "everything the browser saw and typed, passwords and cookies included"
+        ),
+    )
+    capture.add_argument("--tenant-slug", required=True, type=tenant_slug)
+    capture.add_argument(
+        "--traces",
+        required=True,
+        choices=("on", "off"),
+        help="off until it is set; each job then asks with artifacts.trace",
+    )
+    capture.set_defaults(run=_set_artifact_capture)
+
     keep = commands.add_parser(
         "set-artifact-retention",
-        help="set how long a tenant's artifacts are kept before they are deleted",
+        help=(
+            "set how long a tenant's artifacts are kept before they are deleted "
+            "(traces: never longer than the API's BROWSERFLEET_TRACE_RETENTION_DAYS)"
+        ),
     )
     keep.add_argument("--tenant-slug", required=True, type=tenant_slug)
     period = keep.add_mutually_exclusive_group(required=True)
@@ -61,10 +81,48 @@ def add_artifact_commands(
         help=(
             "also apply it to the artifacts the tenant already has, counted from "
             "their creation; those already too old are deleted within minutes and "
-            "cannot be restored"
+            "cannot be restored; no existing trace is kept longer than before"
         ),
     )
     keep.set_defaults(run=_set_artifact_retention)
+
+
+def _set_artifact_capture(args: argparse.Namespace) -> str:
+    traces = args.traces == "on"
+    engine = create_engine(get_database_url())
+    try:
+        with create_session_factory(engine).begin() as session:
+            # NO KEY UPDATE, as below. Also for a suspended tenant.
+            tenant = session.scalar(
+                select(Tenant)
+                .where(Tenant.slug == args.tenant_slug)
+                .with_for_update(key_share=True)
+            )
+            if tenant is None:
+                raise ValueError(f"Tenant '{args.tenant_slug}' does not exist")
+            previous = tenant.capture_traces
+            tenant.capture_traces = traces
+            if previous != traces:
+                record(
+                    session,
+                    cli_actor(),
+                    tenant_id=tenant.id,
+                    action=Action.TENANT_ARTIFACT_CAPTURE_CHANGED,
+                    target_id=tenant.id,
+                    old_traces=previous,
+                    new_traces=traces,
+                )
+    finally:
+        engine.dispose()
+    return (
+        f"Tenant '{args.tenant_slug}' traces: "
+        f"{'on' if previous else 'off'} -> {args.traces}\n"
+    ) + (
+        "A trace holds everything the browser saw and typed, passwords and cookies "
+        "included. Give trace:read only to keys that may see that."
+        if traces
+        else "Traces that are already stored stay until they expire."
+    )
 
 
 def _set_artifact_retention(args: argparse.Namespace) -> str:
@@ -140,10 +198,17 @@ def _set_artifact_retention(args: argparse.Namespace) -> str:
 def _apply_to_existing(session: Session, tenant_id: UUID, days: int) -> tuple[int, int]:
     """Recalculate every expiry that has not passed; return changed and expired.
 
-    One that has passed stays: its object may be deleted already.
+    One that has passed stays: its object may be deleted already. That of a trace only
+    comes nearer: it was recorded with the API's limit for traces, which this command
+    cannot see (``retention.trace_retention_days``).
     """
-    expiry = (
-        null() if days == KEEP_FOREVER else Artifact.created_at + timedelta(days=days)
+    if days == KEEP_FOREVER:
+        expiry, of_trace = null(), Artifact.retention_until
+    else:
+        expiry = Artifact.created_at + timedelta(days=days)
+        of_trace = func.least(Artifact.retention_until, expiry)
+    expiry = case(
+        (Artifact.artifact_type == ArtifactKind.TRACE.value, of_trace), else_=expiry
     )
     # The clock now, not at the start of the transaction, which may have waited.
     clock = func.clock_timestamp()

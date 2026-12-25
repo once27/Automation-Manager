@@ -454,13 +454,35 @@ def test_artifacts_without_storage_say_so(server: Server) -> None:
     assert caught.value.code == "ARTIFACT_STORAGE_UNAVAILABLE"
 
 
-def _add_artifact(server: Server, job_id: Any, data: bytes, key: str) -> Any:
+def test_a_trace_needs_a_key_with_its_scope(server: Server) -> None:
+    """The permission is asked for before storage, which this server does not have."""
+    _register_workflow(server)
+    with Session(server.engine) as session:
+        for key in session.scalars(select(ApiKey).where(ApiKey.name == READER_KEY)):
+            key.scopes = ["job:read", "trace:read"]
+        session.commit()
+    with server.client() as client:
+        job = _create(client)
+        trace_id = _add_artifact(server, job.id, b"PK", "tenants/unused", kind="trace")
+        [trace] = client.artifacts.list(job.id)
+        assert (trace.id, trace.artifact_type) == (trace_id, "trace")
+        with pytest.raises(PermissionDeniedError) as refused:
+            client.artifacts.download_url(trace_id)
+    assert refused.value.code == "INSUFFICIENT_SCOPE"
+    with server.client(READER_KEY) as reader, pytest.raises(ServerError) as caught:
+        reader.artifacts.download_url(trace_id)
+    assert caught.value.code == "ARTIFACT_STORAGE_UNAVAILABLE"
+
+
+def _add_artifact(
+    server: Server, job_id: Any, data: bytes, key: str, *, kind: str = "screenshot"
+) -> Any:
     with Session(server.engine) as session:
         job = session.scalars(select(Job).where(Job.id == job_id)).one()
         artifact = Artifact(
             tenant_id=job.tenant_id,
             job_id=job.id,
-            artifact_type="screenshot",
+            artifact_type=kind,
             object_key=key,
             content_type="image/png",
             size_bytes=len(data),

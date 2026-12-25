@@ -10,10 +10,15 @@ from pydantic import BaseModel, field_serializer
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from browserfleet_api.artifacts.kinds import download_scope
 from browserfleet_api.artifacts.retention import not_expired
 from browserfleet_api.audit.actions import Action
 from browserfleet_api.audit.log import record
-from browserfleet_api.auth import APIKeyPrincipal, require_api_key
+from browserfleet_api.auth import (
+    APIKeyPrincipal,
+    insufficient_scope,
+    require_api_key,
+)
 from browserfleet_api.db.models import Artifact, Job
 from browserfleet_api.errors import APIError
 
@@ -93,7 +98,8 @@ def artifact_download_url(
 ) -> DownloadUrlResponse:
     """Sign a link and record who asked for it (ADR-0013).
 
-    What is done with the link is not recorded: storage serves the file itself.
+    What is done with the link is not recorded: storage serves the file itself. A trace
+    needs ``trace:read`` as well: it holds what the job typed, and its cookies.
     """
     artifact = session.scalar(
         select(Artifact).where(
@@ -108,6 +114,9 @@ def artifact_download_url(
             code="ARTIFACT_NOT_FOUND",
             message="The artifact was not found.",
         )
+    needed = download_scope(artifact.artifact_type)
+    if needed is not None and needed not in principal.scopes:
+        raise insufficient_scope()
     store = getattr(request.app.state, "artifact_store", None)
     if store is None:
         raise APIError(

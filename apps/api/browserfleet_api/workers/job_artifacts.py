@@ -1,4 +1,4 @@
-"""The files a worker uploads once its job has a result: the job log so far.
+"""The files a worker uploads once its job has a result: the job log and a trace.
 
 The worker says what it has (``job.artifacts.ready``) and gets a link for each file that
 is wanted. It uploads them and says so (``job.artifacts.uploaded``), and what is in
@@ -13,7 +13,8 @@ import asyncio
 import logging
 import threading
 from collections import Counter
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
 from datetime import timedelta
 from functools import partial
 from uuid import UUID
@@ -50,6 +51,8 @@ logger = logging.getLogger(__name__)
 
 # Beside the four screenshot checks, and with them below the database pool (15).
 CONCURRENT_REQUESTS = 4
+# Of their own, for files that may take minutes to read back.
+CONCURRENT_LARGE_FILES = 2
 # A worker sends one file at a time and repeats a request only after a while.
 REQUESTS_PER_WORKER = 4
 LINK_LIFETIME = timedelta(minutes=15)
@@ -61,11 +64,20 @@ _ACTIVE = ("DISPATCHED", "RUNNING")
 Request = Callable[[Callable[[], bool]], MessageEnvelope | None]
 
 
+@dataclass(frozen=True, slots=True)
+class Step:
+    """A request, or the part of one that is about large files or about small ones."""
+
+    request: Request
+    large: bool = False
+
+
 class JobArtifacts:
     """The requests of one API process about uploaded files, a few of them at once."""
 
     def __init__(self) -> None:
         self._slots = asyncio.Semaphore(CONCURRENT_REQUESTS)
+        self._large_slots = asyncio.Semaphore(CONCURRENT_LARGE_FILES)
         self._tasks: set[asyncio.Task[None]] = set()
         self._of_worker: Counter[UUID] = Counter()
         self._stopping = threading.Event()
@@ -77,13 +89,16 @@ class JobArtifacts:
 
     def start(
         self,
-        request: Request,
+        steps: Sequence[Step],
         answer: Callable[[MessageEnvelope], Awaitable[object]],
         *,
         worker_id: UUID,
         job_id: UUID,
     ) -> None:
-        """Run ``request`` on a thread as soon as there is room, and send its answer."""
+        """Run each step on a thread as soon as there is room, one after the other.
+
+        The answer of the last one is sent, and none if a step has none.
+        """
         if self._of_worker[worker_id] >= REQUESTS_PER_WORKER:
             logger.warning(
                 "worker %s has %d requests about uploads open; ignoring another",
@@ -92,7 +107,7 @@ class JobArtifacts:
             )
             return
         self._of_worker[worker_id] += 1
-        task = asyncio.create_task(self._run(request, answer, job_id))
+        task = asyncio.create_task(self._run(steps, answer, job_id))
         self._tasks.add(task)
         task.add_done_callback(partial(self._ended, worker_id))
 
@@ -104,15 +119,19 @@ class JobArtifacts:
 
     async def _run(
         self,
-        request: Request,
+        steps: Sequence[Step],
         answer: Callable[[MessageEnvelope], Awaitable[object]],
         job_id: UUID,
     ) -> None:
+        message: MessageEnvelope | None = None
         try:
-            async with self._slots:
-                message = await on_daemon_thread(
-                    partial(request, self._stopping.is_set)
-                )
+            for step in steps:
+                async with self._large_slots if step.large else self._slots:
+                    message = await on_daemon_thread(
+                        partial(step.request, self._stopping.is_set)
+                    )
+                if message is None:
+                    return
             if message is not None:
                 await answer(message)
         except Exception:
@@ -196,6 +215,46 @@ def _may_upload(session: Session, principal: WorkerPrincipal) -> bool:
         worker_id=principal.worker_id,
         credential_id=principal.credential_id,
     )
+
+
+def steps_for(
+    message_type: str,
+    session_factory: sessionmaker[Session],
+    principal: WorkerPrincipal,
+    store: ArtifactStore | None,
+    message_id: UUID,
+    payload: JobArtifactsPayload,
+) -> list[Step]:
+    """What to do about one message of a worker.
+
+    Uploads are checked with the small files first, so that a log is recorded while the
+    trace beside it waits for its turn.
+    """
+
+    def step(
+        handle: Callable[..., MessageEnvelope | None],
+        payload: JobArtifactsPayload,
+        *,
+        large: bool = False,
+    ) -> Step:
+        request = partial(
+            handle, session_factory, principal, store, message_id, payload
+        )
+        return Step(request, large)
+
+    if message_type == "job.artifacts.ready":
+        return [step(make_links, payload)]
+    steps: list[Step] = []
+    for large in (False, True):
+        files = [file for file in payload.files if _is_large(file) is large]
+        if files:
+            part = payload.model_copy(update={"files": files})
+            steps.append(step(record_uploads, part, large=large))
+    return steps
+
+
+def _is_large(file: JobArtifactFile) -> bool:
+    return file.kind in KIND_RULES and KIND_RULES[ArtifactKind(file.kind)].large
 
 
 def make_links(
@@ -366,7 +425,7 @@ def _record(
                 content_type=rules.content_type,
                 size_bytes=stored.size_bytes,
                 checksum=stored.checksum,
-                retention_until=new_artifact_expiry(session, principal.tenant_id),
+                retention_until=new_artifact_expiry(session, principal.tenant_id, kind),
             )
             # Another check of the same upload may have been quicker.
             .on_conflict_do_nothing()

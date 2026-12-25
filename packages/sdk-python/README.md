@@ -228,15 +228,21 @@ to 30 seconds:
 ## Artifacts
 
 ```python
+suffixes = {"screenshot": "png", "log": "log"}
 for artifact in client.artifacts.list(job.id):
-    suffix = {"screenshot": "png", "log": "log"}.get(artifact.artifact_type, "bin")
-    client.artifacts.download(artifact, f"{artifact.id}.{suffix}")
+    if suffix := suffixes.get(artifact.artifact_type):
+        client.artifacts.download(artifact, f"{artifact.id}.{suffix}")
 ```
 
-There are two kinds today: `screenshot`, and `log`, the steps of a run as one JSON
-object per line. More may come, so choose by `artifact_type`, not by position. They
-are recorded shortly *after* the job finishes, and either can be missing, so poll for a
-little while (the example does).
+There are three kinds today: `screenshot`; `log`, the steps of a run as one JSON
+object per line; and `trace`, a zip file for `playwright show-trace`. More may come, so
+choose by `artifact_type`, not by position. They are recorded shortly *after* the job
+finishes, and each can be missing, so poll for a little while (the example does).
+
+A trace exists only if the platform's operator allows it, and holds everything the
+browser saw and typed, passwords and cookies included. Downloading one needs an API key
+with `trace:read` as well as `job:read`; without it, `download` and `download_url` raise
+`PermissionDeniedError`. Keep the file as you would a password.
 `download` writes the file only once its size and SHA-256 match, and sends no API
 key to storage. On Linux and macOS the file is readable only by your user. A link from `download_url` grants access by itself for five
 minutes: treat it as a secret.
@@ -246,5 +252,5 @@ cannot reach that address cannot download.
 
 ## Not covered
 
-Registering, draining or disabling workers, disabling workflows, traces and
-video, uploads, sessions and an async client.
+Registering, draining or disabling workers, disabling workflows, video, uploads,
+sessions and an async client.

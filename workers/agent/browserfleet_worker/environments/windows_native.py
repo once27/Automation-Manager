@@ -14,6 +14,7 @@ import asyncio
 import ipaddress
 import os
 import re
+from pathlib import Path
 from typing import Any
 
 from playwright.async_api import Browser
@@ -148,6 +149,7 @@ class WindowsNativeEnvironment(DockerLinuxEnvironment):
         browser_name: str = "chromium",
         headless: bool = True,
         extra_args: list[str] | None = None,
+        traces_dir: Path | None = None,
     ) -> Browser:
         """Launch a sandboxed headless Chromium."""
         if not headless:
@@ -165,7 +167,9 @@ class WindowsNativeEnvironment(DockerLinuxEnvironment):
                 raise ValueError(
                     f"a windows_native worker keeps the sandbox on: {argument} refused"
                 )
-        return await super().launch_browser(browser_name, headless, extra_args)
+        return await super().launch_browser(
+            browser_name, headless, extra_args, traces_dir
+        )
 
     async def _launch(
         self,
@@ -196,6 +200,13 @@ class WindowsNativeEnvironment(DockerLinuxEnvironment):
                 flags=re.IGNORECASE,
             )
         return text
+
+    def browser_proxies(self) -> list[tuple[str, int | None]]:
+        """Not the bypassed names: those are sites, which a job may well visit."""
+        if self._proxy is None:
+            return []
+        host, port = self._proxy["server"].removeprefix("http://").rsplit(":", 1)
+        return [(name, int(port)) for name in sorted(_spellings(host.strip("[]")))]
 
     def _sandbox_enabled(self) -> bool:
         return True  # whatever BROWSERFLEET_CHROMIUM_SANDBOX says
