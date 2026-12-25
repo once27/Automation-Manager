@@ -685,10 +685,19 @@ def test_failed_job_keeps_a_screenshot_the_tenant_can_download(
     worker: UUID,
     environment: _RecordingEnvironment,
     demo_url: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     del worker
     if not os.environ.get("BROWSERFLEET_TEST_ARTIFACT_ENDPOINT"):
         pytest.skip("set BROWSERFLEET_TEST_ARTIFACT_ENDPOINT to run the MinIO test")
+    declared: list[dict[UUID, str | None]] = []
+    record = worker_routes.record_uploaded_screenshot
+
+    def recording(*args: Any, checksums: dict[UUID, str | None], **kwargs: Any) -> None:
+        declared.append(checksums)
+        record(*args, checksums=checksums, **kwargs)
+
+    monkeypatch.setattr(worker_routes, "record_uploaded_screenshot", recording)
 
     job, attempt = _run_job(
         api, "demo_extraction", demo_url, extra_input={"extract_selector": "div["}
@@ -707,6 +716,8 @@ def test_failed_job_keeps_a_screenshot_the_tenant_can_download(
     assert image.startswith(b"\x89PNG")
     assert len(image) == artifact["size_bytes"]
     assert artifact["checksum"] == f"sha256:{hashlib.sha256(image).hexdigest()}"
+    # The worker said so before it was read back.
+    assert declared == [{UUID(artifact["id"]): artifact["checksum"]}]
 
 
 def test_source_code_in_the_input_is_only_data(

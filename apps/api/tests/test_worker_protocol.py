@@ -308,3 +308,66 @@ def test_the_worker_reads_what_the_api_sends_and_the_api_reads_what_it_sends() -
     sent = api.RegistrationPayload.model_validate(registration.model_dump(mode="json"))
     assert sent.features == [worker.FEATURE_JOB_LEASE]
     assert sent.active_execution_ids == registration.active_execution_ids
+
+
+def test_a_checksum_is_asked_for_and_answered_in_the_same_words() -> None:
+    from browserfleet_api.workers import protocol as api
+    from browserfleet_worker import protocol as worker
+
+    assert api.FEATURE_ARTIFACT_CHECKSUM == worker.FEATURE_ARTIFACT_CHECKSUM
+    for name in ("ArtifactUploadSpec", "JobCompletedPayload", "JobFailedPayload"):
+        assert set(getattr(api, name).model_fields) == set(
+            getattr(worker, name).model_fields
+        )
+
+    artifact_id, checksum = uuid4(), "sha256:" + "0a" * 32
+    asked = api.ArtifactUploadSpec(artifact_id=artifact_id, url="u", checksum="sha256")
+    read = worker.ArtifactUploadSpec.model_validate(asked.model_dump(mode="json"))
+    assert read.checksum == "sha256"
+    # Left out and not null: an older peer refuses a name it does not know.
+    not_asked = api.ArtifactUploadSpec(artifact_id=artifact_id, url="u")
+    assert set(not_asked.model_dump(mode="json")) == {"artifact_id", "url"}
+
+    now = datetime.now(UTC)
+    completed = worker.JobCompletedPayload(
+        job_id=uuid4(),
+        dispatch_id=uuid4(),
+        lease_id=uuid4(),
+        execution_id=uuid4(),
+        started_at=now,
+        finished_at=now,
+        duration_ms=1,
+    )
+    failed = worker.JobFailedPayload(
+        job_id=uuid4(),
+        dispatch_id=uuid4(),
+        lease_id=uuid4(),
+        execution_id=uuid4(),
+        finished_at=now,
+        error_code="E",
+        error_message="boom",
+    )
+    for kind, report in (("job.completed", completed), ("job.failed", failed)):
+        silent = report.model_dump(mode="json")
+        assert "artifact_checksums" not in silent
+        _, parsed = parse_worker_message(_envelope(message_type=kind, payload=silent))
+        assert isinstance(parsed, JobCompletedPayload | JobFailedPayload)
+        assert parsed.artifact_checksums == {}
+
+        report.artifact_checksums = {artifact_id: checksum}
+        said = report.model_dump(mode="json")
+        assert said["artifact_checksums"] == {str(artifact_id): checksum}
+        _, parsed = parse_worker_message(_envelope(message_type=kind, payload=said))
+        assert isinstance(parsed, JobCompletedPayload | JobFailedPayload)
+        assert parsed.artifact_checksums == {artifact_id: checksum}
+
+
+@pytest.mark.parametrize(
+    "checksums",
+    [{"not-an-id": "x"}, {str(uuid4()): "x" for _ in range(11)}],
+    ids=["bad-id", "eleven"],
+)
+def test_report_bounds_its_checksums(checksums: dict[str, str]) -> None:
+    body = _report(error_code="E", error_message="boom", artifact_checksums=checksums)
+    with pytest.raises(ProtocolValidationError):
+        parse_worker_message(_envelope(message_type="job.failed", payload=body))

@@ -16,6 +16,7 @@ from browserfleet_api.artifacts.storage import ArtifactStore
 from browserfleet_api.db.models import Worker
 from browserfleet_api.jobs.schemas import artifact_policy_spec, execution_spec
 from browserfleet_api.workers.protocol import (
+    FEATURE_ARTIFACT_CHECKSUM,
     FEATURE_JOB_LEASE,
     MAX_MESSAGE_BYTES,
     ArtifactUploadSpec,
@@ -42,6 +43,11 @@ def declares_feature(worker: Worker, feature: str) -> bool:
 def runs_with_leases(worker: Worker) -> bool:
     """A worker that does not wait for a grant must never be given a job (D4)."""
     return declares_feature(worker, FEATURE_JOB_LEASE)
+
+
+def declares_checksums(worker: Worker) -> bool:
+    """Whether the worker can be asked for the checksum of what it uploads."""
+    return declares_feature(worker, FEATURE_ARTIFACT_CHECKSUM)
 
 
 def build_payload(
@@ -73,10 +79,10 @@ def build_payload(
 
 
 def reserve_upload_room(payload: JobDispatchPayload) -> None:
-    """Add a longest-possible upload URL, for the size check only."""
+    """Add the longest possible upload offer, for the size check only."""
     if payload.artifact_policy.screenshots != "never":
         payload.screenshot_upload = ArtifactUploadSpec(
-            artifact_id=uuid4(), url=UPLOAD_URL_RESERVE
+            artifact_id=uuid4(), url=UPLOAD_URL_RESERVE, checksum="sha256"
         )
 
 
@@ -87,8 +93,12 @@ def add_upload(
     tenant_id: UUID,
     job_id: UUID,
     attempt_id: UUID,
+    ask_checksum: bool,
 ) -> None:
-    """Offer the worker a signed URL for the screenshot. The URL is computed locally."""
+    """Offer the worker a signed URL for the screenshot. The URL is computed locally.
+
+    ``ask_checksum`` only for a worker that ``declares_checksums``.
+    """
     if payload.artifact_policy.screenshots == "never":
         return
     artifact_id = screenshot_artifact_id(attempt_id)
@@ -101,7 +111,9 @@ def add_upload(
         ),
         expires=timedelta(seconds=payload.execution.timeout_seconds + 300),
     )
-    payload.screenshot_upload = ArtifactUploadSpec(artifact_id=artifact_id, url=url)
+    payload.screenshot_upload = ArtifactUploadSpec(
+        artifact_id=artifact_id, url=url, checksum="sha256" if ask_checksum else None
+    )
 
 
 def encode(worker_id: UUID, payload: JobDispatchPayload) -> str:

@@ -44,6 +44,7 @@ from browserfleet_api.structured_logs import (
 from browserfleet_api.workers.connections import WorkerConnectionRegistry
 from browserfleet_api.workers.disabling import disconnect_disabled_worker
 from browserfleet_api.workers.protocol import (
+    FEATURE_ARTIFACT_CHECKSUM,
     FEATURE_JOB_CANCEL,
     FEATURE_JOB_LEASE,
     FEATURE_REPORT_ACK,
@@ -211,6 +212,8 @@ def _check_screenshot(
     principal: WorkerPrincipal,
     store: ArtifactStore | None,
     payload: JobCompletedPayload | JobFailedPayload,
+    *,
+    declares_checksums: bool,
 ) -> None:
     """Have an applied report's screenshot recorded, without waiting for it."""
     if store is None or not payload.artifact_ids:
@@ -222,6 +225,7 @@ def _check_screenshot(
         payload.lease_id,
     )
     artifact_ids = tuple(payload.artifact_ids)
+    checksums = payload.artifact_checksums
     checks.start(
         lambda stopping: record_uploaded_screenshot(
             session_factory,
@@ -231,6 +235,8 @@ def _check_screenshot(
             dispatch_id=dispatch_id,
             lease_id=lease_id,
             artifact_ids=artifact_ids,
+            checksums=checksums,
+            declares_checksums=declares_checksums,
             stopping=stopping,
         ),
         job_id=job_id,
@@ -464,6 +470,12 @@ async def connect_worker(websocket: WebSocket) -> None:
                 "worker %s does not support job leases and will be given no jobs",
                 principal.worker_id,
             )
+        if artifact_store is not None and FEATURE_ARTIFACT_CHECKSUM not in features:
+            logger.warning(
+                "worker %s does not declare the checksum of a screenshot; "
+                "its screenshots are recorded unchecked",
+                principal.worker_id,
+            )
         registered = await run_in_threadpool(
             register_worker, session_factory, principal, first_payload
         )
@@ -610,6 +622,7 @@ async def connect_worker(websocket: WebSocket) -> None:
                         principal,
                         artifact_store,
                         payload,
+                        declares_checksums=FEATURE_ARTIFACT_CHECKSUM in features,
                     ),
                 )
                 if FEATURE_REPORT_ACK in features:
@@ -631,6 +644,7 @@ async def connect_worker(websocket: WebSocket) -> None:
                         principal,
                         artifact_store,
                         payload,
+                        declares_checksums=FEATURE_ARTIFACT_CHECKSUM in features,
                     ),
                 )
                 if FEATURE_REPORT_ACK in features:

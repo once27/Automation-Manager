@@ -47,6 +47,7 @@ from browserfleet_api.jobs.dispatch_message import (
     DispatchTooLarge,
     add_upload,
     build_payload,
+    declares_checksums,
     declares_feature,
     encode,
     runs_with_leases,
@@ -91,6 +92,7 @@ class _Plan:
     timeout_seconds: Any
     input_payload: dict[str, Any]
     artifact_policy: dict[str, Any]
+    ask_checksum: bool
 
 
 def plan_dispatch(
@@ -186,6 +188,7 @@ def plan_dispatch(
             timeout_seconds=timeout_seconds,
             input_payload=dict(job.input_payload),
             artifact_policy=dict(job.artifact_policy),
+            ask_checksum=declares_checksums(worker),
         )
 
 
@@ -212,6 +215,7 @@ def build_message(plan: _Plan, store: ArtifactStore | None) -> str:
             tenant_id=plan.message.tenant_id,
             job_id=plan.message.job_id,
             attempt_id=plan.attempt_id,
+            ask_checksum=plan.ask_checksum,
         )
     return encode(plan.message.worker_id, payload)
 

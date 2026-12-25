@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import hashlib
 import logging
 import threading
 import urllib.request
@@ -34,6 +35,7 @@ from browserfleet_worker.agent.execution_manager import (
 from browserfleet_worker.config import WorkerConfig
 from browserfleet_worker.environments.docker_linux import DockerLinuxEnvironment
 from browserfleet_worker.protocol import (
+    FEATURE_ARTIFACT_CHECKSUM,
     FEATURE_JOB_CANCEL,
     FEATURE_JOB_LEASE,
     FEATURE_REPORT_ACK,
@@ -506,7 +508,12 @@ class WorkerClient:
             resources=self._config.resources,
             # What it still runs, so that a reconnect keeps their leases.
             active_execution_ids=list(self._executions.values())[:_MAX_ACTIVE_LEASES],
-            features=[FEATURE_JOB_LEASE, FEATURE_REPORT_ACK, FEATURE_JOB_CANCEL],
+            features=[
+                FEATURE_JOB_LEASE,
+                FEATURE_REPORT_ACK,
+                FEATURE_JOB_CANCEL,
+                FEATURE_ARTIFACT_CHECKSUM,
+            ],
             workflows=[
                 WorkflowRef(name=name, version=version)
                 for name, version in self._execution_manager.approved_workflows()
@@ -958,7 +965,9 @@ class WorkerClient:
                 correlation_id=dispatch.job_id,
             )
             return message_id, text, result.error_code
-        artifact_ids = await self._upload_screenshot(dispatch, result.screenshot)
+        artifact_ids, checksums = await self._upload_screenshot(
+            dispatch, result.screenshot
+        )
         failure = (
             None
             if result.success
@@ -969,21 +978,30 @@ class WorkerClient:
         )
         if failure is None:
             try:
-                message_id, text = self._encode_with_id(
-                    MessageType.JOB_COMPLETED,
-                    JobCompletedPayload(
-                        job_id=dispatch.job_id,
-                        dispatch_id=dispatch.dispatch_id,
-                        lease_id=dispatch.lease_id,
-                        execution_id=execution_id,
-                        started_at=result.started_at,
-                        finished_at=result.finished_at,
-                        duration_ms=result.duration_ms,
-                        result=result.result,
-                        artifact_ids=artifact_ids,
-                    ),
-                    correlation_id=dispatch.job_id,
+                report = JobCompletedPayload(
+                    job_id=dispatch.job_id,
+                    dispatch_id=dispatch.dispatch_id,
+                    lease_id=dispatch.lease_id,
+                    execution_id=execution_id,
+                    started_at=result.started_at,
+                    finished_at=result.finished_at,
+                    duration_ms=result.duration_ms,
+                    result=result.result,
+                    artifact_ids=artifact_ids,
+                    artifact_checksums=checksums,
                 )
+                try:
+                    message_id, text = self._encode_with_id(
+                        MessageType.JOB_COMPLETED, report, dispatch.job_id
+                    )
+                except ProtocolError:
+                    if not checksums:
+                        raise
+                    # Too large. An unchecked screenshot is better than a lost result.
+                    report.artifact_checksums = {}
+                    message_id, text = self._encode_with_id(
+                        MessageType.JOB_COMPLETED, report, dispatch.job_id
+                    )
                 return message_id, text, None
             except ProtocolError:
                 failure = (
@@ -1007,6 +1025,7 @@ class WorkerClient:
                 error_code=_encodable(failure[0]),
                 error_message=_encodable(failure[1]),
                 artifact_ids=artifact_ids,
+                artifact_checksums=checksums,
                 workflow_started=result.workflow_started,
             ),
             correlation_id=dispatch.job_id,
@@ -1015,14 +1034,21 @@ class WorkerClient:
 
     async def _upload_screenshot(
         self, dispatch: JobDispatchPayload, screenshot: bytes | None
-    ) -> list[UUID]:
-        """Upload if the server offered a URL; the job is reported either way."""
+    ) -> tuple[list[UUID], dict[UUID, str]]:
+        """Upload if the server offered a URL; the job is reported either way.
+
+        Returns what to report: the uploaded file's ID and, if asked for, its checksum.
+        """
         upload = dispatch.screenshot_upload
         if screenshot is None or upload is None:
-            return []
+            return [], {}
         if not upload.url.startswith(("http://", "https://")):
             logger.warning("ignoring a screenshot upload URL that is not http(s)")
-            return []
+            return [], {}
+        checksums: dict[UUID, str] = {}
+        if upload.checksum is not None:
+            digest = hashlib.sha256(screenshot).hexdigest()
+            checksums[upload.artifact_id] = f"sha256:{digest}"
         try:
             sending = _put_in_background(upload.url, screenshot)
             if not await finishes_in_time(
@@ -1031,14 +1057,14 @@ class WorkerClient:
                 logger.warning(
                     "gave up on the screenshot upload for job %s", dispatch.job_id
                 )
-                return []
+                return [], {}
             sending.result()
         except Exception:  # noqa: BLE001
             # Best effort, whatever the storage or a proxy sends back.
             # The URL carries a signature, so it is not logged.
             logger.warning("screenshot upload failed for job %s", dispatch.job_id)
-            return []
-        return [upload.artifact_id]
+            return [], {}
+        return [upload.artifact_id], checksums
 
     def _apply_server_config(self, payload: RegisteredPayload) -> None:
         self._heartbeat_interval_seconds = payload.heartbeat_interval_seconds

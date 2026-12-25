@@ -2,7 +2,7 @@
 
 import hashlib
 import logging
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -764,9 +764,16 @@ def record_uploaded_screenshot(
     dispatch_id: UUID,
     lease_id: UUID,
     artifact_ids: Sequence[UUID],
+    checksums: Mapping[UUID, str | None] | None = None,
+    declares_checksums: bool = False,
     stopping: Callable[[], bool] = lambda: False,
 ) -> None:
     """Record the upload this dispatch was offered, if it really arrived.
+
+    ``checksums`` holds what the worker declared, by artifact. An upload that differs
+    was damaged or replaced by someone else holding the link, so it is not recorded.
+    An upload it says nothing about is recorded unchecked. That is logged here if the
+    worker ``declares_checksums``; an older one got a warning when it connected.
 
     Call it only for an outcome report that was applied: that is what shows the
     report may add to the job. It reads storage, which can be slow, so it runs
@@ -806,6 +813,19 @@ def record_uploaded_screenshot(
     stored = store.inspect(key)
     if stored is None or stopping():
         return
+    if (
+        checksums is not None
+        and artifact_id in checksums
+        and checksums[artifact_id] != stored.checksum
+    ):
+        # Not recorded, the upload and its copy are left to the clean-up.
+        logger.warning(
+            "the screenshot of job %s is not recorded: what was stored is not what "
+            "the worker declared",
+            job_id,
+            extra={"event": "artifact.checksum_mismatch"},
+        )
+        return
     with session_factory.begin() as session:
         # The job before the attempt, as everywhere else: the insert checks its
         # foreign keys in the other order and would deadlock with a report.
@@ -828,4 +848,13 @@ def record_uploaded_screenshot(
                 checksum=stored.checksum,
                 retention_until=new_artifact_expiry(session, principal.tenant_id),
             )
+        )
+    if declares_checksums and artifact_id not in (checksums or {}):
+        # Not always the worker's doing: its result may have left no room for it, or
+        # an API process that does not ask for checksums sent the job.
+        logger.warning(
+            "the screenshot of job %s is recorded unchecked: its report declares no "
+            "checksum for it",
+            job_id,
+            extra={"event": "artifact.unchecked"},
         )

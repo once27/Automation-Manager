@@ -18,6 +18,7 @@ MAX_MESSAGE_BYTES = 65_536
 FEATURE_JOB_LEASE = "job.lease"  # waits for ``job.lease.renew`` before running
 FEATURE_REPORT_ACK = "job.report.ack"  # holds reports until ``job.report.ack``
 FEATURE_JOB_CANCEL = "job.cancel"  # stops a job on ``job.cancel``
+FEATURE_ARTIFACT_CHECKSUM = "artifact.checksum"  # declares the checksum of an upload
 
 
 class ProtocolError(ValueError):
@@ -190,6 +191,10 @@ class ArtifactUploadSpec(BaseModel):
 
     artifact_id: UUID
     url: str = Field(min_length=1, max_length=4096)
+    # Set when the server wants the file's checksum in the report.
+    checksum: Literal["sha256"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class JobDispatchPayload(BaseModel):
@@ -324,6 +329,13 @@ class JobCompletedPayload(BaseModel):
     duration_ms: int = Field(ge=0)
     result: dict[str, Any] = Field(default_factory=dict)
     artifact_ids: list[UUID] = Field(default_factory=lambda: list[UUID]())
+    # Only what the server asked for. Left out when empty: an older one refuses the
+    # whole report over a name it does not know.
+    artifact_checksums: dict[UUID, str] = Field(
+        default_factory=lambda: dict[UUID, str](),
+        max_length=10,
+        exclude_if=lambda value: not value,
+    )
 
     @field_validator("started_at", "finished_at")
     @classmethod
@@ -352,6 +364,13 @@ class JobFailedPayload(BaseModel):
     error_code: str = Field(min_length=1, max_length=80)
     error_message: str = Field(min_length=1, max_length=2000)
     artifact_ids: list[UUID] = Field(default_factory=lambda: list[UUID]())
+    # Only what the server asked for. Left out when empty: an older one refuses the
+    # whole report over a name it does not know.
+    artifact_checksums: dict[UUID, str] = Field(
+        default_factory=lambda: dict[UUID, str](),
+        max_length=10,
+        exclude_if=lambda value: not value,
+    )
     workflow_started: bool | None = None
 
     @field_validator("started_at", "finished_at")
