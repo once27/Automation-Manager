@@ -30,7 +30,7 @@ from test_phase6_metrics import (  # noqa: F401  (fixtures)
     fresh_migrated_engine,
     migrated_engine,
 )
-from test_phase9_metrics import DAY, NOON, Samples, _at, _get, _samples
+from test_phase9_metrics import DAY, NOON, Samples, _at, _get, _samples, caught_up
 from test_phase11_audit import _wait_for_blocked
 
 REVISION = "e7c2b9f4d160"
@@ -78,7 +78,7 @@ def _bytes(samples: Samples) -> dict[str, float]:
 def _read(engine: Engine, now: datetime = NOON) -> dict[str, float]:
     """What an exporter that has just started reports at ``now``."""
     return _bytes(
-        _samples(ArtifactBytes(_at(now)).read(create_session_factory(engine), 60))
+        _samples(caught_up(ArtifactBytes(_at(now)), create_session_factory(engine)))
     )
 
 
@@ -118,7 +118,9 @@ def test_a_type_that_is_not_in_the_list_is_other(
         migrated_engine,
         *(_artifact(job, NOON - timedelta(hours=1), 10, kind) for kind in kinds),
     )
-    metrics = ArtifactBytes(_at(NOON)).read(create_session_factory(exporter_engine), 60)
+    metrics = caught_up(
+        ArtifactBytes(_at(NOON)), create_session_factory(exporter_engine)
+    )
     assert _bytes(_samples(metrics)) == {**NOTHING, "other": 50}
     shown = repr([[metric.documentation, metric.samples] for metric in metrics])
     for hidden in ("zq", "video", *map(str, job)):
@@ -144,9 +146,9 @@ def test_the_day_starts_again_at_zero(
         _artifact(job, midnight - timedelta(microseconds=1), 300),
         _artifact(job, midnight, 4000),
     )
-    assert _bytes(_samples(running.read(factory, 60)))["screenshot"] == 320
+    assert _bytes(_samples(caught_up(running, factory)))["screenshot"] == 320
     moment[0] = midnight + timedelta(hours=2)
-    assert _bytes(_samples(running.read(factory, 60)))["screenshot"] == 4000
+    assert _bytes(_samples(caught_up(running, factory)))["screenshot"] == 4000
 
 
 def test_a_restarted_exporter_reports_the_same_and_never_less(
@@ -162,7 +164,7 @@ def test_a_restarted_exporter_reports_the_same_and_never_less(
     running = ArtifactBytes(lambda _: moment[0])
     seen = [0.0]
     while moment[0] < NOON + timedelta(hours=1):
-        seen.append(_bytes(_samples(running.read(factory, 60)))["screenshot"])
+        seen.append(_bytes(_samples(caught_up(running, factory)))["screenshot"])
         assert seen[-1] >= seen[-2]
         moment[0] += timedelta(minutes=7)
     assert seen[-1] == sum(range(0, 720, 37))
@@ -176,12 +178,12 @@ def test_a_late_commit_is_counted_once(
     factory = create_session_factory(exporter_engine)
     moment = [NOON]
     running = ArtifactBytes(lambda _: moment[0])
-    assert _bytes(_samples(running.read(factory, 60))) == NOTHING
+    assert _bytes(_samples(caught_up(running, factory))) == NOTHING
     # Its transaction began almost ``SETTLE`` before the last reading.
     began = NOON - SETTLE + timedelta(seconds=10)
     _store(migrated_engine, _artifact(job, began, 7))
     for _ in range(3):
-        assert _bytes(_samples(running.read(factory, 60)))["screenshot"] == 7
+        assert _bytes(_samples(caught_up(running, factory)))["screenshot"] == 7
         moment[0] += timedelta(minutes=30)
 
 

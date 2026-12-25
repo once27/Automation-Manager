@@ -168,9 +168,15 @@ def test_a_run_can_be_followed_into_the_worker(
     _until(lambda: ended(fails), worker, "failure")
     # Loads for ten seconds, long enough to be cancelled.
     stopped = _submit(api, demo_url.replace("index.html", "never-loads"))
-    _until(lambda: worker.lines(event="run.started", job_id=stopped), worker, "start")
     path = f"/api/v1/jobs/{stopped}"
-    _until(lambda: api.get(path).json()["status"] == "RUNNING", worker, "run")
+
+    def progress() -> int:
+        events = api.get(f"{path}/events").json()["items"]
+        return [event["event_type"] for event in events].count("job.progress")
+
+    # The second report is sent just before the workflow begins. Cancelled any
+    # earlier, the run has no workflow step.
+    _until(lambda: progress() == 2, worker, "workflow")
     etag = api.get(path).headers["etag"]
     assert api.post(f"{path}/cancel", headers={"If-Match": etag}).status_code == 202
     _until(lambda: ended(stopped), worker, "cancellation")

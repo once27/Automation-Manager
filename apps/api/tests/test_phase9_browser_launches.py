@@ -35,14 +35,25 @@ from test_phase6_metrics import (  # noqa: F401  (fixtures)
     fresh_migrated_engine,
     migrated_engine,
 )
-from test_phase9_metrics import DAY, NOON, Samples, _at, _Fleet, _get, _samples
+from test_phase9_metrics import (
+    DAY,
+    NOON,
+    Samples,
+    _at,
+    _Fleet,
+    _get,
+    _samples,
+    caught_up,
+)
 
 SERIES = "browser_launch_duration_seconds"
 
 
 def _read(engine: Engine, now: datetime = NOON + timedelta(hours=1)) -> Samples:
     """What an exporter that has just started reports at ``now``."""
-    return _samples(BrowserLaunches(_at(now)).read(create_session_factory(engine), 60))
+    return _samples(
+        caught_up(BrowserLaunches(_at(now)), create_session_factory(engine))
+    )
 
 
 def _shown(samples: Samples) -> tuple[float | None, float | None]:
@@ -203,7 +214,7 @@ def test_a_restarted_exporter_reports_the_same_and_the_day_starts_at_zero(
     factory = create_session_factory(exporter_engine)
     seen = (0.0, 0.0)
     while moment[0] < NOON + timedelta(hours=1):
-        shown = _shown(_samples(running.read(factory, 60)))
+        shown = _shown(_samples(caught_up(running, factory)))
         assert shown[0] is not None and shown[1] is not None
         assert shown[0] >= seen[0] and shown[1] >= seen[1]
         seen = (shown[0], shown[1])
@@ -211,7 +222,7 @@ def test_a_restarted_exporter_reports_the_same_and_the_day_starts_at_zero(
         moment[0] += timedelta(minutes=47)
     assert seen == (3, 4.32)  # not the one of the day before
     moment[0] = DAY + timedelta(days=1, minutes=1)
-    assert _shown(_samples(running.read(factory, 60))) == (0, 0)
+    assert _shown(_samples(caught_up(running, factory))) == (0, 0)
 
 
 def test_a_lock_on_the_attempts_ends_in_time(

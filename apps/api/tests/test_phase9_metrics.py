@@ -24,6 +24,7 @@ from browserfleet_api.jobs.state_machine import JobState, StateTransition
 from browserfleet_api.liveness import record_alive
 from browserfleet_api.metrics import history as history_module
 from browserfleet_api.metrics.artifacts import ArtifactBytes
+from browserfleet_api.metrics.day import DayTotals
 from browserfleet_api.metrics.history import (
     QUEUEING_EVENTS,
     RUN_BUCKETS,
@@ -66,6 +67,18 @@ def _samples(metrics: list[Metric]) -> Samples:
         for metric in metrics
         for sample in metric.samples
     }
+
+
+def caught_up(series: DayTotals[Any], factory: sessionmaker[Session]) -> list[Metric]:
+    """The first reading that has the series.
+
+    One reading stops after a second and the next goes on from there, so on a busy
+    machine the day so far can take more than one.
+    """
+    for _ in range(20):
+        if metrics := series.read(factory, 60):
+            return metrics
+    pytest.fail(f"{series.subject} were never ready")
 
 
 def _get(samples: Samples, name: str, **labels: str) -> float | None:
