@@ -636,6 +636,12 @@ def test_a_batch_gives_up_on_a_locked_table(
 # ---------------------------------------------------------------------- the pass
 
 
+def _lines(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    """What the clean-up itself logged. The audit log also has a line for each job, seen
+    here only if a test before this one left its logger on."""
+    return [record for record in caplog.records if record.name == retention.__name__]
+
+
 def test_a_pass_goes_on_past_pages_of_jobs_that_stay(
     maker: Maker, factory: Factory, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -658,7 +664,7 @@ def test_a_pass_goes_on_past_pages_of_jobs_that_stay(
         "5 job(s) that ended more than 7 day(s) ago stay for now, because an artifact "
         "or a session lease still names them; the logs of 0 of them expire now"
     )
-    assert [r.getMessage() for r in caplog.records] == [
+    assert [r.getMessage() for r in _lines(caplog)] == [
         (
             "deleted 10 job(s) that ended more than 7 day(s) ago, with their events and "
             "attempts"
@@ -724,7 +730,7 @@ def _named(caplog: pytest.LogCaptureFixture) -> list[UUID]:
     """The tenants the log names, one for each line that does."""
     return [
         record.__dict__["tenant_id"]
-        for record in caplog.records
+        for record in _lines(caplog)
         if "tenant_id" in record.__dict__
     ]
 
@@ -767,7 +773,7 @@ def test_it_survives_an_outage(
     finally:
         event.remove(migrated_engine, "before_cursor_execute", refuse)
     assert _jobs(factory) == set()
-    messages = [r.getMessage() for r in caplog.records]
+    messages = [r.getMessage() for r in _lines(caplog)]
     assert messages[0].startswith("deleting old jobs failed; scheduling goes on")
     assert len(messages) == 3
     assert _named(caplog) == []
@@ -799,7 +805,7 @@ def test_a_tenant_that_always_fails_does_not_stop_the_others(
             _until(lambda: "works again" in caplog.text, "a pass that works")
     assert _jobs(factory) == set()
     assert _named(caplog) == [first.tenant_id]
-    [line] = [r for r in caplog.records if "tenant_id" in r.__dict__]
+    [line] = [r for r in _lines(caplog) if "tenant_id" in r.__dict__]
     written = json.loads(structured_logs._JsonFormatter("scheduler").format(line))
     assert written["tenant_id"] == str(first.tenant_id)
     assert written["exception"][0]["sqlstate"] == "57014"  # the time limit
@@ -903,7 +909,7 @@ def test_a_few_failing_tenants_do_not_hide_that_all_fail(
     with caplog.at_level(logging.INFO, logger=retention.__name__):
         run_retention(factory, ending, days=7, pause=0)
     tail = "; scheduling goes on, retrying every 300 s"
-    lines = [r for r in caplog.records if "tenant_id" not in r.__dict__]
+    lines = [r for r in _lines(caplog) if "tenant_id" not in r.__dict__]
     assert [m for r in lines if "job(s)" not in (m := r.getMessage())] == [
         f"deleting old jobs failed for some tenants{tail}",
         f"deleting old jobs failed for many tenants, perhaps all{tail}",
@@ -945,7 +951,7 @@ def test_a_failing_tenant_does_not_hide_an_outage(
     with caplog.at_level(logging.INFO, logger=retention.__name__):
         run_retention(unused, ending, days=7)
     tail = "; scheduling goes on, retrying every 300 s"
-    assert [r.getMessage() for r in caplog.records] == [
+    assert [r.getMessage() for r in _lines(caplog)] == [
         f"deleting old jobs failed for some tenants{tail}",
         f"deleting old jobs failed{tail}",
         f"deleting old jobs failed for some tenants{tail}",
