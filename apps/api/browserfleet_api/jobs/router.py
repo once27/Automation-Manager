@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 
 from browserfleet_api.audit.actions import Action
 from browserfleet_api.audit.log import record
-from browserfleet_api.auth import APIKeyPrincipal, require_api_key
+from browserfleet_api.auth import Principal, require_access
 from browserfleet_api.db.models import (
     Job,
     JobAttempt,
@@ -67,8 +67,8 @@ from browserfleet_api.workflow_locks import lock_family_shared
 
 router = APIRouter(prefix="/api/v1/jobs", tags=["jobs"])
 
-JobReader = Annotated[APIKeyPrincipal, Depends(require_api_key("job:read"))]
-JobWriter = Annotated[APIKeyPrincipal, Depends(require_api_key("job:write"))]
+JobReader = Annotated[Principal, Depends(require_access("job:read"))]
+JobWriter = Annotated[Principal, Depends(require_access("job:write"))]
 
 _SAFE_EVENT_FIELDS = frozenset(
     {"from_status", "to_status", "version", "percent", "message", "error_code"}
@@ -422,7 +422,7 @@ def _parse_if_match(value: str | None) -> int:
 
 
 def _trace_request(
-    request: Request, name: SpanName, principal: APIKeyPrincipal, job_id: UUID
+    request: Request, name: SpanName, principal: Principal, job_id: UUID
 ) -> None:
     """The span of a request that changed a job, from its arrival to its commit."""
     record_span(
@@ -479,6 +479,7 @@ def submit_job(
                         session,
                         body,
                         tenant_id=principal.tenant_id,
+                        created_by=principal.actor.user_id,
                         idempotency_key=idempotency_key,
                         execution=execution,
                         timeout_seconds=timeout_seconds,
@@ -492,6 +493,7 @@ def submit_job(
                     session,
                     body,
                     tenant_id=principal.tenant_id,
+                    created_by=principal.actor.user_id,
                     idempotency_key=None,
                     execution=execution,
                     timeout_seconds=timeout_seconds,
@@ -540,6 +542,7 @@ def _create_job(
     request: JobSubmission,
     *,
     tenant_id: UUID,
+    created_by: UUID | None,  # the person who submitted it; null for a key
     idempotency_key: str | None,
     execution: dict[str, Any],
     timeout_seconds: int,
@@ -603,6 +606,7 @@ def _create_job(
 
     job = Job(
         tenant_id=tenant_id,
+        created_by=created_by,
         workflow_id=workflow.id,
         workflow_version=workflow.version,
         idempotency_key=idempotency_key,
@@ -832,7 +836,7 @@ def _mutate_job(
     operation: JobMutation,
     *,
     session: Session,
-    principal: APIKeyPrincipal,
+    principal: Principal,
     job_id: UUID,
     expected_version: int,
     action: Action,

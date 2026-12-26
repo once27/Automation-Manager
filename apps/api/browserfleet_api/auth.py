@@ -1,7 +1,7 @@
 """Who is calling: an API key, or a person who has logged in, and what they may do.
 
-``require_api_key`` lets in keys only. A route is opened to people one by one, with
-``require_access``, so that a new route is closed to them until somebody decides.
+``require_access`` lets in both, each by its scopes. ``require_api_key`` lets in keys
+only: for what hands out a secret, and for a new route until somebody decides.
 """
 
 import hashlib
@@ -219,15 +219,19 @@ def scopes_of_role(role: str) -> frozenset[str]:
 
 def _require_scope(principal: Principal, scope: str) -> None:
     if scope not in principal.scopes:
-        raise insufficient_scope()
+        raise insufficient_scope(principal)
 
 
-def insufficient_scope() -> APIError:
+def insufficient_scope(principal: Principal) -> APIError:
     """The answer for a key that works but lacks a scope the request needs."""
     return APIError(
         status_code=403,
         code="INSUFFICIENT_SCOPE",
-        message="The API key does not have the required permission.",
+        message=(
+            "The API key does not have the required permission."
+            if isinstance(principal, APIKeyPrincipal)
+            else "Your role does not allow this."
+        ),
     )
 
 

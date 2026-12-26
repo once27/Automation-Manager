@@ -11,11 +11,11 @@ from sqlalchemy.orm import Session
 
 from browserfleet_api.audit.actions import Action, TargetType
 from browserfleet_api.audit.reader import MAX_PAGE, find_entries
-from browserfleet_api.auth import APIKeyPrincipal, require_api_key
+from browserfleet_api.auth import Principal, require_access
 from browserfleet_api.db.models import AuditLog
 
 router = APIRouter(prefix="/api/v1/audit-logs", tags=["audit-logs"])
-AuditReader = Annotated[APIKeyPrincipal, Depends(require_api_key("audit:read"))]
+AuditReader = Annotated[Principal, Depends(require_access("audit:read"))]
 
 # The largest OFFSET that PostgreSQL accepts.
 _MAX_OFFSET = 2**63 - 1

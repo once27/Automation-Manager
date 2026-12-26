@@ -21,7 +21,7 @@ from sqlalchemy.orm import Session
 
 from browserfleet_api.audit.actions import Action
 from browserfleet_api.audit.log import record
-from browserfleet_api.auth import APIKeyPrincipal, require_api_key
+from browserfleet_api.auth import Principal, require_access
 from browserfleet_api.db.models import Workflow, WorkflowFamily
 from browserfleet_api.errors import APIError
 from browserfleet_api.request_body import RequestBody
@@ -34,12 +34,8 @@ from browserfleet_api.workflow_locks import lock_family_exclusive
 
 router = APIRouter(prefix="/api/v1/workflows", tags=["workflows"])
 
-WorkflowReader = Annotated[
-    APIKeyPrincipal, Depends(require_api_key("workflow:read"))
-]
-WorkflowWriter = Annotated[
-    APIKeyPrincipal, Depends(require_api_key("workflow:write"))
-]
+WorkflowReader = Annotated[Principal, Depends(require_access("workflow:read"))]
+WorkflowWriter = Annotated[Principal, Depends(require_access("workflow:write"))]
 
 
 class WorkflowVersionInput(RequestBody):
