@@ -6,12 +6,14 @@
 -- needs <live>_restored (the restored backup, at the current schema) and
 -- <live>_before_restore (the database it replaces, renamed), and nothing may be
 -- connected to either. It takes over from the old one what a restore undoes and what
--- cannot wait: revoked and expired secrets, and how long screenshots are kept, because
--- the API's clean-up deletes the objects for good. It then checks that, and as its last
--- step renames <live>_restored to <live>. Until then no service finds its database.
+-- cannot wait: revoked and expired secrets, how long screenshots are kept, because the
+-- API's clean-up deletes the objects for good, and who may log in: a disabled person
+-- stays disabled, an access rule that was removed is removed, and every session ends. It
+-- then checks that, and as its last step renames <live>_restored to <live>. Until then no
+-- service finds its database.
 --
--- Without the old database, add -v old_is_lost=yes: every secret is revoked and every
--- screenshot is kept until an operator decides again.
+-- Without the old database, add -v old_is_lost=yes: every secret is revoked, every access
+-- rule removed and every screenshot kept until an operator decides again.
 --
 -- It stops at the first error with an exit code other than 0, and can be run again.
 \set ON_ERROR_STOP on
@@ -27,10 +29,16 @@ UPDATE api_keys SET revoked_at = now() WHERE revoked_at IS NULL;
 UPDATE worker_credentials SET revoked_at = now() WHERE revoked_at IS NULL;
 UPDATE artifacts SET retention_until = NULL WHERE retention_until IS NOT NULL;
 UPDATE tenants SET artifact_retention_days = 0; -- 0: forever
+-- Nobody knows any more who was disabled or which rule was removed since the backup.
+DELETE FROM user_sessions;
+DELETE FROM access_rules;
 COMMIT;
 
 \else
 
+-- Fails here when there is nothing to put into service, such as on a second run after
+-- success: before any list is written, because an error later would leave the lists behind.
+\c :restored
 \c :old
 SET default_transaction_read_only = on;
 -- Through files: a list of IDs can be too long for a command line. In a directory of
@@ -41,16 +49,30 @@ SET default_transaction_read_only = on;
 \copy (SELECT id, revoked_at, expires_at FROM worker_credentials) TO 'worker_credentials'
 \copy (SELECT id, artifact_retention_days FROM tenants) TO 'tenants'
 \copy (SELECT id, retention_until FROM artifacts) TO 'artifacts'
+-- A release before login has neither rules nor a provider's ID for a person.
+SELECT to_regclass('access_rules') IS NOT NULL AS has_login \gset
+\if :has_login
+\copy (SELECT id, tenant_id, created_at, oidc_issuer, oidc_subject, role, status FROM users WHERE status <> 'active') TO 'barred_people'
+\copy (SELECT id FROM access_rules) TO 'access_rules'
+\else
+\copy (SELECT id, tenant_id, created_at, NULL, NULL, role, status FROM users WHERE status <> 'active') TO 'barred_people'
+\copy (SELECT id FROM users WHERE false) TO 'access_rules'
+\endif
 
 \c :restored
 CREATE TEMP TABLE old_api_keys (id uuid PRIMARY KEY, revoked_at timestamptz, expires_at timestamptz);
 CREATE TEMP TABLE old_worker_credentials (LIKE old_api_keys INCLUDING ALL);
 CREATE TEMP TABLE old_tenants (id uuid PRIMARY KEY, artifact_retention_days integer);
 CREATE TEMP TABLE old_artifacts (id uuid PRIMARY KEY, retention_until timestamptz);
+CREATE TEMP TABLE old_barred_people (id uuid PRIMARY KEY, tenant_id uuid, created_at timestamptz,
+    oidc_issuer text, oidc_subject text, role text, status text);
+CREATE TEMP TABLE old_access_rules (id uuid PRIMARY KEY);
 \copy old_api_keys FROM 'api_keys'
 \copy old_worker_credentials FROM 'worker_credentials'
 \copy old_tenants FROM 'tenants'
 \copy old_artifacts FROM 'artifacts'
+\copy old_barred_people FROM 'barred_people'
+\copy old_access_rules FROM 'access_rules'
 \cd /tmp
 \set removed `rm -r :lists`
 
@@ -84,6 +106,23 @@ WHERE old.id = new.id
 UPDATE artifacts AS new SET retention_until = old.retention_until
 FROM old_artifacts AS old
 WHERE old.id = new.id AND new.retention_until IS DISTINCT FROM old.retention_until;
+-- No session of the backup goes on: it may have been ended since, and nobody can tell.
+DELETE FROM user_sessions;
+-- A rule keeps its ID and its content for life, so another ID is another rule.
+DELETE FROM access_rules WHERE id NOT IN (SELECT id FROM old_access_rules);
+UPDATE users AS new SET status = old.status
+FROM old_barred_people AS old
+WHERE old.id = new.id AND new.status IS DISTINCT FROM old.status;
+-- Somebody who first logged in after the backup has no row in it. Without one, a rule for
+-- their group would let them in again as a new person. The email address, which is only
+-- shown, is not taken over.
+INSERT INTO users (id, tenant_id, created_at, oidc_issuer, oidc_subject, role, status)
+SELECT id, tenant_id, created_at, oidc_issuer, oidc_subject, role, status
+FROM old_barred_people
+WHERE oidc_subject IS NOT NULL
+  AND id NOT IN (SELECT id FROM users)
+  AND tenant_id IN (SELECT id FROM tenants)
+ON CONFLICT ON CONSTRAINT uq_users_tenant_oidc_identity DO UPDATE SET status = excluded.status;
 
 -- Whatever way the values got here, or did not. Keep this check when the statements
 -- above are replaced by commands.
@@ -92,6 +131,9 @@ DECLARE
     strangers bigint;
     accepted bigint;
     kept_otherwise bigint;
+    sessions bigint;
+    rules bigint;
+    people bigint;
 BEGIN
     -- Tenants are never deleted, so another or an empty database is noticed here.
     SELECT count(*) INTO strangers FROM tenants
@@ -120,13 +162,31 @@ BEGIN
         RAISE EXCEPTION 'not put into service: % secret(s) would be accepted that the old database refuses, % retention(s) differ',
             accepted, kept_otherwise;
     END IF;
+    SELECT count(*) INTO sessions FROM user_sessions;
+    SELECT count(*) INTO rules FROM access_rules
+    WHERE id NOT IN (SELECT id FROM old_access_rules);
+    SELECT count(*) INTO people FROM old_barred_people AS old
+    WHERE old.tenant_id IN (SELECT id FROM tenants)
+      AND (old.oidc_subject IS NOT NULL OR old.id IN (SELECT id FROM users))
+      AND NOT EXISTS (
+        SELECT FROM users AS new
+        WHERE new.status = old.status
+          AND (new.id = old.id
+               OR (new.tenant_id, new.oidc_issuer, new.oidc_subject)
+                  = (old.tenant_id, old.oidc_issuer, old.oidc_subject)));
+    IF sessions > 0 OR rules > 0 OR people > 0 THEN
+        RAISE EXCEPTION 'not put into service: % session(s) and % access rule(s) are left that the old database refuses, % disabled person(s) could log in',
+            sessions, rules, people;
+    END IF;
 END
 $check$;
 COMMIT;
 
 SELECT (SELECT count(*) FROM old_api_keys WHERE revoked_at IS NOT NULL) AS keys_revoked_in_old,
        (SELECT count(*) FROM old_worker_credentials WHERE revoked_at IS NOT NULL) AS credentials_revoked_in_old,
-       (SELECT count(*) FROM artifacts JOIN old_artifacts USING (id)) AS artifacts_in_both;
+       (SELECT count(*) FROM artifacts JOIN old_artifacts USING (id)) AS artifacts_in_both,
+       (SELECT count(*) FROM old_barred_people) AS people_disabled_in_old,
+       (SELECT count(*) FROM access_rules) AS access_rules_kept;
 
 \endif
 

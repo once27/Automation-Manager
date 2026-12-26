@@ -242,7 +242,7 @@ CASES: dict[str, Case] = {
     ),
 }
 
-# Routes that hold no tenant's data, and the one with tests of its own.
+# Routes that hold no tenant's data, and those with tests of their own.
 EXCEPTIONS = {
     "GET /health": "says only that the process answers",
     "GET /openapi.json": "the API's description",
@@ -250,6 +250,12 @@ EXCEPTIONS = {
     "GET /docs/oauth2-redirect": "the API's description",
     "GET /redoc": "the API's description",
     "WEBSOCKET /api/v1/workers/connect": "the worker socket tests below",
+    # No key has a use for these four: test_phase11_login_routes.py and
+    # test_phase11_login_sessions.py.
+    "POST /api/v1/auth/login/start": "holds nothing",
+    "POST /api/v1/auth/login/complete": "the access rules choose the tenant",
+    "GET /api/v1/auth/session": "the caller's own session",
+    "DELETE /api/v1/auth/session": "the caller's own session",
 }
 
 

@@ -84,16 +84,19 @@ def enter(
     email: str | None = None,
     tenant: str | None = None,
     token_hash: str | None = None,
+    groups_left_out: bool = False,
 ) -> Login | None:
     return log_in(
         session,
         issuer=ISSUER,
         subject=subject,
         groups=groups,
+        groups_left_out=groups_left_out,
         email=email,
         tenant_slug=tenant,
         token_hash=token_hash or hashlib.sha256(uuid4().bytes).hexdigest(),
         lifetime=timedelta(hours=8),
+        idle=timedelta(hours=1),
         request_id=uuid4(),
     )
 
@@ -354,10 +357,12 @@ def test_a_login_takes_no_token(world: World, wrong: str) -> None:
             issuer=ISSUER,
             subject=ANN,
             groups=[STAFF],
+            groups_left_out=False,
             email=None,
             tenant_slug=None,
             token_hash=wrong,
             lifetime=timedelta(hours=8),
+            idle=timedelta(hours=1),
             request_id=uuid4(),
         )
     assert not wrong or wrong not in str(error.value)

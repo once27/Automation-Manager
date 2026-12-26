@@ -1,5 +1,9 @@
-"""Login settings: off, complete, or a refusal to start (Phase 11, slice 13b)."""
+# ruff: noqa: F811
+# pyright: reportUnusedImport=false
+"""Login settings: off, complete, or a refusal to start (Phase 11, slices 13b, 13d)."""
 
+import asyncio
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -10,9 +14,13 @@ from browserfleet_api.login.config import (
     GROUPS_CLAIM_ENV,
     ISSUER_ENV,
     SCOPES_ENV,
+    SESSION_HOURS_ENV,
+    SESSION_IDLE_ENV,
     LoginConfigError,
     load_login_settings,
 )
+from browserfleet_api.main import app, lifespan
+from log_support import clean_logging  # noqa: F401  (fixture)
 
 SECRET = "zqsecret"
 
@@ -45,6 +53,8 @@ def test_a_complete_configuration_is_read(environ: dict[str, str]) -> None:
     assert settings.groups_claim == "groups"
     assert settings.scopes == "openid profile email"
     assert not settings.plain_http
+    assert settings.session_length == timedelta(hours=8)
+    assert settings.session_idle == timedelta(hours=1)
 
 
 def test_the_secret_is_not_in_the_text_of_the_settings(environ: dict[str, str]) -> None:
@@ -64,7 +74,15 @@ def test_half_a_configuration_is_an_error(environ: dict[str, str], name: str) ->
 
 
 @pytest.mark.parametrize(
-    "name", [CLIENT_ID_ENV, CLIENT_SECRET_FILE_ENV, GROUPS_CLAIM_ENV, SCOPES_ENV]
+    "name",
+    [
+        CLIENT_ID_ENV,
+        CLIENT_SECRET_FILE_ENV,
+        GROUPS_CLAIM_ENV,
+        SCOPES_ENV,
+        SESSION_HOURS_ENV,
+        SESSION_IDLE_ENV,
+    ],
 )
 def test_settings_without_an_issuer_are_an_error(name: str) -> None:
     with pytest.raises(LoginConfigError, match=ISSUER_ENV):
@@ -168,3 +186,58 @@ def test_bad_scopes_are_refused(environ: dict[str, str], scopes: str) -> None:
 
     with pytest.raises(LoginConfigError, match=SCOPES_ENV):
         load_login_settings(environ)
+
+
+@pytest.mark.parametrize(
+    ("hours", "idle"), [("1", "5"), ("1", "60"), ("24", "1440"), ("", "480")]
+)
+def test_the_length_of_a_session_is_read(
+    environ: dict[str, str], hours: str, idle: str
+) -> None:
+    settings = load_login_settings(
+        environ | {SESSION_HOURS_ENV: hours, SESSION_IDLE_ENV: idle}
+    )
+
+    assert settings is not None
+    assert settings.session_length == timedelta(hours=int(hours or 8))
+    assert settings.session_idle == timedelta(minutes=int(idle))
+
+
+@pytest.mark.parametrize(
+    ("changes", "name"),
+    [
+        ({SESSION_HOURS_ENV: "0"}, SESSION_HOURS_ENV),
+        ({SESSION_HOURS_ENV: "25"}, SESSION_HOURS_ENV),
+        ({SESSION_HOURS_ENV: "8.5"}, SESSION_HOURS_ENV),
+        ({SESSION_HOURS_ENV: "zqsecret"}, SESSION_HOURS_ENV),
+        ({SESSION_HOURS_ENV: "\u0668"}, SESSION_HOURS_ENV),  # an Arabic 8
+        ({SESSION_HOURS_ENV: "9" * 5000}, SESSION_HOURS_ENV),
+        ({SESSION_IDLE_ENV: "4"}, SESSION_IDLE_ENV),
+        ({SESSION_IDLE_ENV: "-60"}, SESSION_IDLE_ENV),
+        ({SESSION_IDLE_ENV: "481"}, SESSION_IDLE_ENV),
+        ({SESSION_HOURS_ENV: "1", SESSION_IDLE_ENV: "61"}, SESSION_IDLE_ENV),
+    ],
+)
+def test_a_length_out_of_bounds_is_refused(
+    environ: dict[str, str], changes: dict[str, str], name: str
+) -> None:
+    with pytest.raises(LoginConfigError, match=f"{name} must be a whole") as caught:
+        load_login_settings(environ | changes)
+
+    assert "zqsecret" not in str(caught.value)
+
+
+def test_a_bad_login_setting_stops_the_start_of_the_api(
+    clean_logging: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Before a database or the broker is asked for."""
+    monkeypatch.setenv("BROWSERFLEET_RABBITMQ_URL", "amqp://u:p@127.0.0.1:1/")
+    monkeypatch.delenv(ISSUER_ENV, raising=False)
+    monkeypatch.setenv(SESSION_HOURS_ENV, "8")
+
+    async def start() -> None:
+        async with lifespan(app):
+            pytest.fail("it started")
+
+    with pytest.raises(LoginConfigError, match=ISSUER_ENV):
+        asyncio.run(start())

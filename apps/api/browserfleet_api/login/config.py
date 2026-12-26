@@ -7,6 +7,7 @@ message holds a value.
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -16,8 +17,14 @@ CLIENT_SECRET_FILE_ENV = "BROWSERFLEET_OIDC_CLIENT_SECRET_FILE"
 GROUPS_CLAIM_ENV = "BROWSERFLEET_OIDC_GROUPS_CLAIM"
 SCOPES_ENV = "BROWSERFLEET_OIDC_SCOPES"
 DASHBOARD_URL_ENV = "BROWSERFLEET_DASHBOARD_URL"
+SESSION_HOURS_ENV = "BROWSERFLEET_SESSION_HOURS"
+SESSION_IDLE_ENV = "BROWSERFLEET_SESSION_IDLE_MINUTES"
 DEFAULT_GROUPS_CLAIM = "groups"
 DEFAULT_SCOPES = "openid profile email"
+DEFAULT_SESSION_HOURS = 8
+MAX_SESSION_HOURS = 24
+DEFAULT_IDLE_MINUTES = 60
+MIN_IDLE_MINUTES = 5
 CALLBACK_PATH = "/auth/callback"
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
@@ -34,6 +41,8 @@ class LoginSettings:
     redirect_uri: str
     groups_claim: str = DEFAULT_GROUPS_CLAIM
     scopes: str = DEFAULT_SCOPES
+    session_length: timedelta = timedelta(hours=DEFAULT_SESSION_HOURS)
+    session_idle: timedelta = timedelta(minutes=DEFAULT_IDLE_MINUTES)
 
     @property
     def plain_http(self) -> bool:
@@ -113,6 +122,15 @@ def _scopes(raw: str) -> str:
     return " ".join(scopes)
 
 
+def _whole_number(name: str, raw: str, *, default: int, low: int, high: int) -> int:
+    if not raw:
+        return default
+    number = int(raw) if raw.isascii() and raw.isdigit() and len(raw) < 10 else -1
+    if not low <= number <= high:
+        raise LoginConfigError(f"{name} must be a whole number from {low} to {high}.")
+    return number
+
+
 def load_login_settings(
     environ: Mapping[str, str] | None = None,
 ) -> LoginSettings | None:
@@ -130,6 +148,8 @@ def load_login_settings(
             CLIENT_SECRET_FILE_ENV,
             GROUPS_CLAIM_ENV,
             SCOPES_ENV,
+            SESSION_HOURS_ENV,
+            SESSION_IDLE_ENV,
         ):
             if read(name):
                 raise LoginConfigError(f"{name} is set, but {ISSUER_ENV} is not.")
@@ -145,6 +165,20 @@ def load_login_settings(
     groups_claim = read(GROUPS_CLAIM_ENV) or DEFAULT_GROUPS_CLAIM
     if not groups_claim.isprintable():
         raise LoginConfigError(f"{GROUPS_CLAIM_ENV} must be printable text.")
+    hours = _whole_number(
+        SESSION_HOURS_ENV,
+        read(SESSION_HOURS_ENV),
+        default=DEFAULT_SESSION_HOURS,
+        low=1,
+        high=MAX_SESSION_HOURS,
+    )
+    idle = _whole_number(
+        SESSION_IDLE_ENV,
+        read(SESSION_IDLE_ENV),
+        default=DEFAULT_IDLE_MINUTES,
+        low=MIN_IDLE_MINUTES,
+        high=hours * 60,
+    )
     return LoginSettings(
         issuer=_address(ISSUER_ENV, issuer),
         client_id=client_id,
@@ -152,4 +186,6 @@ def load_login_settings(
         redirect_uri=_redirect_uri(read(DASHBOARD_URL_ENV)),
         groups_claim=groups_claim,
         scopes=_scopes(read(SCOPES_ENV) or DEFAULT_SCOPES),
+        session_length=timedelta(hours=hours),
+        session_idle=timedelta(minutes=idle),
     )

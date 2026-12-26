@@ -362,7 +362,9 @@ def test_suspending_closes_the_live_socket(
         if already:
             set_status(migrated_engine, tenant_id, "suspended")
         done = change(migrated_engine, tenant_id, suspend_tenant)
-        assert done == StatusChange(not already, 1, running_jobs=1, waiting_jobs=0)
+        assert done == StatusChange(
+            not already, 1, running_jobs=1, waiting_jobs=0, ended_sessions=0
+        )
         messages = _until_closed(websocket)
     assert [message["message_type"] for message in messages] == ["job.cancel"]
     assert messages[0]["payload"] == {**_lease(dispatch), "reason": "tenant_suspended"}

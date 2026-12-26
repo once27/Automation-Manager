@@ -4,7 +4,8 @@ Every function works in the caller's transaction, records its change there and n
 commits. The rest of the system reads ``tenants.status``, so the change alone already
 refuses keys, connections, placements and grants. What it cannot do is end a socket
 that is open: the rows for the outbox are written here, ``workers/disabling.py`` stops
-the runs and closes the socket.
+the runs and closes the socket. The sessions of people are ended for good, by the
+suspension and once more by the resume, so nobody comes back in on an old one.
 
 The tenant row is only ever changed with a plain ``UPDATE``, never locked with
 ``SELECT ... FOR UPDATE``. That would also hold up every insert that names the tenant,
@@ -24,6 +25,7 @@ from browserfleet_api.audit.log import Actor, record
 from browserfleet_api.broker.messages import WORKER_TENANT_SUSPENDED
 from browserfleet_api.db.models import Job, Tenant, Worker
 from browserfleet_api.jobs.state_machine import JobState
+from browserfleet_api.login.access import end_sessions
 from browserfleet_api.workers.service import append_worker_outbox
 
 ACTIVE = "active"
@@ -46,10 +48,11 @@ class StatusChange:
     open_connections: int  # worker sockets that are being closed
     running_jobs: int
     waiting_jobs: int
+    ended_sessions: int  # of people who had logged in
 
 
 def suspend_tenant(session: Session, actor: Actor, *, tenant_id: UUID) -> StatusChange:
-    """Refuse the tenant's keys and workers, and have its worker sockets closed.
+    """Refuse the tenant's keys, workers and people, and have its worker sockets closed.
 
     Safe to repeat: the sockets still open are closed again, also those of a tenant
     that was suspended with SQL.
@@ -63,6 +66,7 @@ def suspend_tenant(session: Session, actor: Actor, *, tenant_id: UUID) -> Status
     ).all()
     for worker in workers:
         append_worker_outbox(session, worker, WORKER_TENANT_SUSPENDED)
+    ended = end_sessions(session, tenant_id=tenant_id)
     if changed:
         record(
             session,
@@ -72,13 +76,17 @@ def suspend_tenant(session: Session, actor: Actor, *, tenant_id: UUID) -> Status
             target_id=tenant_id,
             open_connections=len(workers),
         )
-    return _result(session, tenant_id, changed, len(workers))
+    return _result(session, tenant_id, changed, len(workers), ended)
 
 
 def resume_tenant(session: Session, actor: Actor, *, tenant_id: UUID) -> StatusChange:
     """Make the tenant active again. Workers that ended have to be started by hand."""
     changed = _set_status(session, tenant_id, old=SUSPENDED, new=ACTIVE)
+    ended = 0
     if changed:
+        # Stored by a login that was under way during the suspension, or left from
+        # before one that was made with SQL.
+        ended = end_sessions(session, tenant_id=tenant_id)
         record(
             session,
             actor,
@@ -86,7 +94,7 @@ def resume_tenant(session: Session, actor: Actor, *, tenant_id: UUID) -> StatusC
             action=Action.TENANT_RESUMED,
             target_id=tenant_id,
         )
-    return _result(session, tenant_id, changed, 0)
+    return _result(session, tenant_id, changed, 0, ended)
 
 
 def _set_status(session: Session, tenant_id: UUID, *, old: str, new: str) -> bool:
@@ -124,7 +132,11 @@ def _set_status(session: Session, tenant_id: UUID, *, old: str, new: str) -> boo
 
 
 def _result(
-    session: Session, tenant_id: UUID, changed: bool, open_connections: int
+    session: Session,
+    tenant_id: UUID,
+    changed: bool,
+    open_connections: int,
+    ended_sessions: int,
 ) -> StatusChange:
     rows = session.execute(
         select(Job.status, func.count())
@@ -137,4 +149,5 @@ def _result(
         open_connections,
         running_jobs=sum(jobs[state] for state in _RUNNING),
         waiting_jobs=sum(jobs[state] for state in _WAITING),
+        ended_sessions=ended_sessions,
     )
