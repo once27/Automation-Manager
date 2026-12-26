@@ -327,6 +327,71 @@ def test_fake_api_has_a_job_open_a_page_elsewhere(tmp_path: Path) -> None:
     assert "unknown command page" in events
 
 
+def test_fake_api_shows_the_offered_modes_and_sends_headed_jobs(tmp_path: Path) -> None:
+    """How a lock is followed by hand: which modes, and what became of a headed job."""
+    events: list[str] = []
+    commands = tmp_path / "commands.txt"
+    config = _config()
+    config.capabilities.execution_modes = ["headless", "headed"]
+    problem: list[str | None] = [None]
+    dispatched: list[Any] = []
+
+    class Executions(_Executions):
+        def headed_problem(self) -> str | None:
+            return problem[0]
+
+        async def execute_job(
+            self,
+            dispatch: Any,
+            report: Any,
+            shutdown: asyncio.Event,
+            cancel: asyncio.Event,
+            captures: Any = None,
+        ) -> Any:
+            dispatched.append(dispatch)
+            return await super().execute_job(dispatch, report, shutdown, cancel)
+
+    async def scenario() -> None:
+        api = _fake_api().FakeApi(CREDENTIAL, commands, events.append)
+        async with api.serving("127.0.0.1", 0, None) as port:
+            client = _client(f"ws://127.0.0.1:{port}/", config, Executions())
+            running = asyncio.create_task(client.run())
+            problem[0] = "locked"
+            commands.write_text("headed\n", encoding="utf-8")
+            await _until(lambda: "refused" in events)
+            client.renew_registration(["headless"])
+            await _until(lambda: len(_registered(events)) == 2)
+            client.renew_registration([])
+            await _until(lambda: len(_registered(events)) == 3)
+            problem[0] = None
+            client.renew_registration(["headless", "headed"])
+            await _until(lambda: len(_registered(events)) == 4)
+            with commands.open("a", encoding="utf-8") as file:
+                file.write("headed http://job.invalid/a\n")
+            await _until(lambda: bool(dispatched))
+            client.request_shutdown()
+            await running
+
+    asyncio.run(scenario())
+
+    assert _registered(events) == [
+        "headless,headed",
+        "headless",
+        "none",
+        "headless,headed",
+    ]
+    [job] = dispatched
+    assert job.execution.mode == "headed"
+    assert (job.workflow.name, job.input["url"]) == (
+        "demo_extraction",
+        "http://job.invalid/a",
+    )
+
+
+def _registered(events: list[str]) -> list[str]:
+    return [e.split(" modes=")[1] for e in events if e.startswith("registered ")]
+
+
 def test_fake_api_rejects_another_credential(tmp_path: Path) -> None:
     events: list[str] = []
     wrong = "another-credential-that-is-long-enough"
