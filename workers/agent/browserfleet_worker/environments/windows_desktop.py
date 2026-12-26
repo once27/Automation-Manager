@@ -168,6 +168,8 @@ if sys.platform == "win32":
         user32.EmptyClipboard.restype = wintypes.BOOL
         user32.CloseClipboard.argtypes = []
         user32.CloseClipboard.restype = wintypes.BOOL
+        user32.GetClipboardSequenceNumber.argtypes = []
+        user32.GetClipboardSequenceNumber.restype = wintypes.DWORD
         return user32
 
     def _failed(call: str) -> OSError:
@@ -276,13 +278,24 @@ if sys.platform == "win32":
             f"cannot tell whether another headed worker runs here (error {code})"
         )
 
-    def _empty_clipboard() -> bool:
+    def clipboard_number() -> int | None:
+        """Another one after each change of the clipboard; None if Windows, which
+        then says 0, does not tell. Reading the clipboard is no change."""
+        return _user32().GetClipboardSequenceNumber() or None
+
+    def _empty_clipboard(unless_changed_from: int | None = None) -> bool:
         user32 = _user32()
         for attempt in range(_CLIPBOARD_TRIES):
             if attempt:
                 time.sleep(_CLIPBOARD_PAUSE_SECONDS)
             if user32.OpenClipboard(None):
                 try:
+                    # Here, where no other program can change it any more.
+                    if unless_changed_from is not None and clipboard_number() not in (
+                        None,
+                        unless_changed_from,
+                    ):
+                        return True
                     return bool(user32.EmptyClipboard())
                 finally:
                     user32.CloseClipboard()
@@ -296,7 +309,10 @@ else:
     def hold_headed_session() -> Callable[[], None]:
         raise RuntimeError("this is not Windows")
 
-    def _empty_clipboard() -> bool:
+    def clipboard_number() -> int | None:
+        return None
+
+    def _empty_clipboard(unless_changed_from: int | None = None) -> bool:
         return False
 
 
@@ -311,8 +327,11 @@ def read_desktop() -> DesktopState:
         )
 
 
-async def clear_clipboard() -> bool:
+async def clear_clipboard(unless_changed_from: int | None = None) -> bool:
     """Empty this session's clipboard; False if that did not work in time.
+
+    With the ``clipboard_number`` of before, one that has changed since is left
+    alone, which counts as emptied: what was there then is gone.
 
     On a daemon thread: emptying waits for the program that filled it, which may hang.
     """
@@ -325,7 +344,7 @@ async def clear_clipboard() -> bool:
 
     def work() -> None:
         try:
-            emptied = _empty_clipboard()
+            emptied = _empty_clipboard(unless_changed_from)
         except Exception:  # noqa: BLE001
             emptied = False
         with suppress(RuntimeError):  # the loop has closed meanwhile

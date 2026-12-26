@@ -31,9 +31,11 @@ class BrowserEnvironment(ABC):
         """
         return None
 
-    async def clear_shared_desktop(self) -> None:
+    async def clear_shared_desktop(self, *, after_job: bool = False) -> None:
         """Remove what one headed job could leave for the next on a desktop they
-        share. Called before and after each headed job; must not raise.
+        share. Called before each headed job, and after one whose browser was open;
+        must not raise. What a job left and cannot be removed yet may be removed
+        later, but not while a headed browser is open.
 
         Optional: by default nothing, for an environment whose displays are private.
         """

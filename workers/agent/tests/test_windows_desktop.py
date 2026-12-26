@@ -200,6 +200,55 @@ def test_the_clipboard_is_emptied(held: bool) -> None:
     assert said == (["1", "False", "1"] if held else ["1", "True", "0"])
 
 
+@on_windows
+def test_a_clipboard_that_was_filled_again_is_left_alone() -> None:
+    """Told by Windows' own count of the changes, on a clipboard of the child's own."""
+    said = _on_a_private_station(
+        """
+        import asyncio
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
+        kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+        user32.CreateDesktopW.restype = wintypes.HANDLE
+        user32.CreateDesktopW.argtypes = [
+            wintypes.LPCWSTR, ctypes.c_void_p, ctypes.c_void_p,
+            wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+        ]
+        user32.SetThreadDesktop.argtypes = [wintypes.HANDLE]
+        user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+        user32.SetClipboardData.restype = wintypes.HANDLE
+        user32.GetClipboardData.restype = wintypes.HANDLE
+        desktop = user32.CreateDesktopW("own", None, None, 0, 0x10000000, None)
+        assert desktop and user32.SetThreadDesktop(desktop), ctypes.get_last_error()
+        from browserfleet_worker.environments import windows_desktop as d
+        CF_TEXT, CF_UNICODETEXT = 1, 13
+
+        def fill():
+            assert user32.OpenClipboard(None), ctypes.get_last_error()
+            user32.EmptyClipboard()
+            text = kernel32.GlobalAlloc(0x42, 64)  # zeroed: an empty string
+            assert user32.SetClipboardData(CF_UNICODETEXT, text)
+            assert user32.CloseClipboard()
+
+        def clear(number):
+            print(asyncio.run(d.clear_clipboard(unless_changed_from=number)))
+            print(user32.IsClipboardFormatAvailable(CF_UNICODETEXT))
+
+        fill()
+        first = d.clipboard_number()
+        fill()
+        clear(first)
+        second = d.clipboard_number()
+        # Reading it, also as another kind of text, is no change.
+        assert user32.OpenClipboard(None) and user32.GetClipboardData(CF_TEXT)
+        user32.CloseClipboard()
+        clear(second)
+        """
+    )
+
+    assert said == ["True", "1", "True", "0"]
+
+
 def test_a_program_that_hangs_on_the_clipboard_does_not_hold_the_worker(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -207,7 +256,7 @@ def test_a_program_that_hangs_on_the_clipboard_does_not_hold_the_worker(
 
     released = threading.Event()
 
-    def hangs() -> bool:
+    def hangs(unless_changed_from: int | None) -> bool:
         released.wait(30)
         return True  # too late to count
 

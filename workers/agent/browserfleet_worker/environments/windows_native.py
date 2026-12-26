@@ -33,6 +33,10 @@ logger = logging.getLogger(__name__)
 
 # How long one browser may take to open a page at startup, its launch included.
 _CHECK_SECONDS = 60
+# Between two looks at a clipboard that could not be emptied, and how often it is tried
+# on a usable desktop: a program that keeps it for a minute is not asked for ever.
+_CLEAR_RETRY_SECONDS = 1
+_CLEAR_RETRIES = 60
 
 # Neither name may end in "_PROXY": urllib, and so the worker's connection, would
 # take it for a proxy in the environment and no longer read the system's.
@@ -142,6 +146,11 @@ class BrowserCheckError(RuntimeError):
     """An advertised browser cannot be used on this host."""
 
 
+def _clipboard_problem() -> str:
+    problem = windows_desktop.read_desktop().problem
+    return problem or "another program may be holding it"
+
+
 class WindowsNativeEnvironment(DockerLinuxEnvironment):
     """The container adapter's driver and launch, for a Windows host."""
 
@@ -151,6 +160,9 @@ class WindowsNativeEnvironment(DockerLinuxEnvironment):
     def __init__(self) -> None:
         super().__init__()
         self._proxy = _browser_proxy()  # a bad setting stops the worker at startup
+        self._clipboard_owed = False  # it still has to be emptied
+        self._clipboard_number: int | None = None  # of what has to go
+        self._clearing_later: asyncio.Task[None] | None = None
 
     async def launch_browser(
         self,
@@ -177,6 +189,8 @@ class WindowsNativeEnvironment(DockerLinuxEnvironment):
             return await super().launch_browser(
                 browser_name, True, extra_args, traces_dir
             )
+        # This browser's own copies must stay. Its job clears the desktop at its end.
+        self._stop_clearing_later()
         await self.start()
         return await self._launch(
             browser_name, False, extra_args, traces_dir=traces_dir
@@ -188,12 +202,85 @@ class WindowsNativeEnvironment(DockerLinuxEnvironment):
         problem = windows_desktop.read_desktop().problem
         return problem and f"no usable desktop for a headed browser: {problem}"
 
-    async def clear_shared_desktop(self) -> None:
-        """The clipboard outlives the browser that filled it."""
-        if not await windows_desktop.clear_clipboard():
-            logger.warning(
-                "could not empty the clipboard: another program may be holding it"
-            )
+    async def clear_shared_desktop(self, *, after_job: bool = False) -> None:
+        """The clipboard outlives the browser that filled it.
+
+        Windows refuses while the session is locked. What a job left is then tried
+        again until the next headed browser opens, and when the worker stops. What was
+        there before a job is a person's, or owed since an earlier job.
+        """
+        self._stop_clearing_later()
+        if after_job:
+            self._clipboard_owed = True
+            self._clipboard_number = windows_desktop.clipboard_number()
+        emptied = False
+        try:
+            emptied = await windows_desktop.clear_clipboard()
+        finally:  # also when a job that is interrupted cuts it short
+            if emptied:
+                self._clipboard_owed = False
+            else:
+                logger.warning(
+                    "could not empty the clipboard: %s%s",
+                    _clipboard_problem(),
+                    "; it is tried again" if self._clipboard_owed else "",
+                )
+            if self._clipboard_owed:
+                self._clearing_later = asyncio.create_task(self._clear_later())
+
+    def _stop_clearing_later(self) -> None:
+        if self._clearing_later is not None:
+            self._clearing_later.cancel()
+            self._clearing_later = None
+
+    async def _clear_later(self) -> None:
+        """Empty the clipboard once the desktop can be used, and only of what was
+        there before: whoever unlocks it may have copied something since."""
+        number = self._clipboard_number
+        tries = 0
+        while tries < _CLEAR_RETRIES:
+            await asyncio.sleep(_CLEAR_RETRY_SECONDS)
+            if not windows_desktop.read_desktop().usable:
+                continue
+            now = windows_desktop.clipboard_number()
+            if None not in (number, now) and now != number:
+                self._clipboard_owed = False
+                logger.info(
+                    "the clipboard is left alone: something was copied since a headed "
+                    "job could not empty it"
+                )
+                return
+            tries += 1
+            if await windows_desktop.clear_clipboard(number):
+                self._clipboard_owed = False
+                logger.info("what a headed job left on the clipboard is gone")
+                return
+        logger.warning(
+            "the clipboard still holds what a headed job left: %s; it is tried again "
+            "at the next headed job, or when the worker stops",
+            _clipboard_problem(),
+        )
+
+    async def stop(self) -> None:
+        self._stop_clearing_later()
+        if not self._clipboard_owed:
+            await super().stop()
+            return
+        # Beside the driver's stop, so that the worker does not take longer.
+        clearing = asyncio.create_task(
+            windows_desktop.clear_clipboard(self._clipboard_number)
+        )
+        try:
+            await super().stop()
+        finally:
+            if await clearing:
+                self._clipboard_owed = False
+            else:
+                logger.warning(
+                    "the worker stops, and the clipboard still holds what a headed "
+                    "job left: %s",
+                    _clipboard_problem(),
+                )
 
     async def _launch(
         self,
