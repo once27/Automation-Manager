@@ -59,6 +59,12 @@ class JobSummary(_Model):
     version: int
     #: Why a queued job has not been placed on a worker yet.
     scheduling_reason: str | None = None
+    #: How long an ended job's last run took, without waiting. None if not known.
+    last_run_duration_ms: int | None = None
+    #: When the current run began; only while the job is RUNNING.
+    run_started_at: datetime | None = None
+    #: The latest attempt's error code, for a FAILED or TIMED_OUT job. May be None.
+    last_error_code: str | None = None
     links: JobLinks
 
 

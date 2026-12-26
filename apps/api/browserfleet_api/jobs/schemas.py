@@ -225,11 +225,21 @@ class JobSummary(BaseModel):
     version: int
     # Why the scheduler has not placed a queued job yet; null in every other state.
     scheduling_reason: str | None = None
+    # Only for an ended job, on its worker's clock, without waiting. Null if not known.
+    last_run_duration_ms: int | None = None
+    # Only while the job is RUNNING, on the database clock.
+    run_started_at: datetime | None = None
+    # Only for a FAILED or TIMED_OUT job.
+    last_error_code: str | None = None
     links: JobLinks
 
     @field_serializer("created_at", "updated_at", when_used="json")
     def serialize_timestamps(self, value: datetime) -> str:
         return _utc_string(value)
+
+    @field_serializer("run_started_at", when_used="json")
+    def serialize_run_started_at(self, value: datetime | None) -> str | None:
+        return None if value is None else _utc_string(value)
 
 
 class JobListResponse(BaseModel):
