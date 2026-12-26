@@ -353,11 +353,13 @@ export function makeHandler(initial = {}) {
         data.workers.map((item) => ({ ...item, last_heartbeat_at: resolveTime(item.last_heartbeat_at) })),
       );
     }
+    const usageMatch = /^\/api\/v1\/workers\/([^/]+)\/usage-history$/.exec(path);
+    if (usageMatch) return usageAnswer(data, usageMatch[1]);
     const workerMatch = /^\/api\/v1\/workers\/([^/]+)$/.exec(path);
     if (workerMatch) {
       const found = data.workers.find((item) => item.id === workerMatch[1]);
       if (!found) return envelope(404, "WORKER_NOT_FOUND");
-      return { body: { ...found, last_heartbeat_at: resolveTime(found.last_heartbeat_at) } };
+      return { body: { ...found, last_heartbeat_at: resolveTime(found.last_heartbeat_at), ...placementOf(data, found) } };
     }
     if (path === "/api/v1/worker-pools") return listResponse(url, data.pools);
     const poolMatch = /^\/api\/v1\/worker-pools\/([^/]+)$/.exec(path);
@@ -416,3 +418,44 @@ export function makeHandler(initial = {}) {
 }
 
 export const defaultHandler = makeHandler();
+
+// The worker page: whether the worker can take a job, and its last 24 hours. Set on `handler.data`:
+// `.placement` is the answer to send (null: an older API, which has no such field; unset: it can take jobs);
+// `.usageHistory` is the body or a whole `envelope` to send (null: an older API, which has no such route).
+
+function placementOf(data, found) {
+  if (data.placement === null) return {};
+  return { placement: data.placement ?? { can_take_jobs: true, reason: null, job_limit: found.max_concurrency } };
+}
+
+function usageAnswer(data, workerId) {
+  if (data.usageHistory === null) return undefined;
+  if (!data.workers.some((item) => item.id === workerId)) return envelope(404, "WORKER_NOT_FOUND");
+  const answer = data.usageHistory ?? usageHistory();
+  return "status" in answer ? answer : { body: answer };
+}
+
+/**
+ * The API's answer to `GET /api/v1/workers/{id}/usage-history`: ten-minute stretches up to now, the oldest first.
+ * `missing(ago)` leaves a stretch out, `ago` being how many stretches before the current one it is.
+ */
+export function usageHistory({ missing = () => false, ...values } = {}) {
+  const now = Date.now();
+  const current = Math.floor(now / 600_000);
+  return {
+    as_of: new Date(now).toISOString(),
+    window_seconds: 86400,
+    bucket_seconds: 600,
+    items: Array.from({ length: 145 }, (_, index) => 144 - index)
+      .filter((ago) => !missing(ago))
+      .map((ago) => ({
+        from: new Date((current - ago) * 600_000).toISOString(),
+        cpu_avg: 0.3,
+        cpu_max: 0.62,
+        memory_avg: 0.44,
+        memory_max: 0.47,
+        active_jobs_max: 1,
+        ...values,
+      })),
+  };
+}

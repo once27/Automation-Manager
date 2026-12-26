@@ -1279,3 +1279,193 @@ test("plain http is only for this machine, however its address is written", () =
     assert.equal(sendsKeyInClear(new URL(url)), true, url);
   }
 });
+
+// The worker page: its words, its charts and the two responses behind them.
+import { parseUsageHistory, parseWorkerDetail } from "../app/lib/guards.ts";
+import { usageChart } from "../app/lib/usage-chart.ts";
+import {
+  alsoReported,
+  kindText,
+  offersOf,
+  percentOf,
+  placementAnswer,
+  sizeText,
+  withoutHeaded,
+} from "../app/lib/worker-words.ts";
+
+const HEARD = { text: "6 s ago", valid: true };
+const answerTo = (placement, context = {}) =>
+  placementAnswer(
+    { can_take_jobs: false, reason: null, job_limit: 4, ...placement },
+    { active: 2, heard: HEARD, headlessOnly: false, ...context },
+  );
+
+test("a worker that can take jobs says how many more", () => {
+  const yes = (context, placement) => answerTo({ can_take_jobs: true, ...placement }, context).answer;
+  assert.equal(yes({ active: 2 }), "Yes, 2 more jobs.");
+  assert.equal(yes({ active: 3 }), "Yes, 1 more job.");
+  assert.equal(yes({ active: 0 }), "Yes, 4 jobs.");
+  assert.equal(yes({ active: 0, headlessOnly: true }, { job_limit: 1 }), "Yes, 1 job, headless only.");
+  // Read at different moments, or not known: no number rather than a wrong one.
+  assert.equal(yes({ active: 4 }), "Yes.");
+  assert.equal(yes({ active: null }), "Yes.");
+  assert.equal(yes({}, { job_limit: null }), "Yes.");
+});
+
+test("each reason has its own words, and one that is not known is not passed through", () => {
+  const reasons = [
+    "DISABLED",
+    "DRAINING",
+    "ERROR",
+    "NOT_CONNECTED",
+    "UNSUPPORTED_VERSION",
+    "OFFERS_NOTHING",
+    "FULL",
+    "POOL_FULL",
+    "TENANT_LIMIT_REACHED",
+  ];
+  const unknown = answerTo({ reason: "constructor" });
+  assert.equal(unknown.answer, "No.");
+  assert.deepEqual(answerTo({ reason: null }), unknown);
+  const answers = reasons.map((reason) => answerTo({ reason }).answer);
+  assert.equal(new Set([...answers, unknown.answer]).size, reasons.length + 1);
+
+  assert.equal(answerTo({ reason: "FULL", job_limit: 1 }).answer, "Not now. Its only slot is in use.");
+  assert.equal(answerTo({ reason: "FULL", job_limit: null }).answer, "Not now. All its slots are in use.");
+  assert.match(answerTo({ reason: "DRAINING" }, { active: 1 }).why, /^It finishes the job it has/);
+  assert.match(answerTo({ reason: "DRAINING" }, { active: 0 }).why, /^It takes no new job/);
+  const lost = (heard) => answerTo({ reason: "NOT_CONNECTED" }, { heard }).why;
+  assert.match(lost(HEARD), /^It was last heard from 6 s ago\. Check/);
+  assert.match(lost({ text: "never", valid: false }), /^It has not been heard from yet\. Check/);
+  assert.match(lost({ text: "invalid date", valid: false }), /^Check/);
+});
+
+test("the platform, size and load are in words only when they are known", () => {
+  assert.equal(kindText("windows", "windows_native"), "Windows, installed directly");
+  assert.equal(kindText("windows", "docker"), null);
+  assert.equal(kindText(null, null), null);
+  assert.equal(sizeText({ cpu_cores: 1, memory_mb: 512 }), "1 CPU core, 512 MB memory");
+  assert.equal(sizeText({ cpu_cores: 2, memory_mb: 2560 }), "2 CPU cores, 2.5 GB memory");
+  assert.equal(sizeText({ cpu_cores: "2" }), null);
+  assert.equal(percentOf({ cpu: 0.005 }, "cpu"), 1);
+  for (const bad of [undefined, null, "0.5", -0.1, 1.1, Number.NaN]) assert.equal(percentOf({ cpu: bad }, "cpu"), null);
+});
+
+test("a list that is missing, empty or odd is told apart, and odd values are kept as sent", () => {
+  const offers = offersOf({ browsers: [], execution_modes: ["headless", 5], workflows: [{ name: "a" }] });
+  assert.deepEqual(offers.browsers, []);
+  assert.equal(offers.modes, "unreadable");
+  assert.equal(offers.sessions, "missing");
+  assert.equal(offers.workflows, "unreadable");
+  assert.deepEqual(offersOf({ browsers: ["constructor"] }).browsers, ["constructor"]);
+
+  const reported = JSON.parse('{"browsers": [], "execution_modes": 5, "session_modes": null, "features": [], "__proto__": 1}');
+  assert.deepEqual(
+    alsoReported({ capabilities: reported, resource_capacity: { cpu_cores: "8" }, resource_usage: { cpu: 0.5, disk: 0.1 } }),
+    [
+      { name: "execution_modes", value: 5 },
+      { name: "__proto__", value: 1 },
+      { name: "resource_capacity.cpu_cores", value: "8" },
+      { name: "resource_usage.disk", value: 0.1 },
+    ],
+  );
+});
+
+test("only a Windows worker that names its modes is said to lack headed", () => {
+  const of = (environment, execution_modes) => withoutHeaded({ environment, capabilities: { execution_modes } });
+  assert.equal(of("windows_native", ["headless"]), true);
+  assert.equal(of("windows_native", ["headless", "headed"]), false);
+  assert.equal(of("windows_native", undefined), false);
+  assert.equal(of("docker", ["headless"]), false);
+});
+
+test("the placement is kept only with a real yes or no", () => {
+  const placement = (value) => parseWorkerDetail({ id: "w1", placement: value }).placement;
+  assert.deepEqual(placement({ can_take_jobs: false, reason: "FULL", job_limit: 4, secret: 1 }), {
+    can_take_jobs: false,
+    reason: "FULL",
+    job_limit: 4,
+  });
+  assert.deepEqual(placement({ can_take_jobs: true, reason: null, job_limit: 1.5 }).job_limit, null);
+  for (const odd of [undefined, null, "yes", {}, { can_take_jobs: "true" }]) assert.equal(placement(odd), null);
+  assert.equal(parseWorkerDetail({ name: "no id" }), undefined);
+});
+
+const DAY_END = "2026-12-26T12:00:00Z";
+const bucketAt = (minutesAgo, values = {}) => ({
+  from: new Date(Date.parse(DAY_END) - minutesAgo * 60_000).toISOString(),
+  cpu_avg: 0.5,
+  cpu_max: 0.75,
+  memory_avg: 0.5,
+  memory_max: 0.5,
+  active_jobs_max: 1,
+  ...values,
+});
+const history = (items, overrides = {}) => ({
+  as_of: DAY_END,
+  window_seconds: 86400,
+  bucket_seconds: 600,
+  items,
+  ...overrides,
+});
+
+test("the usage history is rejected when it cannot be drawn, and a bad reading becomes none", () => {
+  const parsed = parseUsageHistory(history([bucketAt(10, { cpu_avg: 1.5, cpu_max: "1", active_jobs_max: -1, extra: 1 })]));
+  assert.deepEqual(parsed.items, [
+    { from: bucketAt(10).from, cpu_avg: null, cpu_max: null, memory_avg: 0.5, memory_max: 0.5, active_jobs_max: null },
+  ]);
+  assert.deepEqual(parseUsageHistory(history([])).items, []);
+  const rejected = [
+    null,
+    history("odd"),
+    history([null]),
+    history([bucketAt(10, { from: "yesterday" })]),
+    history([], { as_of: null }),
+    history([], { window_seconds: 604800 }),
+    history([], { bucket_seconds: 0 }),
+    history(Array.from({ length: 146 }, () => bucketAt(10))),
+  ];
+  for (const value of rejected) assert.equal(parseUsageHistory(value), undefined, JSON.stringify(value)?.slice(0, 80));
+});
+
+const cpuChart = (items, overrides) =>
+  usageChart(history(items, overrides), (bucket) => ({ average: bucket.cpu_avg, highest: bucket.cpu_max }), 1);
+
+test("a chart draws one reading as a short line and the rest of the day as a gap", () => {
+  const chart = cpuChart([bucketAt(10)]);
+  assert.equal(chart.average, "M595.8 50.0L600.0 50.0");
+  assert.equal(chart.highest, "M595.8 25.0L600.0 25.0");
+  assert.equal(chart.area, "M595.8 50.0L600.0 50.0L600.0 100.0L595.8 100.0Z");
+  assert.deepEqual(chart.gaps, [{ x: 0, width: 595.8 }]);
+  assert.equal(chart.gapSeconds, 86400 - 600);
+  assert.deepEqual(chart.numbers, { average: 0.5, highest: 0.75 });
+});
+
+test("a chart breaks its line at a gap, whatever the order of the buckets", () => {
+  const chart = cpuChart([bucketAt(10), bucketAt(720), bucketAt(20), bucketAt(30, { cpu_avg: null, cpu_max: null })]);
+  assert.equal((chart.average.match(/M/g) ?? []).length, 2);
+  assert.equal(chart.gaps.length, 2);
+  assert.equal(chart.gaps[0].width, 300, "from 24 to 12 hours ago");
+  assert.equal(chart.gapSeconds, 86400 - 3 * 600);
+});
+
+test("a chart stays inside its window and calls neither end of the day a gap", () => {
+  // As the API answers at 12:03: the oldest bucket began before the window, and the current one is not over.
+  const items = Array.from({ length: 145 }, (_, index) => bucketAt(1440 - index * 10));
+  const chart = cpuChart(items, { as_of: "2026-12-26T12:03:00Z" });
+  assert.deepEqual(chart.gaps, []);
+  assert.equal(chart.gapSeconds, 0);
+  assert.match(chart.average, /^M0\.0 50\.0L/);
+  assert.match(chart.average, /L600\.0 50\.0$/);
+  // The current bucket has no sample yet.
+  assert.deepEqual(cpuChart(items.slice(0, -1), { as_of: "2026-12-26T12:03:00Z" }).gaps, []);
+});
+
+test("a chart without a reading has no line, one gap and no numbers, and a value over the top stays inside", () => {
+  const empty = cpuChart([]);
+  assert.equal(empty.average + empty.highest + empty.area, "");
+  assert.deepEqual(empty.gaps, [{ x: 0, width: 600 }]);
+  assert.equal(empty.numbers, null);
+  const high = usageChart(history([bucketAt(10)]), () => ({ average: 9, highest: 9 }), 4);
+  assert.equal(high.average, "M595.8 0.0L600.0 0.0");
+});
