@@ -13,6 +13,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from browserfleet_worker.agent.trace_recorder import MAX_RECORDING_BYTES
+from browserfleet_worker.capture_folder import MIN_FREE_BYTES
 from browserfleet_worker.environments.headed_check import required_processes
 from test_docker_network import DOCKER, load_script
 
@@ -212,6 +214,93 @@ def test_a_limit_cannot_be_turned_off(
 
     assert code not in (0, None)
     assert not [c for c in docker.commands if c[0] == "run"]
+
+
+def _tmp_mb(command: list[str]) -> int:
+    [size] = [
+        part.removeprefix("size=").removesuffix("m")
+        for part in _values(command, "--tmpfs")[0].split(",")
+        if part.startswith("size=")
+    ]
+    return int(size)
+
+
+@pytest.mark.parametrize(
+    ("headed_jobs", "options", "tmp", "memory"),
+    [
+        (0, [], 512, 2048),
+        (0, ["--traces"], 1536, 3072),
+        (4, [], 512, 2348),
+        (4, ["--traces"], 1536, 3372),
+        (0, ["--traces", "--tmp-mb", "2000"], 2000, 3072),
+        (0, ["--traces", "--tmp-mb", "1025"], 1025, 3072),
+        (0, ["--traces", "--memory-mb", "2048"], 1536, 2048),
+        (4, ["--traces", "--tmp-mb", "4000", "--memory-mb", "6000"], 4000, 6000),
+    ],
+)
+def test_room_for_traces_is_made_only_when_asked(
+    run: Any,
+    docker: _Docker,
+    tmp_path: Path,
+    headed_jobs: int,
+    options: list[str],
+    tmp: int,
+    memory: int,
+) -> None:
+    config = (
+        _config(
+            tmp_path,
+            environment="linux_headed",
+            modes=("headed",),
+            concurrency=headed_jobs,
+        )
+        if headed_jobs
+        else _config(tmp_path)
+    )
+
+    assert run.main(["--config", str(config), *options]) == 0
+
+    command = docker.started
+    assert _tmp_mb(command) == tmp
+    assert _values(command, "--memory") == [f"{memory}m"]
+    assert _values(command, "--memory-swap") == [f"{memory}m"]
+
+
+@pytest.mark.parametrize(
+    ("options", "reason"),
+    [
+        (["--tmp-mb", "512"], "--traces needs"),
+        # Nothing else could then lie in /tmp.
+        (["--tmp-mb", "1024"], "--traces needs"),
+        (["--memory-mb", "1536"], "below the memory limit"),
+        (["--tmp-mb", "3072"], "below the memory limit"),
+    ],
+)
+def test_too_little_room_for_traces_is_refused(
+    run: Any,
+    docker: _Docker,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    options: list[str],
+    reason: str,
+) -> None:
+    assert run.main(["--config", str(_config(tmp_path)), "--traces", *options]) == 1
+
+    assert reason in capsys.readouterr().err
+    assert not docker.commands
+
+
+def test_the_room_for_traces_is_what_the_recorder_wants(
+    run: Any, docker: _Docker, tmp_path: Path
+) -> None:
+    """run.py cannot import the worker. Change both together."""
+    assert run._FREE_FOR_TRACES_MB * 1024**2 == MIN_FREE_BYTES
+
+    assert run.main(["--config", str(_config(tmp_path)), "--traces"]) == 0
+
+    # The largest recording of one job fits, and the next one can still begin.
+    room = _tmp_mb(docker.started) * 1024**2
+    assert room >= MIN_FREE_BYTES + MAX_RECORDING_BYTES
 
 
 def test_an_unprotected_network_is_refused(
