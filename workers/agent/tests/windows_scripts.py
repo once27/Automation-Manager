@@ -1,11 +1,11 @@
 """Runs functions of ``workers/windows/*.ps1`` that must not reach this machine.
 
 CI's runners are elevated, so a test that forgot a stand-in would change the real
-firewall there. Every script run through here has all commands that read or change it
+firewall, or register a real scheduled task, there. Every script run through here has all commands that read or change it
 replaced by ones that end the run: throwing is not enough, because the installer
 catches and goes on. A test that needs the firewall defines ``FIREWALL``, or its own
-stand-ins, over them. The proxy setting can be written only below a ``$DataRoot`` of the
-test's own.
+stand-ins, over them, and one that needs scheduled tasks ``TASKS``. The proxy setting can
+be written only below a ``$DataRoot`` of the test's own.
 """
 
 from __future__ import annotations
@@ -44,6 +44,17 @@ GUARDED = (
     "Read-WindowsProxy",
     "Set-WindowsProxy",
     "Invoke-InternetSetOption",
+    # install_headed.ps1's tasks. Reading too: what is on this machine decides no test.
+    *(
+        f"{verb}-ScheduledTask"
+        for verb in (
+            *("Get", "Set", "New", "Register", "Unregister"),
+            *("Start", "Stop", "Enable", "Disable", "Export"),
+        )
+    ),
+    "Get-ScheduledTaskInfo",
+    "schtasks",
+    "schtasks.exe",
 )
 _UNEXPECTED = "UNEXPECTED CALL: "
 GUARD = "\n".join(
@@ -57,7 +68,7 @@ GUARD = "\n".join(
         # folder of the test's own only.
         "$script:realWriteProxyFile = ${function:Write-ProxyFile}",
         "function Write-ProxyFile($Text) {",
-        "    if ($DataRoot -eq (Join-Path $env:ProgramData 'BrowserFleet')) {",
+        "    if ($DataRoot -like (Join-Path $env:ProgramData 'BrowserFleet*')) {",
         "        Stop-UnexpectedCall 'Write-ProxyFile'",
         "    }",
         "    & $script:realWriteProxyFile $Text",
@@ -117,6 +128,43 @@ function Remove-NetFirewallRule {
     [CmdletBinding()] param([Parameter(Mandatory)][string]$Name)
     [void]$script:calls.Add("remove $Name")
     $script:rules = @($script:rules | Where-Object { $_.Name -ne $Name })
+}
+"""
+
+# A Task Scheduler in memory: $tasks holds the tasks by name. $onStart is run with the
+# name of a task that is started.
+TASKS = r"""
+$script:tasks = @{}
+$script:onStart = {}
+function Get-ScheduledTask {
+    [CmdletBinding()] param($TaskPath, $TaskName)
+    if ($TaskPath -ne '\') { throw "asked for $TaskPath" }
+    if ($script:tasks.ContainsKey($TaskName)) { return $script:tasks[$TaskName] }
+    Write-Error -Category ObjectNotFound "no task $TaskName"
+}
+function Register-ScheduledTask {
+    [CmdletBinding()] param($TaskPath, [Parameter(Mandatory)]$TaskName, $Xml, [switch]$Force)
+    if ($script:tasks.ContainsKey($TaskName) -and -not $Force) { throw "$TaskName exists" }
+    $task = ([Xml]$Xml).Task
+    $script:tasks[$TaskName] = New-Object PSObject -Property @{
+        TaskName = $TaskName; Xml = $Xml; Result = 267011
+        Settings = New-Object PSObject -Property @{ Enabled = $task.Settings.Enabled -eq 'true' }
+        Actions = @(New-Object PSObject -Property @{ Execute = $task.Actions.Exec.Command; Arguments = $task.Actions.Exec.Arguments })
+    }
+}
+function Unregister-ScheduledTask {
+    [CmdletBinding(SupportsShouldProcess)] param($TaskPath, [Parameter(Mandatory)]$TaskName)
+    if (-not $script:tasks.ContainsKey($TaskName)) { throw "there is no $TaskName" }
+    $script:tasks.Remove($TaskName)
+}
+function Start-ScheduledTask {
+    [CmdletBinding()] param($TaskPath, [Parameter(Mandatory)]$TaskName)
+    if (-not $script:tasks[$TaskName].Settings.Enabled) { throw "$TaskName is disabled" }
+    & $script:onStart $TaskName
+}
+function Get-ScheduledTaskInfo {
+    [CmdletBinding()] param($TaskPath, [Parameter(Mandatory)]$TaskName)
+    New-Object PSObject -Property @{ LastTaskResult = $script:tasks[$TaskName].Result }
 }
 """
 

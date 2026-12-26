@@ -14,6 +14,8 @@ import asyncio
 import ctypes
 import sys
 import threading
+import time
+from collections.abc import Callable
 from ctypes import wintypes
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -38,6 +40,10 @@ from browserfleet_worker.protocol import (
 )
 
 UNTRUSTED = 0x0
+# Chromium starts a renderer at this level and lowers it before it opens any content,
+# within about 0.1 s here. A browser also starts spare ones beside the page.
+_STARTING = 0x1000
+_SETTLE_SECONDS = 5
 
 
 class _KeepsClipboard(WindowsNativeEnvironment):
@@ -115,6 +121,15 @@ def renderer_levels() -> list[int]:
     ]
 
 
+async def settled_levels(read: Callable[[], list[int]]) -> list[int]:
+    """What ``read`` gives once no renderer is still starting. One that stays at that
+    level is in the result, and is not sandboxed."""
+    end = time.monotonic() + _SETTLE_SECONDS
+    while _STARTING in (levels := read()) and time.monotonic() < end:
+        await asyncio.sleep(0.05)
+    return levels
+
+
 def browser_programs() -> set[str]:
     """The names of the browser programs that this process started."""
     names = {
@@ -136,7 +151,7 @@ async def main(url: str, *, headed: bool) -> None:
         context = await environment.create_context(browser)
         page = await context.new_page()
         await page.goto(url)
-        levels = renderer_levels()
+        levels = await settled_levels(renderer_levels)
         if headed:
             programs = browser_programs()
             agent = await page.evaluate("navigator.userAgent")
