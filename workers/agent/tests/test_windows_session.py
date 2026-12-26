@@ -22,6 +22,9 @@ from typing import Any
 import psutil
 import pytest
 
+if sys.platform == "win32":
+    import _winapi
+
 ROOT = Path(__file__).resolve().parents[3]
 SESSION = ROOT / "workers" / "windows" / "session.py"
 
@@ -306,12 +309,34 @@ def test_a_request_that_the_user_cannot_read_is_seen(tmp_path: Path) -> None:
     closed = [icacls, str(request), "/inheritance:r", "/grant:r", "*S-1-5-18:F", "/q"]
     subprocess.run(closed, check=True, capture_output=True)
     try:
+        try:
+            request.read_text(encoding="ascii")
+        except PermissionError:
+            pass
+        else:
+            pytest.skip("this account reads it all the same, as on GitHub's machine")
+
+        assert stop.made()
+    finally:
+        subprocess.run([icacls, str(request), "/reset", "/q"], check=True)
+
+
+def test_a_request_that_is_held_open_is_seen(tmp_path: Path) -> None:
+    """Not readable for any account, an administrator's included."""
+    assert sys.platform == "win32"  # for the type checker
+    request = tmp_path / "stop-request.txt"
+    stop = _load().StopRequest(request)
+    request.write_text("x", encoding="ascii")
+    held = _winapi.CreateFile(
+        str(request), _winapi.GENERIC_READ, 0, 0, _winapi.OPEN_EXISTING, 0, 0
+    )
+    try:
         with pytest.raises(PermissionError):
             request.read_text(encoding="ascii")
 
         assert stop.made()
     finally:
-        subprocess.run([icacls, str(request), "/reset", "/q"], check=True)
+        _winapi.CloseHandle(held)
 
 
 # --- the log
