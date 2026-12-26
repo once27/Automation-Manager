@@ -25,6 +25,10 @@ _DISPLAYS = "/tmp/.X11-unix"
 _USER = 1001  # the image's pwuser, and its group
 _MEMORY_MB = 2048
 _TMP_MB = 512
+# With --traces. The worker's capture_folder.MIN_FREE_BYTES, which a test compares, and
+# half as much again for the recordings themselves.
+_FREE_FOR_TRACES_MB = 1024
+_TRACES_TMP_MB = 1536
 # Set here, or not to be changed: without the first, Chromium has no sandbox.
 _OURS = ("BROWSERFLEET_CHROMIUM_SANDBOX", "BROWSERFLEET_VIEWER", "HOME")
 
@@ -187,8 +191,16 @@ def _cpus(text: str) -> float:
 def _start(arguments: argparse.Namespace) -> None:
     config = arguments.config.expanduser().resolve()
     worker = read_worker(config)
-    memory = arguments.memory_mb or memory_mb(worker)
-    if arguments.tmp_mb >= memory:
+    tmp = arguments.tmp_mb or (_TRACES_TMP_MB if arguments.traces else _TMP_MB)
+    # /tmp counts as memory: what is left beside it stays the same.
+    more = _TRACES_TMP_MB - _TMP_MB if arguments.traces else 0
+    memory = arguments.memory_mb or memory_mb(worker) + more
+    if arguments.traces and tmp <= _FREE_FOR_TRACES_MB:
+        raise Refused(
+            f"--traces needs a --tmp-mb above {_FREE_FOR_TRACES_MB}: the worker "
+            f"records nothing with less than {_FREE_FOR_TRACES_MB} MB free"
+        )
+    if tmp >= memory:
         raise Refused(f"--tmp-mb must be below the memory limit ({memory} MB)")
     for setting in arguments.env:
         name, equals, _ = setting.partition("=")
@@ -236,7 +248,7 @@ def _start(arguments: argparse.Namespace) -> None:
             cpus=arguments.cpus,
             memory=memory,
             process_limit=arguments.processes or processes(worker),
-            tmp=arguments.tmp_mb,
+            tmp=tmp,
             viewer_volume=arguments.viewer_volume,
             ca_file=ca_file,
             hosts=tuple(arguments.add_host),
@@ -257,7 +269,9 @@ def main(argv: "list[str] | None" = None) -> int:
     parser.add_argument("--image", default=network.IMAGE)
     parser.add_argument("--cpus", type=_cpus, default=2.0, help="default 2")
     parser.add_argument(
-        "--memory-mb", type=_amount, help="default 2048, and more for 3 headed jobs"
+        "--memory-mb",
+        type=_amount,
+        help="default 2048, more for 3 headed jobs, and 1024 more with --traces",
     )
     parser.add_argument(
         "--processes", type=_amount, help="default 512, more with max_concurrency"
@@ -265,8 +279,14 @@ def main(argv: "list[str] | None" = None) -> int:
     parser.add_argument(
         "--tmp-mb",
         type=_amount,
-        default=_TMP_MB,
-        help="size of /tmp, its only disk; part of the memory (default 512)",
+        help="size of /tmp, its only disk; part of the memory (default 512, or 1536 "
+        "with --traces)",
+    )
+    parser.add_argument(
+        "--traces",
+        action="store_true",
+        help="make room in /tmp for Playwright traces. It switches none on: the API "
+        "decides that for each tenant (set-artifact-capture)",
     )
     parser.add_argument("--ca-file", type=Path, help="certificate to trust (PEM)")
     parser.add_argument("--viewer-volume", help="turn the live viewer on, with this")
