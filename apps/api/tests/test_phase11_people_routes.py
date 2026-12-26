@@ -67,6 +67,7 @@ OPEN = {
     "POST /api/v1/jobs/{job_id}/retry": "operator",
     "GET /api/v1/workers": "viewer",
     "GET /api/v1/workers/{worker_id}": "viewer",
+    "GET /api/v1/workers/{worker_id}/usage-history": "viewer",
     "GET /api/v1/workers/{worker_id}/credentials": "viewer",  # never a secret
     "POST /api/v1/workers/{worker_id}/disable": "operator",
     "POST /api/v1/workers/{worker_id}/enable": "operator",

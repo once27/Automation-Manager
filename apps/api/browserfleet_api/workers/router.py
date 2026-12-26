@@ -18,7 +18,7 @@ from pydantic import (
     field_serializer,
     model_validator,
 )
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
 from starlette.concurrency import run_in_threadpool
 from starlette.websockets import WebSocket, WebSocketDisconnect
@@ -53,6 +53,7 @@ from browserfleet_api.workers.job_artifacts import (
     JobArtifacts,
     steps_for,
 )
+from browserfleet_api.workers.placement import PlacementReason, read_placement
 from browserfleet_api.workers.protocol import (
     FEATURE_ARTIFACT_CHECKSUM,
     FEATURE_JOB_CANCEL,
@@ -105,6 +106,11 @@ from browserfleet_api.workers.service import (
     register_worker,
     request_worker_drain,
     set_worker_enabled,
+)
+from browserfleet_api.workers.usage_history import (
+    BUCKET_SECONDS,
+    WINDOW_SECONDS,
+    read_usage_history,
 )
 
 # A healthy worker heartbeats well inside its lease, so a socket that stays
@@ -159,6 +165,48 @@ class WorkerResponse(BaseModel):
             if value is None
             else value.astimezone(UTC).isoformat().replace("+00:00", "Z")
         )
+
+
+class PlacementResponse(BaseModel):
+    """Whether the worker can be given a job now; ``reason`` is null if it can."""
+
+    can_take_jobs: bool
+    reason: PlacementReason | None
+    job_limit: int
+
+
+class WorkerDetailResponse(WorkerResponse):
+    """One worker, with what only its own page asks for."""
+
+    placement: PlacementResponse
+
+
+class UsageBucketResponse(BaseModel):
+    """Ten minutes of a worker. The shares are 0 to 1, null if not reported."""
+
+    from_: datetime = Field(serialization_alias="from")
+    cpu_avg: float | None
+    cpu_max: float | None
+    memory_avg: float | None
+    memory_max: float | None
+    active_jobs_max: int
+
+    @field_serializer("from_", when_used="json")
+    def serialize_from(self, value: datetime) -> str:
+        return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+
+class UsageHistoryResponse(BaseModel):
+    """The last 24 hours, oldest first. Stretches without a report are left out."""
+
+    as_of: datetime
+    window_seconds: int
+    bucket_seconds: int
+    items: list[UsageBucketResponse]
+
+    @field_serializer("as_of", when_used="json")
+    def serialize_as_of(self, value: datetime) -> str:
+        return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
 class WorkerRegistrationRequest(RequestBody):
@@ -827,23 +875,70 @@ def list_workers(
     )
 
 
-@router.get("/{worker_id}", response_model=WorkerResponse)
+def _worker_not_found() -> APIError:
+    return APIError(
+        status_code=404,
+        code="WORKER_NOT_FOUND",
+        message="The worker was not found.",
+    )
+
+
+@router.get("/{worker_id}", response_model=WorkerDetailResponse)
 def get_worker(
     worker_id: UUID,
     principal: WorkerReader,
     session: Annotated[Session, Depends(_session)],
-) -> WorkerResponse:
+) -> WorkerDetailResponse:
     """Return one worker only when it belongs to the authenticated tenant."""
-    worker = session.get(Worker, worker_id)
-    if worker is None or worker.tenant_id != principal.tenant_id:
-        raise APIError(
-            status_code=404,
-            code="WORKER_NOT_FOUND",
-            message="The worker was not found.",
+    found = session.execute(
+        select(Worker, Worker.lease_expires_at > func.now()).where(
+            Worker.tenant_id == principal.tenant_id, Worker.id == worker_id
         )
-    return worker_response(
-        worker,
-        count_active(session, tenant_id=principal.tenant_id, worker_id=worker.id),
+    ).one_or_none()
+    if found is None:
+        raise _worker_not_found()
+    worker, lease_valid = found
+    active = count_active(session, tenant_id=principal.tenant_id, worker_id=worker.id)
+    placement = read_placement(
+        session, worker, active=active, lease_valid=bool(lease_valid)
+    )
+    return WorkerDetailResponse(
+        **worker_response(worker, active).model_dump(),
+        placement=PlacementResponse(
+            can_take_jobs=placement.can_take_jobs,
+            reason=placement.reason,
+            job_limit=placement.job_limit,
+        ),
+    )
+
+
+@router.get("/{worker_id}/usage-history", response_model=UsageHistoryResponse)
+def get_worker_usage_history(
+    worker_id: UUID,
+    principal: WorkerReader,
+    session: Annotated[Session, Depends(_session)],
+) -> UsageHistoryResponse:
+    """CPU, memory and jobs held over the last 24 hours, in steps of ten minutes."""
+    history = read_usage_history(
+        session, tenant_id=principal.tenant_id, worker_id=worker_id
+    )
+    if history is None:
+        raise _worker_not_found()
+    return UsageHistoryResponse(
+        as_of=history.as_of,
+        window_seconds=WINDOW_SECONDS,
+        bucket_seconds=BUCKET_SECONDS,
+        items=[
+            UsageBucketResponse(
+                from_=bucket.start,
+                cpu_avg=bucket.cpu_avg,
+                cpu_max=bucket.cpu_max,
+                memory_avg=bucket.memory_avg,
+                memory_max=bucket.memory_max,
+                active_jobs_max=bucket.active_jobs_max,
+            )
+            for bucket in history.buckets
+        ],
     )
 
 

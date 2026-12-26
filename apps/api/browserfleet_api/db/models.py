@@ -6,6 +6,7 @@ from uuid import UUID
 
 from sqlalchemy import (
     ARRAY,
+    REAL,
     BigInteger,
     Boolean,
     CheckConstraint,
@@ -13,6 +14,7 @@ from sqlalchemy import (
     ForeignKeyConstraint,
     Index,
     Integer,
+    PrimaryKeyConstraint,
     SmallInteger,
     String,
     Text,
@@ -861,3 +863,37 @@ class SchedulerInstance(Base):
     last_pass_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False
     )
+
+
+class WorkerUsageSample(Base):
+    """What a worker last reported in one minute, kept for 24 hours.
+
+    Written by the API processes, on the database clock (``workers/usage_history.py``).
+    """
+
+    __tablename__ = "worker_usage_samples"
+    __table_args__ = (
+        PrimaryKeyConstraint("worker_id", "sampled_at", name="pk_worker_usage_samples"),
+        ForeignKeyConstraint(
+            ["tenant_id", "worker_id"],
+            ["workers.tenant_id", "workers.id"],
+            ondelete="RESTRICT",
+            name="fk_worker_usage_samples_worker",
+        ),
+        CheckConstraint("cpu BETWEEN 0 AND 1", name="ck_worker_usage_samples_cpu"),
+        CheckConstraint("memory BETWEEN 0 AND 1", name="ck_worker_usage_samples_memory"),
+        CheckConstraint("active_jobs >= 0", name="ck_worker_usage_samples_active_jobs"),
+    )
+
+    tenant_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    worker_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    # A whole minute.
+    sampled_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    # The share in use, 0 to 1, of the worker's whole machine; null if not reported.
+    cpu: Mapped[float | None] = mapped_column(REAL)
+    memory: Mapped[float | None] = mapped_column(REAL)
+    active_jobs: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
+# For the clean-up.
+Index("ix_worker_usage_samples_sampled_at", WorkerUsageSample.sampled_at)

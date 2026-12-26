@@ -205,6 +205,7 @@ CASES: dict[str, Case] = {
         },
     ),
     "GET /api/v1/workers/{worker_id}": Hidden("worker:read"),
+    "GET /api/v1/workers/{worker_id}/usage-history": Hidden("worker:read"),
     "POST /api/v1/workers/{worker_id}/disable": Hidden("worker:write"),
     "POST /api/v1/workers/{worker_id}/enable": Hidden("worker:write"),
     "POST /api/v1/workers/{worker_id}/drain": Hidden("worker:write"),

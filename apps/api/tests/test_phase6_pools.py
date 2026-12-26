@@ -494,7 +494,9 @@ def test_worker_responses_show_pool_and_region(
         moved = client.put(f"{url}/pool", json={"pool_id": pool_id}, headers=auth)
         assert moved.status_code == 200, moved.text
         assert (moved.json()["pool_id"], moved.json()["region"]) == (pool_id, "eu-west")
-        assert client.get(url, headers=auth).json() == moved.json()
+        detail = client.get(url, headers=auth).json()
+        del detail["placement"]  # only the worker's own route has it
+        assert detail == moved.json()
         listed = client.get("/api/v1/workers", headers=auth).json()["items"]
         assert listed == [moved.json()]
 
