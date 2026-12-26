@@ -13,7 +13,7 @@ from collections.abc import Awaitable, Callable, Coroutine
 from contextlib import suppress
 from datetime import UTC, datetime
 from functools import partial
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 from uuid import UUID, uuid4
 
 from websockets.exceptions import (
@@ -97,13 +97,13 @@ from browserfleet_worker.usage import UsageReader
 logger = logging.getLogger(__name__)
 
 # Shutdown bounds. The command line exits hard after 8 seconds (Docker sends
-# SIGKILL after 10). With jobs running, the worst case is about 7.8 seconds:
-# screenshot 1.5, context 1 and browser 1 (execution_manager), then the four
-# below: upload 1.5, pending dispatches 0.5, socket 1, browser driver 1. Jobs
-# wind down side by side, so more of them do not add up. Sending a report has no
-# bound of its own; the hard exit covers it. A trace adds nothing: it is given up.
-# Removing recordings takes what is left of these seconds, and the next start of the
-# worker removes the rest.
+# SIGKILL after 10). With jobs running, the worst case is about 7.8 seconds, and 7.9
+# with a headed job on Windows: screenshot 1.5, context 1, browser 1 and that job's
+# clipboard 0.1 (execution_manager), then the four below: upload 1.5, pending
+# dispatches 0.5, socket 1, browser driver 1. Jobs wind down side by side, so more of
+# them do not add up. Sending a report has no bound of its own; the hard exit covers
+# it. A trace adds nothing: it is given up. Removing recordings takes what is left of
+# these seconds, and the next start of the worker removes the rest.
 _UPLOAD_GRACE_SECONDS = 1.5
 _PENDING_TOTAL_SECONDS = 0.5
 _CLOSE_TIMEOUT_SECONDS = 1
@@ -322,6 +322,13 @@ class WorkerClient:
         self._unsent: dict[UUID, str] = {}
         self._grants: dict[UUID, asyncio.Future[JobLeaseRenewPayload]] = {}
         self._executions: dict[UUID, UUID] = {}  # lease_id -> execution_id, granted
+        # The modes to register: what the configuration offers and works right now.
+        self._modes = list(config.capabilities.execution_modes)
+        self._renewing = False  # leave this connection, to register them
+        self._left_to_renew = False  # the last connection, which had not failed
+        # Leases of jobs whose start is not settled: taken, and neither reported as
+        # started nor handed back. The server's answer comes on this connection.
+        self._unsettled: set[UUID] = set()
         self._send_failed = False
         self._wake = asyncio.Event()  # something other than a message to act on
         self._captures = CaptureFolders(config.worker_id)
@@ -362,6 +369,22 @@ class WorkerClient:
         self._stop_requested = True
         self._shutdown_at = self._shutdown_at or time.monotonic()
         self._shutdown.set()
+        self._wake.set()
+
+    def renew_registration(
+        self, execution_modes: list[Literal["headless", "headed"]]
+    ) -> None:
+        """Offer these modes from now on, which may be none.
+
+        The server learns of them only from a registration, and takes one for each
+        connection: so a connected worker leaves this one and connects again. Jobs go
+        on running. A dispatch that is already on its way here is handed back.
+        Call it from the event loop's thread; before ``run`` it only sets the modes.
+        """
+        if execution_modes == self._modes:
+            return
+        self._modes = list(execution_modes)
+        self._renewing = True
         self._wake.set()
 
     async def run(self) -> None:
@@ -529,13 +552,18 @@ class WorkerClient:
         return await self._connector(self._config)
 
     async def _send_registration(self, transport: WorkerTransport) -> None:
+        self._renewing = False  # with the modes read here
         payload = RegistrationPayload(
             worker_name=self._config.worker_name,
             hostname=self._config.hostname,
             platform=self._config.platform,
             environment=self._config.environment,
             worker_version=self._config.worker_version,
-            capabilities=self._config.capabilities,
+            # A copy is not validated again: the server takes a worker with no mode,
+            # and places nothing there.
+            capabilities=self._config.capabilities.model_copy(
+                update={"execution_modes": list(self._modes)}
+            ),
             resources=self._config.resources,
             # What it still runs, so that a reconnect keeps their leases.
             active_execution_ids=list(self._executions.values())[:_MAX_ACTIVE_LEASES],
@@ -574,8 +602,10 @@ class WorkerClient:
     async def _serve_connection(self, transport: WorkerTransport) -> None:
         self._transport = transport
         # At once: what is sent from here on is on this connection.
-        self._artifacts.connected()
+        self._artifacts.connected(planned=self._left_to_renew)
+        self._left_to_renew = False
         self._send_failed = False
+        leave_by: float | None = None  # when renewing the registration
         heartbeat = asyncio.create_task(self._heartbeat_loop(transport))
         try:
             with suppress(_ShutdownRequested):
@@ -586,8 +616,25 @@ class WorkerClient:
                         break
                     if self._send_failed:
                         raise ConnectionError("a job message could not be sent")
+                    # Leave once every job here has started or gone back, and what is
+                    # already on the socket is dealt with. Not after an invalid message:
+                    # the worker is on its way out, and its jobs need this connection.
+                    leaving = (
+                        self._renewing
+                        and not self._unsettled
+                        and self._invalid_message is None
+                    )
+                    now = asyncio.get_running_loop().time()
+                    if leaving and leave_by is None:
+                        leave_by = now + _PENDING_TOTAL_SECONDS
+                    if leaving and leave_by is not None and now >= leave_by:
+                        break
                     try:
-                        raw = await self._receive(transport)
+                        raw = await self._receive(
+                            transport, _PENDING_MESSAGE_SECONDS if leaving else None
+                        )
+                        if raw is None and leaving and not self._wake.is_set():
+                            break  # quiet
                         if raw is not None:
                             await self._handle_server_message(
                                 transport, decode_message(raw)
@@ -603,6 +650,12 @@ class WorkerClient:
         if self._shutdown.is_set() or self._invalid_message is not None:
             await self._wait_for_jobs()
             await self._reject_pending_dispatches(transport)
+        elif self._renewing:
+            self._left_to_renew = True
+            logger.info(
+                "registering again; execution modes: %s",
+                ", ".join(self._modes) or "none",
+            )
 
     def _note_invalid_message(self, error: ProtocolError) -> None:
         """Take no more work, and stop once the running jobs have reported.
@@ -617,16 +670,23 @@ class WorkerClient:
         )
         self._invalid_message = error
 
-    async def _receive(self, transport: WorkerTransport) -> str | None:
+    async def _receive(
+        self, transport: WorkerTransport, seconds: float | None = None
+    ) -> str | None:
         """The next server message, or None if something else needs attention.
 
         A shutdown, a finished job or a failed send sets ``_wake``. A message
-        that has already arrived is returned even so, so that none is lost.
+        that has already arrived is returned even so, so that none is lost. None as
+        well after ``seconds`` without either.
         """
         receiving = asyncio.create_task(transport.recv())
         woken = asyncio.create_task(self._wake.wait())
         try:
-            await asyncio.wait({receiving, woken}, return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait(
+                {receiving, woken},
+                timeout=seconds,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
         finally:
             woken.cancel()
             if not receiving.done():
@@ -738,7 +798,12 @@ class WorkerClient:
             )
         elif len(self._active_leases) >= self._slots:
             reason = "worker max concurrency reached"
+        elif self._renewing:
+            reason = "worker is changing what it offers"
+        elif refusal := self._headed_refusal(dispatch):
+            reason = refusal
         else:
+            self._unsettled.add(dispatch.lease_id)
             self._active_leases[dispatch.lease_id] = dispatch.job_id
             cancel = asyncio.Event()
             self._cancels[
@@ -764,8 +829,26 @@ class WorkerClient:
             correlation_id=dispatch.job_id,
         )
 
+    def _headed_refusal(self, dispatch: JobDispatchPayload) -> str | None:
+        """Why a headed job goes back to the queue. For a worker that offers headed
+        jobs only: any other fails one, which should not have come here."""
+        if (
+            dispatch.execution.mode != "headed"
+            or "headed" not in self._config.capabilities.execution_modes
+        ):
+            return None
+        if "headed" not in self._modes:
+            return "worker does not offer headed jobs at the moment"
+        return self._execution_manager.headed_problem()
+
+    def _settled(self, dispatch: JobDispatchPayload) -> None:
+        self._unsettled.discard(dispatch.lease_id)
+        if self._renewing:
+            self._wake.set()
+
     def _job_ended(self, job: asyncio.Task[None], dispatch: JobDispatchPayload) -> None:
         self._jobs.discard(job)
+        self._settled(dispatch)
         self._active_leases.pop(dispatch.lease_id, None)
         self._cancels.pop(
             (dispatch.job_id, dispatch.dispatch_id, dispatch.lease_id), None
@@ -888,6 +971,12 @@ class WorkerClient:
             # The server has already dealt with the dispatch: nothing to report.
             logger.warning("the server did not grant the run of job %s", dispatch.job_id)
             return
+        # The desktop may have gone since: nothing has begun, so another worker, or
+        # this one later, can still run it.
+        if refusal := self._headed_refusal(dispatch):
+            logger.warning("handing job %s back: %s", dispatch.job_id, refusal)
+            await self._hand_back(dispatch, refusal)
+            return
 
         self._executions[dispatch.lease_id] = execution_id
         if dispatch.trace_id is not None:
@@ -908,6 +997,7 @@ class WorkerClient:
                 correlation_id=dispatch.job_id,
             )
         )
+        self._settled(dispatch)
 
         async def report(percent: int, message: str) -> None:
             # Advisory: a lost progress message must not fail the job.

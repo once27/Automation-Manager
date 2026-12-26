@@ -28,8 +28,8 @@
 # removed there by this elevated script, the service is stopped and the folders are
 # checked for links.
 #
-# Dot-sourcing it defines the functions and runs nothing (check_native.ps1 and
-# check_firewall.ps1 do).
+# Dot-sourcing it defines the functions and runs nothing (check_native.ps1,
+# check_firewall.ps1 and install_headed.ps1 do).
 
 [CmdletBinding(PositionalBinding = $false)]
 param(
@@ -56,6 +56,10 @@ $UvVersion = '0.13.7'
 $PythonVersion = '3.12.16'
 $WrapperUrl = 'https://github.com/winsw/winsw/releases/download/v2.15.0/WinSW.NET462.exe'
 $WrapperSha256 = 'ebe20e08107b2bb0b27125d22aee432018b1a55f33fb2f4d9acc678328d0515b'
+# What Playwright downloads: a service is headless only. install_headed.ps1 has another.
+$BrowserArguments = @('--only-shell', 'chromium')
+# What the messages tell the operator to run.
+$InstallerName = 'install.ps1'
 $ServiceName = 'browserfleet-worker'
 $CheckName = 'browserfleet-check'
 $InstallRoot = Join-Path $env:ProgramFiles 'BrowserFleet'
@@ -445,8 +449,7 @@ function Install-Dependencies([string]$Uv, [string]$Python, [string]$Release) {
             '--package', 'browserfleet-worker', '--no-install-project',
             '--python', $Python, '--no-python-downloads')
         $env:PLAYWRIGHT_BROWSERS_PATH = Join-Path $Release 'browsers'
-        # The worker is headless only.
-        Invoke-Native (Join-Path $Release '.venv\Scripts\python.exe') @('-m', 'playwright', 'install', '--only-shell', 'chromium')
+        Invoke-Native (Join-Path $Release '.venv\Scripts\python.exe') (@('-m', 'playwright', 'install') + $BrowserArguments)
     } finally {
         foreach ($name in $saved.Keys) {
             [Environment]::SetEnvironmentVariable($name, $saved[$name])
@@ -1772,7 +1775,7 @@ function Invoke-Installer([string]$Action, [Collections.IDictionary]$Options = @
         Assert-That ($env:PROCESSOR_ARCHITECTURE -eq 'AMD64') 'only 64-bit Windows (x86_64) is supported, from a 64-bit PowerShell'
         Assert-That (Test-Elevated) 'run it from an elevated PowerShell'
         $lock = Lock-Installer
-        Assert-That ([bool]$lock) 'another install.ps1 is running'
+        Assert-That ([bool]$lock) "another $InstallerName is running"
         try {
             $Leftovers.Clear()
             $Warnings.Clear()
@@ -1788,7 +1791,7 @@ function Invoke-Installer([string]$Action, [Collections.IDictionary]$Options = @
                 foreach ($warning in $Warnings) { Write-Host "WARNING: $warning" }
             }
             if ($Leftovers.Count -gt 0) {
-                Write-Host "ERROR: left behind: $($Leftovers -join '; '). Run install.ps1 again (-Uninstall for an uninstall), after a restart of Windows if it happens again."
+                Write-Host "ERROR: left behind: $($Leftovers -join '; '). Run $InstallerName again (-Uninstall for an uninstall), after a restart of Windows if it happens again."
                 return 1
             }
             return 0

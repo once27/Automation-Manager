@@ -276,6 +276,11 @@ jobs:
       - name: Run a job in a sandboxed Chromium
         run: uv run --directory workers/agent python ../windows/smoke.py
 
+      # Prints the state of this machine's desktop, and fails if it has none to use.
+      - name: Run a headed job on this machine's desktop
+        if: ${{ !cancelled() }}
+        run: uv run --directory workers/agent python ../windows/smoke.py headed
+
   # The firewall rules that keep job pages off cloud metadata services, made,
   # tried, repaired and removed on a throwaway machine, and that job pages do not
   # follow a proxy set in Windows. A job of its own, so that a failure
@@ -332,6 +337,12 @@ jobs:
       - name: Install, check, update, roll back, crash and remove the Windows service
         shell: powershell
         run: powershell -NoProfile -ExecutionPolicy Bypass -File workers/windows/check_native.ps1
+
+      # Also after a failure above: the two installs share nothing but install.ps1.
+      - name: Install, check, update, roll back, kill and remove the headed worker
+        if: success() || failure()
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File workers/windows/check_headed.ps1
 
   dashboard:
     name: Dashboard quality and build

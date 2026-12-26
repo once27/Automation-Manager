@@ -43,13 +43,18 @@ _CLOSE_GRACE_SECONDS = 1  # for the context, and again for the browser
 # under a second. A browser that takes longer is killed, so that a job always ends.
 _CLOSE_SECONDS = 30
 _KILL_SECONDS = 5
+# Clearing what a headed job left on a shared desktop. After a shutdown it goes on
+# by itself if it has not finished.
+_CLEAR_SECONDS = 2
+_CLEAR_GRACE_SECONDS = 0.1
 # How long an interrupted job waits for the browser it was launching, in order to
 # close it before it frees its slot. After that it is closed whenever it comes.
 _LATE_LAUNCH_SECONDS = 5
 
 _NO_DISPLAY_HERE = (
     "this worker cannot run a headed job: it has no display. "
-    'Headed jobs need a worker provisioned as "linux_headed"'
+    'Headed jobs need a worker that offers "headed", provisioned as "linux_headed" '
+    'or "windows_native"'
 )
 _CANCELLED = ("JOB_CANCELLED", "the job was stopped on request")
 
@@ -157,6 +162,10 @@ class ExecutionManager:
         """The ``(name, version)`` pairs this worker will run, for registration."""
         return self._registry.approved()
 
+    def headed_problem(self) -> str | None:
+        """Why a headed job cannot run here right now, or None."""
+        return self._environment.headed_problem()
+
     async def close(self) -> None:
         """Stop the browser runtime once no more jobs will run."""
         await self._environment.stop()
@@ -225,7 +234,8 @@ class ExecutionManager:
                 error=("SESSION_MODE_UNSUPPORTED", "only ephemeral sessions are supported")
             )
 
-        if dispatch.execution.mode == "headed" and not self._environment.supports_headed:
+        headed = dispatch.execution.mode == "headed"
+        if headed and not self._environment.supports_headed:
             # Never run headless, and never on a display this process only inherits.
             return outcome(error=("DISPLAY_UNAVAILABLE", _NO_DISPLAY_HERE))
 
@@ -272,6 +282,8 @@ class ExecutionManager:
                         captures, self._environment.browser_proxies()
                     )
                     traces_dir = await trace.prepare()
+                if headed:  # not part of the launch, whose time is reported
+                    await self._environment.clear_shared_desktop()
                 launch = begin_step("browser_launch")
                 await self._environment.start()
                 # Its own task: interrupted, the driver may still finish the launch,
@@ -279,7 +291,7 @@ class ExecutionManager:
                 launching = asyncio.create_task(
                     self._environment.launch_browser(
                         browser_name=dispatch.execution.browser,
-                        headless=dispatch.execution.mode == "headless",
+                        headless=not headed,
                         traces_dir=traces_dir,
                     )
                 )
@@ -392,8 +404,18 @@ class ExecutionManager:
                 closing.done(ok=await self._close_browser(context, browser, shutdown))
             elif launching is not None:
                 await self._close_late_browser(launching, shutdown)
+            if headed and launching is not None:
+                await self._clear_shared_desktop(shutdown)
             if trace is not None:
                 await trace.clean(shutdown)
+
+    async def _clear_shared_desktop(self, shutdown: asyncio.Event | None) -> None:
+        """Once the job's browser has gone; its failure does not cost the outcome."""
+        clearing = asyncio.create_task(self._environment.clear_shared_desktop())
+        if await finishes_in_time(
+            clearing, shutdown, _CLEAR_GRACE_SECONDS, _CLEAR_SECONDS
+        ) and (error := clearing.exception()):
+            logger.warning("could not clear the desktop after a job: %s", error)
 
     async def _close_late_browser(
         self, launching: asyncio.Task[Browser], shutdown: asyncio.Event | None
