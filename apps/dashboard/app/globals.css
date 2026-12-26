@@ -760,6 +760,87 @@
     font-size: 11px;
   }
 
+  /* Job page: what happened, and its steps */
+  .good {
+    background: linear-gradient(100deg, var(--ok-bg), var(--card) 70%);
+  }
+  .told {
+    margin: 2px 0 6px;
+    font-size: 21px;
+    font-weight: 650;
+    line-height: 1.35;
+    letter-spacing: -0.015em;
+    overflow-wrap: anywhere;
+  }
+  .lead {
+    max-width: 62ch;
+    font-size: 15px;
+  }
+  /* The accent colour is under 4.5:1 on the light alert. The line under a link stays. */
+  .lead a {
+    color: var(--fg);
+  }
+  .try {
+    margin-top: 12px;
+    padding-left: 18px;
+    list-style: disc;
+  }
+  .try li {
+    margin: 3px 0;
+  }
+  .quote {
+    margin-top: 14px;
+    padding: 9px 12px;
+    border-radius: 8px;
+    background: var(--soft);
+    font-size: 12.5px;
+    overflow-wrap: anywhere;
+  }
+  .quote code {
+    padding: 0;
+  }
+  .steps li {
+    display: grid;
+    grid-template-columns: 26px minmax(0, 1fr) auto;
+    gap: 8px;
+    padding: 9px 0;
+    border-bottom: 1px solid var(--line);
+    overflow-wrap: anywhere;
+  }
+  .steps li:last-child {
+    border-bottom: 0;
+  }
+  .steps .sub {
+    white-space: normal;
+  }
+  .steps .t {
+    color: var(--muted);
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+  }
+  .ic {
+    display: grid;
+    place-items: center;
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    background: var(--ok-bg);
+    color: var(--ok);
+    font-size: 12px;
+    font-weight: 700;
+  }
+  .ic.x {
+    background: var(--bad-bg);
+    color: var(--bad);
+  }
+  .ic.o {
+    background: var(--soft);
+    color: var(--muted);
+  }
+  .tech > summary {
+    font-weight: 600;
+  }
+
   /* Alerts and problems */
   .alert {
     border-color: var(--bad);

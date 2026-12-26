@@ -85,6 +85,8 @@ const TEXT = [
   ...["ok", "info", "warn", "bad"].map((tone) => [tone, "card"]),
   ["fg", "bad-bg"],
   ["muted", "bad-bg"],
+  ["fg", "ok-bg"],
+  ["muted", "ok-bg"],
   ["on-accent", "accent"],
   ["on-accent", "bad"],
 ];

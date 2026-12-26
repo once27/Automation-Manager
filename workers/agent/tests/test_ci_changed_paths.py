@@ -30,6 +30,7 @@ changed_paths = _load()
     [
         (["README.md", "docs/a.md"], False, False),
         (["apps/api/browserfleet_api/jobs/service.py"], False, False),
+        (["apps/api/browserfleet_api/jobs/categories.py"], False, True),
         (
             ["apps/api/tests/test_phase2_api.py", "apps/api/migrations/versions/x.py"],
             False,

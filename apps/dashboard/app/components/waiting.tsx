@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { formatDuration, isUuid, secondsSince, shortId } from "../lib/format";
+import { formatDuration, isUuid, secondsSince, shortId, statusWord } from "../lib/format";
 import type { JobSummary } from "../lib/types";
 import { Badge } from "./ui/badge";
 import { Card } from "./ui/card";
@@ -36,7 +36,7 @@ export function Waiting({
                 <span className="mono">{shortId(oldest.id)}</span>
               )}{" "}
               · <Value value={oldest.workflow_name} /> <Value value={oldest.workflow_version} />{" "}
-              <Badge>QUEUED</Badge>
+              <Badge>{statusWord("QUEUED")}</Badge>
             </p>
           </>
         ) : (

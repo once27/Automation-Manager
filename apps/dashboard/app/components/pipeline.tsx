@@ -1,19 +1,20 @@
+import { statusWord } from "../lib/format";
 import type { JobState } from "../lib/types";
 import { Card } from "./ui/card";
 
-const STAGES: Array<{ state: JobState; text: string; tone: string }> = [
-  { state: "QUEUED", text: "Queued", tone: "text-muted" },
-  { state: "DISPATCHED", text: "Dispatched", tone: "text-info" },
-  { state: "RUNNING", text: "Running", tone: "text-info" },
-  { state: "SUCCEEDED", text: "Succeeded", tone: "text-ok" },
+const STAGES: Array<{ state: JobState; tone: string }> = [
+  { state: "QUEUED", tone: "text-muted" },
+  { state: "DISPATCHED", tone: "text-info" },
+  { state: "RUNNING", tone: "text-info" },
+  { state: "SUCCEEDED", tone: "text-ok" },
 ];
 
-const EXITS: Array<{ state: JobState; text: string; tone: string }> = [
-  { state: "FAILED", text: "failed", tone: "text-bad" },
-  { state: "TIMED_OUT", text: "timed out", tone: "text-bad" },
-  { state: "CANCEL_REQUESTED", text: "cancel requested", tone: "text-warn" },
-  { state: "RETRY_PENDING", text: "retry pending", tone: "text-warn" },
-  { state: "CANCELLED", text: "cancelled", tone: "text-muted" },
+const EXITS: Array<{ state: JobState; tone: string }> = [
+  { state: "FAILED", tone: "text-bad" },
+  { state: "TIMED_OUT", tone: "text-bad" },
+  { state: "CANCEL_REQUESTED", tone: "text-warn" },
+  { state: "RETRY_PENDING", tone: "text-warn" },
+  { state: "CANCELLED", tone: "text-muted" },
 ];
 
 /** Jobs by state: the normal path as a pipeline, every other state listed beside it. */
@@ -29,20 +30,20 @@ export function Pipeline({
         <span className="muted">all jobs right now</span>
       </div>
       <div className="pipe">
-        {STAGES.map(({ state, text, tone }, index) => (
+        {STAGES.map(({ state, tone }, index) => (
           <div key={state} className="contents">
             {index > 0 ? <div className="flow" aria-hidden="true" /> : null}
             <div className={`stage ${tone}`}>
-              <span className="eyebrow">{text}</span>
+              <span className="eyebrow">{statusWord(state)}</span>
               <b data-testid={`job-count-${state}`}>{counts[state]}</b>
             </div>
           </div>
         ))}
       </div>
       <div className="exits">
-        {EXITS.map(({ state, text, tone }) => (
+        {EXITS.map(({ state, tone }) => (
           <span key={state} className={tone}>
-            <b data-testid={`job-count-${state}`}>{counts[state]}</b> {text}
+            <b data-testid={`job-count-${state}`}>{counts[state]}</b> {statusWord(state)?.toLowerCase()}
           </span>
         ))}
         <span className="text-muted">

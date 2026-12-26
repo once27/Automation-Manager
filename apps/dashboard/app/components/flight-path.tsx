@@ -1,18 +1,18 @@
-import Link from "next/link";
 import { Fragment } from "react";
 import type { FlightPath, Lane, Segment } from "../lib/flight-path";
-import { formatDuration, formatUtc, isUuid, shortId } from "../lib/format";
+import { formatDuration, formatUtc } from "../lib/format";
+import { WorkerName, type WorkerNames } from "./worker-name";
 
 // A label is written inside a segment only when the segment is at least this share of the timeline.
 const WAIT_LABEL = 12;
 const RAN_LABEL = 15;
-const LOST_LABEL = 25;
+const LONG_LABEL = 25;
 
 function laneText(lane: Lane, segment: Segment): string {
   if (segment.kind === "lost") return "never started";
   if (segment.kind === "handoff") return "waiting to start";
   if (segment.kind === "run") return "running";
-  return lane.ran === null ? "ran" : `ran ${formatDuration(lane.ran)}`;
+  return lane.ran === null ? "ran, for how long is not known" : `ran ${formatDuration(lane.ran)}`;
 }
 
 function Bar({
@@ -34,20 +34,20 @@ function axisTime(value: number, dated: boolean): string {
   return text.slice(dated ? 0 : 11, 19);
 }
 
-/** The queue lane and one lane per attempt, on one time axis. The attempts table is the same in text. */
-export function FlightChart({ path }: Readonly<{ path: FlightPath }>) {
+/** The waiting lane and one lane per attempt, on one time axis. The attempts table is the same in text. */
+export function FlightChart({ path, names }: Readonly<{ path: FlightPath; names: WorkerNames }>) {
   const dated = new Date(path.start).toISOString().slice(0, 10) !== new Date(path.end).toISOString().slice(0, 10);
   return (
     <>
       <div className="track">
-        <span className="muted">Queue</span>
+        <span className="muted">Waiting</span>
         <div className="lane">
           {path.queue.map((segment, index) => (
             <Bar
               key={index}
               segment={segment}
               text={formatDuration(segment.seconds)}
-              title={`queued ${formatDuration(segment.seconds)}`}
+              title={`waited ${formatDuration(segment.seconds)}`}
               inside={segment.width >= WAIT_LABEL}
             />
           ))}
@@ -55,14 +55,14 @@ export function FlightChart({ path }: Readonly<{ path: FlightPath }>) {
         {path.lanes.map((lane) => {
           // The last segment is the one that says what happened to the attempt.
           const main = lane.segments.at(-1);
-          const inside = main !== undefined && main.width >= (main.kind === "lost" ? LOST_LABEL : RAN_LABEL);
+          const inside = main !== undefined && main.width >= (main.kind === "lost" || lane.ran === null ? LONG_LABEL : RAN_LABEL);
           return (
             <Fragment key={lane.id}>
               <span>
                 {lane.number === null ? "Attempt" : `Attempt ${lane.number}`}
-                {lane.workerId !== null && isUuid(lane.workerId) ? (
+                {lane.workerId !== null ? (
                   <span className="sub">
-                    on <Link href={`/workers/${lane.workerId}`}>{shortId(lane.workerId)}</Link>
+                    on <WorkerName id={lane.workerId} names={names} />
                   </span>
                 ) : null}
               </span>
@@ -88,7 +88,7 @@ export function FlightChart({ path }: Readonly<{ path: FlightPath }>) {
         </div>
       </div>
       {path.hiddenLanes > 0 ? (
-        <p className="note">{`Only the last ${path.lanes.length} attempts are drawn; the table below has all of them.`}</p>
+        <p className="note">{`Only the last ${path.lanes.length} attempts are drawn; the attempts table under “Technical details” has all of them.`}</p>
       ) : null}
     </>
   );

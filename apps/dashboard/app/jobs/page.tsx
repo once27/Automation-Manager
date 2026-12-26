@@ -8,7 +8,7 @@ import { buttonVariants } from "../components/ui/button";
 import { Ratio, Value } from "../components/value";
 import { apiGet } from "../lib/api";
 import { reasonLabel } from "../lib/fleet";
-import { currentTimeMs, isMissing, isUuid, pageSlice, parseOffset, secondsBetween, shortId } from "../lib/format";
+import { currentTimeMs, isMissing, isUuid, pageSlice, parseOffset, secondsBetween, shortId, statusWord } from "../lib/format";
 import { parseJobPage } from "../lib/guards";
 import { JOB_STATES } from "../lib/types";
 
@@ -62,7 +62,7 @@ export default async function JobsPage({ searchParams }: PageProps<"/jobs">) {
           </Link>
           {JOB_STATES.map((state) => (
             <Link key={state} href={href(state, family, 0)} aria-current={status === state ? "page" : undefined}>
-              {state}
+              {statusWord(state)}
             </Link>
           ))}
         </nav>
@@ -83,7 +83,7 @@ export default async function JobsPage({ searchParams }: PageProps<"/jobs">) {
         ) : (
           "Newest first."
         )}{" "}
-        {status ? `Filtered to ${status}.` : "All shows every state, including any this dashboard does not list."}
+        {status ? `Only this state: ${statusWord(status)}.` : "All shows every state, including any this dashboard does not list."}
       </p>
       {statusIgnored ? (
         <p className="note" role="status" data-testid="status-ignored">

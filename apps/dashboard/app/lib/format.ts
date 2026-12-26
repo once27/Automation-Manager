@@ -142,6 +142,27 @@ export function statusTone(status: string | null, kind: StatusKind): Tone {
   return status !== null && Object.hasOwn(TONES[kind], status) ? TONES[kind][status] : "unknown";
 }
 
+const JOB_WORDS: Record<string, string> = {
+  QUEUED: "Waiting",
+  DISPATCHED: "Sent to worker",
+  RUNNING: "Running",
+  CANCEL_REQUESTED: "Stopping",
+  RETRY_PENDING: "Waiting to retry",
+  SUCCEEDED: "Succeeded",
+  FAILED: "Failed",
+  CANCELLED: "Cancelled",
+  TIMED_OUT: "Timed out",
+  // Only an attempt can be in these.
+  REJECTED: "Handed back",
+  EXPIRED: "Not accepted",
+  LOST: "Worker lost",
+};
+
+/** A job's or an attempt's state in words. An unknown one, and a worker's status, stay as the API sent them. */
+export function statusWord(status: string | null, kind: StatusKind = "job"): string | null {
+  return status !== null && kind === "job" && Object.hasOwn(JOB_WORDS, status) ? JOB_WORDS[status] : status;
+}
+
 /** "2026-12-15 10:00:00 UTC", or null when the value is not a parsable ISO timestamp. */
 export function formatUtc(iso: unknown): string | null {
   if (typeof iso !== "string" || !/^\d{4}-\d{2}-\d{2}/.test(iso)) return null;
@@ -158,6 +179,12 @@ export function formatDuration(seconds: number): string {
   if (total < 3600) return `${Math.floor(total / 60)}m ${total % 60}s`;
   if (total < 86400) return `${Math.floor(total / 3600)} h ${Math.floor((total % 3600) / 60)} min`;
   return `${Math.floor(total / 86400)} d ${Math.floor((total % 86400) / 3600)} h`;
+}
+
+/** As `formatDuration`, but never "0 s": `inText` is for the middle of a sentence. */
+export function shortDuration(seconds: number, inText = false): string {
+  if (seconds >= 0 && seconds < 1) return inText ? "less than a second" : "< 1 s";
+  return formatDuration(seconds);
 }
 
 /**

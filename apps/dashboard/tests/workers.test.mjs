@@ -232,7 +232,7 @@ test("the worker detail lists the jobs the worker holds now, each linking to its
   assert.equal(status, 200);
   assert.deepEqual(jobRequests(before), [ACTIVE_JOBS_REQUEST]);
   assert.deepEqual(linkedJobs(body), [JOB_ID, cancelling, unnamed], "a job on another worker is not listed");
-  assert.deepEqual(testids(body, "job-status"), ["RUNNING", "CANCEL_REQUESTED", "DISPATCHED"]);
+  assert.deepEqual(testids(body, "job-status"), ["Running", "Stopping", "Sent to worker"]);
   assert.match(body, /<caption>Active jobs<\/caption>/);
   assert.deepEqual(
     [...body.matchAll(/<th scope="col">([^<]*)<\/th>/g)].map((match) => match[1]),

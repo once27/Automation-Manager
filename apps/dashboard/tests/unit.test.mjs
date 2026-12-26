@@ -1,6 +1,7 @@
 // Pure modules, loaded straight from the TypeScript sources (Node strips the types). They must not import
 // each other at runtime, which is also why these tests need no Next.js server and run in about a second.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
   PLACEHOLDER,
@@ -19,9 +20,11 @@ import {
   relative,
   secondsBetween,
   secondsSince,
+  shortDuration,
   shortId,
   show,
   statusTone,
+  statusWord,
 } from "../app/lib/format.ts";
 import { sendsKeyInClear } from "../app/lib/api-address.ts";
 import { LANE_CAP, finishedAfter, flightPath } from "../app/lib/flight-path.ts";
@@ -50,6 +53,7 @@ import {
   parseWorkflowDetail,
 } from "../app/lib/guards.ts";
 import { REFRESH_INTERVAL_MS, createRefresher, startAutoRefresh } from "../app/lib/refresh-logic.ts";
+import { ERROR_SENTENCES, ranSeconds, tellStory } from "../app/lib/story.ts";
 import { JOB_STATES, WORKER_STATUSES } from "../app/lib/types.ts";
 import { jobStats } from "./support/fake-api.mjs";
 
@@ -747,6 +751,263 @@ test("only the last attempts get a lane", () => {
   assert.equal(path.lanes.length, 10);
   assert.equal(path.hiddenLanes, 3);
   assert.equal(path.lanes[0].id, "a3");
+});
+
+test("a lost run has no duration: its two times come from two clocks", () => {
+  const events = [
+    ev(0, "job.queued", "QUEUED"),
+    ev(10, "job.dispatched", "DISPATCHED", "a1"),
+    ev(20, "job.started", "RUNNING", "a1"),
+    ev(90, "job.failed", "FAILED", "a1"),
+  ];
+  const lost = { ...att("a1", 1, 20, 90, "WORKER_LOST"), status: "LOST" };
+  assert.equal(flightPath(events, [lost], "FAILED", NOW).lanes[0].ran, null);
+  assert.equal(ranSeconds(lost), null);
+  assert.equal(ranSeconds({ ...lost, status: "FAILED" }), 70);
+  assert.equal(ranSeconds({ ...lost, status: "FAILED", finished_at: at(10) }), null);
+});
+
+test("job states are in words, and an unknown one and a worker's status stay as sent", () => {
+  assert.deepEqual(JOB_STATES.map((state) => statusWord(state)), [
+    "Waiting",
+    "Sent to worker",
+    "Running",
+    "Stopping",
+    "Waiting to retry",
+    "Succeeded",
+    "Failed",
+    "Cancelled",
+    "Timed out",
+  ]);
+  for (const other of ["BRAND_NEW", "constructor", "", null]) assert.equal(statusWord(other), other);
+  for (const status of WORKER_STATUSES) assert.equal(statusWord(status, "worker"), status);
+  assert.deepEqual([0, 0.99, 1, 252].map((seconds) => shortDuration(seconds)), ["< 1 s", "< 1 s", "1 s", "4m 12s"]);
+  assert.equal(shortDuration(0.2, true), "less than a second");
+});
+
+/** A job of one attempt: waited 2 s, was accepted within a second, and ended at 11 s. */
+const run = (ending, { code = null, message = null, attempt = {}, progress = true, closing = {}, status, max = 1 } = {}) => {
+  const last = ev(11, ending, status, "a1");
+  Object.assign(last.payload, closing);
+  const progressed = (seconds, text) => ({ ...ev(seconds, "job.progress", undefined, "a1"), payload: { percent: 50, message: text } });
+  return {
+    status,
+    maxAttempts: max,
+    attempts: [{ ...att("a1", 1, 3603, 3611, code), status, error_message: message, outcome_unknown: false, ...attempt }],
+    allAttempts: true,
+    events: [
+      ev(0, "job.queued", "QUEUED"),
+      ev(2, "job.dispatched", "DISPATCHED", "a1"),
+      ev(2.4, "job.accepted", undefined, "a1"),
+      ev(3, "job.started", "RUNNING", "a1"),
+      ...(progress ? [progressed(4, "browser ready"), progressed(4, "running workflow")] : []),
+      last,
+    ],
+    now: NOW + 60_000,
+    words: (seconds) => shortDuration(seconds, true),
+  };
+};
+const leadOf = (story) => story.lead.map((piece) => (typeof piece === "string" ? piece : `<${piece.worker}>`)).join("");
+const stepsOf = (story) => story.steps.map(({ mark, text, note, seconds }) => [mark, text, note ?? null, seconds]);
+const NOT_FOUND = "demo workflow failed: Page.goto: net::ERR_NAME_NOT_RESOLVED";
+
+test("a failed job is told as in the approved design", () => {
+  const story = tellStory(run("job.failed", { status: "FAILED", code: "WORKFLOW_ERROR", message: NOT_FOUND }));
+  assert.equal(story.tone, "bad");
+  assert.equal(story.told, "The page could not be opened: no server was found under its name.");
+  assert.equal(
+    leadOf(story),
+    "The job waited 2 s and then ran for 8 s on <worker-a1>. The browser started normally. The run failed while the workflow was opening a page. This was its only allowed run.",
+  );
+  assert.equal(story.advice.length, 2);
+  assert.deepEqual(story.reported, { by: "worker", code: "WORKFLOW_ERROR", message: NOT_FOUND });
+  assert.deepEqual(stepsOf(story), [
+    ["done", "Waited for a free worker", null, 2],
+    ["done", "Sent to", "the worker accepted it", 0.4],
+    ["done", "Browser started", null, 1],
+    ["failed", "Workflow ran, and failed", "while opening a page", 7],
+    ["none", "Result", "none, because the workflow failed", null],
+  ]);
+  assert.deepEqual([story.endedAt, story.ranSeconds, story.runningSeconds], [at(11), 8, null]);
+});
+
+test("a succeeded job is told as in the approved design", () => {
+  const story = tellStory(run("job.completed", { status: "SUCCEEDED" }));
+  assert.equal(story.tone, "good");
+  assert.equal(story.told, "The workflow finished and returned a result.");
+  assert.equal(
+    leadOf(story),
+    "The job waited 2 s and then ran for 8 s on <worker-a1>. The browser started normally. It worked on the first attempt.",
+  );
+  assert.deepEqual(stepsOf(story).slice(-2), [["done", "Workflow ran", null, 7], ["done", "Result saved", null, null]]);
+  assert.equal(story.reported, null);
+});
+
+test("every error code of the API has a sentence, and no sentence is for a code it does not have", () => {
+  const source = readFileSync(new URL("../../api/browserfleet_api/jobs/categories.py", import.meta.url), "utf8");
+  const codes = [...source.matchAll(/^    "([A-Z_]+)": ErrorCategory\./gm)].map((match) => match[1]);
+  assert(codes.length > 10, "the codes are found");
+  assert.deepEqual(Object.keys(ERROR_SENTENCES).sort(), codes.sort());
+  for (const code of codes) {
+    const story = tellStory(run("job.failed", { status: "FAILED", code }));
+    assert.equal(story.told, ERROR_SENTENCES[code], code);
+  }
+});
+
+test("known reasons of a workflow failure are told, and anything else only as the worker's words", () => {
+  const told = (message) => tellStory(run("job.failed", { status: "FAILED", code: "WORKFLOW_ERROR", message })).told;
+  for (const [message, expected] of [
+    ["Page.goto: net::ERR_CONNECTION_REFUSED", /its server refused the connection/],
+    ["x: Page.goto: net::ERR_CERT_DATE_INVALID", /certificate/],
+    ["x: Page.goto: TimeoutError", /^The page did not load in time\.$/],
+    ["x: Locator.click: TimeoutError", /^Something on the page was not there, or not ready, in time\.$/],
+    ["x: TimeoutError", /^A step of the workflow did not finish in time\.$/],
+    ["x: Page.goto: invalid URL", /its address is not valid/],
+    ["'url' must be an http or https address", /not a web address/],
+  ]) {
+    assert.match(told(message), expected, message);
+  }
+  for (const message of [null, "", "net::ERR_BRAND_NEW", "net::ERR_constructor", "x: Page.goto: net::ERR_TO_STRING", "<b>TimeoutError"]) {
+    assert.equal(told(message), "The workflow reported a failure.", String(message));
+  }
+  for (const code of ["BRAND_NEW", "constructor", "__proto__"]) {
+    const story = tellStory(run("job.failed", { status: "FAILED", code, message: "words" }));
+    assert.equal(story.told, "The run ended with an error this page does not know.");
+    assert.deepEqual(story.reported, { by: "worker", code, message: "words" });
+  }
+});
+
+test("a report that is missing leaves its step out, and is not taken for a browser that did not start", () => {
+  const story = tellStory(run("job.failed", { status: "FAILED", code: "EXECUTION_ERROR", progress: false }));
+  assert.equal(story.told, "The run failed before the worker reported that the browser was ready.");
+  assert.deepEqual(story.steps.map((step) => step.text), ["Waited for a free worker", "Sent to", "Result"]);
+  assert.equal(tellStory(run("job.failed", { status: "FAILED", code: "EXECUTION_ERROR" })).told, ERROR_SENTENCES.EXECUTION_ERROR);
+
+  // The API records no progress while a cancel is pending.
+  const input = run("job.failed", { status: "FAILED", code: "EXECUTION_ERROR", progress: false });
+  const events = input.events.toSpliced(-1, 0, ev(5, "job.cancel_requested", "CANCEL_REQUESTED"));
+  assert.equal(tellStory({ ...input, events }).told, ERROR_SENTENCES.EXECUTION_ERROR);
+  const stopping = tellStory({ ...input, status: "CANCEL_REQUESTED", events: events.slice(0, -1) });
+  assert.equal(stopping.steps.at(-1).text, "Run is being stopped");
+  const going = tellStory({ ...input, status: "RUNNING", events: input.events.slice(0, -1) });
+  assert.deepEqual(stepsOf(going).at(-1).slice(0, 3), ["open", "Run is going on", "the worker has not reported yet that the browser is ready"]);
+});
+
+test("a lost worker: no duration is made up, and a late answer is told beside the job's own end", () => {
+  const lost = { status: "FAILED", code: "WORKER_LOST", closing: { error_code: "WORKER_LOST" } };
+  const story = tellStory(run("job.failed", { ...lost, attempt: { status: "LOST", outcome_unknown: true } }));
+  assert.equal(story.told, "Its worker stopped answering. What the run had done is not known.");
+  assert.equal(story.ranSeconds, null);
+  assert.match(leadOf(story), /then ran on <worker-a1>\. How long it ran is not known\./);
+  assert.match(leadOf(story), /Part of the work may already have been done\./);
+  assert.equal(story.reported.by, "server");
+
+  const late = tellStory(run("job.failed", { ...lost, code: null, attempt: { status: "SUCCEEDED" } }));
+  assert.equal(late.told, ERROR_SENTENCES.WORKER_LOST);
+  assert.match(leadOf(late), /reported later that this run had finished its work\. The job itself stays failed\./);
+  assert.deepEqual(late.reported, { by: "server", code: "WORKER_LOST", message: null });
+  const waiting = { ...lost, status: "RETRY_PENDING", code: null, attempt: { status: "SUCCEEDED" } };
+  assert.match(leadOf(tellStory(run("job.retry_scheduled", waiting))), /The job itself still waits to be tried again\./);
+
+  // The worker never said that it began.
+  const silent = tellStory(run("job.failed", { ...lost, attempt: { status: "LOST", started_at: null, outcome_unknown: true } }));
+  assert.match(leadOf(silent), /was then allowed to begin on <worker-a1>\. Whether it began is not known\./);
+  assert.doesNotMatch(leadOf(silent), /\bran\b/);
+});
+
+test("a lost run that its worker hands back later never began, and is not back in the queue", () => {
+  const attempt = { status: "REJECTED", started_at: null };
+  const handedBack = { code: "DISPATCH_REJECTED", message: "no grant arrived", progress: false, closing: { error_code: "WORKER_LOST" }, attempt };
+  for (const [status, ending] of [["FAILED", "job.failed"], ["CANCELLED", "job.cancelled"], ["RETRY_PENDING", "job.retry_scheduled"]]) {
+    const story = tellStory(run(ending, { ...handedBack, status }));
+    assert.match(leadOf(story), /The worker reported later that it never began\./, status);
+    assert.doesNotMatch(`${story.told} ${leadOf(story)}`, /queue|not known|may already/, status);
+    assert.equal(story.steps[1].note, "it reported later that the job never began there");
+  }
+});
+
+test("a job that ends while it waits is not explained by an older run", () => {
+  const failed = run("job.retry_scheduled", { status: "RETRY_PENDING", code: "WORKFLOW_ERROR", message: NOT_FOUND });
+  const pending = tellStory(failed);
+  assert.equal(pending.told, "The job waits to be tried again.");
+  assert.match(leadOf(pending), /no server was found under its name\.$/);
+  assert.deepEqual(stepsOf(pending).at(-1), ["open", "Waiting to be tried again", null, 49]);
+
+  const overdue = ev(40, "job.timed_out", "TIMED_OUT");
+  overdue.payload.error_code = "DEADLINE_PASSED";
+  const deadline = tellStory({ ...failed, status: "TIMED_OUT", events: [...failed.events, ev(20, "job.retry_ready", "QUEUED"), overdue] });
+  assert.equal(deadline.told, "Its deadline passed before it could be tried again.");
+  const before = "It had run before, on <worker-a1>. How that ended: The page could not be opened: no server was found under its name.";
+  assert.equal(leadOf(deadline), `It waited 20 s and was not sent to a worker in that time. ${before}`);
+  assert.equal(deadline.steps.at(-1).note, "none, because it was not run again");
+  assert.deepEqual([deadline.ranSeconds, deadline.reported], [null, { by: "server", code: "DEADLINE_PASSED", message: null }]);
+
+  const cancelled = tellStory({ ...failed, status: "CANCELLED", events: [...failed.events, ev(20, "job.cancelled", "CANCELLED")] });
+  assert.equal(cancelled.told, "It was cancelled while it waited to be tried again.");
+  assert.equal(leadOf(cancelled), before, "it was not in the queue, so no waiting time is made up");
+  assert.equal(cancelled.steps[0].text, "Waited to be tried again");
+  assert.equal(cancelled.reported, null);
+
+  const refused = ev(21, "job.failed", "FAILED");
+  refused.payload.error_code = "JOB_NOT_DISPATCHABLE";
+  const attempts = [{ ...failed.attempts[0], outcome_unknown: true }];
+  const unsent = tellStory({ ...failed, attempts, status: "FAILED", events: [...failed.events, ev(20, "job.retry_ready", "QUEUED"), refused] });
+  assert.match(unsent.told, /could not be sent to a worker again\.$/);
+  assert.match(leadOf(unsent), /It had run before, .* Part of the work may already have been done\.$/);
+
+  // Sent out again, but not begun: the run before is still told.
+  const second = { ...att("a2", 2, null, 3640, "CANCELLED_BEFORE_START"), status: "CANCELLED", outcome_unknown: false };
+  const again = tellStory({
+    ...failed,
+    status: "CANCELLED",
+    attempts: [...attempts, second],
+    events: [...failed.events, ev(20, "job.retry_ready", "QUEUED"), ev(30, "job.dispatched", "DISPATCHED", "a2"), ev(40, "job.cancelled", "CANCELLED", "a2")],
+  });
+  assert.equal(again.told, "It was cancelled before its workflow started again.");
+  assert.match(leadOf(again), /^Attempt 2 waited 10 s and was sent to <worker-a2>, but its workflow did not start there\. It had run before, on <worker-a1>\./);
+  assert.match(leadOf(again), /may already have been done/);
+
+  // Without the events, the latest attempt is only believed if its code can have ended the job.
+  const unsure = tellStory({ ...failed, status: "TIMED_OUT", events: null });
+  assert.deepEqual([unsure.told, unsure.steps, unsure.reported], ["It ran out of time.", null, null]);
+});
+
+test("a cancel before the start, a job that goes on and a job that never left the queue", () => {
+  const before = tellStory(
+    run("job.cancelled", { status: "CANCELLED", code: "CANCELLED_BEFORE_START", progress: false, attempt: { started_at: null } }),
+  );
+  assert.equal(before.told, ERROR_SENTENCES.CANCELLED_BEFORE_START);
+  assert.match(leadOf(before), /was sent to <worker-a1>, but its workflow did not start there\./);
+  assert.equal(before.ranSeconds, null);
+
+  const { events, ...rest } = run("job.failed", { status: "FAILED" });
+  const running = tellStory({ ...rest, status: "RUNNING", events: events.slice(0, -1) });
+  assert.deepEqual([running.told, running.runningSeconds, running.ranSeconds], ["The job is running.", 57, null]);
+  assert.deepEqual(stepsOf(running).at(-1), ["open", "Workflow is running", null, 56]);
+
+  const refused = ev(5, "job.failed", "FAILED");
+  refused.payload.error_code = "JOB_NOT_DISPATCHABLE";
+  const never = tellStory({ ...rest, attempts: [], events: [events[0], refused] });
+  assert.equal(never.told, ERROR_SENTENCES.JOB_NOT_DISPATCHABLE);
+  assert.doesNotMatch(leadOf(never), /before/);
+  assert.deepEqual(never.steps.map((step) => step.text), ["Could not be sent to a worker", "Result"]);
+});
+
+test("a story is told from nothing, and hostile text selects nothing", () => {
+  const nothing = { maxAttempts: null, attempts: [], allAttempts: true, events: [], now: NOW, words: String };
+  for (const status of [...JOB_STATES, null, "BRAND_NEW", "__proto__"]) {
+    const story = tellStory({ ...nothing, status });
+    assert(story.told.length > 0, String(status));
+    assert.equal(story.told.includes("BRAND_NEW"), false);
+    assert(tellStory({ ...nothing, status, events: null, attempts: null, allAttempts: false }).told.length > 0);
+  }
+  assert.equal(tellStory({ ...nothing, status: "FAILED" }).told, "The job failed. No error details are recorded for this job.");
+  const story = tellStory({
+    ...nothing,
+    status: "FAILED",
+    events: [ev(0, "job.dispatched", "constructor", "x"), ev(null, "job.failed", "FAILED", "__proto__")],
+  });
+  assert.deepEqual([story.ranSeconds, story.endedAt], [null, null]);
 });
 
 test("parseEvent keeps the attempt id as text or nothing", () => {
