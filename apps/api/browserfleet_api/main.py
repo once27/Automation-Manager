@@ -52,6 +52,7 @@ from browserfleet_api.workers.pools_router import router as worker_pools_router
 from browserfleet_api.workers.router import router as workers_router
 from browserfleet_api.workers.screenshots import ScreenshotChecks
 from browserfleet_api.workers.service import expire_worker_leases
+from browserfleet_api.workers.usage_history import run_round, run_usage_history
 from browserfleet_api.workflows import router as workflows_router
 
 _WORKER_LEASE_SWEEP_INTERVAL_SECONDS = 15
@@ -123,6 +124,9 @@ async def lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
             interval_seconds=_WORKER_LEASE_SWEEP_INTERVAL_SECONDS,
         )
     )
+    usage_history_task = asyncio.create_task(
+        run_usage_history(partial(run_round, application.state.session_factory))
+    )
     artifact_clean_up: CleanUpThread | None = None
     if application.state.artifact_store is not None:
         log_retention_default()
@@ -144,6 +148,9 @@ async def lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
         expiry_task.cancel()
         with suppress(asyncio.CancelledError):
             await expiry_task
+        usage_history_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await usage_history_task
         await application.state.screenshot_checks.close()
         await application.state.job_artifacts.close()
         engine.dispose()
