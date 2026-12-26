@@ -47,7 +47,7 @@ from browserfleet_worker.environments.windows_native import (
 )
 from playwright.async_api import Browser, BrowserContext
 from playwright.async_api import Error as PlaywrightError
-from smoke import UNTRUSTED, integrity_level
+from smoke import UNTRUSTED, integrity_level, settled_levels
 
 # Everything the worker imports to run: a release that cannot start fails here,
 # though opening a browser needs little of it.
@@ -104,7 +104,7 @@ async def _read_sandbox(environment: BrowserEnvironment, headed: bool) -> list[i
             browser = await _launch(environment, headed)
             context = await environment.create_context(browser)
             await (await context.new_page()).set_content("<p>check</p>")
-            return renderer_levels()  # while the page is open
+            return await settled_levels(renderer_levels)  # while the page is open
     finally:
         if browser is not None:
             await close_checked_browser(environment, browser)

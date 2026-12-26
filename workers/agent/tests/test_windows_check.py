@@ -109,6 +109,25 @@ def test_check_passes_when_every_renderer_is_untrusted(
     assert environment.closed and environment.stopped
 
 
+@pytest.mark.parametrize("settles", [True, False])
+def test_check_waits_for_a_renderer_that_is_still_starting(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], settles: bool
+) -> None:
+    check = _load()
+    readings = [[0, 0x1000, 0], [0, 0x1000, 0]]
+
+    def read() -> list[int]:
+        return readings.pop() if readings else [0, 0 if settles else 0x1000, 0]
+
+    monkeypatch.setattr(check, "renderer_levels", read)
+    monkeypatch.setattr(sys.modules["smoke"], "_SETTLE_SECONDS", 5 if settles else 0.2)
+
+    passed = asyncio.run(check.check_browser(_Environment()))
+
+    assert passed == settles
+    assert ("integrity 0x0, 0x1000, 0x0" in capsys.readouterr().out) != settles
+
+
 @pytest.mark.parametrize(
     ("levels", "reason"),
     [
