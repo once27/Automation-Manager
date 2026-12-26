@@ -841,6 +841,58 @@
     font-weight: 600;
   }
 
+  /* A job's files, and its log */
+  .two {
+    display: grid;
+    grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+    align-items: start;
+    gap: 18px;
+  }
+  .shot {
+    display: block;
+    width: 100%;
+    height: auto;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+  }
+  .shots {
+    padding-bottom: 12px;
+  }
+  .shots > summary {
+    margin-bottom: 10px;
+    font-weight: 600;
+  }
+  .file {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 12px;
+    padding: 12px 0;
+    border-top: 1px solid var(--line);
+  }
+  .file > div {
+    flex: 1;
+    min-width: 12rem;
+  }
+  .file .sub {
+    white-space: normal;
+  }
+  .log li {
+    display: grid;
+    grid-template-columns: 104px minmax(0, 1fr);
+    gap: 10px;
+    padding: 7px 0;
+    border-bottom: 1px solid var(--line);
+    overflow-wrap: anywhere;
+  }
+  .log li.bad b {
+    color: var(--bad);
+  }
+  /* A page that does not refresh does not say that it does. */
+  .top:has(~ main .still) .ticks {
+    display: none;
+  }
+
   /* Alerts and problems */
   .alert {
     border-color: var(--bad);
@@ -939,6 +991,12 @@
     gap: 12px 24px;
   }
 
+  @media (max-width: 52rem) {
+    .two {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+
   @media (max-width: 40rem) {
     .wrap {
       padding: 0 14px;
@@ -960,6 +1018,10 @@
     }
     .huge {
       font-size: 40px;
+    }
+    .log li {
+      grid-template-columns: minmax(0, 1fr);
+      gap: 0;
     }
     .track {
       grid-template-columns: minmax(0, 1fr);

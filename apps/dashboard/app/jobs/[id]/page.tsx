@@ -3,6 +3,7 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import { cache } from "react";
 import { DataTable } from "../../components/data-table";
+import { Evidence, openPath, withAttempts, type FileOfJob } from "../../components/evidence";
 import { EventLog } from "../../components/event-log";
 import { FlightChart } from "../../components/flight-path";
 import { ProblemPanel } from "../../components/problem";
@@ -15,6 +16,7 @@ import { Ratio, Value } from "../../components/value";
 import { WhatHappened } from "../../components/what-happened";
 import type { WorkerNames } from "../../components/worker-name";
 import { apiGet, type ApiResult } from "../../lib/api";
+import { FILE_PROBLEMS, isFileProblem } from "../../lib/files";
 import { reasonLabel } from "../../lib/fleet";
 import { finishedAfter, flightPath } from "../../lib/flight-path";
 import {
@@ -33,7 +35,7 @@ import {
 } from "../../lib/format";
 import { parseArtifactPage, parseAttemptPage, parseEventPage, parseJob, parseWorker } from "../../lib/guards";
 import { ranSeconds, tellStory, type Story } from "../../lib/story";
-import type { JobArtifact, JobAttempt, JobEvent, JobSummary, Page } from "../../lib/types";
+import type { JobAttempt, JobEvent, JobSummary, Page } from "../../lib/types";
 
 // Up to 200 attempts, events and artifacts are shown, and the page says when more exist. The API returns them
 // oldest first. Events are paged (`?events=<offset>`), so one row more than a page is asked for; artifacts are
@@ -66,7 +68,8 @@ function eventsHref(id: string, offset: number): string {
 export default async function JobPage({ params, searchParams }: PageProps<"/jobs/[id]">) {
   const { id } = await params;
   if (!isUuid(id)) notFound();
-  const offset = parseOffset((await searchParams).events);
+  const { events: eventsParam, file: fileProblem } = await searchParams;
+  const offset = parseOffset(eventsParam);
 
   const [jobResult, attemptsResult, eventsResult, artifactsResult] = await Promise.all([
     getJob(id),
@@ -100,6 +103,7 @@ export default async function JobPage({ params, searchParams }: PageProps<"/jobs
     now,
     words: (seconds) => shortDuration(seconds, true),
   });
+  const files = artifactsResult.ok ? withAttempts(artifactsResult.data.items, attempts?.shown ?? []) : null;
   const names = await workerNames(attempts?.shown.at(-1)?.worker_id);
   const missing = missingEvents(eventsResult, offset);
 
@@ -128,9 +132,25 @@ export default async function JobPage({ params, searchParams }: PageProps<"/jobs
         </p>
       ) : null}
 
+      {/* Only words this dashboard knows are shown: anybody can make a link to this page. */}
+      {isFileProblem(fileProblem) ? (
+        <div className="problem" role="alert">
+          <p data-testid="file-problem">{FILE_PROBLEMS[fileProblem]}</p>
+        </div>
+      ) : null}
+
       <div className="stack">
         <WhatHappened story={story} names={names} />
-        <Steps story={story} names={names} missing={missing ?? "Nothing is recorded about the steps of this job."} />
+        <div className="two">
+          <Steps story={story} names={names} missing={missing ?? "Nothing is recorded about the steps of this job."} />
+          <Evidence
+            jobId={id}
+            files={files}
+            severalAttempts={attempts !== null && attempts.shown.length > 1}
+            failed={story.tone === "bad"}
+            over={Object.hasOwn(OUTCOMES, job.status ?? "")}
+          />
+        </div>
         <Timeline job={job} attempts={attempts?.shown ?? []} events={allEvents} missing={missing} names={names} now={now} />
 
         {/* Open when a part of it could not be loaded, or the reader pages through the events. */}
@@ -150,7 +170,7 @@ export default async function JobPage({ params, searchParams }: PageProps<"/jobs
             )}
 
             {artifactsResult.ok ? (
-              <ArtifactsSection items={artifactsResult.data.items} now={now} />
+              <ArtifactsSection jobId={id} items={files ?? []} now={now} />
             ) : (
               <Card>
                 <h2>Artifacts</h2>
@@ -354,11 +374,11 @@ function Duration({ attempt }: Readonly<{ attempt: JobAttempt }>) {
   return <Value value={seconds === null ? null : formatDuration(seconds)} />;
 }
 
-function ArtifactsSection({ items, now }: Readonly<{ items: JobArtifact[]; now: number }>) {
+function ArtifactsSection({ jobId, items, now }: Readonly<{ jobId: string; items: FileOfJob[]; now: number }>) {
   const { shown, hasMore } = pageSlice(items, LIST_LIMIT);
   return (
     <div>
-      <DataTable caption="Artifacts" columns={["Type", "Size", "Checksum", "Created"]}>
+      <DataTable caption="Artifacts" columns={["Type", "Size", "Checksum", "Created", "File"]}>
         {shown.map((artifact) => (
           <tr key={artifact.id}>
             <td>
@@ -373,6 +393,9 @@ function ArtifactsSection({ items, now }: Readonly<{ items: JobArtifact[]; now: 
             <td>
               <Time value={artifact.created_at} now={now} />
             </td>
+            <td>
+              <FileLink jobId={jobId} artifact={artifact} />
+            </td>
           </tr>
         ))}
       </DataTable>
@@ -384,6 +407,12 @@ function ArtifactsSection({ items, now }: Readonly<{ items: JobArtifact[]; now: 
       ) : null}
     </div>
   );
+}
+
+/** A plain <a>, as in Evidence: opening a file is audited. */
+function FileLink({ jobId, artifact }: Readonly<{ jobId: string; artifact: FileOfJob }>) {
+  const open = openPath(jobId, artifact);
+  return open ? <a href={open.href}>{open.text}</a> : <Value value={null} />;
 }
 
 function EventsSection({

@@ -27,6 +27,7 @@ import {
   statusWord,
 } from "../app/lib/format.ts";
 import { sendsKeyInClear } from "../app/lib/api-address.ts";
+import { FILE_RULES, cappedStream, fileHeaders, fileKind, isFileProblem, isFromElsewhere } from "../app/lib/files.ts";
 import { LANE_CAP, finishedAfter, flightPath } from "../app/lib/flight-path.ts";
 import {
   FLEET_CARD_CAP,
@@ -41,6 +42,7 @@ import {
 } from "../app/lib/fleet.ts";
 import {
   parseArtifactPage,
+  parseDownloadUrl,
   parseAttemptPage,
   parseEventPage,
   parseJob,
@@ -52,7 +54,8 @@ import {
   parseWorkflow,
   parseWorkflowDetail,
 } from "../app/lib/guards.ts";
-import { REFRESH_INTERVAL_MS, createRefresher, startAutoRefresh } from "../app/lib/refresh-logic.ts";
+import { REFRESH_INTERVAL_MS, createRefresher, refreshesItself, startAutoRefresh } from "../app/lib/refresh-logic.ts";
+import { MAX_CHARACTERS, MAX_LINES, readLog } from "../app/lib/job-log.ts";
 import { ERROR_SENTENCES, ranSeconds, tellStory } from "../app/lib/story.ts";
 import { JOB_STATES, WORKER_STATUSES } from "../app/lib/types.ts";
 import { jobStats } from "./support/fake-api.mjs";
@@ -1022,13 +1025,106 @@ test("parseJob keeps the workflow family id as text or nothing", () => {
   assert.equal(parseJob(jobRaw({ workflow_family_id: { x: 1 } }))?.workflow_family_id, null);
 });
 
-test("an artifact keeps only type, size, checksum and time", () => {
+test("an artifact keeps only its attempt, type, size, checksum and time", () => {
   const page = parseArtifactPage({
     items: [{ id: "a", artifact_type: "screenshot", size_bytes: 5, checksum: "c", created_at: "t", content_type: "image/png", object_key: "k", url: "u", attempt_id: "x" }],
   });
-  assert.deepEqual(page?.items, [{ id: "a", artifact_type: "screenshot", size_bytes: 5, checksum: "c", created_at: "t" }]);
+  assert.deepEqual(page?.items, [
+    { id: "a", attempt_id: "x", artifact_type: "screenshot", size_bytes: 5, checksum: "c", created_at: "t" },
+  ]);
   assert.equal(parseArtifactPage({ items: [{ id: "a", size_bytes: "5", checksum: {} }] })?.items[0].size_bytes, null);
   assert.equal(parseArtifactPage({ items: "wrong" }), undefined);
+});
+
+test("a download link is an http address or nothing", () => {
+  assert.equal(parseDownloadUrl({ url: "https://s.example/a?sig=1" }), "https://s.example/a?sig=1");
+  for (const url of ["file:///etc/passwd", "javascript:alert(1)", "/a", "https://", 5, null, undefined]) {
+    assert.equal(parseDownloadUrl({ url }), undefined, String(url));
+  }
+  assert.equal(parseDownloadUrl(null), undefined);
+});
+
+test("only the three known kinds of file are passed on, each with fixed headers", () => {
+  assert.deepEqual(["screenshot", "log", "trace"].map(fileKind), ["screenshot", "log", "trace"]);
+  for (const other of [null, "", "html", "constructor", "Screenshot"]) assert.equal(fileKind(other), null, String(other));
+  assert.deepEqual(fileHeaders("trace", "11111111-1111-4111-8111-111111111111"), {
+    "Content-Type": "application/zip",
+    "Content-Disposition": 'attachment; filename="job-11111111-trace.zip"',
+    "Cache-Control": "private, no-store",
+  });
+  assert.deepEqual(Object.keys(FILE_RULES).filter((kind) => FILE_RULES[kind].inline), ["screenshot"]);
+  assert.deepEqual(["gone", "toString", ["gone"], undefined].map(isFileProblem), [true, false, false, false]);
+});
+
+test("a request of another website is known by its header", () => {
+  assert.deepEqual([null, "same-origin", "none"].map(isFromElsewhere), [false, false, false]);
+  assert.deepEqual(["cross-site", "same-site", "", "x"].map(isFromElsewhere), [true, true, true, true]);
+});
+
+test("a stored file is passed on up to its limit, and a broken one tells nothing about storage", async () => {
+  const bytes = (count) => new Uint8Array(count);
+  const source = (...parts) => ({
+    read: async () => {
+      const value = parts.shift();
+      if (value instanceof Error) throw value;
+      return value ? { done: false, value } : { done: true };
+    },
+  });
+  const read = async (stream) => (await new Response(stream).arrayBuffer()).byteLength;
+  let stops = 0;
+  const stop = () => (stops += 1);
+  assert.equal(await read(cappedStream(bytes(4), source(bytes(6)), 10, stop)), 10);
+  assert.equal(await read(cappedStream(bytes(0), source(), 10, stop)), 0);
+  assert.equal(stops, 0);
+  await assert.rejects(read(cappedStream(bytes(4), source(bytes(7)), 10, stop)), /larger than its kind allows/);
+  await assert.rejects(read(cappedStream(bytes(11), source(), 10, stop)), /larger than its kind allows/);
+  assert.equal(stops, 2, "the transfer from storage is ended");
+  await assert.rejects(read(cappedStream(bytes(1), source(new Error("https://storage/SIGNED")), 10, stop)), (error) => {
+    assert.doesNotMatch(String(error.stack), /SIGNED/);
+    return /cut off/.test(error.message);
+  });
+  await cappedStream(bytes(1), source(bytes(1)), 10, stop).cancel();
+  assert.equal(stops, 3, "a reader who leaves ends the transfer");
+});
+
+const logLine = (event, more = {}) =>
+  JSON.stringify({ timestamp: "2026-12-26T09:46:33.102Z", event, message: "raw text", job_id: "JOB-ID", attempt_number: 1, ...more });
+const oneLine = (text) => readLog(text, (bytes) => `${bytes} bytes`).lines[0];
+
+test("a log is told in sentences, and a workflow's own lines as they are", () => {
+  const told = (event, more) => {
+    const { text, details, bad } = oneLine(logLine(event, more));
+    return [text, details, bad];
+  };
+  assert.equal(oneLine(logLine("run.granted")).time, "09:46:33.102");
+  assert.deepEqual(told("browser.started", { duration_ms: 1120 }), ["The browser started", "took 1.1 s", false]);
+  assert.deepEqual(told("workflow.failed", { message: "No such button" }), ["The workflow failed", "No such button", true]);
+  assert.deepEqual(told("trace.saved", { size_bytes: 9 }), ["The recording was saved", "9 bytes", false]);
+  assert.deepEqual(told("run.finished", { outcome: "failed", error_code: "TIMEOUT", duration_ms: 61_000 }), [
+    "The run ended: failed",
+    "TIMEOUT, ran 1m 1s",
+    true,
+  ]);
+  assert.deepEqual(told("run.finished", { outcome: "completed" }), ["The run ended: succeeded", null, false]);
+  assert.deepEqual(told("step", { message: "Opened page 2", page: 2, worker_id: "W", odd: { a: 1 } }), ["Opened page 2", "page 2", false]);
+  assert.deepEqual(told("constructor", { message: "" }), ["constructor", null, false]);
+  assert.deepEqual(told("run.finished", { outcome: "toString" }), ["raw text", "outcome toString", false]);
+});
+
+test("a log that is broken, hostile or huge is still only text", () => {
+  for (const raw of ["not json", "[1]", "null", "5", '{"event":']) {
+    assert.deepEqual(oneLine(raw), { time: null, text: raw, details: null, bad: false }, raw);
+  }
+  assert.equal(oneLine(logLine("x", { timestamp: "yesterday" })).time, null);
+  assert.equal(oneLine("y".repeat(1024 ** 2)).text.length, MAX_CHARACTERS + 1);
+  const { lines, more } = readLog("a\n\n".repeat(MAX_LINES + 3), String);
+  assert.deepEqual([lines.length, more], [MAX_LINES, 3]);
+  assert.deepEqual(readLog("", String), { lines: [], more: 0 });
+});
+
+test("the login page and a log do not refresh themselves", () => {
+  assert.deepEqual(["/login", "/jobs/j/log/a"].map(refreshesItself), [false, false]);
+  assert.deepEqual(["/", "/jobs", "/jobs/j", "/workers/log"].map(refreshesItself), [true, true, true, true]);
 });
 
 test("an attempt's duration needs both times, in order", () => {

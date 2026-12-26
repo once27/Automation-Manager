@@ -107,11 +107,18 @@ export const parseEvent = entity<JobEvent>((raw, id) => ({
 
 export const parseArtifact = entity<JobArtifact>((raw, id) => ({
   id,
+  attempt_id: text(raw.attempt_id),
   artifact_type: text(raw.artifact_type),
   size_bytes: num(raw.size_bytes),
   checksum: text(raw.checksum),
   created_at: text(raw.created_at),
 }));
+
+/** The signed link to a file: an http or https address, or the whole response is invalid. It never leaves the server. */
+export function parseDownloadUrl(value: unknown): string | undefined {
+  const { url } = record(value);
+  return typeof url === "string" && /^https?:\/\//i.test(url) && URL.canParse(url) ? url : undefined;
+}
 
 export const parseWorker = entity<Worker>((raw, id) => ({
   id,

@@ -78,9 +78,11 @@ export type JobEvent = {
   created_at: string | null;
 };
 
-/** What is known about a stored file. The dashboard never asks for a link to its content. */
+/** What is known about a stored file. */
 export type JobArtifact = {
   id: string;
+  /** The attempt that left it. Used to find the attempt's number, never shown. */
+  attempt_id: string | null;
   artifact_type: string | null;
   size_bytes: number | null;
   checksum: string | null;

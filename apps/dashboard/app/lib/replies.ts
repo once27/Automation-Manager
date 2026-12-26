@@ -5,7 +5,7 @@ import { cookieFlags } from "./login";
 
 type Oidc = Extract<LoginMode, { kind: "oidc" }>;
 
-function plain(status: number, message: string): Response {
+export function plain(status: number, message: string): Response {
   return new Response(`${message}\n`, {
     status,
     headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" },

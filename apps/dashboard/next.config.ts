@@ -22,6 +22,16 @@ const nextConfig: NextConfig = {
         { key: "Referrer-Policy", value: "same-origin" },
       ],
     },
+    // A job's files come from other web sites and must never run here. Later entries win over earlier ones, and
+    // Next drops a header that a route sets itself if this file sets it too, so the route could not do this.
+    {
+      source: "/jobs/:job/files/:artifact",
+      headers: [
+        { key: "Content-Security-Policy", value: "default-src 'none'; sandbox; frame-ancestors 'none'" },
+        { key: "X-Content-Type-Options", value: "nosniff" },
+        { key: "Cross-Origin-Resource-Policy", value: "same-origin" },
+      ],
+    },
   ],
 };
 

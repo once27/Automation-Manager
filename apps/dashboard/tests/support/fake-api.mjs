@@ -319,6 +319,8 @@ function statsOf(jobs) {
  * filtered list before it is paged, and any value but `oldest` and `newest` is a 422. `.ignoresOrder` makes the
  * fake an older API, which ignores `order` and always lists the oldest first.
  *
+ * A download link is given for every artifact in `.links` (its id to the address), and no other.
+ *
  * `/jobs/stats` is worked out from `.jobs`, unless `.stats` holds the body to send instead. `.lacksStats` makes the
  * fake an older API, which takes "stats" for a job id and answers 422.
  */
@@ -334,6 +336,7 @@ export function makeHandler(initial = {}) {
     attempts: [attempt()],
     events: [event()],
     artifacts: [],
+    links: {},
     jobDetail: jobDetail(),
     workflows: [workflow()],
     versions: [workflowVersion()],
@@ -385,6 +388,11 @@ export function makeHandler(initial = {}) {
     }
     if (path === "/api/v1/jobs/stats") {
       return data.lacksStats ? envelope(422, "VALIDATION_ERROR") : { body: data.stats ?? statsOf(data.jobs) };
+    }
+    const linkMatch = /^\/api\/v1\/artifacts\/([^/]+)\/download-url$/.exec(path);
+    if (linkMatch) {
+      const link = data.links[linkMatch[1]];
+      return link ? { body: { url: link, expires_in_seconds: 300 } } : envelope(404, "ARTIFACT_NOT_FOUND");
     }
     const jobMatch = /^\/api\/v1\/jobs\/([^/]+)(\/attempts|\/events|\/artifacts)?$/.exec(path);
     if (jobMatch) {

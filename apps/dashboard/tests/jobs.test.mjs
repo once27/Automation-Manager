@@ -685,7 +685,7 @@ test("an event offset past the end is an empty page with a way back, and junk is
 
 const artifactTable = (body) => /<caption>Artifacts<\/caption>[\s\S]*?<\/table>/.exec(body)?.[0];
 
-test("the job page lists each artifact's type, size, checksum and time, with no link to its content", async () => {
+test("the job page lists each artifact's type, size, checksum and time, and asks for no link to its content", async () => {
   handler.data.artifacts = [
     artifact({ object_key: "OBJECT-KEY-HIDDEN", url: "https://storage.invalid/URL-HIDDEN" }),
     artifact({ id: "a-2", artifact_type: '"><img src=x>', size_bytes: 12, checksum: null, created_at: null }),
@@ -698,12 +698,69 @@ test("the job page lists each artifact's type, size, checksum and time, with no 
   for (const shown of ["screenshot", "47.1 KiB", "9f2c".repeat(16), "2026-12-15 10:00:04 UTC", "12 B"]) {
     assert(text.includes(shown), shown);
   }
-  assert.doesNotMatch(table, /<a[\s>]|<img/);
+  assert.doesNotMatch(table, /<img/);
+  assert.deepEqual([...table.matchAll(/<a [^>]*href="([^"]*)"/g)].map((found) => found[1]), [
+    `/jobs/${JOB_ID}/files/${artifact().id}`,
+  ], "only a known kind of file can be opened");
   assert.doesNotMatch(text, /\bnull\b/);
   for (const hidden of ["OBJECT-KEY-HIDDEN", "URL-HIDDEN", "image/png"]) assert.equal(body.includes(hidden), false, hidden);
   const paths = api.state.requests.slice(before).map((request) => request.path);
   assert(paths.includes(`/api/v1/jobs/${JOB_ID}/artifacts`));
   assert.equal(paths.filter((path) => /download-url|^\/api\/v1\/artifacts/.test(path)).length, 0);
+});
+
+const LOG_ID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+const TRACE_ID = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+
+test("a failed job shows its newest screenshot, log and recording", async () => {
+  const second = attempt({ id: "55555555-5555-4555-8555-000000000002", attempt_number: 2, status: "FAILED" });
+  const newer = { id: "dddddddd-dddd-4ddd-8ddd-dddddddddddd", attempt_id: second.id };
+  handler.data.jobDetail = jobDetail({ status: "FAILED", attempt_count: 2 });
+  handler.data.attempts = [attempt({ status: "FAILED" }), second];
+  handler.data.artifacts = [
+    artifact(),
+    artifact({ id: LOG_ID, artifact_type: "log" }),
+    artifact({ id: TRACE_ID, artifact_type: "trace", size_bytes: 3 * 1024 ** 2 }),
+    artifact(newer),
+  ];
+  const { body } = await dashboard.get(`/jobs/${JOB_ID}`);
+  const text = visibleText(body);
+  const shown = `/jobs/${JOB_ID}/files/${newer.id}`;
+  assert.match(text, /What the browser showed/);
+  assert.match(text, /Screenshot at the moment of the failure, attempt 2\./);
+  assert.match(text, /3\.0 MiB · attempt 1\. Can hold passwords and cookies/);
+  const pictures = body.match(/<img [^>]*>/g) ?? [];
+  assert.equal(pictures.length, 1);
+  assert(pictures[0].includes(`src="${shown}"`) && pictures[0].includes('loading="lazy"'), pictures[0]);
+  assert.doesNotMatch(body, /<link[^>]*rel="preload"[^>]*as="image"/, "nothing asks for the picture a second time");
+  assert.equal(link(body, "Open full size"), shown);
+  assert.equal(link(body, "Read the log"), `/jobs/${JOB_ID}/log/${LOG_ID}`);
+  assert.equal(link(body, "Download"), `/jobs/${JOB_ID}/files/${TRACE_ID}`);
+  assert.doesNotMatch(text, /\bresult\b/i, "the page promises no result");
+});
+
+test("the files of a job that did not fail: a closed screenshot, or what there is to say", async () => {
+  handler.data.jobDetail = jobDetail({ status: "SUCCEEDED" });
+  handler.data.attempts = [attempt({ status: "SUCCEEDED" })];
+  handler.data.artifacts = [artifact()];
+  const { body } = await dashboard.get(`/jobs/${JOB_ID}`);
+  assert.match(body, /<details class="shots"><summary>Screenshot at the end \(47\.1 KiB\)<\/summary>/);
+  assert.match(visibleText(body), /Screenshot at the end of the run, attempt 1\./);
+  handler.data.artifacts = [];
+  assert.match(visibleText((await dashboard.get(`/jobs/${JOB_ID}`)).body), /No screenshot is stored\./);
+  handler.data.jobDetail = jobDetail();
+  assert.match(visibleText((await dashboard.get(`/jobs/${JOB_ID}`)).body), /Files arrive when a run ends\./);
+  failing = "artifacts";
+  assert.match(visibleText((await dashboard.get(`/jobs/${JOB_ID}`)).body), /The files could not be loaded\./);
+});
+
+test("why a file did not open is told only from fixed texts", async () => {
+  const told = async (query) => testid((await dashboard.get(`/jobs/${JOB_ID}${query}`)).body, "file-problem");
+  assert.match(await told("?file=no-right"), /trace:read/);
+  assert.match(await told("?file=gone"), /expired/);
+  for (const query of ["", "?file=", "?file=toString", "?file=__proto__", "?file=Call%20555", "?file=gone&file=gone"]) {
+    assert.equal(await told(query), undefined, query);
+  }
 });
 
 test("artifacts: none says so, more than 200 are cut with a note", async () => {
