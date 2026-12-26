@@ -338,6 +338,12 @@ jobs:
         shell: powershell
         run: powershell -NoProfile -ExecutionPolicy Bypass -File workers/windows/check_native.ps1
 
+      # Also after a failure above: the two installs share nothing but install.ps1.
+      - name: Install, check, update, roll back, kill and remove the headed worker
+        if: success() || failure()
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File workers/windows/check_headed.ps1
+
   dashboard:
     name: Dashboard quality and build
     needs: changes

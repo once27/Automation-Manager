@@ -256,6 +256,9 @@ def test_unreadable_config_is_refused_without_quoting_it(
         ("--config",),
         ("--blocked", "1"),
         ("--all", "--blocked"),
+        ("--headed",),
+        ("--all", "--any-account"),
+        ("--all", "--any-account", "--headed"),
         ("--confg", "worker.json"),
     ],
 )
@@ -1384,3 +1387,125 @@ def test_ci_runs_the_firewall_proof_in_a_job_of_its_own() -> None:
     assert job, "no windows-firewall job"
     assert "runs-on: windows-latest" in job[1]
     assert "workers/windows/check_firewall.ps1" in job[1]
+
+
+# ---- --all --headed: what install_headed.ps1 runs in the session of the worker's user
+
+
+def _headed(
+    monkeypatch: pytest.MonkeyPatch,
+    *arguments: str,
+    administrator: bool | OSError = False,
+    problem: str | None = None,
+    levels: tuple[int, ...] = (0,),
+) -> tuple[int, list[str]]:
+    """The exit code, and how each browser was opened. Only the desktop, the token and
+    the browsers are pretended."""
+    check = _load()
+    opened: list[str] = []
+
+    class Environment(_PageEnvironment):
+        def __init__(self) -> None:
+            super().__init__({"IPv4": DENIED, "IPv6": DENIED})
+
+        async def launch_browser(
+            self, name: str = "chromium", headless: bool = True
+        ) -> _Anything:
+            opened.append("headless" if headless else "headed")
+            return _Anything()
+
+        async def create_context(self, browser: object) -> Any:
+            page = _Page(self.outcomes)
+
+            async def set_content(content: str) -> None:
+                pass
+
+            monkeypatch.setattr(page, "set_content", set_content, raising=False)
+
+            class Context:
+                async def new_page(self) -> _Page:
+                    return page
+
+            return Context()
+
+    def in_administrators() -> bool:
+        if isinstance(administrator, OSError):
+            raise administrator
+        return administrator
+
+    desktop = ModuleType("windows_desktop")
+    state = type("State", (), {"problem": problem})
+    monkeypatch.setattr(desktop, "read_desktop", state, raising=False)
+    monkeypatch.setitem(
+        sys.modules, "browserfleet_worker.environments.windows_desktop", desktop
+    )
+    monkeypatch.setattr(check, "WindowsNativeEnvironment", Environment)
+    monkeypatch.setattr(check, "in_administrators", in_administrators)
+    monkeypatch.setattr(check, "renderer_levels", lambda: list(levels))
+    return check.main(["--all", "--headed", *arguments]), opened
+
+
+@windows_only
+def test_the_headed_check_opens_both_kinds_of_browser(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, opened = _headed(monkeypatch)
+
+    lines = capsys.readouterr().out.splitlines()
+    assert code == 0, lines
+    assert opened == ["headless", "headless", "headed", "headed"]
+    assert lines[:2] == [
+        "ok: account: not an administrator",
+        "ok: desktop: signed in, connected and unlocked",
+    ]
+    assert "ok: headed Chromium opens, sandboxed (renderer 0x0)" in lines
+    assert lines[-1] == "ok: every check passed"
+
+
+@windows_only
+@pytest.mark.parametrize(
+    ("change", "said"),
+    [
+        ({"administrator": True}, "FAILED: account: it is an administrator"),
+        ({"administrator": OSError("no")}, "FAILED: account: its groups cannot"),
+        ({"problem": "the session is locked"}, "FAILED: desktop: the session is"),
+        ({"levels": (0, 0x2000)}, "FAILED: headed Chromium: "),
+    ],
+)
+def test_the_headed_check_fails_for_each_fault(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    change: dict[str, Any],
+    said: str,
+) -> None:
+    code, opened = _headed(monkeypatch, **change)
+
+    output = capsys.readouterr().out
+    assert code == 1 and said in output
+    assert "every check passed" not in output
+    # No window for a session or an account that will not do.
+    assert ("headed" in opened) == ("levels" in change)
+
+
+@windows_only
+def test_only_the_test_option_lets_an_administrator_through(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, _ = _headed(monkeypatch, "--any-account", administrator=True)
+
+    assert code == 0
+    assert "an administrator, let through for a test" in capsys.readouterr().out
+
+
+@windows_only
+def test_membership_is_read_as_windows_reports_it() -> None:
+    listed = subprocess.run(
+        ["whoami.exe", "/groups", "/fo", "csv", "/nh"],
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=60,
+        check=True,
+    ).stdout
+
+    assert _load().in_administrators() == ('"S-1-5-32-544"' in listed)
