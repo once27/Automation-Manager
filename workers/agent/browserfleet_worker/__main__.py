@@ -7,4 +7,4 @@ remove_debug_switches()  # before Playwright is imported, which reads one of the
 from browserfleet_worker.main import main
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(own_process=True))

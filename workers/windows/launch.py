@@ -55,7 +55,7 @@ def main(arguments: list[str]) -> int:
     prepare(RELEASE)
     from browserfleet_worker.main import main as run_worker
 
-    return run_worker(arguments)
+    return run_worker(arguments, own_process=True)
 
 
 if __name__ == "__main__":

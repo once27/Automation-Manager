@@ -18,6 +18,7 @@ from contextvars import Context
 from pathlib import Path
 from types import FrameType
 from typing import Any
+from uuid import UUID
 
 import psutil
 
@@ -51,6 +52,7 @@ from browserfleet_worker.environments.windows_native import (
     check_browsers,
 )
 from browserfleet_worker.session_end import watch_session_end
+from browserfleet_worker.single_start import hold_worker_id
 from browserfleet_worker.structured_logs import (
     configure_logging,
     set_worker_identity,
@@ -88,6 +90,13 @@ _CONSOLE_DEADLINE_SECONDS = 4
 # After cleanup, how long a console event's handler holds Windows back so that the
 # main thread can leave first, with its own exit code.
 _CONSOLE_EXIT_SECONDS = 0.5
+# How long Python's own exit may take once all is cleaned up, and every line of the
+# command itself is written. Less than the time above, so that the exit code is ours.
+_EXIT_SECONDS = 0.4
+# How long a start waits for a worker with the same ID to leave. One that has been told
+# to stop, or whose service wrapper was killed, takes up to the 8 seconds above.
+_SAME_WORKER_SECONDS = 10
+_SAME_WORKER_POLL_SECONDS = 0.25
 # How long a line about stopping may hold the stop up. Added to the deadlines above,
 # it must stay inside what Docker and Windows allow.
 _LAST_LINE_SECONDS = 0.5
@@ -355,6 +364,17 @@ class _Shutdown:
             signal.signal(number, signal.SIG_DFL if handler is None else handler)
 
 
+def _exit_soon(code: int) -> None:
+    """End the process with ``code`` if Python's own exit does not do so in time.
+
+    That exit waits for a log line that a thread is still writing, which is for ever
+    if standard error is a full pipe that nobody reads.
+    """
+    last_resort = threading.Timer(_EXIT_SECONDS, os._exit, (code,))
+    last_resort.daemon = True
+    last_resort.start()
+
+
 def _tell_systemd_started() -> None:
     """For a unit of Type=notify: the worker has started, its startup check passed.
 
@@ -396,8 +416,58 @@ def _on_windows() -> bool:
 async def _run(config_path: Path, shutdown: _Shutdown) -> None:
     config = load_config(config_path)
     set_worker_identity(config.worker_id, config.credential.get_secret_value())
-    # Before anything can fail: they can hold passwords.
-    CaptureFolders(config.worker_id).sweep()
+    # Before anything is touched that a running worker with this ID uses.
+    release = await _hold_worker_id(config.worker_id, shutdown)
+    if release is None:
+        return
+    try:
+        # Before anything can fail: they can hold passwords.
+        CaptureFolders(config.worker_id).sweep()
+        await _run_worker(config, shutdown)
+    finally:
+        release()
+
+
+async def _hold_worker_id(
+    worker_id: UUID, shutdown: _Shutdown
+) -> Callable[[], None] | None:
+    """How to let go of the ID, or None if the worker was told to stop meanwhile.
+
+    Raises RuntimeError if another worker keeps it.
+    """
+    log = logging.getLogger(__name__)
+    release: Callable[[], None] | None = None
+
+    async def hold() -> None:
+        nonlocal release
+        end = time.monotonic() + _SAME_WORKER_SECONDS
+        waiting = False
+        while (release := hold_worker_id(worker_id)) is None:
+            if time.monotonic() >= end:
+                raise RuntimeError(
+                    "a worker with this worker ID already runs on this machine, so "
+                    "this one does not start: stop the other one first"
+                )
+            if not waiting:
+                waiting = True
+                log.warning(
+                    "a worker with this worker ID already runs on this machine; "
+                    "waiting up to %d seconds for it to end",
+                    _SAME_WORKER_SECONDS,
+                )
+            await asyncio.sleep(_SAME_WORKER_POLL_SECONDS)
+
+    try:
+        await shutdown.until_stopped(hold())
+    except OSError as error:
+        log.warning(
+            "starting without knowing whether this worker already runs here: %s", error
+        )
+        return lambda: None
+    return release
+
+
+async def _run_worker(config: WorkerConfig, shutdown: _Shutdown) -> None:
     log = logging.getLogger(__name__)
     viewer = os.environ.get("BROWSERFLEET_VIEWER") == "1"
     if config.environment == "windows_native":
@@ -560,8 +630,12 @@ async def _check_desktop(environment: BrowserEnvironment, browsers: list[str]) -
     return False
 
 
-def main(argv: list[str] | None = None) -> int:
-    """Run until the server, a signal or a Windows console event stops the worker."""
+def main(argv: list[str] | None = None, *, own_process: bool = False) -> int:
+    """Run until the server, a signal or a Windows console event stops the worker.
+
+    ``own_process`` is for a caller that does nothing but exit with the result: the
+    process then ends soon after this returns, whatever still holds its exit up.
+    """
 
     args = _parser().parse_args(argv)
     log = logging.getLogger(__name__)
@@ -583,24 +657,28 @@ def main(argv: list[str] | None = None) -> int:
             ", ".join(removed),
         )
     shutdown = _Shutdown()
+    failed = True
     try:
         # Set by the Windows service definition only.
         if os.environ.get("BROWSERFLEET_STOP_WITH_PARENT") == "1":
             shutdown.stop_with_parent()
         asyncio.run(_run(args.config, shutdown))
+        failed = False
     except (OSError, ValueError, RuntimeError) as error:
         reason = stop_reason(error)
         if reason is None:  # a library's, which may quote a setting: say where
             log.error("worker stopped: %s", type(error).__name__, exc_info=error)
         else:
             log.error("worker stopped: %s", reason or type(error).__name__)
-        return 1
     finally:
         shutdown.restore()
-    # A failure to a service wrapper that is still there, which then restarts us: a
-    # live parent can be judged gone, by a clock step. Exit 0 would stay stopped.
-    return 1 if shutdown.parent_lost else 0
+        # A failure to a service wrapper that is still there, which then restarts us:
+        # a live parent can be judged gone, by a clock step. Exit 0 would stay stopped.
+        code = 1 if failed or shutdown.parent_lost else 0
+        if own_process:
+            _exit_soon(code)
+    return code
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(own_process=True))
