@@ -487,7 +487,11 @@ _DONE_SINCE = (
     "UPDATE api_keys SET expires_at = '2026-01-01Z' WHERE name = 'works'",
     "UPDATE worker_credentials SET revoked_at = now()",
     "UPDATE tenants SET artifact_retention_days = 0, max_concurrent_jobs = 3",
+    "UPDATE tenants SET capture_traces = true",
+    "UPDATE workflows SET checksum = 'sha256:1'",
     "UPDATE artifacts SET retention_until = NULL",
+    "UPDATE users SET status = 'disabled'",
+    "DELETE FROM access_rules",
 )
 _KEYS = f"""INSERT INTO api_keys (id, tenant_id, name, key_prefix, secret_hash, scopes)
     SELECT md5('later' || n)::uuid, t.id, 'later ' || n, 'bf_later', 'hash ' || n, '{{}}'::text[]
@@ -557,9 +561,25 @@ def test_go_live_takes_over_revocations_and_retention_or_does_nothing(
         set(restoring.psql("settings.sql", name, "-At").splitlines())
         for name in (old, live)
     ]
-    assert [line.split()[-1] for line in settings[0] - settings[1]] == [
-        "max_concurrent_jobs=3"
+    # The ID is in the line, but no name of a group and nothing that names a person.
+    [user] = restoring.read(live, "SELECT id::text FROM users")
+    [rule] = restoring.read(live, "SELECT id::text FROM access_rules")
+    changed = settings[0] - settings[1]
+    assert f"user {user} status=disabled" in changed
+    assert [line.split()[-2:] for line in changed if "tenant " in line] == [
+        ["capture_traces=true", "max_concurrent_jobs=3"]
     ]
+    assert [line.split()[-1] for line in changed if "workflow version" in line] == [
+        "checksum=sha256:1"
+    ]
+    assert len(changed) == 3
+    # Back again, and so to be removed again.
+    assert settings[1] - settings[0] >= {
+        f"access rule {rule} kind=group role=viewer",
+        f"user {user} status=active",
+    }
+    everything = " ".join(settings[0] | settings[1])
+    assert "a@example.com" not in everything
 
 
 def test_go_live_with_rows_that_only_one_database_has(restoring: Restoring) -> None:
