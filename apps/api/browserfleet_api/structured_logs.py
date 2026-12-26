@@ -38,6 +38,7 @@ FIELDS = (
     "request_id",
     "tenant_id",
     "api_key_id",
+    "user_id",
     "job_id",
     "trace_id",
     "attempt_id",

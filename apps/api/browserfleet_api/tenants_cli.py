@@ -23,7 +23,7 @@ def add_tenant_commands(
     suspend = commands.add_parser(
         "suspend-tenant",
         help=(
-            "refuse a tenant's API keys and workers and stop its running jobs; "
+            "refuse a tenant's API keys, workers and people and stop its running jobs; "
             "waiting jobs are kept"
         ),
     )
@@ -62,6 +62,8 @@ def _suspend_tenant(args: argparse.Namespace) -> str:
         f"Worker connections being closed: {done.open_connections}. This takes seconds "
         "if the publisher and RabbitMQ run; otherwise each one ends at the worker's "
         "next heartbeat.\n"
+        f"Sessions ended: {done.ended_sessions}. People log in again after the "
+        "resume.\n"
         f"Running jobs: {done.running_jobs}. Each ends when its lease runs out (60 "
         "seconds by default): as WORKER_LOST, or as CANCELLED if a cancel was already "
         "asked for. One that is safe to repeat may be retried after the resume.\n"
@@ -83,6 +85,7 @@ def _resume_tenant(args: argparse.Namespace) -> str:
     return (
         f"Tenant '{args.tenant_slug}' resumed. Every API key and worker credential that "
         "is not revoked or expired works again.\n"
+        f"Sessions ended: {done.ended_sessions}. People log in again.\n"
         f"Waiting jobs: {done.waiting_jobs}. They run as soon as a worker is online.\n"
         "Workers that stopped when they were refused must be started again."
     )

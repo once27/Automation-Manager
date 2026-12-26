@@ -38,6 +38,7 @@ FORMAT_ENV = "BROWSERFLEET_LOG_FORMAT"
 FIELDS = (
     "event",
     "tenant_id",
+    "user_id",
     "job_id",
     "trace_id",
     "attempt_id",

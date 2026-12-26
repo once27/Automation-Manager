@@ -8,7 +8,12 @@ Every function works in the caller's transaction, records its change there and n
 commits. ``log_in`` is the only way in. It holds the rules it used and the person until
 the login has committed, and stores the session in that same transaction. So a change
 that ends the login (``remove_rule``, ``set_user_enabled``) either comes first, or waits
-and then finds the session. Locks are taken in the order rules, person, sessions.
+and then finds the session.
+
+Locks are taken in one order: rules, person, sessions; within rules and within sessions
+by ID. Suspending a tenant (``tenants.py``) changes the tenant's row and then takes its
+sessions; a login never waits for that row. A logout and the time of the last request
+take one session and nothing else.
 """
 
 import re
@@ -18,7 +23,7 @@ from datetime import datetime, timedelta
 from typing import Literal
 from uuid import UUID
 
-from sqlalchemy import and_, delete, func, or_, select
+from sqlalchemy import ColumnElement, and_, delete, func, or_, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
@@ -83,10 +88,12 @@ def log_in(
     issuer: str,
     subject: str,
     groups: Collection[str],
+    groups_left_out: bool,
     email: str | None,
     tenant_slug: str | None,
     token_hash: str,
     lifetime: timedelta,
+    idle: timedelta,
     request_id: UUID,
 ) -> Login | None:
     """Let a person in to one tenant and store their session, or null: no access.
@@ -94,7 +101,12 @@ def log_in(
     The person is as the provider's checked answer describes them. They enter
     ``tenant_slug``, and never another tenant when that one is not open to them. Without
     it they enter the one they used last, else the first by slug: look at ``entered``.
-    Null writes nothing, and does not say why.
+    Null does not say why.
+
+    Commit also after null: the login has ended the person's sessions in tenants that
+    the rules no longer open to them. Not when ``groups_left_out``, because then nobody
+    knows which groups they are in. Sessions that are over, or unused for ``idle``, are
+    deleted in any case.
 
     ``token_hash`` is the SHA-256 of the session's token in hex, never the token. Give
     the token out only after the commit.
@@ -104,17 +116,24 @@ def log_in(
     tenants = _find_access(session, issuer=issuer, subject=subject, groups=groups)
     asked = (access for access in tenants if tenant_slug in (None, access.slug))
     entered = next(asked, None)
-    if entered is None:
-        return None
-    user = _admit(
+    user = None
+    if entered is not None:
+        user = _admit(
+            session,
+            entered,
+            issuer=issuer,
+            subject=subject,
+            email=email,
+            request_id=request_id,
+        )
+    _end_stale_sessions(
         session,
-        entered,
         issuer=issuer,
         subject=subject,
-        email=email,
-        request_id=request_id,
+        fitting=None if groups_left_out else [access.tenant_id for access in tenants],
+        idle=idle,
     )
-    if user is None:
+    if entered is None or user is None:
         return None
     now = database_clock(session)  # after the waits for the locks
     stored = UserSession(
@@ -400,11 +419,44 @@ def end_sessions(
     chosen = [UserSession.tenant_id == tenant_id]
     if user_id is not None:
         chosen.append(UserSession.user_id == user_id)
-    # In one order, so that two commands at once do not wait for each other in a circle.
-    session.execute(
+    return _delete_sessions(session, *chosen)
+
+
+def _end_stale_sessions(
+    session: Session,
+    *,
+    issuer: str,
+    subject: str,
+    fitting: Collection[UUID] | None,
+    idle: timedelta,
+) -> int:
+    """Delete a person's sessions that are over, and those outside ``fitting``.
+
+    In all tenants at once: going from tenant to tenant, two logins of one person could
+    wait for each other in a circle.
+    """
+    person = select(User.id).where(
+        User.oidc_issuer == issuer, User.oidc_subject == subject
+    )
+    stale = [
+        UserSession.expires_at <= func.now(),
+        UserSession.last_seen_at <= func.now() - idle,
+    ]
+    if fitting is not None:
+        stale.append(UserSession.tenant_id.not_in(fitting))
+    return _delete_sessions(session, UserSession.user_id.in_(person), or_(*stale))
+
+
+def _delete_sessions(session: Session, *chosen: ColumnElement[bool]) -> int:
+    """Lock them in the order of their IDs, then delete exactly those.
+
+    Whoever ends several sessions comes through here, so two of them never wait for
+    each other in a circle. A session stored in between belongs to a login that was let
+    in by what holds now, and is left alone: deleting it would take a lock out of order.
+    """
+    locked = session.scalars(
         select(UserSession.id).where(*chosen).order_by(UserSession.id).with_for_update()
-    )
-    ended = session.scalars(
-        delete(UserSession).where(*chosen).returning(UserSession.id)
-    )
-    return len(ended.all())
+    ).all()
+    if locked:
+        session.execute(delete(UserSession).where(UserSession.id.in_(locked)))
+    return len(locked)

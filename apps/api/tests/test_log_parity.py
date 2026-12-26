@@ -56,6 +56,7 @@ def test_the_fields_and_limits_are_the_same() -> None:
     assert shared == [name for name in api.FIELDS if name in shared]
     assert set(shared) == set(worker.FIELDS) - WORKER_ONLY
     assert not WORKER_ONLY & set(api.FIELDS)
+    assert "user_id" in shared
     assert worker.FORMAT_ENV == api.FORMAT_ENV
     for name in ("_MAX_MESSAGE", "_MAX_FIELD", "_MAX_FRAMES", "_MAX_EXCEPTIONS"):
         assert getattr(worker, name) == getattr(api, name)
@@ -76,6 +77,7 @@ class _Unprintable:
 IDS: dict[str, Any] = {
     "event": "test",
     "tenant_id": uuid4(),
+    "user_id": uuid4(),
     "job_id": UUID(int=1),
     "attempt_id": uuid4(),
     "worker_id": uuid4(),

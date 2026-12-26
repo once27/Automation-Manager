@@ -541,6 +541,27 @@ def test_go_live_takes_over_revocations_and_retention_or_does_nothing(
     with pytest.raises(CheckFailed, match=r"0 secret\(s\).*1 retention\(s\) differ"):
         restoring.go_live()
     restoring.execute(new, "DROP FUNCTION undo() CASCADE")
+    # And for logins.
+    restoring.execute(
+        new,
+        "CREATE FUNCTION undo() RETURNS trigger LANGUAGE plpgsql "
+        "AS 'BEGIN RETURN NULL; END'",
+        *(
+            f"CREATE TRIGGER undo BEFORE {change} FOR EACH ROW EXECUTE FUNCTION undo()"
+            for change in (
+                "DELETE ON user_sessions",
+                "DELETE ON access_rules",
+                "UPDATE ON users",
+            )
+        ),
+    )
+    with pytest.raises(
+        CheckFailed,
+        match=r"1 session\(s\) and 1 access rule\(s\).* 1 disabled person\(s\)",
+    ):
+        restoring.go_live()
+    assert not restoring.exists(restoring.live)
+    restoring.execute(new, "DROP FUNCTION undo() CASCADE")
 
     printed = restoring.go_live()
 
@@ -553,6 +574,10 @@ def test_go_live_takes_over_revocations_and_retention_or_does_nothing(
     ) == []  # fmt: skip
     assert restoring.read(live, "SELECT retention_until FROM artifacts") == [None]
     assert restoring.read(live, "SELECT artifact_retention_days FROM tenants") == [0]
+    # Nobody comes back in: not with a session, a removed rule or as a disabled person.
+    assert restoring.read(live, "SELECT id FROM user_sessions") == []
+    assert restoring.read(live, "SELECT id FROM access_rules") == []
+    assert restoring.read(live, "SELECT status FROM users") == ["disabled"]
     # The old one is only read.
     assert len(restoring.read(old, "SELECT id FROM api_keys")) == REVOKED_LATER + 2
 
@@ -561,23 +586,17 @@ def test_go_live_takes_over_revocations_and_retention_or_does_nothing(
         set(restoring.psql("settings.sql", name, "-At").splitlines())
         for name in (old, live)
     ]
-    # The ID is in the line, but no name of a group and nothing that names a person.
+    # The ID is in the line, but nothing that names a person.
     [user] = restoring.read(live, "SELECT id::text FROM users")
-    [rule] = restoring.read(live, "SELECT id::text FROM access_rules")
+    assert f"user {user} status=disabled" in settings[0] & settings[1]
     changed = settings[0] - settings[1]
-    assert f"user {user} status=disabled" in changed
     assert [line.split()[-2:] for line in changed if "tenant " in line] == [
         ["capture_traces=true", "max_concurrent_jobs=3"]
     ]
     assert [line.split()[-1] for line in changed if "workflow version" in line] == [
         "checksum=sha256:1"
     ]
-    assert len(changed) == 3
-    # Back again, and so to be removed again.
-    assert settings[1] - settings[0] >= {
-        f"access rule {rule} kind=group role=viewer",
-        f"user {user} status=active",
-    }
+    assert len(changed) == 2 == len(settings[1] - settings[0])
     everything = " ".join(settings[0] | settings[1])
     assert "a@example.com" not in everything
 
@@ -616,6 +635,92 @@ def test_go_live_with_rows_that_only_one_database_has(restoring: Restoring) -> N
     ) == ["gone 2030-01-01"]
 
 
+_PEOPLE = """INSERT INTO users (id, tenant_id, oidc_issuer, oidc_subject, role, status)
+    SELECT gen_random_uuid(), id, 'https://login.example', '{0}', 'viewer', '{1}'
+    FROM tenants WHERE slug {2} 'new'"""
+
+
+def test_go_live_keeps_out_who_was_disabled_since_the_backup(
+    restoring: Restoring,
+) -> None:
+    old, new = f"{restoring.live}_before_restore", f"{restoring.live}_restored"
+    restoring.put_back("restored")
+    restoring.put_back("before_restore")
+    rule = "SELECT id::text || value FROM access_rules"
+    kept = restoring.read(new, rule)
+    assert len(kept) == 1
+    # They first logged in after the backup, so the restored database has no such person,
+    # and a rule for their group would let them in as a new one.
+    restoring.execute(
+        old,
+        "INSERT INTO tenants (id, name, slug) VALUES (gen_random_uuid(), 'n', 'new')",
+        _PEOPLE.format("left", "disabled", "<>"),
+        _PEOPLE.format("still here", "active", "<>"),
+        _PEOPLE.format("elsewhere", "disabled", "="),
+        "INSERT INTO access_rules (id, tenant_id, kind, value, role) "
+        "SELECT gen_random_uuid(), id, 'group', 'added since', 'admin' FROM tenants",
+    )
+
+    printed = restoring.go_live()
+
+    live = restoring.live
+    assert restoring.read(
+        live,
+        "SELECT oidc_subject || ' ' || status FROM users WHERE oidc_subject IS NOT NULL",
+    ) == ["left disabled"]
+    # A rule both have stays. One made since is for the operator to add again.
+    assert restoring.read(live, rule) == kept
+    assert "left" not in printed and "login.example" not in printed
+    # Their address is only for show, so it is not copied.
+    assert restoring.read(
+        live, "SELECT email FROM users WHERE status = 'disabled'"
+    ) == [None]
+
+
+def test_go_live_a_second_time_leaves_no_list_behind(restoring: Restoring) -> None:
+    """The lists name people. Other tests may use the same container at the same time,
+    so this looks for a person of its own."""
+    marker = f"zq{uuid4().hex}"
+    restoring.put_back("restored")
+    restoring.put_back("before_restore")
+    restoring.execute(
+        f"{restoring.live}_before_restore", _PEOPLE.format(marker, "disabled", "<>")
+    )
+
+    def left() -> str:
+        return restoring.server.client(
+            "sh",
+            "-c",
+            'grep -rl "$1" /tmp/bf_go_live.* 2>/dev/null || true',
+            "sh",
+            marker,
+        )
+
+    restoring.go_live()
+    assert left() == ""
+    with pytest.raises(CheckFailed, match="_restored.* does not exist"):
+        restoring.go_live()
+    assert left() == ""
+
+
+def test_go_live_after_a_release_without_login(restoring: Restoring) -> None:
+    old = f"{restoring.live}_before_restore"
+    restoring.put_back("restored")
+    restoring.put_back("before_restore")
+    restoring.execute(
+        old,
+        "UPDATE users SET status = 'disabled'",
+        "DROP TABLE user_sessions, access_rules",
+        "ALTER TABLE users DROP COLUMN oidc_issuer, DROP COLUMN oidc_subject, "
+        "DROP COLUMN last_login_at",
+    )
+    restoring.go_live()
+    live = restoring.live
+    assert restoring.read(live, "SELECT status FROM users") == ["disabled"]
+    assert restoring.read(live, "SELECT id FROM access_rules") == []
+    assert restoring.read(live, "SELECT id FROM user_sessions") == []
+
+
 def test_go_live_without_the_old_database_accepts_nobody_and_deletes_nothing(
     restoring: Restoring,
 ) -> None:
@@ -629,3 +734,6 @@ def test_go_live_without_the_old_database_accepts_nobody_and_deletes_nothing(
     ) == []  # fmt: skip
     assert restoring.read(live, "SELECT retention_until FROM artifacts") == [None]
     assert restoring.read(live, "SELECT artifact_retention_days FROM tenants") == [0]
+    # Nobody knows which of the backup's rules still held.
+    assert restoring.read(live, "SELECT id FROM access_rules") == []
+    assert restoring.read(live, "SELECT id FROM user_sessions") == []

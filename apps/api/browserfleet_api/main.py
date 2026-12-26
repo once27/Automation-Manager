@@ -41,6 +41,10 @@ from browserfleet_api.errors import (
 from browserfleet_api.jobs.leases import job_lease_seconds
 from browserfleet_api.jobs.router import router as jobs_router
 from browserfleet_api.liveness import record_alive, run_liveness
+from browserfleet_api.login.config import load_login_settings
+from browserfleet_api.login.provider import ProviderClient
+from browserfleet_api.login.router import router as login_router
+from browserfleet_api.login.sessions import LoginRuntime
 from browserfleet_api.request_id import RequestIdMiddleware, configure_request_logging
 from browserfleet_api.tracing import start_tracing, stop_tracing
 from browserfleet_api.workers.connections import WorkerConnectionRegistry
@@ -90,6 +94,8 @@ async def lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
     # must not give workers that never receive jobs. A broker that is merely down
     # does not: REST is served and delivery resumes when it is back (D16).
     broker_settings = load_broker_settings()
+    # Half a login configuration too. The provider is asked at the first login only.
+    login_settings = load_login_settings()
     engine = create_engine(get_database_url())
     try:
         start_tracing("api")
@@ -99,6 +105,15 @@ async def lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
         engine.dispose()
         raise
     application.state.session_factory = create_session_factory(engine)
+    application.state.login = (
+        None
+        if login_settings is None
+        else LoginRuntime(
+            ProviderClient(login_settings),
+            session_length=login_settings.session_length,
+            session_idle=login_settings.session_idle,
+        )
+    )
     application.state.worker_connections = WorkerConnectionRegistry()
     application.state.artifact_store = load_artifact_store()
     application.state.screenshot_checks = ScreenshotChecks()
@@ -181,6 +196,7 @@ app.include_router(worker_credentials_router)
 app.include_router(worker_pools_router)
 app.include_router(audit_router)
 app.include_router(api_keys_router)
+app.include_router(login_router)
 
 
 @app.get("/health", tags=["health"])
