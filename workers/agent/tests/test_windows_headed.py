@@ -24,7 +24,7 @@ from browserfleet_worker import main as main_module
 from browserfleet_worker.agent.execution_manager import ExecutionManager
 from browserfleet_worker.client import WorkerClient, WorkerTransport
 from browserfleet_worker.config import WorkerConfig
-from browserfleet_worker.environments import windows_desktop
+from browserfleet_worker.environments import windows_desktop, windows_native
 from browserfleet_worker.environments.base import BrowserEnvironment
 from browserfleet_worker.environments.headed_check import check_headed
 from browserfleet_worker.environments.windows_desktop import (
@@ -113,7 +113,7 @@ class _Environment(FakeEnvironment):
     def headed_problem(self) -> str | None:
         return self.problem
 
-    async def clear_shared_desktop(self) -> None:
+    async def clear_shared_desktop(self, *, after_job: bool = False) -> None:
         await take(self.clearing_takes)
         self.cleared.append(self.browser.closed)
 
@@ -172,12 +172,14 @@ class _Server:
         self.held_grants: list[tuple[_Socket, str]] = []
         self.refuse = 0  # how many connections to refuse next
         self.refused = 0
+        self.when_refused: Callable[[], None] = lambda: None
         self.greeting: list[str] = []  # after each registration
 
     async def connect(self, _: WorkerConfig) -> WorkerTransport:
         if self.refuse:
             self.refuse -= 1
             self.refused += 1
+            self.when_refused()
             raise OSError("the API is away")
         socket = _Socket(self, registered(self.config.worker_id), *self.greeting)
         self.sockets.append(socket)
@@ -515,9 +517,9 @@ def test_a_failed_reconnect_keeps_the_new_modes() -> None:
 def test_a_change_back_before_the_new_connection_registers_what_holds_then() -> None:
     async def test(client: WorkerClient, server: _Server, *_: Any) -> None:
         server.refuse = 1
+        # At that moment: the worker may try again at once.
+        server.when_refused = lambda: client.renew_registration(["headless", "headed"])
         client.renew_registration(["headless"])
-        await _until(lambda: server.refused == 1)
-        client.renew_registration(["headless", "headed"])
         await _until(lambda: len(server.sockets) == 2)
 
     assert _connected(test).modes() == [BOTH, BOTH]
@@ -572,8 +574,8 @@ def test_a_failed_clearing_does_not_cost_the_result(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     class Fails(_Environment):
-        async def clear_shared_desktop(self) -> None:
-            await super().clear_shared_desktop()
+        async def clear_shared_desktop(self, *, after_job: bool = False) -> None:
+            await super().clear_shared_desktop(after_job=after_job)
             if self.browser.closed:
                 raise OSError("refused")
 
@@ -594,6 +596,266 @@ def test_a_clipboard_that_is_held_is_only_a_warning(
     asyncio.run(WindowsNativeEnvironment().clear_shared_desktop())
 
     assert "could not empty the clipboard" in caplog.text
+
+
+class _Clipboard:
+    """Stands in for the session's clipboard and desktop."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.desktop = USABLE
+        self.held = False  # by another program
+        self.text: str | None = None
+        self.number = 1
+        self.tries = 0
+        monkeypatch.setattr(windows_desktop, "read_desktop", lambda: self.desktop)
+        monkeypatch.setattr(
+            windows_desktop, "clipboard_number", lambda: self.number, raising=False
+        )
+        monkeypatch.setattr(windows_desktop, "_empty_clipboard", self._empty)
+        monkeypatch.setattr(windows_native, "_CLEAR_RETRY_SECONDS", 0.01, raising=False)
+
+    def copy(self, text: str) -> None:
+        self.text = text
+        self.number += 1
+
+    def _empty(self, unless_changed_from: int | None = None) -> bool:
+        self.tries += 1
+        if self.held or not self.desktop.usable:
+            return False
+        if unless_changed_from in (None, self.number):
+            self.text = None
+            self.number += 1
+        return True
+
+
+class _HeadedJobs(WindowsNativeEnvironment):
+    """The real one's clearing, around a browser that is not real."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.browser = FakeEnvironment().browser
+
+    async def start(self) -> None:
+        pass
+
+    async def _launch(self, *args: Any, **options: Any) -> Any:
+        return self.browser
+
+    async def create_context(self, browser: Any, options: Any = None) -> Any:
+        return await FakeEnvironment().create_context(browser, options)
+
+    async def close_context(self, context: Any) -> None:
+        pass
+
+    async def close_browser(self, browser: Any) -> None:
+        pass
+
+
+class _Copies:
+    """A workflow that copies a text, and then has something happen."""
+
+    def __init__(self, copy: Callable[[], None]) -> None:
+        self.copy = copy
+
+    async def run(self, page: Any, input_payload: dict[str, Any]) -> dict[str, Any]:
+        self.copy()
+        return {"ok": True}
+
+
+async def _run_job(
+    environment: BrowserEnvironment, workflow: Any, **options: Any
+) -> None:
+    registry = WorkflowRegistry()
+    registry.register("demo_extraction", "1.0.0", workflow)
+    manager = ExecutionManager(environment, registry)
+    result = await manager.execute_job(_headed_job(), **options)
+    assert result.success, result.error_message
+
+
+def test_a_job_that_ends_behind_a_lock_has_its_clipboard_emptied_after_it(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    clipboard = _Clipboard(monkeypatch)
+
+    def copy() -> None:
+        clipboard.copy("the job's")
+        clipboard.desktop = LOCKED
+
+    async def run() -> None:
+        environment = _HeadedJobs()
+        await _run_job(environment, _Copies(copy))
+        tries = clipboard.tries
+        await asyncio.sleep(0.1)
+        assert clipboard.text == "the job's"
+        assert clipboard.tries == tries  # it waits for the desktop
+        clipboard.desktop = USABLE
+        await _until(lambda: clipboard.text is None)
+        tries = clipboard.tries
+        clipboard.copy("the person's")
+        await asyncio.sleep(0.1)
+        assert clipboard.tries == tries  # once is enough
+
+    with caplog.at_level(logging.INFO):
+        asyncio.run(run())
+
+    assert clipboard.text == "the person's"
+    assert "another program" not in caplog.text
+    assert "could not empty the clipboard: the Windows session is locked" in caplog.text
+    assert "what a headed job left on the clipboard is gone" in caplog.text
+
+
+def test_what_a_person_copied_after_the_job_is_kept(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    clipboard = _Clipboard(monkeypatch)
+    clipboard.desktop = LOCKED
+
+    async def run() -> None:
+        environment = _HeadedJobs()
+        clipboard.copy("the job's")
+        await environment.clear_shared_desktop(after_job=True)
+        clipboard.copy("the person's")
+        clipboard.desktop = USABLE
+        await _until(lambda: "copied since" in caplog.text)
+        await environment.stop()
+
+    with caplog.at_level(logging.INFO):
+        asyncio.run(run())
+
+    assert clipboard.text == "the person's"
+
+
+@pytest.mark.parametrize("earlier_job", [False, True])
+def test_a_job_that_is_refused_costs_no_one_a_copy(
+    earlier_job: bool, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Copied, then locked, and the job came before headed was withdrawn."""
+    clipboard = _Clipboard(monkeypatch)
+
+    async def run() -> None:
+        environment = _HeadedJobs()
+        clipboard.desktop = LOCKED
+        if earlier_job:  # its text was still there when the person copied
+            await environment.clear_shared_desktop(after_job=True)
+        clipboard.copy("the person's")
+        registry = WorkflowRegistry()
+        registry.register("demo_extraction", "1.0.0", _Held())
+        result = await ExecutionManager(environment, registry).execute_job(
+            _headed_job()
+        )
+        assert result.error_code == "DISPLAY_UNAVAILABLE"
+        clipboard.desktop = USABLE
+        await asyncio.sleep(0.1)
+        await environment.stop()
+
+    asyncio.run(run())
+
+    assert clipboard.text == "the person's"
+
+
+def test_no_clearing_is_repeated_while_the_next_headed_job_runs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Its first clearing failed too, so that only its launch ends the repeats."""
+    clipboard = _Clipboard(monkeypatch)
+    clipboard.held = True
+
+    async def run() -> None:
+        environment, held = _HeadedJobs(), _Held()
+        await environment.clear_shared_desktop(after_job=True)  # the job before
+        job = asyncio.create_task(_run_job(environment, held))
+        await held.running.wait()
+        clipboard.held = False
+        tries = clipboard.tries
+        await asyncio.sleep(0.1)
+        assert clipboard.tries == tries
+        clipboard.copy("this job's")
+        clipboard.held = True
+        held.release.set()
+        await job
+        assert clipboard.text == "this job's"
+        clipboard.held = False
+        await _until(lambda: clipboard.text is None)
+
+    asyncio.run(run())
+
+
+def test_a_program_that_keeps_the_clipboard_is_not_asked_for_ever(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    clipboard = _Clipboard(monkeypatch)
+    clipboard.held = True
+    monkeypatch.setattr(windows_native, "_CLEAR_RETRIES", 5, raising=False)
+
+    async def run() -> None:
+        await _HeadedJobs().clear_shared_desktop(after_job=True)
+        await _until(lambda: clipboard.tries == 6)
+        await asyncio.sleep(0.1)
+
+    asyncio.run(run())
+
+    assert clipboard.tries == 6
+    said = [record.getMessage() for record in caplog.records]
+    assert len(said) == 2  # at first, and on giving up
+    assert "another program may be holding it" in said[0]
+    assert "still holds what a headed job left" in said[1]
+
+
+@pytest.mark.parametrize("locked", [False, True])
+def test_a_worker_that_stops_tries_once_more(
+    locked: bool, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    clipboard = _Clipboard(monkeypatch)
+    clipboard.desktop = LOCKED
+    monkeypatch.setattr(windows_native, "_CLEAR_RETRY_SECONDS", 60, raising=False)
+
+    async def run() -> None:
+        environment = _HeadedJobs()
+        clipboard.copy("the job's")
+        await environment.clear_shared_desktop(after_job=True)
+        if not locked:
+            clipboard.desktop = USABLE
+        tries = clipboard.tries
+        await environment.stop()
+        assert clipboard.tries == tries + 1
+        assert len(asyncio.all_tasks()) == 1  # nothing goes on
+
+    asyncio.run(run())
+
+    assert clipboard.text == ("the job's" if locked else None)
+    assert ("the worker stops, and the clipboard" in caplog.text) is locked
+
+
+def test_a_clearing_that_a_stop_cut_short_is_tried_once_more(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The job gives it 0.1 s then; the browser runtime's stop has its own second."""
+    clipboard = _Clipboard(monkeypatch)
+    slow = [False]
+
+    async def clear(unless_changed_from: int | None = None) -> bool:
+        if slow[0]:
+            slow[0] = False
+            await asyncio.sleep(30)
+        return clipboard._empty(unless_changed_from)
+
+    monkeypatch.setattr(windows_desktop, "clear_clipboard", clear)
+
+    async def run() -> None:
+        environment, shutdown = _HeadedJobs(), asyncio.Event()
+
+        def copy() -> None:
+            clipboard.copy("the job's")
+            slow[0] = True
+            asyncio.get_running_loop().call_later(0.1, shutdown.set)
+
+        await _run_job(environment, _Copies(copy), shutdown=shutdown)
+        assert clipboard.text == "the job's"
+        await environment.stop()
+
+    asyncio.run(run())
+
+    assert clipboard.text is None
 
 
 # --------------------------------------------------------------------- the command

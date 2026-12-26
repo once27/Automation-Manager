@@ -851,3 +851,83 @@ def test_the_hard_deadline_holds_when_nobody_reads_the_log(
 
     assert reached.split() == [b"stopping"], log[-2000:]
     assert code == exit_code
+
+
+# The program itself, told to stop during its startup check with its log stuck.
+_STOPPED_AT_STARTUP = (
+    _STUCK_WORKER.partition("class Client:")[0]
+    + """
+import runpy
+
+class Environment:
+    async def stop(self):
+        pass
+
+async def check(shutdown):
+    if stderr == "full":
+        await fill_stderr()
+    print("stopping", flush=True)
+    if cause == "signal":
+        signal.raise_signal(signal.SIGTERM)
+    elif cause == "parent gone":
+        threading.Thread(target=shutdown._parent_gone, daemon=True).start()
+    else:  # what a request to close the hidden window comes to
+        event = main_module._CTRL_SHUTDOWN_EVENT
+        threading.Thread(
+            target=shutdown.console_event, args=(event,), daemon=True
+        ).start()
+    await asyncio.sleep(60)
+
+async def run(path, shutdown):
+    await main_module._startup_check(check(shutdown), Environment(), shutdown)
+
+main_module._run = run
+sys.argv = ["browserfleet_worker", "--config", "worker.json"]
+runpy.run_module("browserfleet_worker", run_name="__main__")
+"""
+)
+
+
+@pytest.mark.parametrize("stderr", ["full", "read"])
+@pytest.mark.parametrize(
+    ("cause", "exit_code"), [("signal", 0), ("close request", 0), ("parent gone", 1)]
+)
+def test_a_stop_during_startup_ends_the_process(
+    cause: str, exit_code: int, stderr: str
+) -> None:
+    """Python's own exit waits for the log line that nobody lets a thread write."""
+    with subprocess.Popen(
+        [sys.executable, "-c", _STOPPED_AT_STARTUP, "startup", cause, stderr],
+        env={**os.environ, "PYTHONPATH": str(Path(__file__).parents[1])},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,  # not read before the process has ended
+    ) as process:
+        try:
+            code = process.wait(20)
+        finally:
+            process.kill()
+        assert process.stdout is not None and process.stderr is not None
+        reached, log = process.stdout.read(), process.stderr.read()
+
+    assert reached.split() == [b"stopping"], log[-2000:]
+    assert code == exit_code
+    if cause == "parent gone" and stderr == "read":
+        assert b"the parent process has gone" in log
+
+
+def test_a_caller_of_the_command_is_not_ended_after_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def run(path: Path, shutdown: Any) -> None:
+        shutdown.request_stop()
+
+    monkeypatch.setattr(main_module, "_run", run)
+
+    assert main_module.main(["--config", "worker.json"]) == 0
+
+    waiting = [
+        thread
+        for thread in threading.enumerate()
+        if isinstance(thread, threading.Timer) and not thread.finished.is_set()
+    ]
+    assert waiting == []
