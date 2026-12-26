@@ -507,6 +507,14 @@ def seed(engine: Engine) -> Credentials:
             ),
             models.ApiInstance(instance_id=uuid4(), alive_since=now, last_seen_at=now),
             models.SchedulerInstance(instance_id=uuid4(), last_pass_at=now),
+            models.WorkerUsageSample(
+                tenant_id=tenant,
+                worker_id=worker,
+                sampled_at=now,
+                cpu=0.1,
+                memory=0.7,
+                active_jobs=1,
+            ),
         ]
         for row in rows:  # in this order, which the foreign keys need
             session.add(row)
