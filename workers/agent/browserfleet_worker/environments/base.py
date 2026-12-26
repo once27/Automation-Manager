@@ -23,6 +23,22 @@ class BrowserEnvironment(ABC):
     # never uses a display it merely inherits.
     supports_headed = False
 
+    def headed_problem(self) -> str | None:
+        """Why a headed browser cannot be opened right now, or None if nothing is known
+        to be in the way. Asked before a headed job is accepted and before it starts.
+
+        Optional: by default None.
+        """
+        return None
+
+    async def clear_shared_desktop(self) -> None:
+        """Remove what one headed job could leave for the next on a desktop they
+        share. Called before and after each headed job; must not raise.
+
+        Optional: by default nothing, for an environment whose displays are private.
+        """
+        return
+
     @abstractmethod
     async def start(self) -> None:
         """Initialize the browser runtime driver, which all jobs share.

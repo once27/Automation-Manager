@@ -569,6 +569,60 @@ def test_heartbeat_continues_while_jobs_wind_down(cause: str) -> None:
     assert len(socket.messages(MessageType.JOB_COMPLETED)) == 1
 
 
+def test_new_modes_after_an_invalid_message_do_not_stop_the_heartbeat() -> None:
+    """The worker is on its way out: it stays on this connection for its job."""
+    worker = config()
+    socket = Socket(registered(worker.worker_id), dispatch(worker))
+    connections = Connections(socket)
+    workflow = Gated()
+
+    async def short_interval(_: float) -> None:
+        await asyncio.sleep(0.01)
+
+    client = client_for(worker, connections, workflow, short_interval)
+
+    async def steps(running: asyncio.Task[None]) -> None:
+        await until(lambda: workflow.started == 1)
+        await send_invalid(socket, running)
+        client.renew_registration([])
+        await asyncio.sleep(0.8)  # longer than leaving takes
+        before = len(statuses(socket))
+        await until(lambda: len(statuses(socket)) >= before + 3)
+        workflow.release.set()
+        await refuses_the_worker(running)
+
+    drive(client, steps)
+
+    assert connections.attempts == 1
+    assert len(socket.messages(MessageType.JOB_COMPLETED)) == 1
+
+
+def test_new_modes_after_an_invalid_message_go_with_the_next_registration() -> None:
+    """If the connection drops all the same, the job still has to be reported."""
+    worker = config()
+    first = Socket(registered(worker.worker_id), dispatch(worker))
+    second = Socket(registered(worker.worker_id))
+    connections = Connections(first, second)
+    workflow = Gated()
+    client = client_for(worker, connections, workflow)
+
+    async def steps(running: asyncio.Task[None]) -> None:
+        await until(lambda: workflow.started == 1)
+        await send_invalid(first, running)
+        client.renew_registration([])
+        await asyncio.sleep(0.8)  # longer than leaving takes
+        first.drop()
+        await until(lambda: MessageType.WORKER_REGISTER in second.types())
+        workflow.release.set()
+        await refuses_the_worker(running)
+
+    drive(client, steps)
+
+    [registration] = second.messages(MessageType.WORKER_REGISTER)
+    assert registration.payload["capabilities"]["execution_modes"] == []
+    assert len(second.messages(MessageType.JOB_COMPLETED)) == 1
+
+
 @pytest.mark.parametrize("kind", INVALID_FRAMES)
 def test_invalid_message_lets_the_running_job_report_first(kind: str) -> None:
     worker = config()

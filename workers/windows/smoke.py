@@ -1,10 +1,13 @@
-"""Run one headless job with the real Windows adapter, and prove its sandbox.
+"""Run one job with the real Windows adapter, and prove its sandbox.
 
-    uv run --directory workers/agent python ../windows/smoke.py
+    uv run --directory workers/agent python ../windows/smoke.py [headed]
 
-Needs Windows and the pinned Chromium. That the sandbox is real is read from the
-renderer's own token: Chromium runs it at the untrusted integrity level. A flag on
-the command line, or its absence, says only what was asked for.
+Needs Windows and the pinned Chromium, and ``headed`` a signed-in, unlocked desktop:
+it prints the desktop's state and fails without one. It leaves the clipboard alone.
+
+That the sandbox is real is read from the renderer's own token: Chromium runs it at
+the untrusted integrity level. A flag on the command line, or its absence, says only
+what was asked for.
 """
 
 import asyncio
@@ -22,6 +25,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "agent"))
 
 import psutil
 from browserfleet_worker.agent.execution_manager import ExecutionManager
+from browserfleet_worker.environments.headed_check import check_headed
+from browserfleet_worker.environments.windows_desktop import read_desktop
 from browserfleet_worker.environments.windows_native import (
     WindowsNativeEnvironment,
     check_browsers,
@@ -33,6 +38,13 @@ from browserfleet_worker.protocol import (
 )
 
 UNTRUSTED = 0x0
+
+
+class _KeepsClipboard(WindowsNativeEnvironment):
+    """A worker empties it around a headed job; this may run on someone's own PC."""
+
+    async def clear_shared_desktop(self) -> None:
+        pass
 
 
 class _Page(BaseHTTPRequestHandler):
@@ -103,14 +115,34 @@ def renderer_levels() -> list[int]:
     ]
 
 
-async def main(url: str) -> None:
-    environment = WindowsNativeEnvironment()
+def browser_programs() -> set[str]:
+    """The names of the browser programs that this process started."""
+    names = {
+        child.name().lower() for child in psutil.Process().children(recursive=True)
+    }
+    return {name for name in names if name.startswith("chrome")}
+
+
+async def main(url: str, *, headed: bool) -> None:
+    if headed:
+        desktop = read_desktop()
+        print("desktop:", desktop.name)
+        if not desktop.usable:
+            raise SystemExit(f"headed jobs cannot run here: {desktop.problem}")
+    environment = _KeepsClipboard()
     try:
-        await check_browsers(environment, ["chromium"])
-        browser = await environment.launch_browser()
+        await (check_headed if headed else check_browsers)(environment, ["chromium"])
+        browser = await environment.launch_browser(headless=not headed)
         context = await environment.create_context(browser)
-        await (await context.new_page()).goto(url)
+        page = await context.new_page()
+        await page.goto(url)
         levels = renderer_levels()
+        if headed:
+            programs = browser_programs()
+            agent = await page.evaluate("navigator.userAgent")
+            print("browser programs:", sorted(programs))
+            if programs != {"chrome.exe"} or "Headless" in agent:
+                raise SystemExit(f"this browser is not headed: {agent}")
         await environment.close_browser(browser)
         print("renderer integrity levels:", [hex(level) for level in levels])
         if not levels or set(levels) != {UNTRUSTED}:
@@ -125,6 +157,7 @@ async def main(url: str) -> None:
             input={"url": url},
             artifact_policy=ArtifactPolicySpec(screenshots="always"),
         )
+        dispatch.execution.mode = "headed" if headed else "headless"
         result = await ExecutionManager(environment).execute_job(dispatch)
     finally:
         await environment.stop()
@@ -138,6 +171,12 @@ async def main(url: str) -> None:
 if __name__ == "__main__":
     if sys.platform != "win32":
         raise SystemExit("this smoke test needs Windows")
+    if sys.argv[1:] not in ([], ["headed"]):
+        raise SystemExit("usage: smoke.py [headed]")
     server = ThreadingHTTPServer(("127.0.0.1", 0), _Page)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    asyncio.run(main(f"http://127.0.0.1:{server.server_port}/"))
+    asyncio.run(
+        main(
+            f"http://127.0.0.1:{server.server_port}/", headed=sys.argv[1:] == ["headed"]
+        )
+    )

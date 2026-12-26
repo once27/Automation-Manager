@@ -129,14 +129,16 @@ class WorkerConfig(BaseModel):
         if "headed" in value.execution_modes and environment == "docker":
             raise PydanticCustomError(
                 "headed_needs_linux_headed",
-                'execution_modes "headed" needs a worker provisioned with '
-                'environment "linux_headed": a "docker" worker has no display',
+                'execution_modes "headed" needs a worker provisioned with environment '
+                '"linux_headed" or "windows_native": a "docker" worker has no display',
             )
         if environment == "windows_native":
-            if "headed" in value.execution_modes:
+            # They would share one desktop, and with it the focus and the clipboard.
+            if "headed" in value.execution_modes and value.max_concurrency != 1:
                 raise PydanticCustomError(
-                    "windows_native_is_headless",
-                    'a "windows_native" worker cannot run "headed" jobs yet',
+                    "windows_headed_needs_max_concurrency_1",
+                    'a "windows_native" worker that offers "headed" runs one job at a '
+                    "time: set max_concurrency to 1",
                 )
             if value.browsers != ["chromium"]:
                 raise PydanticCustomError(

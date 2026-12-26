@@ -1,5 +1,6 @@
 # pyright: reportPrivateUsage=false
-"""A worker installed directly on Windows: headless Chromium, always sandboxed.
+"""A worker installed directly on Windows: Chromium, always sandboxed. Its headed
+jobs are in test_windows_headed.py.
 
 Tests that need a real Windows host, and its Chromium, are skipped elsewhere. On
 Windows with ``CI=true`` a missing Chromium is a failure.
@@ -21,14 +22,18 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import psutil
 import pytest
 from browserfleet_worker import main as main_module
 from browserfleet_worker.agent.execution_manager import ExecutionManager
 from browserfleet_worker.config import WorkerConfig
-from browserfleet_worker.environments import headed_check, windows_native
+from browserfleet_worker.environments import (
+    headed_check,
+    windows_desktop,
+    windows_native,
+)
 from browserfleet_worker.environments.base import (
     BrowserEnvironment,
     DisplayUnavailable,
@@ -134,11 +139,6 @@ def test_config_refuses_a_mismatched_platform_and_environment(
         _config(platform=platform, environment=environment)
 
 
-def test_config_refuses_headed_for_windows_native() -> None:
-    with pytest.raises(ValidationError, match="headed"):
-        _config(modes=["headless", "headed"])
-
-
 @pytest.mark.parametrize("browsers", [["firefox"], ["chromium", "webkit"]])
 def test_config_refuses_other_browsers_for_windows_native(browsers: list[str]) -> None:
     with pytest.raises(ValidationError, match="chromium"):
@@ -184,16 +184,46 @@ def test_windows_environment_always_uses_the_sandbox(
     assert "--disable-setuid-sandbox" not in options["args"]
 
 
-def test_windows_environment_refuses_a_headed_launch() -> None:
+@pytest.mark.parametrize("headless", [True, False])
+def test_windows_environment_records_traces_where_it_is_told(
+    headless: bool, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Elsewhere nothing would measure the recording, or remove it."""
+    monkeypatch.setattr(windows_desktop, "read_desktop", lambda: windows_desktop.USABLE)
     environment = WindowsNativeEnvironment()
+    launches = _Launches()
 
-    with pytest.raises(DisplayUnavailable, match="windows_native"):
+    async def started() -> None:
+        environment._playwright = cast(Any, launches)
+
+    monkeypatch.setattr(environment, "start", started)
+
+    asyncio.run(environment.launch_browser(headless=headless, traces_dir=tmp_path))
+
+    [options] = launches.options
+    assert options["traces_dir"] == tmp_path
+    assert options["headless"] is headless
+    assert options["chromium_sandbox"] is True
+
+
+@pytest.mark.parametrize("offers_headed", [False, True])
+def test_windows_environment_refuses_a_headed_launch(
+    offers_headed: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On a locked desktop, or for a worker that does not offer it, even unlocked."""
+    desktop = windows_desktop.LOCKED if offers_headed else windows_desktop.USABLE
+    monkeypatch.setattr(windows_desktop, "read_desktop", lambda: desktop)
+    environment = WindowsNativeEnvironment()
+    environment.supports_headed = offers_headed
+
+    with pytest.raises(
+        DisplayUnavailable, match="locked" if offers_headed else "windows_native"
+    ):
         asyncio.run(environment.launch_browser(headless=False))
 
     # Not even the driver: there is no quiet headless run instead.
     assert environment._playwright is None
     assert environment._starting is None
-    assert environment.supports_headed is False
 
 
 def test_windows_environment_refuses_another_browser() -> None:
@@ -244,6 +274,7 @@ def test_windows_environment_passes_a_harmless_argument_on() -> None:
 
 def test_a_headed_dispatch_fails_without_a_browser() -> None:
     environment = WindowsNativeEnvironment()
+    environment.supports_headed = False  # as for a worker that offers headless only
     dispatch = dispatch_payload_for()
     dispatch.execution.mode = "headed"
 

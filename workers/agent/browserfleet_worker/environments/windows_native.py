@@ -1,7 +1,8 @@
 """Browser execution environment for a worker installed directly on Windows.
 
 Playwright and its browser run as the worker's own user, with no container around
-them, so the Chromium sandbox is always on. Headless Chromium only.
+them, so the Chromium sandbox is always on. Chromium only; headed only on the desktop of a
+signed-in user, while it is shown and unlocked.
 
 Job pages go through an HTTP proxy only when PROXY_URL_VARIABLE names one, and else
 connect directly: Chromium reads none of the HTTPS_PROXY variables that the worker's
@@ -12,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import logging
 import os
 import re
 from pathlib import Path
@@ -19,12 +21,15 @@ from typing import Any
 
 from playwright.async_api import Browser
 
+from browserfleet_worker.environments import windows_desktop
 from browserfleet_worker.environments.base import (
     BrowserEnvironment,
     DisplayUnavailable,
 )
 from browserfleet_worker.environments.docker_linux import DockerLinuxEnvironment
 from browserfleet_worker.environments.headed_check import close_checked_browser
+
+logger = logging.getLogger(__name__)
 
 # How long one browser may take to open a page at startup, its launch included.
 _CHECK_SECONDS = 60
@@ -140,6 +145,9 @@ class BrowserCheckError(RuntimeError):
 class WindowsNativeEnvironment(DockerLinuxEnvironment):
     """The container adapter's driver and launch, for a Windows host."""
 
+    # The command turns it off for a worker that does not offer headed jobs.
+    supports_headed = True
+
     def __init__(self) -> None:
         super().__init__()
         self._proxy = _browser_proxy()  # a bad setting stops the worker at startup
@@ -151,11 +159,9 @@ class WindowsNativeEnvironment(DockerLinuxEnvironment):
         extra_args: list[str] | None = None,
         traces_dir: Path | None = None,
     ) -> Browser:
-        """Launch a sandboxed headless Chromium."""
-        if not headless:
-            raise DisplayUnavailable(
-                "a windows_native worker cannot run headed jobs yet"
-            )
+        """Launch a sandboxed Chromium; a headed one on the user's desktop."""
+        if not headless and (problem := self.headed_problem()) is not None:
+            raise DisplayUnavailable(problem)
         # The only browser whose sandbox is passed on, and checked, here.
         if browser_name.lower() != "chromium":
             raise ValueError("a windows_native worker runs chromium only")
@@ -167,9 +173,27 @@ class WindowsNativeEnvironment(DockerLinuxEnvironment):
                 raise ValueError(
                     f"a windows_native worker keeps the sandbox on: {argument} refused"
                 )
-        return await super().launch_browser(
-            browser_name, headless, extra_args, traces_dir
+        if headless:
+            return await super().launch_browser(
+                browser_name, True, extra_args, traces_dir
+            )
+        await self.start()
+        return await self._launch(
+            browser_name, False, extra_args, traces_dir=traces_dir
         )
+
+    def headed_problem(self) -> str | None:
+        if not self.supports_headed:
+            return "this windows_native worker does not offer headed jobs"
+        problem = windows_desktop.read_desktop().problem
+        return problem and f"no usable desktop for a headed browser: {problem}"
+
+    async def clear_shared_desktop(self) -> None:
+        """The clipboard outlives the browser that filled it."""
+        if not await windows_desktop.clear_clipboard():
+            logger.warning(
+                "could not empty the clipboard: another program may be holding it"
+            )
 
     async def _launch(
         self,

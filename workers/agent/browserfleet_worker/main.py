@@ -28,6 +28,7 @@ from browserfleet_worker.config import WorkerConfig, load_config
 from browserfleet_worker.debug_switches import remove_debug_switches
 from browserfleet_worker.environments.base import BrowserEnvironment
 from browserfleet_worker.environments.headed_check import (
+    HeadedCheckError,
     check_headed,
     process_limit,
     process_limit_warning,
@@ -38,10 +39,18 @@ from browserfleet_worker.environments.viewer_folder import (
     VIEWER_FOLDER,
     take_viewer_folder,
 )
+from browserfleet_worker.environments.windows_desktop import (
+    SERVICE_SESSION,
+    HeadedWatch,
+    hold_headed_session,
+    open_headed_browsers,
+    read_desktop,
+)
 from browserfleet_worker.environments.windows_native import (
     WindowsNativeEnvironment,
     check_browsers,
 )
+from browserfleet_worker.session_end import watch_session_end
 from browserfleet_worker.structured_logs import (
     configure_logging,
     set_worker_identity,
@@ -71,6 +80,9 @@ _SHUTDOWN_DEADLINE_SECONDS = 8
 # For stopping the browser runtime of a startup check that is given up. The client
 # gives its own the same.
 _ENVIRONMENT_STOP_SECONDS = 1
+# For what runs beside the client. A check's cleanup can take a second more: its page
+# has 1 second, then its runtime up to 2.
+_BESIDE_STOP_SECONDS = 2
 # Windows ends the process about 5 seconds after a window close, so give up sooner.
 _CONSOLE_DEADLINE_SECONDS = 4
 # After cleanup, how long a console event's handler holds Windows back so that the
@@ -169,7 +181,7 @@ class _Shutdown:
         self._console_event_held = False  # a handler is waiting for the process
         self._loop: asyncio.AbstractEventLoop | None = None
         self._client: WorkerClient | None = None
-        self._task: asyncio.Task[Any] | None = None
+        self._task: asyncio.Task[Any] | None = None  # what a stop has to cancel
         self._deadline: threading.Timer | None = None
         self._client_finished = False
         numbers = [signal.SIGTERM, signal.SIGINT]
@@ -180,6 +192,11 @@ class _Shutdown:
         }
         # After the signal handlers: Windows calls the last one added first.
         self._remove_console_handler = _handle_console_events(self.console_event)
+        # A sign-out, shutdown or plain taskkill outside a service's session: none
+        # of them comes as a console event there.
+        self._stop_watching_session = watch_session_end(
+            lambda: self.console_event(_CTRL_SHUTDOWN_EVENT)
+        )
 
     def _handle(self, signum: int, frame: FrameType | None) -> None:
         self.request_stop()
@@ -204,8 +221,13 @@ class _Shutdown:
         # Read here, on the loop: another thread could miss a task just being made.
         if self._client is not None:
             self._client.request_shutdown()
-        if self._task is not None:
-            self._task.cancel()
+        self._cancel_task()
+
+    def _cancel_task(self) -> None:
+        # Once: a second cancel would interrupt the cleanup that the first began.
+        task, self._task = self._task, None
+        if task is not None:
+            task.cancel()
 
     def console_event(self, event: int) -> bool:
         """For a window close, sign-out or shutdown. True means handled.
@@ -300,12 +322,22 @@ class _Shutdown:
             self._task = None
         return True
 
-    async def run(self, client: WorkerClient) -> None:
+    async def run(
+        self, client: WorkerClient, beside: Coroutine[Any, Any, None] | None = None
+    ) -> None:
+        """Run ``client``, and ``beside`` with it, which is cancelled with the stop."""
         self._loop = asyncio.get_running_loop()
         self._client = client
-        if self._requested:  # the signal arrived while starting up
-            client.request_shutdown()
-        await client.run()
+        task = None if beside is None else asyncio.create_task(beside)
+        self._task = task
+        try:
+            if self._requested:  # the signal arrived while starting up
+                self._stop_on_loop()
+            await client.run()
+        finally:
+            self._cancel_task()  # unless the stop has done so
+            if task is not None:
+                await asyncio.wait({task}, timeout=_BESIDE_STOP_SECONDS)
         self._client_finished = True
 
     def restore(self) -> None:
@@ -315,6 +347,7 @@ class _Shutdown:
         # when it does: keep it, and leave by ourselves.
         if not self._console_event_held:
             self._remove_console_handler()
+        self._stop_watching_session()  # does not wait for a call in progress
         if self._deadline is not None:
             self._deadline.cancel()
         for number, handler in self._previous.items():
@@ -442,21 +475,89 @@ async def _startup_check(
 
 
 async def _run_windows(config: WorkerConfig, shutdown: _Shutdown) -> None:
+    if "headed" not in config.capabilities.execution_modes:
+        await _run_on_windows(config, shutdown)
+        return
+    if read_desktop() == SERVICE_SESSION:
+        raise RuntimeError(
+            "a Windows service cannot run headed jobs, because its session has no "
+            "desktop: run this worker as a signed-in user, or take 'headed' out of "
+            "worker.json"
+        )
+    release = hold_headed_session()  # before any window, until the worker ends
+    try:
+        await _run_on_windows(config, shutdown)
+    finally:
+        release()
+
+
+async def _run_on_windows(config: WorkerConfig, shutdown: _Shutdown) -> None:
+    log = logging.getLogger(__name__)
+    capabilities = config.capabilities
+    modes = capabilities.execution_modes
+    offers_headed = "headed" in modes
     environment = WindowsNativeEnvironment()
+    if not offers_headed:
+        environment.supports_headed = False
+    headed_now = False
 
     # Before the client exists, as for a headed worker. No image guarantees that
     # the browser is installed here, or that this user can start its sandbox.
     async def check() -> None:
-        await check_browsers(environment, config.capabilities.browsers)
+        nonlocal headed_now
+        if "headless" in modes:
+            await check_browsers(environment, capabilities.browsers)
+        if offers_headed:
+            headed_now = await _check_desktop(environment, capabilities.browsers)
         # Inside the check: if it cannot be written, the runtime is stopped too.
         _write_ready_file()
 
     if not await _startup_check(check(), environment, shutdown):
         return
-    logging.getLogger(__name__).info("sandboxed headless Chromium can be opened")
-    await shutdown.run(
-        WorkerClient(config, execution_manager=ExecutionManager(environment))
+    if "headless" in modes:
+        log.info("sandboxed headless Chromium can be opened")
+    client = WorkerClient(config, execution_manager=ExecutionManager(environment))
+    if not offers_headed:
+        await shutdown.run(client)
+        return
+
+    def offer(headed: bool) -> None:
+        client.renew_registration(
+            [mode for mode in modes if headed or mode != "headed"]
+        )
+
+    offer(headed_now)
+    watch = HeadedWatch(
+        offered=headed_now,
+        browsers=capabilities.browsers,
+        make_environment=WindowsNativeEnvironment,
+        busy=lambda: client.active_jobs_count > 0,
+        offer=offer,
     )
+    await shutdown.run(client, watch.run())
+
+
+async def _check_desktop(environment: BrowserEnvironment, browsers: list[str]) -> bool:
+    """Whether headed jobs can be offered from the start.
+
+    Without a usable desktop the worker starts all the same, and offers them once it
+    has one: after a restart, the session may lock before the worker is up. Raises
+    HeadedCheckError if the desktop is usable and a headed browser does not open.
+    """
+    log = logging.getLogger(__name__)
+    desktop = read_desktop()
+    if desktop.usable:
+        try:
+            await open_headed_browsers(environment, browsers)
+        except HeadedCheckError:
+            desktop = read_desktop()
+            if desktop.usable:
+                raise
+        else:
+            log.info("headed browsers can be opened on the desktop")
+            return True
+    log.warning("starting without headed jobs: %s", desktop.problem)
+    return False
 
 
 def main(argv: list[str] | None = None) -> int:

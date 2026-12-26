@@ -676,6 +676,63 @@ def test_job_that_breaks_as_shutdown_arrives_is_reported_as_the_shutdown() -> No
     assert failed.payload["error_code"] == "WORKER_SHUTDOWN"
 
 
+@pytest.mark.parametrize("early", [False, True])
+def test_a_stop_cancels_what_runs_beside_the_client_once(early: bool) -> None:
+    """A second cancel would interrupt its cleanup. ``early``: the signal came just
+    before the client starts, and its own call on the loop is still to be made."""
+    besides: list[asyncio.Task[Any]] = []
+    steps: list[str] = []
+
+    class _EndsAtOnce:
+        def __init__(self) -> None:
+            self.stopped = asyncio.Event()
+
+        def request_shutdown(self) -> None:
+            self.stopped.set()
+
+        async def run(self) -> None:
+            besides.extend(
+                task
+                for task in asyncio.all_tasks()
+                if getattr(task.get_coro(), "__name__", "") == "beside"
+            )
+            await self.stopped.wait()
+            await asyncio.sleep(0.02)  # the cleanup beside it has begun by now
+
+    async def beside() -> None:
+        steps.append("began")
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await asyncio.sleep(0.1)
+            steps.append("cleaned up")
+
+    async def nothing() -> None:
+        pass
+
+    async def run() -> None:
+        loop = asyncio.get_running_loop()
+        shutdown = main_module._Shutdown()  # pyright: ignore[reportPrivateUsage]
+        try:
+            # As the startup check does: from here on a signal finds the loop.
+            assert await shutdown.until_stopped(nothing())
+            if early:
+                shutdown.request_stop()
+            else:
+                loop.call_later(0.05, shutdown.request_stop)
+            client: Any = _EndsAtOnce()
+            async with asyncio.timeout(PROMPT_SECONDS):
+                await shutdown.run(client, beside())
+        finally:
+            shutdown.restore()
+
+    asyncio.run(run())
+
+    assert [task.cancelling() for task in besides] == [1]
+    # One that was cancelled before it began has nothing to clean up.
+    assert steps == ([] if early else ["began", "cleaned up"])
+
+
 # The command line in a child process, with a client that will not stop cleanly.
 _STUCK_WORKER = """
 import asyncio, logging, os, signal, sys, threading, time

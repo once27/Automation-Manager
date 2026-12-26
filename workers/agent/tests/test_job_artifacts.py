@@ -465,6 +465,33 @@ def test_an_upload_that_ends_around_a_reconnect_is_confirmed_once(
     assert len(second.messages(UPLOADED)) == 1
 
 
+def test_a_worker_that_keeps_registering_again_does_not_give_up_its_files(
+    storage: Storage,
+) -> None:
+    """As a Windows worker does each time its desktop is locked and unlocked. Its own
+    leaving is no sign that the server cannot take the message."""
+    worker = config()
+    sockets = [
+        Server(registered(worker.worker_id), dispatch(worker, ["log"])),
+        *(Server(registered(worker.worker_id)) for _ in range(uploader_module.TRIES)),
+    ]
+    for socket in sockets[:-1]:
+        socket.unanswered = {UPLOADED}
+    client = client_for(worker, Connections(*sockets), Immediate())
+
+    async def steps(running: asyncio.Task[None]) -> None:
+        for number, socket in enumerate(sockets[:-1]):
+            await until(lambda socket=socket: UPLOADED in socket.types())
+            client.renew_registration(["headless"] if number % 2 else [])
+        await until(lambda: UPLOADED in sockets[-1].types() and idle(client))
+        await stop(client, running)
+
+    drive(client, steps)
+
+    assert len(storage.files) == 1
+    assert len({m.message_id for s in sockets for m in s.messages(UPLOADED)}) == 1
+
+
 def test_files_survive_a_new_socket_while_another_job_runs(storage: Storage) -> None:
     """A worker that registers again on a new socket, with a job that goes on."""
     worker = config()
@@ -498,10 +525,15 @@ def test_files_survive_a_new_socket_while_another_job_runs(storage: Storage) -> 
     assert [json.loads(f.splitlines()[0])["job_id"] for f in storage.files] == jobs
 
 
+@pytest.mark.parametrize("renewed", [False, True])
 def test_an_api_that_refuses_the_message_costs_only_the_file(
-    storage: Storage, caplog: pytest.LogCaptureFixture
+    storage: Storage, caplog: pytest.LogCaptureFixture, renewed: bool
 ) -> None:
-    """An API rolled back meanwhile closes the socket on ``job.artifacts.ready``."""
+    """An API rolled back meanwhile closes the socket on ``job.artifacts.ready``.
+
+    ``renewed``: the worker first left a connection by itself, which is not counted;
+    the refusals after it are.
+    """
 
     class Older(Server):
         async def send(self, data: str) -> None:
@@ -514,15 +546,18 @@ def test_an_api_that_refuses_the_message_costs_only_the_file(
     asks: list[str] = []
     worker = config()
     offers = [dispatch(worker, ["log"]) for _ in range(2)]
-    sockets = [
-        Older(registered(worker.worker_id), *offers),
-        *(Older(registered(worker.worker_id)) for _ in range(3)),
-    ]
+    first = (Server if renewed else Older)(registered(worker.worker_id), *offers)
+    first.unanswered = {READY}
+    refusing = [Older(registered(worker.worker_id)) for _ in range(3 + renewed)]
+    sockets = [first, *refusing]
     connections = Connections(*sockets)
     client = client_for(worker, connections, Immediate())
 
     async def steps(running: asyncio.Task[None]) -> None:
-        await until(lambda: connections.attempts == 4 and idle(client))
+        if renewed:
+            await until(lambda: READY in first.types())
+            client.renew_registration(["headless", "headed"])
+        await until(lambda: connections.attempts == len(sockets) and idle(client))
         last = sockets[-1]
         last.incoming.put_nowait(dispatch(worker, None))
         await until(lambda: MessageType.JOB_COMPLETED in last.types())
@@ -535,7 +570,7 @@ def test_an_api_that_refuses_the_message_costs_only_the_file(
     # Three times, not three times for each run that waits.
     assert len(asks) == 3
     assert len(set(asks)) == 1
-    assert connections.attempts == 4
+    assert connections.attempts == len(sockets)
     assert storage.urls == []
 
 

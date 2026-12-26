@@ -279,6 +279,7 @@ class ArtifactUploader:
         # By the ID of the request: the links by kind, or empty for a plain answer.
         self._answers: dict[UUID, asyncio.Future[dict[str, str]]] = {}
         self._reconnected = asyncio.Event()
+        self._planned = False  # the last reconnect; see ``connected``
         self._sending: asyncio.Task[None] | None = None
         self._leaving: asyncio.TimerHandle | None = None
 
@@ -351,8 +352,13 @@ class ArtifactUploader:
         if waiting is not None and not waiting.done():
             waiting.set_result(links)
 
-    def connected(self) -> None:
-        """There is a new connection: an answer to the last one is not coming."""
+    def connected(self, *, planned: bool = False) -> None:
+        """There is a new connection: an answer to the last one is not coming.
+
+        ``planned``: the worker left the last one by itself, to register again. So
+        that says nothing against a request, which is then repeated once more.
+        """
+        self._planned = planned
         self._reconnected.set()
 
     def finished(self) -> bool:
@@ -515,9 +521,9 @@ class ArtifactUploader:
             asyncio.get_running_loop().create_future()
         )
         self._answers[message_id] = answer
-        lost = 0
+        tries = lost = 0
         try:
-            for _ in range(TRIES):
+            while tries < TRIES:
                 self._reconnected.clear()
                 while not await self._send(message):
                     await self._reconnected.wait()
@@ -533,7 +539,11 @@ class ArtifactUploader:
                     reconnected.cancel()
                 if answer.done():
                     return answer.result()
-                lost += self._reconnected.is_set()
+                if self._reconnected.is_set():
+                    if self._planned:
+                        continue
+                    lost += 1
+                tries += 1
         finally:
             del self._answers[message_id]
         raise _NoAnswerError(connection_lost=lost == TRIES)
