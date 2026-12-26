@@ -370,14 +370,6 @@
     gap: 4px 12px;
     margin-bottom: 16px;
   }
-  .headline em {
-    font-style: normal;
-    color: var(--accent);
-    background: linear-gradient(90deg, var(--accent), var(--accent-2));
-    background-clip: text;
-    -webkit-background-clip: text;
-    -webkit-text-fill-color: transparent;
-  }
 
   /* Tables: the look is applied by selector, the markup stays plain */
   .table-wrap {
@@ -486,51 +478,68 @@
     font-weight: 400;
   }
 
-  /* Job pipeline */
-  .pipe {
-    display: flex;
-    align-items: stretch;
-    overflow-x: auto;
-    padding-bottom: 4px;
+  /* Overview: the entries of a card, the jobs of now, and how the last day's jobs ended */
+  .rows {
+    margin-top: 4px;
   }
-  .stage {
-    position: relative;
-    flex: 1;
-    min-width: 120px;
-    overflow: hidden;
-    padding: 14px 16px;
-    border: 1px solid var(--line);
-    border-radius: 14px;
-    background: var(--card);
-  }
-  .stage::after {
-    content: "";
-    position: absolute;
-    inset: auto 0 0;
-    height: 3px;
-    background: currentColor;
-  }
-  .stage b {
-    display: block;
-    color: var(--fg);
-    font-size: 32px;
-    letter-spacing: -0.03em;
-    font-variant-numeric: tabular-nums;
-  }
-  .flow {
-    flex: none;
-    align-self: center;
-    width: 46px;
-    height: 2px;
-    background: repeating-linear-gradient(90deg, var(--accent) 0 6px, transparent 6px 14px);
-    animation: flow 0.9s linear infinite;
-  }
-  .exits {
+  .rows li {
     display: flex;
     flex-wrap: wrap;
-    gap: 6px 18px;
-    margin-top: 14px;
-    font-size: 13px;
+    align-items: center;
+    gap: 6px 12px;
+    padding: 10px 0;
+    border-bottom: 1px solid var(--line);
+    overflow-wrap: anywhere;
+  }
+  .rows li:last-child {
+    border-bottom: 0;
+  }
+  .rows li > div {
+    flex: 1;
+    min-width: 12rem;
+  }
+  .rows .sub,
+  .nums .sub,
+  .why {
+    white-space: normal;
+  }
+  .why {
+    max-width: 22rem;
+  }
+  .nums {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr));
+    gap: 14px 18px;
+    margin-bottom: 14px;
+  }
+  .nums b {
+    display: block;
+    font-size: 32px;
+    letter-spacing: -0.03em;
+    line-height: 1.2;
+    font-variant-numeric: tabular-nums;
+  }
+  .bar {
+    display: flex;
+    gap: 2px;
+    height: 12px;
+    margin: 10px 0;
+    overflow: hidden;
+    border-radius: 99px;
+  }
+  .bar i {
+    min-width: 3px;
+  }
+  .bar-ok {
+    background: var(--ok);
+  }
+  .bar-bad {
+    background: var(--bad);
+  }
+  /* The fill alone is about 2:1 on the light card, so its edge carries the shape. */
+  .bar-late {
+    border: 2px solid var(--warn);
+    background: var(--meter);
   }
   .counts {
     display: flex;
@@ -652,25 +661,6 @@
     content: none;
   }
 
-  /* Oldest queued job and waiting reasons */
-  .split {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr));
-    gap: 18px;
-  }
-  .huge {
-    font-size: 52px;
-    font-weight: 750;
-    letter-spacing: -0.04em;
-    line-height: 1.1;
-  }
-  .reason {
-    display: grid;
-    grid-template-columns: minmax(0, 14rem) 1fr auto;
-    align-items: center;
-    gap: 10px;
-    margin-top: 12px;
-  }
   .meter {
     height: 10px;
     overflow: hidden;
@@ -1004,21 +994,6 @@
     h1 {
       font-size: 24px;
     }
-    /* All four stages stay in view: two by two, without the connecting dashes. */
-    .pipe {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 10px;
-    }
-    .stage {
-      min-width: 0;
-    }
-    .flow {
-      display: none;
-    }
-    .huge {
-      font-size: 40px;
-    }
     .log li {
       grid-template-columns: minmax(0, 1fr);
       gap: 0;
@@ -1031,13 +1006,6 @@
       grid-column: 1;
       margin-top: 0;
     }
-    .reason {
-      grid-template-columns: minmax(0, 1fr) auto;
-    }
-    .reason .meter {
-      grid-column: 1 / -1;
-      grid-row: 2;
-    }
     .events > li,
     .events.dated > li {
       grid-template-columns: 18px minmax(0, 1fr);
@@ -1049,12 +1017,6 @@
       grid-column: 1;
       grid-row: 1 / span 2;
     }
-  }
-}
-
-@keyframes flow {
-  to {
-    background-position: 14px 0;
   }
 }
 
@@ -1078,6 +1040,7 @@
   .slot.busy,
   .beat::before,
   .meter span,
+  .bar i,
   .seg.run,
   .seg.done,
   .seg.fail {

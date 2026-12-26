@@ -198,6 +198,47 @@ export function secondsBetween(from: unknown, to: unknown): number | null {
   return end >= start ? (end - start) / 1000 : null;
 }
 
+const ENDED = ["SUCCEEDED", "FAILED", "CANCELLED", "TIMED_OUT"];
+
+/**
+ * How long a job's last run took, in words, or null when that cannot be said: the job waits, or the API does not
+ * give the time.
+ */
+export function ranFor(
+  job: {
+    status: string | null;
+    attempt_count: number | null;
+    last_run_duration_ms: number | null;
+    run_started_at: string | null;
+    last_error_code: string | null;
+  },
+  now: number,
+): string | null {
+  if (job.status === "RUNNING") {
+    const seconds = secondsSince(job.run_started_at, now);
+    return seconds === null ? null : `running for ${shortDuration(seconds, true)}`;
+  }
+  if (job.status === null || !ENDED.includes(job.status)) return null;
+  const took = job.last_run_duration_ms;
+  if (took !== null && took >= 0) return shortDuration(took / 1000);
+  if (job.attempt_count === 0) return "never ran";
+  return job.last_error_code === "WORKER_LOST" ? "not known" : null;
+}
+
+/** A whole number with a comma between thousands. */
+export function whole(count: number): string {
+  return count.toLocaleString("en-US");
+}
+
+/** A part of a whole in percent. Rounding never makes it read as all or nothing. */
+export function percent(part: number, all: number): string {
+  if (part === 0) return "0%";
+  if (part === all) return "100%";
+  const share = (part / all) * 100;
+  if (share < 1) return "Less than 1%";
+  return share > 99 ? "More than 99%" : `${Math.round(share)}%`;
+}
+
 const SIZE_UNITS = ["KiB", "MiB", "GiB", "TiB"];
 
 /** A file size in the largest binary unit that keeps the number at 1 or more, to one decimal. */

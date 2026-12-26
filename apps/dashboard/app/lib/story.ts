@@ -4,7 +4,7 @@
 //
 // Clocks: an attempt's start and finish are the worker's, so they give how long it ran and nothing else. Every
 // other time comes from the events, which the database stamps.
-import type { JobAttempt, JobEvent } from "./types";
+import type { JobAttempt, JobEvent, JobSummary } from "./types";
 
 type Event = Pick<JobEvent, "event_type" | "attempt_id" | "payload" | "created_at">;
 
@@ -195,6 +195,23 @@ const payloadText = (event: Event | undefined, name: string): string | null => {
 const toStatus = (event: Event) => payloadText(event, "to_status");
 const blank = (value: string | null | undefined) => typeof value !== "string" || value.trim() === "";
 const times = (count: number) => (count === 1 ? "once" : `${count} times`);
+
+/** Said beside every `listedReason`. */
+export const REASON_NOTE = "The reason is that of the job's last attempt, which is not always what ended the job.";
+
+/**
+ * Why a job in a list failed or timed out, in one sentence, or null when the API gives no code. The code is that of
+ * the job's latest attempt, and whether an earlier one ran is not known here.
+ */
+export function listedReason({
+  status,
+  last_error_code: code,
+  attempt_count: count,
+}: Pick<JobSummary, "status" | "last_error_code" | "attempt_count">): string | null {
+  if ((status !== "FAILED" && status !== "TIMED_OUT") || blank(code)) return null;
+  if (count !== 1 && code === "DEADLINE_PASSED") return "Its deadline passed before its last attempt began.";
+  return Object.hasOwn(ERROR_SENTENCES, code!) ? ERROR_SENTENCES[code!] : UNKNOWN_ERROR;
+}
 
 export type StoryInput = {
   status: string | null;

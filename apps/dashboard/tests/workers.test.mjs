@@ -396,6 +396,8 @@ test("each heartbeat has a shape for its state, and stale is drawn quietly on a 
     worker({ id: "d", name: "d", status: "REGISTERING", last_heartbeat_at: null }),
     worker({ id: "e", name: "e", status: "DISABLED", last_heartbeat_at: secondsAgo(300) }),
     worker({ id: "f", name: "f", status: "ERROR", last_heartbeat_at: secondsAgo(300) }),
+    worker({ id: "g", name: "g", status: "DRAINING", active_jobs: 1, last_heartbeat_at: secondsAgo(300) }),
+    worker({ id: "h", name: "h", status: "DRAINING", active_jobs: 0, last_heartbeat_at: secondsAgo(300) }),
   ];
   const { body } = await dashboard.get("/workers");
   assert.deepEqual([...body.matchAll(/class="beat" data-state="([a-z]+)"/g)].map((match) => match[1]), [
@@ -405,11 +407,13 @@ test("each heartbeat has a shape for its state, and stale is drawn quietly on a 
     "never",
     "stale",
     "stale",
+    "silent",
+    "stale",
   ]);
-  // Quiet only for the two states that mean the worker is off.
+  // Quiet only for the two states that mean the worker is off, and for a draining one without jobs.
   assert.deepEqual(
     [...body.matchAll(/<strong class="warn( quietly)?"/g)].map((match) => match[1] ?? ""),
-    ["", " quietly", " quietly", ""],
+    ["", " quietly", " quietly", "", "", " quietly"],
   );
 });
 

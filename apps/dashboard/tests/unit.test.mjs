@@ -16,6 +16,8 @@ import {
   json,
   label,
   pageSlice,
+  percent,
+  ranFor,
   ratio,
   relative,
   secondsBetween,
@@ -25,6 +27,7 @@ import {
   show,
   statusTone,
   statusWord,
+  whole,
 } from "../app/lib/format.ts";
 import { sendsKeyInClear } from "../app/lib/api-address.ts";
 import { FILE_RULES, cappedStream, fileHeaders, fileKind, isFileProblem, isFromElsewhere } from "../app/lib/files.ts";
@@ -39,6 +42,7 @@ import {
   isSilent,
   reasonCounts,
   slotView,
+  workerWord,
 } from "../app/lib/fleet.ts";
 import {
   parseArtifactPage,
@@ -56,7 +60,8 @@ import {
 } from "../app/lib/guards.ts";
 import { REFRESH_INTERVAL_MS, createRefresher, refreshesItself, startAutoRefresh } from "../app/lib/refresh-logic.ts";
 import { MAX_CHARACTERS, MAX_LINES, readLog } from "../app/lib/job-log.ts";
-import { ERROR_SENTENCES, ranSeconds, tellStory } from "../app/lib/story.ts";
+import { headline, needsALook, newestOf } from "../app/lib/overview.ts";
+import { ERROR_SENTENCES, listedReason, ranSeconds, tellStory } from "../app/lib/story.ts";
 import { JOB_STATES, WORKER_STATUSES } from "../app/lib/types.ts";
 import { jobStats } from "./support/fake-api.mjs";
 
@@ -168,7 +173,10 @@ test("parseJob keeps only the displayed fields", () => {
     "attempt_count",
     "created_at",
     "id",
+    "last_error_code",
+    "last_run_duration_ms",
     "max_attempts",
+    "run_started_at",
     "scheduling_reason",
     "status",
     "updated_at",
@@ -336,6 +344,7 @@ test("attemptError shows the code, then the message only when there is one", () 
 test("parseJobStats keeps the counts, works out the unknown states and drops the rest", () => {
   const raw = jobStats();
   assert.deepEqual(parseJobStats(raw), {
+    as_of: Date.parse("2026-12-22T10:00:00Z"),
     total: 200001,
     by_status: raw.by_status,
     other: 1,
@@ -383,6 +392,8 @@ test("parseJobStats rejects a response with a part missing or that does not add 
     ["null", null],
     ["a list", []],
     ["no states", jobStats({ by_status: null })],
+    ["no time", jobStats({ as_of: undefined })],
+    ["a time that is not one", jobStats({ as_of: "soon" })],
     ["reasons not a list", jobStats({ queued_by_reason: {} })],
     ["a reason entry that is not an object", jobStats({ queued_by_reason: [null] })],
     ["a reason left out", jobStats({ queued_by_reason: [{ count: 1 }] })],
@@ -526,6 +537,10 @@ test("online is ONLINE or BUSY; silent is ONLINE, BUSY or DRAINING with a stale 
   assert.deepEqual(WORKER_STATUSES.filter((status) => isSilent(status, false)), []);
   assert.equal(isOnline(null), false);
   assert.equal(isSilent(null, true), false);
+  assert.equal(isSilent("DRAINING", true, 1), true);
+  for (const none of [0, null]) assert.equal(isSilent("DRAINING", true, none), false, "stopped after its drain");
+  assert.equal(isSilent("DRAINING", false, 1), false);
+  assert.equal(isSilent("ONLINE", true, 0), true);
 });
 
 test("a list can be one worker's active jobs only if it is short enough and every row is in an active state", () => {
@@ -540,6 +555,83 @@ test("a list can be one worker's active jobs only if it is short enough and ever
   );
   assert.equal(couldBeActiveJobs(rows(1, "BRAND_NEW")), false);
   assert.equal(couldBeActiveJobs(rows(1, null)), false);
+});
+
+test("a worker's status in words claims no more than the status, and an unknown one is not echoed", () => {
+  for (const status of WORKER_STATUSES) assert.notEqual(workerWord(status, false), "Other / unknown", status);
+  assert.equal(workerWord("ONLINE", false), "Online");
+  assert.equal(workerWord("BUSY", true), "Quiet");
+  assert.equal(workerWord("DRAINING", true), "Draining");
+  for (const odd of [null, "toString", "BRAND_NEW"]) assert.equal(workerWord(odd, false), "Other / unknown");
+});
+
+test("failures need a look from a tenth of the last hour's jobs and from three", () => {
+  const looks = (succeeded, failed, timed_out) =>
+    needsALook({ workers: [], online: true, waiting: 5, lastHour: { succeeded, failed, timed_out, cancelled: 50 } });
+  assert.equal(looks(27, 2, 1).length, 1, "exactly a tenth");
+  assert.equal(looks(28, 2, 1).length, 0, "under a tenth");
+  assert.equal(looks(0, 2, 0).length, 0, "all of them, but only two");
+  assert.equal(looks(0, 0, 0).length, 0);
+  assert.equal(looks(0, 0, 3)[0].href, "/jobs?status=TIMED_OUT");
+  assert.equal(looks(0, 1, 2)[0].href, "/jobs?status=FAILED");
+});
+
+test("waiting jobs need a look only when it is known that no worker is online", () => {
+  const looks = (online, waiting) => needsALook({ workers: [], online, waiting, lastHour: null }).map(({ what }) => what);
+  assert.deepEqual(looks(false, 1), ["1 job waits, and no worker is online"]);
+  assert.deepEqual(looks(false, 1200), ["1,200 jobs wait, and no worker is online"]);
+  assert.deepEqual(looks(false, null), ["Jobs wait, and no worker is online"]);
+  for (const [online, waiting] of [[false, 0], [true, 9], [null, 9]]) assert.deepEqual(looks(online, waiting), []);
+});
+
+test("a quiet worker's entry tells only what is known, and the heading rules out nothing it did not check", () => {
+  const entry = { name: "w", href: "/workers", status: "ONLINE", silent: true, seen: null, active_jobs: null };
+  const [look] = needsALook({ workers: [entry], online: true, waiting: 0, lastHour: null });
+  assert.equal(look.detail, "the time of its last heartbeat cannot be read");
+  assert.equal(headline(0, true), "Nothing needs a look");
+  assert.equal(headline(0, false), "Overview");
+  assert.equal(headline(1, true), "1 thing needs a look");
+  assert.equal(headline(2, false), "At least 2 things need a look");
+});
+
+test("the newest jobs of two lists, those without a time last", () => {
+  const at = (id, created_at) => ({ id, created_at });
+  const lists = [[at("c", "2026-12-15T10:03:00Z"), at("a", "2026-12-15T10:01:00Z")], [at("x", null), at("b", "2026-12-15T10:02:00Z")]];
+  assert.deepEqual(newestOf(lists, 3).map(({ id }) => id), ["c", "b", "a"]);
+  assert.deepEqual(newestOf(lists, 9).map(({ id }) => id), ["c", "b", "a", "x"]);
+});
+
+test("a share never rounds to all or nothing, and numbers have commas", () => {
+  assert.deepEqual(
+    [[0, 9], [9, 9], [2800, 3200], [1, 1000], [999, 1000], [99, 100]].map(([part, all]) => percent(part, all)),
+    ["0%", "100%", "88%", "Less than 1%", "More than 99%", "99%"],
+  );
+  assert.equal(whole(1234567), "1,234,567");
+});
+
+test("how long a job ran is said only when it is known", () => {
+  const now = Date.parse("2026-12-15T10:10:00Z");
+  const ran = (change) =>
+    ranFor({ status: "FAILED", attempt_count: 1, last_run_duration_ms: null, run_started_at: null, last_error_code: null, ...change }, now);
+  assert.equal(ran({ last_run_duration_ms: 0 }), "< 1 s");
+  assert.equal(ran({ status: "CANCELLED", last_run_duration_ms: 8000 }), "8 s");
+  assert.equal(ran({ attempt_count: 0 }), "never ran");
+  assert.equal(ran({ last_error_code: "WORKER_LOST" }), "not known");
+  assert.equal(ran({}), null);
+  assert.equal(ran({ status: "RUNNING", run_started_at: "2026-12-15T10:09:19Z" }), "running for 41 s");
+  assert.equal(ran({ status: "RUNNING", run_started_at: "2026-12-15T10:11:00Z" }), "running for less than a second");
+  for (const status of ["QUEUED", "RETRY_PENDING", "BRAND_NEW", null]) assert.equal(ran({ status, attempt_count: 0 }), null, status);
+});
+
+test("a list gives a reason only for a job that failed or timed out, in the job page's words", () => {
+  const reason = (status, last_error_code, attempt_count = 1) => listedReason({ status, last_error_code, attempt_count });
+  assert.equal(reason("FAILED", "WORKER_LOST"), ERROR_SENTENCES.WORKER_LOST);
+  assert.equal(reason("TIMED_OUT", "DEADLINE_PASSED"), ERROR_SENTENCES.DEADLINE_PASSED);
+  assert.equal(reason("TIMED_OUT", "DEADLINE_PASSED", 2), "Its deadline passed before its last attempt began.");
+  assert.equal(reason("FAILED", "toString"), "The run ended with an error this page does not know.");
+  for (const [status, code] of [["FAILED", null], ["FAILED", " "], ["CANCELLED", "WORKER_LOST"], [null, "WORKER_LOST"]]) {
+    assert.equal(reason(status, code), null);
+  }
 });
 
 test("waiting reasons get fixed labels, unlisted ones are merged, most common first", () => {

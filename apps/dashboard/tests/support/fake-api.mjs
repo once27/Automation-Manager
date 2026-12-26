@@ -321,7 +321,8 @@ function statsOf(jobs) {
  *
  * A download link is given for every artifact in `.links` (its id to the address), and no other.
  *
- * `/jobs/stats` is worked out from `.jobs`, unless `.stats` holds the body to send instead. `.lacksStats` makes the
+ * `/jobs/stats` is worked out from `.jobs`, unless `.stats` holds the body to send instead. `.asOf` is the time
+ * on the database's clock in either case. `.lacksStats` makes the
  * fake an older API, which takes "stats" for a job id and answers 422.
  */
 export function makeHandler(initial = {}) {
@@ -331,6 +332,7 @@ export function makeHandler(initial = {}) {
     ignoresActiveWorker: false,
     ignoresOrder: false,
     stats: null,
+    asOf: secondsAgo(0),
     lacksStats: false,
     workers: [worker()],
     attempts: [attempt()],
@@ -384,10 +386,15 @@ export function makeHandler(initial = {}) {
           (family === null || item.workflow_family_id === family) &&
           (holder === null || data.activeJobs[item.id] === holder.toLowerCase()),
       );
-      return listResponse(url, order === "newest" ? found.reverse() : found);
+      const answer = found.map((item) => ({
+        ...item,
+        created_at: resolveTime(item.created_at),
+        ...("run_started_at" in item && { run_started_at: resolveTime(item.run_started_at) }), // an older API has none
+      }));
+      return listResponse(url, order === "newest" ? answer.reverse() : answer);
     }
     if (path === "/api/v1/jobs/stats") {
-      return data.lacksStats ? envelope(422, "VALIDATION_ERROR") : { body: data.stats ?? statsOf(data.jobs) };
+      return data.lacksStats ? envelope(422, "VALIDATION_ERROR") : { body: { ...(data.stats ?? statsOf(data.jobs)), as_of: resolveTime(data.asOf) } };
     }
     const linkMatch = /^\/api\/v1\/artifacts\/([^/]+)\/download-url$/.exec(path);
     if (linkMatch) {

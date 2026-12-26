@@ -19,14 +19,37 @@ export function isOnline(status: string | null): boolean {
   return status === "ONLINE" || status === "BUSY";
 }
 
-/** A worker that should be sending heartbeats and has not for too long. */
-// A worker that is off is expected to stop sending heartbeats.
+/** A worker that is off is expected to stop sending heartbeats. */
 export function isOff(status: string | null): boolean {
   return status === "OFFLINE" || status === "DISABLED";
 }
 
-export function isSilent(status: string | null, stale: boolean): boolean {
-  return stale && (status === "ONLINE" || status === "BUSY" || status === "DRAINING");
+/**
+ * A worker that should be sending heartbeats and has not for too long. A draining worker keeps that status after it
+ * was stopped, so without jobs it is expected to be quiet. A caller that leaves `active` out does not make that
+ * difference.
+ */
+export function isSilent(status: string | null, stale: boolean, active?: number | null): boolean {
+  if (!stale) return false;
+  if (status === "DRAINING") return active === undefined || (active ?? 0) > 0;
+  return status === "ONLINE" || status === "BUSY";
+}
+
+const WORKER_WORDS: Record<string, string> = {
+  REGISTERING: "Starting",
+  ONLINE: "Online",
+  BUSY: "Working",
+  DRAINING: "Draining",
+  OFFLINE: "Offline",
+  DISABLED: "Disabled",
+  ERROR: "Error",
+};
+
+/** A worker's status on the overview. "Online" does not say that it can take a job: its own page does. */
+export function workerWord(status: string | null, silent: boolean): string {
+  // Draining is somebody's decision, so the word stays; the heartbeat beside it says how old it is.
+  if (silent && status !== "DRAINING") return "Quiet";
+  return status !== null && Object.hasOwn(WORKER_WORDS, status) ? WORKER_WORDS[status] : "Other / unknown";
 }
 
 const ORDER = ["ERROR", "BUSY", "DRAINING", "ONLINE", "REGISTERING", "OFFLINE", "DISABLED"];

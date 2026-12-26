@@ -40,6 +40,13 @@ export type JobSummary = {
   version: number | null;
   /** Why the scheduler has not placed a queued job yet (API_ENDPOINTS.md, "Scheduling"). */
   scheduling_reason: string | null;
+  // API_ENDPOINTS.md, "The last run". An API older than these leaves them out: null.
+  /** How long the last run of an ended job took, without waiting. */
+  last_run_duration_ms: number | null;
+  /** When the current run was granted. Only while the job is RUNNING. */
+  run_started_at: string | null;
+  /** The error code of the latest attempt of a job that failed or timed out. */
+  last_error_code: string | null;
 };
 
 /** How many jobs ended in one window of time, by how they ended. */
@@ -47,6 +54,8 @@ export type EndedJobs = { succeeded: number; failed: number; timed_out: number; 
 
 /** Exact counts of all jobs. Unlike other fields, a count is never null: see `parseJobStats`. */
 export type JobStats = {
+  /** The time on the database's clock when the jobs were counted, in milliseconds. */
+  as_of: number;
   total: number;
   by_status: Record<JobState, number>;
   /** Jobs in a state this dashboard does not know. */

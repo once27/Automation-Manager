@@ -15,6 +15,7 @@ import {
   jobDetail,
   makeHandler,
   many,
+  secondsAgo,
   startFakeApi,
 } from "./support/fake-api.mjs";
 import { startDashboard } from "./support/dashboard.mjs";
@@ -145,7 +146,7 @@ test("unknown job states and null fields render as plain text and placeholders",
   const text = visibleText(body);
   assert.doesNotMatch(text, /\bnull\b/);
   assert.doesNotMatch(text, /\[object Object\]/);
-  assert.match(text, /— \/ 3/);
+  assert.match(text, /— of 3/);
 });
 
 test("an API error on the list keeps the heading and the navigation", async () => {
@@ -458,6 +459,47 @@ test("the tab title of a missing job says so, and a detail view reads the job on
   assert.equal(count() - before, 1);
 });
 
+test("the list says how long each job ran and why it failed, and no more than the API gives", async () => {
+  const ended = (id, status, ms, code, change = {}) => job({ id, status, last_run_duration_ms: ms, last_error_code: code, ...change });
+  handler.data.jobs = [
+    ended("done", "SUCCEEDED", 14000, null),
+    ended("quick", "FAILED", 400, "WORKFLOW_ERROR"),
+    ended("lost", "FAILED", null, "WORKER_LOST"),
+    ended("never", "CANCELLED", null, null, { attempt_count: 0 }),
+    ended("odd", "FAILED", -5, "<b>BRAND_NEW_CODE</b>"),
+    ended("late", "TIMED_OUT", null, "DEADLINE_PASSED"),
+    ended("later", "TIMED_OUT", 5000, "DEADLINE_PASSED", { attempt_count: 2 }),
+    job({ id: "now", run_started_at: secondsAgo(125) }),
+    job({ id: "waits", status: "RETRY_PENDING", attempt_count: 4 }),
+  ];
+  const { body } = await dashboard.get("/jobs");
+  assert.deepEqual(testids(body, "ran-for").reverse(), ["14 s", "&lt; 1 s", "not known", "never ran", "—", "—", "5 s", testids(body, "ran-for")[1], "—"]);
+  assert.match(testids(body, "ran-for")[1], /^running for 2m \ds$/);
+  assert.deepEqual(testids(body, "failure-reason").reverse(), [
+    "The workflow reported a failure.",
+    "Its worker stopped answering.",
+    "The run ended with an error this page does not know.",
+    "Its deadline passed before it could start.",
+    "Its deadline passed before its last attempt began.",
+  ]);
+  const text = visibleText(body);
+  assert.match(text, /4 of 3 not all began/);
+  assert.match(testid(body, "columns-note"), /given to a worker, also when it did not begin there; the second is how many runs may begin\. The reason is that of the job(&#x27;|')s last attempt/);
+  assert.equal(text.split("not all began").length, 2);
+  assert.equal(body.includes("BRAND_NEW_CODE"), false);
+});
+
+test("an older API without the last run gives placeholders, not a reason or a time", async () => {
+  handler.data.jobs = [
+    job({ id: "f", status: "FAILED" }),
+    job({ id: "r", status: "RUNNING" }),
+    job({ id: "s", status: "SUCCEEDED" }),
+  ];
+  const { body } = await dashboard.get("/jobs");
+  assert.deepEqual(testids(body, "ran-for"), ["—", "—", "—"]);
+  assert.deepEqual(testids(body, "failure-reason"), []);
+});
+
 const FAMILY = "33333333-3333-4333-8333-333333333333";
 const OTHER_FAMILY = "12121212-1212-4212-8212-121212121212";
 const listSearch = () => api.state.requests.filter((request) => request.path === "/api/v1/jobs").at(-1).search;
@@ -479,12 +521,10 @@ test("a queued job says why it waits, on the list and on its page, under fixed l
   assert.equal(testid((await dashboard.get(`/jobs/${JOB_ID}`)).body, "waiting-reason"), undefined);
 });
 
-test("the workflow name filters the list by family, and the filter is kept with status and paging", async () => {
+test("the list is filtered by a workflow family, and the filter is kept with status and paging", async () => {
   let { body } = await dashboard.get("/jobs");
-  assert.equal(link(body, "example.page_title"), `/jobs?workflow_id=${FAMILY}`);
+  assert.equal(link(body, "example.page_title"), `/jobs/${JOB_ID}`, "the name leads to the job, its page to the filter");
   assert.equal(testid(body, "workflow-filter"), undefined);
-  ({ body } = await dashboard.get("/jobs?status=RUNNING"));
-  assert.equal(link(body, "example.page_title"), `/jobs?status=RUNNING&workflow_id=${FAMILY}`);
 
   handler.data.jobs = [
     ...jobs(120, () => ({ status: "FAILED" })),
@@ -617,7 +657,7 @@ test("the fake API orders jobs like the real one, and like an older one on reque
 
 test("a family id that is not a UUID never becomes a link, and the detail page links the workflow", async () => {
   handler.data.jobs = [job({ workflow_family_id: '"><script>' })];
-  assert.equal(link((await dashboard.get("/jobs")).body, "example.page_title"), undefined);
+  assert.doesNotMatch((await dashboard.get("/jobs")).body, /href="[^"]*script/);
   assert.equal(link((await dashboard.get(`/jobs/${JOB_ID}`)).body, "example.page_title"), `/jobs?workflow_id=${FAMILY}`);
 });
 

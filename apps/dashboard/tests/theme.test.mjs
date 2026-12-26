@@ -133,6 +133,14 @@ test("light: muted text stays readable where the grid lines cross under a glow",
   }
 });
 
+test("each part of the bar of finished jobs has a fill or an edge of at least 3:1 on the card", () => {
+  const drawnBy = { "bar-ok": ["background", "ok"], "bar-bad": ["background", "bad"], "bar-late": ["border", "warn"] };
+  for (const [name, [property, token]] of Object.entries(drawnBy)) {
+    assert.match(declarations(block(css, `.${name}`))[property], new RegExp(`var\\(--${token}\\)$`), name);
+    for (const tokens of [light, darkByButton]) assert(contrast(colour(tokens, token), colour(tokens, "card")) >= 3, name);
+  }
+});
+
 // Over the stacked glows and grid lines the breadcrumb measured under 4.5:1 in Chromium (light theme), so it
 // sits on the plain page colour, where the pairs checked above apply.
 test("the breadcrumbs are backed by the plain page colour", () => {
