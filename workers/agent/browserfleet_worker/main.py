@@ -76,6 +76,9 @@ _CONSOLE_DEADLINE_SECONDS = 4
 # After cleanup, how long a console event's handler holds Windows back so that the
 # main thread can leave first, with its own exit code.
 _CONSOLE_EXIT_SECONDS = 0.5
+# How long a line about stopping may hold the stop up. Added to the deadlines above,
+# it must stay inside what Docker and Windows allow.
+_LAST_LINE_SECONDS = 0.5
 # Console events that no signal handler sees. Ctrl+C and Ctrl+Break are not here.
 _CTRL_CLOSE_EVENT = 2
 _CTRL_LOGOFF_EVENT = 5
@@ -130,6 +133,20 @@ def _handle_console_events(handle: Callable[[int], bool]) -> Callable[[], None]:
         kernel32.SetConsoleCtrlHandler(callback, False)
 
     return remove
+
+
+def _log_without_waiting(level: int, message: str) -> None:
+    """Log from a thread of its own, and go on if the line cannot be written.
+
+    Standard error may be a full pipe that nobody reads. A write to it never returns,
+    and neither does any log call after it, which waits for the handler's lock.
+    """
+    thread = threading.Thread(
+        target=logging.getLogger(__name__).log, args=(level, message), daemon=True
+    )
+    with suppress(Exception):  # no thread can be started: stopping matters more
+        thread.start()
+        thread.join(_LAST_LINE_SECONDS)
 
 
 class _Shutdown:
@@ -246,13 +263,14 @@ class _Shutdown:
         threading.Thread(target=watch, name="parent-watch", daemon=True).start()
 
     def _parent_gone(self) -> None:
-        logging.getLogger(__name__).warning("the parent process has gone; stopping")
+        # Before the deadline is running, so this must not block.
+        _log_without_waiting(logging.WARNING, "the parent process has gone; stopping")
         self.request_stop(parent_lost=True)
 
     def _force_exit(self) -> None:
         # Something would not stop. 0 only for a stop that was asked for, with the
         # client no longer busy.
-        logging.getLogger(__name__).error("shutdown deadline passed; exiting now")
+        _log_without_waiting(logging.ERROR, "shutdown deadline passed; exiting now")
         os._exit(0 if self._client_finished and not self.parent_lost else 1)
 
     async def until_stopped(self, work: Coroutine[Any, Any, None]) -> bool:

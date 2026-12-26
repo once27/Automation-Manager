@@ -6,6 +6,7 @@ import logging
 import socket
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Iterator, Mapping
 from pathlib import Path
@@ -56,8 +57,25 @@ def off_afterwards(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
         monkeypatch.delenv(name, raising=False)
     library = logging.getLogger("opentelemetry")
     before = library.propagate, list(library.handlers)
+    threads = set(threading.enumerate())
+    senders: list[Any] = []
+    use_sender = tracing.use_sender
+
+    def remember(sender: Any, ratio: float = 1.0) -> None:
+        senders.append(sender)
+        use_sender(sender, ratio)
+
+    monkeypatch.setattr(tracing, "use_sender", remember)
     yield
     stop_tracing()
+    # After a stop that gave up, the library still tries for up to 30 seconds, and its
+    # errors would be written into the log lines of a later test.
+    for sender in senders:
+        if (exporter := getattr(sender, "_exporter", None)) is not None:
+            exporter.shutdown()
+    for thread in set(threading.enumerate()) - threads:
+        thread.join(20)
+        assert not thread.is_alive(), f"{thread.name} is still running"
     library.propagate, library.handlers[:] = before
 
 
