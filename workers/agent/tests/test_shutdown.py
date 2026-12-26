@@ -9,7 +9,6 @@ import socket
 import subprocess
 import sys
 import tempfile
-import textwrap
 import threading
 import time
 from collections.abc import Awaitable, Callable
@@ -679,13 +678,46 @@ def test_job_that_breaks_as_shutdown_arrives_is_reported_as_the_shutdown() -> No
 
 # The command line in a child process, with a client that will not stop cleanly.
 _STUCK_WORKER = """
-import asyncio, signal, sys, time
+import asyncio, logging, os, signal, sys, threading, time
 from types import SimpleNamespace
 from uuid import uuid4
 from pydantic import SecretStr
 from browserfleet_worker import main as main_module
 
 main_module._SHUTDOWN_DEADLINE_SECONDS = 1
+stuck, cause, stderr = sys.argv[1:]
+
+def leave_nothing_behind():
+    time.sleep(60)
+    os._exit(9)
+
+threading.Thread(target=leave_nothing_behind, daemon=True).start()
+
+shutdowns = []
+
+class Shutdown(main_module._Shutdown):
+    def __init__(self):
+        super().__init__()
+        shutdowns.append(self)
+
+main_module._Shutdown = Shutdown
+
+async def fill_stderr():
+    # Returns once a thread is held in a write, with the log handler's lock.
+    written = 0
+
+    def write():
+        nonlocal written
+        while True:
+            # Less than a Windows pipe holds (4096), or the first write never ends.
+            logging.getLogger("filler").warning("x" * 400)
+            written += 1
+
+    threading.Thread(target=write, daemon=True).start()
+    seen = 0
+    while written == 0 or seen != written:
+        seen = written
+        await asyncio.sleep(0.5)
 
 class Client:
     def __init__(self, config):
@@ -695,8 +727,14 @@ class Client:
         pass
 
     async def run(self):
-        signal.raise_signal(signal.SIGTERM)
-        if sys.argv[1] == "client":
+        if stderr == "full":
+            await fill_stderr()
+        print("stopping", flush=True)
+        if cause == "signal":
+            signal.raise_signal(signal.SIGTERM)
+        else:  # on another thread, as the parent watch does
+            threading.Thread(target=shutdowns[0]._parent_gone, daemon=True).start()
+        if stuck == "client":
             await asyncio.Event().wait()
         # Left running, as a hung DNS lookup would be: asyncio.run waits for it.
         asyncio.get_running_loop().run_in_executor(None, time.sleep, 30)
@@ -716,7 +754,7 @@ sys.exit(main_module.main(["--config", "worker.json"]))
 def test_shutdown_has_a_hard_deadline(stuck: str, exit_code: int) -> None:
     environment = {**os.environ, "PYTHONPATH": str(Path(__file__).parents[1])}
     done = subprocess.run(
-        [sys.executable, "-c", textwrap.dedent(_STUCK_WORKER), stuck],
+        [sys.executable, "-c", _STUCK_WORKER, stuck, "signal", "read"],
         env=environment,
         capture_output=True,
         text=True,
@@ -726,3 +764,33 @@ def test_shutdown_has_a_hard_deadline(stuck: str, exit_code: int) -> None:
 
     assert done.returncode == exit_code, done.stderr
     assert "shutdown deadline passed" in done.stderr
+
+
+@pytest.mark.parametrize(
+    ("stuck", "cause", "exit_code"),
+    [
+        ("client", "signal", 1),
+        ("leftover thread", "signal", 0),
+        ("leftover thread", "parent gone", 1),
+    ],
+)
+def test_the_hard_deadline_holds_when_nobody_reads_the_log(
+    stuck: str, cause: str, exit_code: int
+) -> None:
+    """A full pipe holds every log call for ever, also those made while stopping."""
+    with subprocess.Popen(
+        [sys.executable, "-c", _STUCK_WORKER, stuck, cause, "full"],
+        env={**os.environ, "PYTHONPATH": str(Path(__file__).parents[1])},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,  # not read before the process has ended
+    ) as process:
+        try:
+            # Less than the leftover thread's 30 s, after which it would end anyway.
+            code = process.wait(20)
+        finally:
+            process.kill()
+        assert process.stdout is not None and process.stderr is not None
+        reached, log = process.stdout.read(), process.stderr.read()
+
+    assert reached.split() == [b"stopping"], log[-2000:]
+    assert code == exit_code
