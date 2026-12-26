@@ -14,12 +14,14 @@ Append one command a line, ending in a newline, to the --commands file (lines it
 has read are not read again, so never rewrite the file):
     job       dispatch a job that opens a page this server never answers
     page <url>  dispatch a job that opens that page and ends with it
+    headed [url]  the same two as headed jobs: "job" without a url, "page" with one.
+              Sent whatever modes the worker offers, which the real server would not
     shutdown  tell the worker to shut down; it then exits 0
 
 It prints one line for each event, on stdout:
     listening port=<n>
     rejected                  a connection with another credential
-    registered worker=<id>
+    registered worker=<id> modes=<offered modes, or none>
     dispatched                the job was sent
     accepted, started         what the worker reports
     holding                   the job's browser has asked for the page: mid-job
@@ -48,6 +50,7 @@ sys.path[:0] = [str(_AGENT), str(_AGENT / "tests")]
 import server_replies  # pyright: ignore[reportMissingImports]
 from browserfleet_worker.protocol import (
     ArtifactPolicySpec,
+    ExecutionSpec,
     JobDispatchPayload,
     MessageType,
     RegisteredPayload,
@@ -155,7 +158,9 @@ class FakeApi:
                         )
                     )
                     worker = self._worker = (connection, str(message.worker_id))
-                    self._emit(f"registered worker={message.worker_id}")
+                    offered = message.payload.get("capabilities", {})
+                    modes = ",".join(offered.get("execution_modes", [])) or "none"
+                    self._emit(f"registered worker={message.worker_id} modes={modes}")
                     continue
                 event = _EVENTS.get(message.message_type)
                 if message.message_type is MessageType.JOB_FAILED:
@@ -192,9 +197,9 @@ class FakeApi:
         # The approved workflow that waits longest for its page: 120 s.
         workflow, url = "side_effect_demo", self._page_url
         name, _, argument = command.partition(" ")
-        if name == "page" and argument:
+        if name in ("page", "headed") and argument:
             workflow, url = "demo_extraction", argument
-        elif command not in ("job", "shutdown"):
+        elif command not in ("job", "headed", "shutdown"):
             if command:
                 self._emit(f"unknown command {command}")
             return
@@ -210,6 +215,9 @@ class FakeApi:
                 lease_expires_at=datetime.now(UTC) + timedelta(seconds=_LEASE_SECONDS),
                 workflow=WorkflowRef(name=workflow, version="1.0.0"),
                 input={"url": url},
+                execution=ExecutionSpec(
+                    mode="headed" if name == "headed" else "headless"
+                ),
                 artifact_policy=ArtifactPolicySpec(screenshots="never"),
             ).model_dump(mode="json")
         envelope = make_envelope(
