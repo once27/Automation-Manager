@@ -9,15 +9,18 @@ import { Slots } from "../../components/slots";
 import { StatusPill } from "../../components/status";
 import { Time } from "../../components/time";
 import { Card } from "../../components/ui/card";
+import { UsageHistoryCard } from "../../components/usage-history";
 import { Ratio, Value } from "../../components/value";
+import { WorkerOffers } from "../../components/worker-offers";
 import { apiGet, type ApiResult } from "../../lib/api";
 import { WORKER_JOBS_CAP, couldBeActiveJobs, isOff, isSilent } from "../../lib/fleet";
-import { currentTimeMs, heartbeat, isMissing, isUuid, json, label, shortId } from "../../lib/format";
-import { parseJobPage, parsePool, parseWorker } from "../../lib/guards";
-import type { JobSummary, Page } from "../../lib/types";
+import { currentTimeMs, heartbeat, isMissing, isUuid, json, label, shortId, type Heartbeat } from "../../lib/format";
+import { parseJobPage, parsePool, parseUsageHistory, parseWorkerDetail } from "../../lib/guards";
+import type { JobSummary, Page, WorkerDetail } from "../../lib/types";
+import { kindText, percentOf, placementAnswer, sizeText, withoutHeaded } from "../../lib/worker-words";
 
 // The title and the page read the same record; `cache` makes that one request per view.
-const getWorker = cache((id: string) => apiGet(`/api/v1/workers/${id}`, {}, parseWorker));
+const getWorker = cache((id: string) => apiGet(`/api/v1/workers/${id}`, {}, parseWorkerDetail));
 
 /** The pool's name, or its short id when the name cannot be read: the page never fails because of it. */
 async function poolText(poolId: string | null): Promise<string> {
@@ -59,10 +62,17 @@ export default async function WorkerPage({ params }: PageProps<"/workers/[id]">)
     );
   }
   const worker = result.data;
-  const [pool, activeJobs] = await Promise.all([poolText(worker.pool_id), getActiveJobs(id, worker.active_jobs)]);
+  const [pool, activeJobs, history] = await Promise.all([
+    poolText(worker.pool_id),
+    getActiveJobs(id, worker.active_jobs),
+    apiGet(`/api/v1/workers/${id}/usage-history`, {}, parseUsageHistory),
+  ]);
   const now = currentTimeMs();
   const beat = heartbeat(worker.last_heartbeat_at, now);
   const silent = isSilent(worker.status, beat.stale);
+  // What the scheduler goes by; an older API gives only the number the worker was registered with.
+  const slots = worker.placement?.job_limit ?? worker.max_concurrency;
+  const kind = kindText(worker.platform, worker.environment);
 
   return (
     <>
@@ -70,22 +80,30 @@ export default async function WorkerPage({ params }: PageProps<"/workers/[id]">)
         <Link href="/">Overview</Link> / <Link href="/workers">Workers</Link> / {shortId(id)}
       </p>
       <h1>{label(worker.name, worker.id)}</h1>
-      <p>
+      {/* The worker's actions go in this row, after the words. */}
+      <div className="flex flex-wrap items-center gap-3">
         <StatusPill status={worker.status} kind="worker" testid="worker-status" />
-      </p>
+        {kind === null ? null : (
+          <span className="muted" data-testid="worker-kind">
+            {kind}
+          </span>
+        )}
+      </div>
 
       <div className="stack">
+        <div className="worker-now">
+          <CanTakeJob worker={worker} beat={beat} slots={slots} />
+          <Load worker={worker} beat={beat} />
+        </div>
+        <UsageHistoryCard result={history} slots={slots} />
+        <ActiveJobs result={activeJobs} now={now} />
+        <WorkerOffers worker={worker} />
         <Card>
+          <h2 className="mb-3">About this worker</h2>
           <dl className="facts">
             <div>
               <dt>ID</dt>
               <dd className="mono">{worker.id}</dd>
-            </div>
-            <div>
-              <dt>Platform / environment</dt>
-              <dd>
-                <Value value={worker.platform} /> / <Value value={worker.environment} />
-              </dd>
             </div>
             <div>
               <dt>Pool</dt>
@@ -96,17 +114,31 @@ export default async function WorkerPage({ params }: PageProps<"/workers/[id]">)
             <div>
               <dt>Region</dt>
               <dd className="wrap-anywhere" data-testid="worker-region">
-                {isMissing(worker.region) ? "none" : worker.region}
+                {isMissing(worker.region) ? "none set" : worker.region}
               </dd>
             </div>
             <div>
-              <dt>Active / max jobs</dt>
-              <dd>
-                <span data-testid="worker-capacity">
-                  <Ratio left={worker.active_jobs} right={worker.max_concurrency} />
-                </span>
-                <Slots className="pips" active={worker.active_jobs} max={worker.max_concurrency} />
+              <dt>Size, from its settings file</dt>
+              <dd data-testid="worker-size">{sizeText(worker.resource_capacity) ?? "not reported"}</dd>
+            </div>
+            <div>
+              <dt>Job slots</dt>
+              <dd data-testid="worker-slots">
+                <Value value={slots} />
+                {slots !== worker.max_concurrency && worker.max_concurrency !== null
+                  ? ` (registered for ${worker.max_concurrency})`
+                  : ""}
               </dd>
+            </div>
+            <div>
+              <dt>Platform / environment</dt>
+              <dd>
+                <Value value={worker.platform} /> / <Value value={worker.environment} />
+              </dd>
+            </div>
+            <div>
+              <dt>Worker version / protocol</dt>
+              <dd>{`${worker.worker_version ?? "unknown"} / ${worker.protocol_version ?? "unknown"}`}</dd>
             </div>
             <div>
               <dt>Last heartbeat</dt>
@@ -122,27 +154,86 @@ export default async function WorkerPage({ params }: PageProps<"/workers/[id]">)
               <dt>Lease expires</dt>
               <dd>{worker.lease_expires_at ?? "none"}</dd>
             </div>
-            <div>
-              <dt>Worker version / protocol</dt>
-              <dd>{`${worker.worker_version ?? "unknown"} / ${worker.protocol_version ?? "unknown"}`}</dd>
-            </div>
           </dl>
         </Card>
-        <ActiveJobs result={activeJobs} now={now} />
         <Card>
-          <h2 className="mb-3">Capabilities</h2>
-          <pre>{json(worker.capabilities)}</pre>
-        </Card>
-        <Card>
-          <h2 className="mb-3">Resource capacity</h2>
-          <pre>{json(worker.resource_capacity)}</pre>
-        </Card>
-        <Card>
-          <h2 className="mb-3">Resource usage</h2>
-          <pre>{json(worker.resource_usage)}</pre>
+          <details>
+            <summary className="font-semibold">Everything the worker reported, as sent</summary>
+            <pre className="mt-3" data-testid="worker-raw">
+              {json({
+                capabilities: worker.capabilities,
+                resource_capacity: worker.resource_capacity,
+                resource_usage: worker.resource_usage,
+              })}
+            </pre>
+          </details>
         </Card>
       </div>
     </>
+  );
+}
+
+/** Whether the scheduler would place a job here now, and why not. Only the API knows its rule. */
+function CanTakeJob({
+  worker,
+  beat,
+  slots,
+}: Readonly<{ worker: WorkerDetail; beat: Heartbeat; slots: number | null }>) {
+  const said =
+    worker.placement &&
+    placementAnswer(worker.placement, { active: worker.active_jobs, heard: beat, headlessOnly: withoutHeaded(worker) });
+  return (
+    <Card>
+      <h2 className="eyebrow">Can it take a job now?</h2>
+      {said ? (
+        <>
+          <p className="worker-answer" data-testid="worker-answer">
+            {said.answer}
+          </p>
+          <p data-testid="worker-why">{said.why}</p>
+        </>
+      ) : (
+        <p className="warn" data-testid="placement-unsupported">
+          This API version does not say whether a worker can take a job. Upgrade the API.
+        </p>
+      )}
+      <Slots className="slots" active={worker.active_jobs} max={slots} />
+      <p className="note">
+        <span data-testid="worker-capacity">
+          <Value value={worker.active_jobs} /> of <Value value={slots} />
+        </span>
+        {` job slots in use.${beat.valid ? ` Last heard from ${beat.text}.` : ""}`}
+      </p>
+    </Card>
+  );
+}
+
+/** The newest reading. Of a worker that is gone it is an old one, and the heading says so. */
+function Load({ worker, beat }: Readonly<{ worker: WorkerDetail; beat: Heartbeat }>) {
+  const past = isOff(worker.status) || worker.placement?.reason === "NOT_CONNECTED" || beat.stale || !beat.valid;
+  const rows = [
+    { name: "CPU", testid: "load-cpu", percent: percentOf(worker.resource_usage, "cpu") },
+    { name: "Memory", testid: "load-memory", percent: percentOf(worker.resource_usage, "memory") },
+  ];
+  return (
+    <Card>
+      <h2 data-testid="load-title">
+        {past ? `Load at its last report${beat.valid ? `, ${beat.text}` : ""}` : "How busy the machine is now"}
+      </h2>
+      {rows.map(({ name, testid, percent }) => (
+        <div key={name} className={past ? "load past" : "load"}>
+          <span>{name}</span>
+          <span className="meter" aria-hidden="true">
+            <span style={{ width: `${percent ?? 0}%` }} />
+          </span>
+          <b data-testid={testid}>{percent === null ? "not reported" : `${percent}%`}</b>
+        </div>
+      ))}
+      <p className="note">
+        The whole machine, other programs included. A busy machine still gets jobs, but workers with more room are
+        chosen first.
+      </p>
+    </Card>
   );
 }
 
@@ -151,11 +242,11 @@ function ActiveJobs({ result, now }: Readonly<{ result: ApiResult<Page<JobSummar
   if (!result.ok || !couldBeActiveJobs(result.data.items) || result.data.items.length === 0) {
     return (
       <Card>
-        <h2 className="mb-3">Active jobs</h2>
+        <h2 className="mb-3">Jobs it holds now</h2>
         {!result.ok ? (
           <ProblemPanel problem={result.problem} />
         ) : result.data.items.length === 0 ? (
-          <p>No active jobs.</p>
+          <p>No jobs.</p>
         ) : (
           <p className="warn" data-testid="active-jobs-unsupported">
             This API version cannot list a worker&apos;s jobs. Upgrade the API.
@@ -165,7 +256,7 @@ function ActiveJobs({ result, now }: Readonly<{ result: ApiResult<Page<JobSummar
     );
   }
   return (
-    <DataTable caption="Active jobs" columns={["Job", "Workflow", "Status", "Attempts", "Created", "Updated"]}>
+    <DataTable caption="Jobs it holds now" columns={["Job", "Workflow", "Status", "Attempts", "Created", "Updated"]}>
       {result.data.items.map((job) => (
         <tr key={job.id}>
           <td>
