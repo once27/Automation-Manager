@@ -227,13 +227,16 @@ services:
       # in the tmpfs below.
       GOMEMLIMIT: 256MiB
     # Only the port that receives spans. It has no password: a program or container on this
-    # machine can send false spans. Reading (3200) has none either. It is not published, and
-    # only Grafana shares a network with Tempo, but what runs in the Docker host's own network
-    # can still reach the container and read every trace: for a machine with one user only.
+    # machine can send false spans. Reading (3200) has none either, so infra/tempo.yaml opens
+    # it only on the network "traces", which only Grafana shares and the host cannot reach.
+    # Root, and anyone who may use Docker, can still read every trace.
     ports:
       - "127.0.0.1:${TEMPO_PORT:-4318}:4318"
     networks:
-      - traces
+      intake:
+      traces:
+        aliases:
+          - tempo-query # the name infra/tempo.yaml listens on; only on this network
     read_only: true
     cap_drop: ["ALL"]
     security_opt: ["no-new-privileges:true"]
@@ -248,9 +251,15 @@ services:
     logging: *default-logging
 
 networks:
-  # Grafana and Tempo only, so that a container on another network cannot read traces
-  # without a login. One in the host's own network can.
+  # Tempo only: a port cannot be published from the isolated network below.
+  intake:
+  # Grafana and Tempo only. "isolated" leaves the Docker host without an address in it, so
+  # that programs in the host's own network cannot read traces without a login. Needs
+  # Docker Engine 28: 27 refuses the option, older ones ignore it and protect nothing.
   traces:
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
 
 volumes:
   postgres_data:

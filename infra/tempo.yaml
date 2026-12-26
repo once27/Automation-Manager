@@ -2,6 +2,9 @@
 # process. Grafana asks it; it has no login of its own, so its query port must not be
 # published. What is not set here is Tempo's default for this version.
 server:
+  # Tempo's name on the isolated network "traces" of compose.yaml, and on no other: the
+  # query port is closed on the network that the Docker host can reach.
+  http_listen_address: tempo-query
   http_listen_port: 3200
   # Tempo's parts talk to each other here, inside the container.
   grpc_listen_address: 127.0.0.1

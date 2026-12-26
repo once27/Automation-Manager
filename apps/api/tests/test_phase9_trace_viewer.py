@@ -1,8 +1,9 @@
 # pyright: reportPrivateUsage=false
 """The optional local trace viewer: Grafana Tempo in Compose (Phase 9 slice 9b, ADR-0015).
 
-Tempo has no login, so what keeps traces private is which port is published and who
-shares a network with it. The Docker host's own network can reach it all the same. That a job's trace is found in Grafana was checked by hand.
+Tempo has no login, so what keeps traces private is which port is published, who shares
+a network with it, and that its query port is open only on the network that the Docker
+host has no address in. That a job's trace is found in Grafana was checked by hand.
 """
 
 import os
@@ -32,12 +33,16 @@ def test_only_the_port_that_receives_spans_is_published() -> None:
     ]  # fmt: skip
     assert re.search(r"image: grafana/tempo:\d+\.\d+\.\d+\n", service)
     assert 'profiles: ["traces"]\n' in service
+    assert "    restart: unless-stopped\n" in service
+    assert '    command: ["-config.file=/etc/tempo.yaml"]\n' in service
+    assert _block("environment", "tempo") == ["GOMEMLIMIT: 256MiB"]
     assert _block("ports", "tempo") == ['- "127.0.0.1:${TEMPO_PORT:-4318}:4318"']
     assert "read_only: true\n" in service
     assert 'cap_drop: ["ALL"]\n' in service
     assert 'security_opt: ["no-new-privileges:true"]\n' in service
     # Without the second, Docker allows as much swap again.
     assert "    mem_limit: 768m\n    memswap_limit: 768m # no swap on top\n" in service
+    assert "    cpus: 2\n" in service
     # In memory only: a volume would keep the traces of all tenants on disk.
     assert _block("volumes", "tempo") == ["- ./infra/tempo.yaml:/etc/tempo.yaml:ro"]
     assert _block("tmpfs", "tempo") == [
@@ -47,16 +52,27 @@ def test_only_the_port_that_receives_spans_is_published() -> None:
 
 def test_only_grafana_shares_a_network_with_tempo() -> None:
     compose = _text("compose.yaml")
-    assert _block("networks", "tempo") == ["- traces"]
+    tempo = [line.split(" #")[0] for line in _block("networks", "tempo")]
+    assert tempo == ["intake:", "traces:", "aliases:", "- tempo-query"]
     # Named networks replace the default one, over which Grafana reaches Prometheus.
     assert _block("networks") == ["- default # Prometheus", "- traces"]
     assert len(re.findall(r"^    networks:", compose, re.MULTILINE)) == 2
-    assert re.search(r"^networks:\n  traces:\n\n", compose, re.MULTILINE)
+    # Without the last three lines, programs in the Docker host's own network can read.
+    assert (
+        "\nnetworks:\n"
+        "  intake:\n"
+        "  traces:\n"
+        "    internal: true\n"
+        "    driver_opts:\n"
+        "      com.docker.network.bridge.gateway_mode_ipv4: isolated\n"
+        "\n"
+    ) in compose
     assert "network_mode" not in compose
 
 
 def test_tempo_keeps_everything_in_memory_and_calls_nobody() -> None:
     assert _values("infra/tempo.yaml") == [
+        "http_listen_address: tempo-query",  # its name on the isolated network only
         "http_listen_port: 3200",
         "grpc_listen_address: 127.0.0.1",
         "log_level: warn",
@@ -69,6 +85,23 @@ def test_tempo_keeps_everything_in_memory_and_calls_nobody() -> None:
         "path: /var/tempo/wal",
         "block_retention: 24h",
         "reporting_enabled: false",
+    ]
+
+
+def test_tempo_receives_spans_over_http_only() -> None:
+    # _values() leaves out lines without a value, and "grpc:" alone opens a receiver.
+    section = re.search(
+        r"^distributor:\n((?:  .*\n|\n)+)", _text("infra/tempo.yaml"), re.MULTILINE
+    )
+    assert section is not None
+    assert section[1].split("\n") == [
+        "  receivers:",
+        "    otlp:",
+        "      protocols:",
+        "        http:",
+        "          endpoint: 0.0.0.0:4318",
+        "",
+        "",
     ]
 
 
@@ -129,7 +162,10 @@ def _verify(config: Path) -> subprocess.CompletedProcess[str]:
 
 
 def test_the_pinned_tempo_accepts_its_configuration(tmp_path: Path) -> None:
-    """Settings are renamed between versions, and Tempo then does not start."""
+    """Settings are renamed between versions, and Tempo then does not start.
+
+    The check ends before Tempo opens its ports, so it does not look up "tempo-query".
+    """
     config = ROOT / "infra" / "tempo.yaml"
     done = _verify(config)
     assert done.returncode == 0, done.stdout + done.stderr
