@@ -31,6 +31,20 @@ def test_a_job_has_a_priority_zero_from_an_older_server() -> None:
     assert Job.model_validate(job(priority=-7)).priority == -7
 
 
+def test_a_job_has_its_last_run_or_none_from_an_older_server() -> None:
+    older = Job.model_validate(job("FAILED"))
+    assert older.last_run_duration_ms is None
+    assert older.run_started_at is None
+    assert older.last_error_code is None
+
+    ended = Job.model_validate(
+        job("FAILED", last_run_duration_ms=3000, last_error_code="A_NEW_CODE")
+    )
+    assert (ended.last_run_duration_ms, ended.last_error_code) == (3000, "A_NEW_CODE")
+    running = Job.model_validate(job("RUNNING", run_started_at="2030-01-02T03:04:05Z"))
+    assert running.run_started_at == datetime(2030, 1, 2, 3, 4, 5, tzinfo=UTC)
+
+
 def test_the_known_states_compare_with_the_wire_strings() -> None:
     parsed = make_client(Script(ok(job("SUCCEEDED", result={"title": "x"})))).jobs.get(
         JOB_ID
