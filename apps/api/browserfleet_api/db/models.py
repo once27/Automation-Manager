@@ -74,17 +74,92 @@ class User(UUIDPrimaryKey, CreatedAt, Base):
         CheckConstraint(
             "role IN ('owner', 'admin', 'operator', 'viewer')", name="ck_users_role"
         ),
+        CheckConstraint(
+            "(oidc_issuer IS NULL) = (oidc_subject IS NULL)",
+            name="ck_users_oidc_identity",
+        ),
+        UniqueConstraint(
+            "tenant_id",
+            "oidc_issuer",
+            "oidc_subject",
+            name="uq_users_tenant_oidc_identity",
+        ),
     )
 
     tenant_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
-    email: Mapped[str] = mapped_column(String(320), nullable=False)
+    # Who this is at the provider; found by nothing else.
+    oidc_issuer: Mapped[str | None] = mapped_column(String(2048))
+    oidc_subject: Mapped[str | None] = mapped_column(String(255))
+    # As of the last login. Only shown: it never decides who somebody is.
+    email: Mapped[str | None] = mapped_column(String(320))
+    # As of the last login. ``owner`` is given by nothing and allows nothing yet.
     role: Mapped[str] = mapped_column(String(30), nullable=False)
     status: Mapped[str] = mapped_column(
         String(30), nullable=False, server_default="active"
     )
+    last_login_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
-Index("uq_users_tenant_email_lower", User.tenant_id, text("lower(email)"), unique=True)
+class AccessRule(UUIDPrimaryKey, CreatedAt, Base):
+    """Who may log in to a tenant, and with which role. No rule, no access."""
+
+    __tablename__ = "access_rules"
+    __table_args__ = (
+        ForeignKeyConstraint(["tenant_id"], ["tenants.id"], ondelete="RESTRICT"),
+        UniqueConstraint(
+            "tenant_id", "kind", "value", name="uq_access_rules_tenant_kind_value"
+        ),
+        CheckConstraint("kind IN ('group', 'subject')", name="ck_access_rules_kind"),
+        CheckConstraint("value <> ''", name="ck_access_rules_value"),
+        CheckConstraint(
+            "role IN ('admin', 'operator', 'viewer')", name="ck_access_rules_role"
+        ),
+    )
+
+    tenant_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    kind: Mapped[str] = mapped_column(String(30), nullable=False)
+    # A value of the groups claim, or one person's ``sub``; compared exactly.
+    value: Mapped[str] = mapped_column(String(255), nullable=False)
+    role: Mapped[str] = mapped_column(String(30), nullable=False)
+
+
+class UserSession(UUIDPrimaryKey, CreatedAt, Base):
+    """One login of a person to one tenant."""
+
+    __tablename__ = "user_sessions"
+    __table_args__ = (
+        ForeignKeyConstraint(["tenant_id"], ["tenants.id"], ondelete="RESTRICT"),
+        ForeignKeyConstraint(
+            ["tenant_id", "user_id"],
+            ["users.tenant_id", "users.id"],
+            ondelete="RESTRICT",
+            name="fk_user_sessions_tenant_user",
+        ),
+        UniqueConstraint("token_hash", name="uq_user_sessions_token_hash"),
+        # A token stored by mistake does not fit.
+        CheckConstraint(
+            "token_hash ~ '^[0-9a-f]{64}$'", name="ck_user_sessions_token_hash"
+        ),
+        CheckConstraint(
+            "tenant_id = ANY (tenant_ids)", name="ck_user_sessions_tenant_ids"
+        ),
+        Index("ix_user_sessions_tenant_user", "tenant_id", "user_id"),
+    )
+
+    tenant_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    user_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    # The tenants the person could enter at this login, this one too. Only for offering
+    # a switch: it gives no access, which is checked again at every login.
+    tenant_ids: Mapped[list[UUID]] = mapped_column(
+        ARRAY(Uuid(as_uuid=True)), nullable=False
+    )
+    token_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    last_seen_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("now()")
+    )
 
 
 class ApiKey(UUIDPrimaryKey, CreatedAt, Base):
@@ -710,7 +785,7 @@ class AuditLog(UUIDPrimaryKey, CreatedAt, Base):
     tenant_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
     actor_user_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True))
     actor_api_key_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True))
-    # ``api_key``, ``cli`` or ``system``.
+    # ``api_key``, ``user``, ``cli`` or ``system``.
     actor_type: Mapped[str] = mapped_column(String(30), nullable=False)
     # ``user@host`` of an admin command. A hint, not proof; never shown over HTTP.
     actor_label: Mapped[str | None] = mapped_column(Text)

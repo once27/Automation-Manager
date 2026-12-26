@@ -23,6 +23,7 @@ def find_entries(
     target_type: TargetType | None = None,
     target_id: UUID | None = None,
     actor_api_key_id: UUID | None = None,
+    actor_user_id: UUID | None = None,
     created_from: datetime | None = None,
     created_to: datetime | None = None,
 ) -> Sequence[AuditLog]:
@@ -36,6 +37,8 @@ def find_entries(
         statement = statement.where(AuditLog.target_id == target_id)
     if actor_api_key_id is not None:
         statement = statement.where(AuditLog.actor_api_key_id == actor_api_key_id)
+    if actor_user_id is not None:
+        statement = statement.where(AuditLog.actor_user_id == actor_user_id)
     if created_from is not None:
         statement = statement.where(AuditLog.created_at >= created_from)
     if created_to is not None:

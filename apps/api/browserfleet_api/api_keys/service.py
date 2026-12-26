@@ -6,6 +6,7 @@ key can give out, replace and switch off only what it could do itself, and rotat
 never adds to the keys that can manage keys, or to how long they can. The key was
 checked in an earlier transaction, so it is locked and checked again here. Rows are
 locked in the order of their IDs, so two keys that change each other cannot deadlock.
+Nobody but a key and the CLI has rules here, so any other actor is refused.
 """
 
 import hashlib
@@ -34,6 +35,13 @@ KeyStatus = Literal["active", "expired", "revoked"]
 
 class ApiKeyError(Exception):
     """A refused change to an API key. No message holds a submitted value."""
+
+
+class CallerKindError(ApiKeyError):
+    """Neither an API key nor the admin CLI asks: no rules exist for this caller."""
+
+    def __init__(self) -> None:
+        super().__init__("only an API key or the admin CLI can change secrets")
 
 
 class CallerInactiveError(ApiKeyError):
@@ -254,9 +262,9 @@ def require_active_caller(session: Session, actor: Actor, *, tenant_id: UUID) ->
     The key was accepted in an earlier transaction. It is locked until this one ends:
     either the change commits before the key is revoked, and the audit log names the key,
     or this raises ``CallerInactiveError``. Shared, so that one key can change several
-    things at once. Nothing to check for the CLI.
+    things at once. Nothing to check for the CLI; any other kind of actor is refused.
     """
-    if actor.type != "api_key":
+    if not _asks_with_key(actor):
         return
     caller = session.scalar(
         select(ApiKey)
@@ -265,6 +273,13 @@ def require_active_caller(session: Session, actor: Actor, *, tenant_id: UUID) ->
         .execution_options(populate_existing=True)
     )
     _require_active(session, caller, tenant_id=tenant_id)
+
+
+def _asks_with_key(actor: Actor) -> bool:
+    """False for the admin CLI, which has no limits. So nobody else may pass for it."""
+    if actor.type not in ("api_key", "cli"):
+        raise CallerKindError
+    return actor.type == "api_key"
 
 
 def _require_active(
@@ -288,7 +303,7 @@ def _lock(
     The asking key is then checked again: it or its tenant may have been ended, or the
     key replaced, while this waited.
     """
-    by_key = actor.type == "api_key"
+    by_key = _asks_with_key(actor)
     wanted = {found for found in (actor.api_key_id, key_id) if found is not None}
     # NO KEY UPDATE: a plain FOR UPDATE would also hold up the audit row of every
     # other change made with one of these keys.

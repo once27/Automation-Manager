@@ -31,6 +31,13 @@ class APIKeyActor(BaseModel):
     api_key_id: UUID | None
 
 
+class UserActor(BaseModel):
+    """A change made by a person who was logged in."""
+
+    type: Literal["user"] = "user"
+    user_id: UUID | None
+
+
 class OtherActor(BaseModel):
     """The platform's operator at the admin CLI, or BrowserFleet itself.
 
@@ -45,7 +52,7 @@ class AuditLogResponse(BaseModel):
 
     id: UUID
     created_at: datetime
-    actor: APIKeyActor | OtherActor
+    actor: APIKeyActor | UserActor | OtherActor
     action: str
     target_type: str
     target_id: UUID | None
@@ -72,9 +79,11 @@ def _session(request: Request) -> Generator[Session, None, None]:
 
 
 def _response(entry: AuditLog) -> AuditLogResponse:
-    actor: APIKeyActor | OtherActor
+    actor: APIKeyActor | UserActor | OtherActor
     if entry.actor_type == "api_key":
         actor = APIKeyActor(api_key_id=entry.actor_api_key_id)
+    elif entry.actor_type == "user":
+        actor = UserActor(user_id=entry.actor_user_id)
     else:
         actor = OtherActor(type="cli" if entry.actor_type == "cli" else "system")
     return AuditLogResponse(
