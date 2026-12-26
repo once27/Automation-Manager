@@ -23,6 +23,7 @@ from browserfleet_api.db.models import (
 )
 from browserfleet_api.errors import APIError
 from browserfleet_api.jobs.dispatch_message import NotDispatchable, check_sendable
+from browserfleet_api.jobs.last_run import NO_LAST_RUN, LastRun, read_last_runs
 from browserfleet_api.jobs.schemas import (
     JobAccepted,
     JobAttemptListResponse,
@@ -225,7 +226,9 @@ def _links(job_id: UUID) -> JobLinks:
     return JobLinks(self=path, events=f"{path}/events")
 
 
-def _summary(job: Job, workflow: Workflow, family: WorkflowFamily) -> JobSummary:
+def _summary(
+    job: Job, workflow: Workflow, family: WorkflowFamily, last_run: LastRun
+) -> JobSummary:
     return JobSummary(
         id=job.id,
         workflow_family_id=family.id,
@@ -241,13 +244,23 @@ def _summary(job: Job, workflow: Workflow, family: WorkflowFamily) -> JobSummary
         scheduling_reason=(
             job.scheduling_reason if job.status == JobState.QUEUED.value else None
         ),
+        last_run_duration_ms=last_run.duration_ms,
+        # In any other state it can be the start of an older run.
+        run_started_at=(
+            job.started_at if job.status == JobState.RUNNING.value else None
+        ),
+        last_error_code=last_run.error_code,
         links=_links(job.id),
     )
 
 
-def _detail(job: Job, workflow: Workflow, family: WorkflowFamily) -> JobDetailResponse:
+def _detail(
+    session: Session, job: Job, workflow: Workflow, family: WorkflowFamily
+) -> JobDetailResponse:
+    last_runs = read_last_runs(session, tenant_id=job.tenant_id, jobs=[job])
+    last_run = last_runs.get(job.id, NO_LAST_RUN)
     return JobDetailResponse(
-        **_summary(job, workflow, family).model_dump(),
+        **_summary(job, workflow, family, last_run).model_dump(),
         execution=job.execution_config,
         requirements=job.requirements,
         input_payload=job.input_payload,
@@ -688,8 +701,14 @@ def list_jobs(
         statement = statement.order_by(Job.created_at, Job.id)
     statement = statement.limit(limit).offset(offset)
     rows = session.execute(statement).all()
+    last_runs = read_last_runs(
+        session, tenant_id=principal.tenant_id, jobs=[row[0] for row in rows]
+    )
     return JobListResponse(
-        items=[_summary(row[0], row[1], row[2]) for row in rows],
+        items=[
+            _summary(row[0], row[1], row[2], last_runs.get(row[0].id, NO_LAST_RUN))
+            for row in rows
+        ],
         limit=limit,
         offset=offset,
     )
@@ -739,7 +758,7 @@ def get_job(
         )
     except JobDomainError as error:
         _raise_job_error(error)
-    result = _detail(job, workflow, family)
+    result = _detail(session, job, workflow, family)
     _set_etag(response, job.version)
     return result
 
@@ -848,7 +867,7 @@ def _mutate_job(
                 expected_version=expected_version,
             )
             workflow, family = _workflow_for_job(session, job)
-            result = _detail(job, workflow, family)
+            result = _detail(session, job, workflow, family)
             # A repeated cancel succeeds and changes nothing.
             if job.version != expected_version:
                 record(
