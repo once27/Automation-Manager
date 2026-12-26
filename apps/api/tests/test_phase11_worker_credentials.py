@@ -24,7 +24,11 @@ from alembic import command
 from alembic.config import Config
 from alembic.script import ScriptDirectory
 from broker_support import FakeBroker, FakeDelivery
-from browserfleet_api.api_keys.service import CallerInactiveError, revoke_key
+from browserfleet_api.api_keys.service import (
+    CallerInactiveError,
+    CallerKindError,
+    revoke_key,
+)
 from browserfleet_api.audit.log import SYSTEM, Actor
 from browserfleet_api.broker.consumer import DeliveryHandler
 from browserfleet_api.broker.messages import ControlMessage, classify, parse_message
@@ -34,6 +38,7 @@ from browserfleet_api.db.models import (
     JobAttempt,
     OutboxEvent,
     Tenant,
+    User,
     Worker,
     WorkerCredential,
     Workflow,
@@ -113,6 +118,7 @@ from test_phase11_audit import (  # noqa: F401  (fixtures)
     world,
 )
 
+OPERATOR = Actor("cli", label="a@b")
 REVISION = "e4b1d7a90c36"
 OLD_INDEX = "uq_worker_credentials_active_worker"
 NEW_INDEX = "uq_worker_credentials_current_worker"
@@ -482,7 +488,7 @@ def test_a_rotation_before_the_keys_revocation_names_its_maker(world: World) -> 
 
     def revoke() -> None:
         with world.factory.begin() as session:
-            revoke_key(session, SYSTEM, tenant_id=world.tenant_id, key_id=caller.id)
+            revoke_key(session, OPERATOR, tenant_id=world.tenant_id, key_id=caller.id)
         done.append(True)
 
     with world.factory() as session:
@@ -546,10 +552,12 @@ def _work(name: str, engine: Engine, seed: Seed) -> Callable[[], object]:
     def work() -> object:
         with factory.begin() as session:
             if name == "revoke":
-                return revoke_credential(session, SYSTEM, credential_id=found.id, **ids)
+                return revoke_credential(
+                    session, OPERATOR, credential_id=found.id, **ids
+                )
             if name == "revoke all":
-                return revoke_all_credentials(session, SYSTEM, **ids)
-            return rotate_credential(session, SYSTEM, overlap_seconds=0, **ids)
+                return revoke_all_credentials(session, OPERATOR, **ids)
+            return rotate_credential(session, OPERATOR, overlap_seconds=0, **ids)
 
     return work
 
@@ -593,7 +601,7 @@ def test_a_worker_that_waits_for_a_revocation_is_refused(
 
     with factory() as session:
         revoke_all_credentials(
-            session, SYSTEM, tenant_id=principal.tenant_id, worker_id=seed.worker_id
+            session, OPERATOR, tenant_id=principal.tenant_id, worker_id=seed.worker_id
         )
         thread = _start(speak)
         _wait_for_blocked(migrated_engine, 1)
@@ -627,7 +635,7 @@ def test_no_deadlock_between_a_worker_and_its_operators(
 
     def replace() -> None:
         with factory.begin() as session:
-            issued = rotate_credential(session, SYSTEM, overlap_seconds=60, **ids)
+            issued = rotate_credential(session, OPERATOR, overlap_seconds=60, **ids)
         secret[0] = issued.secret
 
     def revoke_oldest() -> None:
@@ -641,7 +649,7 @@ def test_no_deadlock_between_a_worker_and_its_operators(
         if len(unrevoked) <= 6:
             return
         with factory.begin() as session:
-            revoke_credential(session, SYSTEM, credential_id=unrevoked[0], **ids)
+            revoke_credential(session, OPERATOR, credential_id=unrevoked[0], **ids)
         counts["revoke"] += 1
 
     def repeat(name: str, work: Callable[[], object]) -> None:
@@ -960,7 +968,7 @@ def test_a_run_is_granted_on_the_newer_credential(
     with create_session_factory(migrated_engine).begin() as session:
         new = rotate_credential(
             session,
-            SYSTEM,
+            OPERATOR,
             tenant_id=session.get_one(Worker, seed.worker_id).tenant_id,
             worker_id=seed.worker_id,
             overlap_seconds=3600,
@@ -1240,6 +1248,33 @@ def test_an_actor_without_a_key_is_not_taken_for_the_cli(world: World) -> None:
             worker_id=worker_id,
             overlap_seconds=0,
         )
+    assert everything(world.engine) == before
+
+
+@pytest.mark.parametrize("kind", ["a person", "the system"])
+@pytest.mark.parametrize("change", ["rotate", "revoke", "revoke all"])
+def test_only_a_key_or_the_cli_changes_credentials(
+    world: World, change: str, kind: str
+) -> None:
+    worker_id, _ = new_worker(world)
+    with world.factory.begin() as session:
+        person = User(tenant_id=world.tenant_id, role="admin")
+        session.add(person)
+        session.flush()
+        actor = SYSTEM if kind == "the system" else Actor("user", user_id=person.id)
+        found = select(WorkerCredential.id).where(
+            WorkerCredential.worker_id == worker_id
+        )
+        credential_id = session.scalars(found).one()
+    before = everything(world.engine)
+    ids = {"tenant_id": world.tenant_id, "worker_id": worker_id}
+    with pytest.raises(CallerKindError), world.factory.begin() as session:
+        if change == "rotate":
+            rotate_credential(session, actor, overlap_seconds=0, **ids)
+        elif change == "revoke":
+            revoke_credential(session, actor, credential_id=credential_id, **ids)
+        else:
+            revoke_all_credentials(session, actor, **ids)
     assert everything(world.engine) == before
 
 

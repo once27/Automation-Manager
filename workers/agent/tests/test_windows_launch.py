@@ -42,9 +42,10 @@ import os
 import playwright
 
 
-def main(argv):
+def main(argv, *, own_process=False):
     print(json.dumps({
         "argv": argv,
+        "own_process": own_process,
         "seen": playwright.SEEN,
         "playwright": playwright.__file__,
         "worker": __file__,
@@ -102,6 +103,7 @@ def test_launcher_removes_variables_that_change_what_playwright_does(
     seen: dict[str, Any] = json.loads(result.stdout)
     assert seen["seen"] == dict.fromkeys(_REMOVED)
     assert seen["argv"] == ["--config", "C:\\a folder\\worker.json", "--log-timestamps"]
+    assert seen["own_process"] is True
     assert seen["kept"] == "kept"
     assert Path(seen["playwright"]).is_relative_to(release / ".venv")
     assert Path(seen["worker"]).is_relative_to(release / "workers" / "agent")

@@ -3,6 +3,7 @@
 -- made after the backup. Retention and revoked secrets are not here: see go_live.sql.
 \set ON_ERROR_STOP on
 SELECT concat_ws(' ', 'tenant', id, slug, 'status=' || status,
+                 'capture_traces=' || capture_traces,
                  'max_concurrent_jobs=' || coalesce(max_concurrent_jobs::text, 'none'))
 FROM tenants
 UNION ALL
@@ -16,6 +17,11 @@ UNION ALL
 SELECT concat_ws(' ', 'workflow', id, name, 'enabled=' || enabled) FROM workflow_families
 UNION ALL
 SELECT concat_ws(' ', 'workflow version', id, name, version, 'enabled=' || enabled,
-                 'retry_safe=' || retry_safe)
+                 'retry_safe=' || retry_safe, 'checksum=' || checksum)
 FROM workflows
+UNION ALL
+-- By ID only: which group or person it is stays out of a printed comparison.
+SELECT concat_ws(' ', 'access rule', id, 'kind=' || kind, 'role=' || role) FROM access_rules
+UNION ALL
+SELECT concat_ws(' ', 'user', id, 'status=' || status) FROM users
 ORDER BY 1;

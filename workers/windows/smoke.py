@@ -49,7 +49,7 @@ _SETTLE_SECONDS = 5
 class _KeepsClipboard(WindowsNativeEnvironment):
     """A worker empties it around a headed job; this may run on someone's own PC."""
 
-    async def clear_shared_desktop(self) -> None:
+    async def clear_shared_desktop(self, *, after_job: bool = False) -> None:
         pass
 
 

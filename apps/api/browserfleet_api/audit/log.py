@@ -3,7 +3,7 @@
 The row is added to the transaction of the change, so there is never one without the
 other: a change that cannot be recorded does not happen. Record it last, while the
 change's own locks are held; the row takes only key-share locks, on the tenant and
-the key, which hold up neither jobs nor requests.
+the key or person, which hold up neither jobs nor requests.
 """
 
 import getpass
@@ -37,10 +37,15 @@ _MAX_NAME = 127  # of each half of ``user@host``; the column holds 255
 class Actor:
     """Who makes a change. Use ``APIKeyPrincipal.actor`` or ``cli_actor``."""
 
-    type: Literal["api_key", "cli", "system"]
+    type: Literal["api_key", "user", "cli", "system"]
     api_key_id: UUID | None = None
+    user_id: UUID | None = None
     label: str | None = None
     request_id: UUID | None = None
+
+    def __post_init__(self) -> None:
+        if (self.type == "user") != (self.user_id is not None):
+            raise ValueError("a person, and only a person, has a user ID")
 
 
 # A change that BrowserFleet makes by itself.
@@ -120,6 +125,7 @@ def record_all(
                     AuditLog.created_at: func.clock_timestamp(),
                     AuditLog.tenant_id: tenant_id,
                     AuditLog.actor_type: actor.type,
+                    AuditLog.actor_user_id: actor.user_id,
                     AuditLog.actor_api_key_id: actor.api_key_id,
                     AuditLog.actor_label: actor.label,
                     AuditLog.request_id: actor.request_id,
@@ -153,6 +159,8 @@ def _log(
     ids: dict[str, object] = {"event": f"audit.{action}", "tenant_id": tenant_id}
     if actor.api_key_id is not None:
         ids["api_key_id"] = actor.api_key_id
+    if actor.user_id is not None:
+        ids["user_id"] = actor.user_id
     if actor.request_id is not None:
         ids["request_id"] = actor.request_id
     if target_type is TargetType.WORKER:

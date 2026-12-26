@@ -13,7 +13,7 @@ from typing import Any, cast
 from uuid import UUID
 
 from browserfleet_api.jobs.stats import ENDED_STATES
-from browserfleet_api.scopes import SCOPES
+from browserfleet_api.scopes import ROLE_SCOPES, SCOPES
 from browserfleet_api.workers.provisioning import (
     WORKER_ENVIRONMENTS,
     WORKER_PLATFORMS,
@@ -30,6 +30,7 @@ WORKER_STATUSES = (
     "DISABLED",
     "ERROR",
 )
+ACCESS_RULE_KINDS = ("group", "subject")  # as in ck_access_rules_kind
 POOL_FIELDS = ("description", "labels", "max_concurrency")
 
 
@@ -61,6 +62,13 @@ class Action(StrEnum):
     JOB_RETRY_REQUESTED = "job.retry_requested"
     JOB_DELETED = "job.deleted"
     ARTIFACT_LINK_ISSUED = "artifact.link_issued"
+    ACCESS_RULE_CREATED = "access_rule.created"
+    ACCESS_RULE_REMOVED = "access_rule.removed"
+    USER_CREATED = "user.created"
+    USER_ROLE_CHANGED = "user.role_changed"
+    USER_SIGNED_IN = "user.signed_in"
+    USER_DISABLED = "user.disabled"
+    USER_ENABLED = "user.enabled"
 
 
 class TargetType(StrEnum):
@@ -71,6 +79,8 @@ class TargetType(StrEnum):
     WORKFLOW = "workflow"
     JOB = "job"
     ARTIFACT = "artifact"
+    ACCESS_RULE = "access_rule"
+    USER = "user"
 
 
 class AuditDetailError(TypeError):
@@ -145,6 +155,10 @@ class ActionSpec:
 
 
 _PREVIOUS_STATUS: Mapping[str, Check] = {"previous_status": _word(*WORKER_STATUSES)}
+_ACCESS_RULE: Mapping[str, Check] = {
+    "kind": _word(*ACCESS_RULE_KINDS),
+    "role": _word(*ROLE_SCOPES),
+}
 _WORKFLOW_VERSION: Mapping[str, Check] = {"version_id": _id, "retry_safe": _flag}
 
 SPECS: Mapping[Action, ActionSpec] = {
@@ -245,6 +259,23 @@ SPECS: Mapping[Action, ActionSpec] = {
     # The job, because an artifact's row is deleted when it expires. Nothing of the
     # link: whoever has it can fetch the file.
     Action.ARTIFACT_LINK_ISSUED: ActionSpec(TargetType.ARTIFACT, {"job_id": _id}),
+    # Not which group or person: that is text of the provider's directory. It is in the
+    # rule, until the rule is removed.
+    Action.ACCESS_RULE_CREATED: ActionSpec(TargetType.ACCESS_RULE, _ACCESS_RULE),
+    Action.ACCESS_RULE_REMOVED: ActionSpec(TargetType.ACCESS_RULE, _ACCESS_RULE),
+    # At a login, by the person. The first one is also a ``user.signed_in``.
+    Action.USER_CREATED: ActionSpec(TargetType.USER, {"role": _word(*ROLE_SCOPES)}),
+    Action.USER_ROLE_CHANGED: ActionSpec(
+        TargetType.USER,
+        {
+            # ``users.role`` allows ``owner``, which only SQL can have written.
+            "old_role": _word("owner", *ROLE_SCOPES),
+            "new_role": _word(*ROLE_SCOPES),
+        },
+    ),
+    Action.USER_SIGNED_IN: ActionSpec(TargetType.USER, {}),
+    Action.USER_DISABLED: ActionSpec(TargetType.USER, {}),
+    Action.USER_ENABLED: ActionSpec(TargetType.USER, {}),
 }
 
 

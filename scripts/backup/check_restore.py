@@ -386,6 +386,16 @@ def seed(engine: Engine) -> Credentials:
         rows = [
             models.Tenant(id=tenant, name=words, slug="restore-check"),
             models.User(id=user, tenant_id=tenant, email="a@example.com", role="owner"),
+            models.AccessRule(
+                tenant_id=tenant, kind="group", value=words, role="viewer"
+            ),
+            models.UserSession(
+                tenant_id=tenant,
+                user_id=user,
+                tenant_ids=[tenant],
+                token_hash="0" * 64,
+                expires_at=now,
+            ),
             models.ApiKey(
                 id=key,
                 tenant_id=tenant,

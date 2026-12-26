@@ -41,8 +41,12 @@ def add_audit_commands(
         "--action", choices=[action.value for action in Action], metavar="ACTION"
     )
     show.add_argument("--target-id", type=UUID)
-    show.add_argument(
+    actor = show.add_mutually_exclusive_group()
+    actor.add_argument(
         "--actor-key", type=UUID, help="ID of the API key that made the change"
+    )
+    actor.add_argument(
+        "--actor-user", type=UUID, help="ID of the person who made the change"
     )
     show.set_defaults(run=_list_audit_log)
 
@@ -64,6 +68,7 @@ def _list_audit_log(args: argparse.Namespace) -> str:
                 action=None if args.action is None else Action(args.action),
                 target_id=args.target_id,
                 actor_api_key_id=args.actor_key,
+                actor_user_id=args.actor_user,
             )
     finally:
         engine.dispose()
@@ -73,7 +78,7 @@ def _list_audit_log(args: argparse.Namespace) -> str:
 def _line(entry: AuditLog) -> str:
     # A user or host name may hold a character that the console cannot write.
     label = (entry.actor_label or "").encode("ascii", "backslashreplace").decode()
-    who = entry.actor_api_key_id or label
+    who = entry.actor_api_key_id or entry.actor_user_id or label
     details = json.dumps(entry.metadata_json, sort_keys=True)
     return (
         f"{entry.created_at.astimezone(UTC):%Y-%m-%dT%H:%M:%SZ}  {entry.action}  "

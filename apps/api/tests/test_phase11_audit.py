@@ -26,12 +26,14 @@ from browserfleet_api.audit import cli as audit_cli
 from browserfleet_api.audit.actions import SPECS, Action, AuditDetailError
 from browserfleet_api.audit.log import SYSTEM, Actor, cli_actor, record
 from browserfleet_api.db.models import (
+    AccessRule,
     ApiKey,
     Artifact,
     AuditLog,
     Job,
     OutboxEvent,
     Tenant,
+    User,
     Worker,
     WorkerPool,
     Workflow,
@@ -530,6 +532,45 @@ def _cli_checksum(world: World) -> tuple[UUID, dict[str, Any]]:
     }
 
 
+def _cli_add_rule(world: World) -> tuple[UUID, dict[str, Any]]:
+    world.cli("add-access-rule", "--group", f"{MARK} staff", "--role", "operator")
+    with world.factory() as session:
+        rule_id = session.scalars(select(AccessRule.id)).one()
+    return rule_id, {"kind": "group", "role": "operator"}
+
+
+def _cli_remove_rule(world: World) -> tuple[UUID, dict[str, Any]]:
+    with world.factory.begin() as session:
+        rule = AccessRule(
+            tenant_id=world.tenant_id, kind="subject", value=f"{MARK}-1", role="viewer"
+        )
+        session.add(rule)
+        session.flush()
+        rule_id = rule.id
+    world.cli("remove-access-rule", "--rule-id", str(rule_id))
+    return rule_id, {"kind": "subject", "role": "viewer"}
+
+
+def _user_switch(command: str, before: str) -> Case:
+    def case(world: World) -> tuple[UUID, dict[str, Any]]:
+        with world.factory.begin() as session:
+            user = User(
+                tenant_id=world.tenant_id,
+                oidc_issuer=f"https://{MARK}.test",
+                oidc_subject=f"{MARK}-{uuid4().hex}",
+                email=f"{MARK}@example.test",
+                role="viewer",
+                status=before,
+            )
+            session.add(user)
+            session.flush()
+            user_id = user.id
+        world.cli(command, "--user-id", str(user_id))
+        return user_id, {}
+
+    return case
+
+
 CLI_CASES: dict[Action, Case] = {
     Action.TENANT_SUSPENDED: _cli_suspend,
     Action.TENANT_RESUMED: _cli_resume,
@@ -546,7 +587,13 @@ CLI_CASES: dict[Action, Case] = {
     Action.WORKER_REGION_CHANGED: _cli_region,
     Action.POOL_CREATED: _cli_create_pool,
     Action.WORKFLOW_CHECKSUM_CHANGED: _cli_checksum,
+    Action.ACCESS_RULE_CREATED: _cli_add_rule,
+    Action.ACCESS_RULE_REMOVED: _cli_remove_rule,
+    Action.USER_DISABLED: _user_switch("disable-user", "active"),
+    Action.USER_ENABLED: _user_switch("enable-user", "disabled"),
 }
+# A login is neither a request with a key nor a command: test_phase11_access_rules.py.
+LOGIN_ACTIONS = {Action.USER_CREATED, Action.USER_ROLE_CHANGED, Action.USER_SIGNED_IN}
 
 
 @pytest.mark.parametrize(
@@ -581,7 +628,8 @@ def test_every_administrative_action_writes_one_row(
 def test_every_action_has_a_case() -> None:
     # A new tenant has two rows, so it has a test of its own, below. Old jobs are deleted
     # by the scheduler: ``test_phase9_log_expiry.py``.
-    cases = {*HTTP_CASES, *CLI_CASES, Action.TENANT_CREATED, Action.JOB_DELETED}
+    cases = {*HTTP_CASES, *CLI_CASES, *LOGIN_ACTIONS}
+    cases |= {Action.TENANT_CREATED, Action.JOB_DELETED}
     assert set(Action) == cases == set(SPECS)
 
 
@@ -964,6 +1012,9 @@ def test_the_log_line_names_who_and_what(world: World, lines: Lines) -> None:
         (Action.WORKER_DISABLED, {"previous_status": MARK}),
         (Action.WORKER_DISABLED, {"previous_status": None}),
         (Action.WORKER_POOL_CHANGED, {"old_pool_id": MARK, "new_pool_id": None}),
+        (Action.ACCESS_RULE_CREATED, {"kind": MARK, "role": "viewer"}),
+        (Action.ACCESS_RULE_CREATED, {"kind": "group", "role": "owner"}),
+        (Action.USER_SIGNED_IN, {"email": MARK}),
         (Action.WORKER_REGION_CHANGED, {"cleared": MARK}),
         (Action.WORKER_REGION_CHANGED, {"cleared": 1}),
         (Action.TENANT_JOB_LIMIT_CHANGED, {"old_limit": True, "new_limit": 1}),

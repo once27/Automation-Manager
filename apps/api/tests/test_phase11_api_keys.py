@@ -18,12 +18,13 @@ from alembic.script import ScriptDirectory
 from browserfleet_api import cli
 from browserfleet_api.api_keys.service import (
     CallerInactiveError,
+    CallerKindError,
     create_key,
     revoke_key,
     rotate_key,
 )
-from browserfleet_api.audit.log import Actor
-from browserfleet_api.db.models import ApiKey, Tenant
+from browserfleet_api.audit.log import SYSTEM, Actor
+from browserfleet_api.db.models import ApiKey, Tenant, User
 from browserfleet_api.main import app
 from browserfleet_api.scopes import SCOPES
 from database_support import (  # noqa: F401  (fixtures)
@@ -891,6 +892,39 @@ def test_an_actor_without_a_key_is_not_taken_for_the_cli(world: World) -> None:
                 scopes=["job:read"],
                 expires_at=None,
             )
+
+
+@pytest.mark.parametrize("kind", ["a person", "the system"])
+@pytest.mark.parametrize("change", ["create", "rotate", "revoke"])
+def test_only_a_key_or_the_cli_changes_keys(
+    world: World, change: str, kind: str
+) -> None:
+    """Whoever is neither has no limits written for them, so they get nothing."""
+    other = add_key(world, "job:read")
+    with world.factory.begin() as session:
+        person = User(tenant_id=world.tenant_id, role="viewer")
+        session.add(person)
+        session.flush()
+        actor = SYSTEM if kind == "the system" else Actor("user", user_id=person.id)
+    before = snapshot(world)
+    tenant_id = world.tenant_id
+    with pytest.raises(CallerKindError), world.factory.begin() as session:
+        if change == "create":
+            create_key(
+                session,
+                actor,
+                tenant_id=tenant_id,
+                name="n",
+                scopes=["key:write"],
+                expires_at=None,
+            )
+        elif change == "rotate":
+            rotate_key(
+                session, actor, tenant_id=tenant_id, key_id=other.id, overlap_seconds=60
+            )
+        else:
+            revoke_key(session, actor, tenant_id=tenant_id, key_id=other.id)
+    assert snapshot(world) == before
 
 
 # ------------------------------------------------------------------ secrets stay secret

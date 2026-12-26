@@ -146,6 +146,11 @@ class ExecutionResult:
     trace: StoredFile | None = None  # whoever gets the result has to discard it
 
 
+def _failed(launching: asyncio.Task[Browser]) -> bool:
+    """The launch has ended and opened no browser."""
+    return launching.done() and bool(launching.cancelled() or launching.exception())
+
+
 class ExecutionManager:
     """Executes validated jobs using an isolated browser context and approved workflows."""
 
@@ -404,14 +409,16 @@ class ExecutionManager:
                 closing.done(ok=await self._close_browser(context, browser, shutdown))
             elif launching is not None:
                 await self._close_late_browser(launching, shutdown)
-            if headed and launching is not None:
+            if headed and launching is not None and not _failed(launching):
                 await self._clear_shared_desktop(shutdown)
             if trace is not None:
                 await trace.clean(shutdown)
 
     async def _clear_shared_desktop(self, shutdown: asyncio.Event | None) -> None:
         """Once the job's browser has gone; its failure does not cost the outcome."""
-        clearing = asyncio.create_task(self._environment.clear_shared_desktop())
+        clearing = asyncio.create_task(
+            self._environment.clear_shared_desktop(after_job=True)
+        )
         if await finishes_in_time(
             clearing, shutdown, _CLEAR_GRACE_SECONDS, _CLEAR_SECONDS
         ) and (error := clearing.exception()):
@@ -424,7 +431,7 @@ class ExecutionManager:
 
         Waits for that only for a limited time, so that the job can be reported.
         """
-        if launching.done() and (launching.cancelled() or launching.exception()):
+        if _failed(launching):
             return  # the launch itself failed, and that is being reported
 
         async def close() -> None:
