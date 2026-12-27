@@ -385,7 +385,10 @@ def test_a_disabled_person_stays_out_of_that_tenant_only(world: World) -> None:
     assert ann is not None and bob is not None and elsewhere_id is not None
 
     shown = world.cli("disable-user", "--user-id", str(ann))
-    assert shown == f"User {ann} disabled\nSessions ended: 1 (in this tenant only)\n"
+    assert shown == (
+        f"User {ann} disabled\nSessions ended: 1 (in this tenant only)\n"
+        "API keys this person made in this tenant that still work: none\n"
+    )
     assert sorted(sessions(world), key=str) == sorted([bob, elsewhere_id], key=str)
     assert access(world, STAFF) == [("zz-other", "viewer")]
     # Asking for it by name does not help.

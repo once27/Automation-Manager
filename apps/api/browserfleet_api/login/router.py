@@ -21,7 +21,6 @@ from browserfleet_api.auth import (
     UserPrincipal,
     invalid_session,
     require_session,
-    scopes_of_person,
 )
 from browserfleet_api.errors import APIError
 from browserfleet_api.login.access import log_in
@@ -38,6 +37,7 @@ from browserfleet_api.login.sessions import (
     new_token,
 )
 from browserfleet_api.request_body import RequestBody
+from browserfleet_api.scopes import scopes_of_person
 from browserfleet_api.structured_logs import bind_log_context
 
 logger = logging.getLogger(__name__)

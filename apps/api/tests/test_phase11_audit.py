@@ -299,15 +299,17 @@ def _second_key(world: World) -> UUID:
 
 
 def _http_create_key(world: World) -> tuple[UUID, dict[str, Any]]:
+    # Within the 90 days that a person may give (test_phase11_people_routes.py).
+    end = (datetime.now(UTC) + timedelta(days=30)).replace(microsecond=0)
     body = {
         "name": f"{MARK} second",
         "scopes": ["job:read", "audit:read"],
-        "expires_at": "2100-01-01T02:00:00+02:00",
+        "expires_at": end.astimezone(timezone(timedelta(hours=2))).isoformat(),
     }
     made = world.http("POST", "/api-keys", 201, json=body).json()
     return UUID(made["api_key"]["id"]), {
         "scopes": ["job:read", "audit:read"],
-        "expires_at": "2100-01-01T00:00:00Z",
+        "expires_at": end.isoformat().replace("+00:00", "Z"),
     }
 
 
