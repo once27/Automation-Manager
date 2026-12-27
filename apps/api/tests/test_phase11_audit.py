@@ -1266,7 +1266,7 @@ def test_http_does_not_name_the_operator(world: World) -> None:
     [
         "limit=0", "limit=1001", "offset=-1", f"offset={2**63}", f"action={MARK}",
         f"target_type={MARK}", f"target_id={MARK}", f"actor_api_key_id={MARK}",
-        f"created_from={MARK}", "created_to=2026-12-01T00:00:00",
+        f"actor_user_id={MARK}", f"created_from={MARK}", "created_to=2026-12-01T00:00:00",
     ],
 )  # fmt: skip
 def test_a_bad_filter_is_refused_without_an_echo(world: World, query: str) -> None:

@@ -98,6 +98,23 @@ def _redirect_uri(url: str) -> str:
     return f"{parts.scheme}://{parts.netloc}{CALLBACK_PATH}"
 
 
+def _is_loopback(url: str) -> bool:
+    return (urlsplit(url).hostname or "").casefold() in _LOOPBACK_HOSTS
+
+
+def _refuse_a_provider_nobody_reaches(issuer: str, redirect_uri: str) -> None:
+    """People open the provider's page in their own browser.
+
+    With the dashboard elsewhere, a provider on this machine is a mistake, or one for
+    development (``scripts/``) that was left behind and lets anybody in.
+    """
+    if _is_loopback(issuer) and not _is_loopback(redirect_uri):
+        raise LoginConfigError(
+            f"{ISSUER_ENV} is on this machine, but {DASHBOARD_URL_ENV} is not: people "
+            "on other machines could not reach the login page."
+        )
+
+
 def _client_secret(path: str) -> str:
     try:
         secret = Path(path).read_bytes().strip().decode("ascii")
@@ -179,11 +196,14 @@ def load_login_settings(
         low=MIN_IDLE_MINUTES,
         high=hours * 60,
     )
+    issuer = _address(ISSUER_ENV, issuer)
+    redirect_uri = _redirect_uri(read(DASHBOARD_URL_ENV))
+    _refuse_a_provider_nobody_reaches(issuer, redirect_uri)
     return LoginSettings(
-        issuer=_address(ISSUER_ENV, issuer),
+        issuer=issuer,
         client_id=client_id,
         client_secret=_client_secret(read(CLIENT_SECRET_FILE_ENV)),
-        redirect_uri=_redirect_uri(read(DASHBOARD_URL_ENV)),
+        redirect_uri=redirect_uri,
         groups_claim=groups_claim,
         scopes=_scopes(read(SCOPES_ENV) or DEFAULT_SCOPES),
         session_length=timedelta(hours=hours),

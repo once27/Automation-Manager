@@ -110,6 +110,9 @@ def list_audit_logs(
     actor_api_key_id: Annotated[
         UUID | None, Query(description="Only changes made with this API key.")
     ] = None,
+    actor_user_id: Annotated[
+        UUID | None, Query(description="Only changes made by this person.")
+    ] = None,
     created_from: Annotated[
         AwareDatetime | None, Query(description="This time or later.")
     ] = None,
@@ -131,6 +134,7 @@ def list_audit_logs(
         target_type=target_type,
         target_id=target_id,
         actor_api_key_id=actor_api_key_id,
+        actor_user_id=actor_user_id,
         created_from=created_from,
         created_to=created_to,
     )
