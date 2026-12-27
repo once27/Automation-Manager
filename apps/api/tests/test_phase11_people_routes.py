@@ -25,6 +25,7 @@ from test_phase11_access_rules import _in_thread
 from test_phase11_audit import (
     HTTP_CASES,
     World,
+    _add_tenant,
     _wait_for_blocked,
     world,  # noqa: F401  (fixture)
 )
@@ -78,6 +79,7 @@ OPEN = {
     "GET /api/v1/worker-pools/{pool_id}": "viewer",
     "POST /api/v1/worker-pools": "admin",
     "PATCH /api/v1/worker-pools/{pool_id}": "admin",
+    "GET /api/v1/tenant/settings": "viewer",
     "GET /api/v1/audit-logs": "admin",
     "GET /api/v1/api-keys": "admin",
     "GET /api/v1/api-keys/{api_key_id}": "admin",
@@ -270,6 +272,47 @@ def test_a_change_by_a_person_names_the_person(world: World, action: Action) -> 
 
     page = person.http("GET", "/audit-logs", 200).json()
     assert page["items"][0]["actor"] == {"type": "user", "user_id": str(user_id)}
+
+
+def test_the_audit_log_can_be_filtered_by_person(world: World) -> None:
+    """Newest first and in pages, together with the other filters, one tenant only."""
+    ann, ann_id = as_person(world, "admin")
+    bob, bob_id = as_person(world, "admin")
+    worker_id = world.worker()
+    for who, action in (
+        (ann, "drain"),
+        (bob, "drain"),
+        (world, "drain"),
+        (ann, "disable"),
+        (ann, "enable"),
+    ):
+        # Disabling and enabling answer without a body.
+        path = f"/workers/{worker_id}/{action}"
+        who.http("POST", path, 200 if action == "drain" else 204)
+    other = _add_tenant(world.factory, "other", "audit:read")
+    stranger = replace(world, tenant_id=other[0], key=other[1], key_id=other[2])
+
+    def read(reader: World, **asked: Any) -> list[str]:
+        page = reader.http("GET", "/audit-logs", 200, params=asked).json()
+        return [item["action"] for item in page["items"]]
+
+    drained, disabled, enabled = (
+        f"worker.{name}" for name in ("drain_requested", "disabled", "enabled")
+    )
+    assert len(read(world)) == 5
+    for reader in (world, bob):  # a key and a person get the same
+        assert read(reader, actor_user_id=ann_id) == [enabled, disabled, drained]
+    assert read(world, actor_user_id=bob_id) == [drained]
+    assert read(world, actor_user_id=ann_id, limit=1, offset=1) == [disabled]
+    assert read(world, actor_user_id=ann_id, action=drained) == [drained]
+    assert read(world, actor_user_id=ann_id, target_id=worker_id, limit=2) == [
+        enabled,
+        disabled,
+    ]
+    # Every filter has to fit, and no change is made by a key and a person.
+    assert read(world, actor_user_id=ann_id, actor_api_key_id=world.key_id) == []
+    assert read(world, actor_user_id=uuid4()) == []
+    assert read(stranger, actor_user_id=ann_id) == []
 
 
 def test_people_cannot_rotate_keys_or_touch_worker_secrets(world: World) -> None:

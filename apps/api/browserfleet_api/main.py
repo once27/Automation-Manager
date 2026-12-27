@@ -46,6 +46,7 @@ from browserfleet_api.login.provider import ProviderClient
 from browserfleet_api.login.router import router as login_router
 from browserfleet_api.login.sessions import LoginRuntime, delete_ended_sessions
 from browserfleet_api.request_id import RequestIdMiddleware, configure_request_logging
+from browserfleet_api.tenant_settings_router import router as tenant_settings_router
 from browserfleet_api.tracing import start_tracing, stop_tracing
 from browserfleet_api.workers.connections import WorkerConnectionRegistry
 from browserfleet_api.workers.credentials_router import (
@@ -213,6 +214,7 @@ app.include_router(artifacts_router)
 app.include_router(workers_router)
 app.include_router(worker_credentials_router)
 app.include_router(worker_pools_router)
+app.include_router(tenant_settings_router)
 app.include_router(audit_router)
 app.include_router(api_keys_router)
 app.include_router(login_router)
