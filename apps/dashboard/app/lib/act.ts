@@ -17,8 +17,23 @@ const TIMEOUT_MS = 15_000;
 const STATUS: Record<Answer["outcome"], number> = { done: 200, changed: 409, refused: 403, ended: 401, unknown: 502 };
 
 /** What the API said, or the answer for the person when there is nothing more to do. */
-export type Said = { ok: true; status: number; body: unknown } | { ok: false; answer: Answer };
-export type CallApi = (method: "GET" | "POST", path: string) => Promise<Said>;
+export type Said =
+  | {
+      ok: true;
+      status: number;
+      /** Only of an answer that is no error: the API's own message for an error stays here. */
+      body: unknown;
+      /** Which error it was, such as WORKFLOW_DISABLED. */
+      code?: string;
+      /** For the `ifMatch` of the next change. */
+      etag?: string;
+    }
+  | { ok: false; answer: Answer };
+export type CallApi = (
+  method: "GET" | "POST" | "PUT" | "PATCH",
+  path: string,
+  sent?: { body?: Record<string, unknown>; ifMatch?: string },
+) => Promise<Said>;
 
 export const NOT_FOUND: Answer = { outcome: "changed", message: "This is not known here any more. Nothing was changed." };
 
@@ -78,19 +93,27 @@ export async function act(
   const token = request.cookies.get(cookieNames(mode.secure).session)?.value;
   if (!isSessionToken(token)) return said(ended);
 
-  const call: CallApi = async (method, path) => {
-    const answer = await callApi(path, { method, bearer: token, redirect: "error", timeoutMs: TIMEOUT_MS });
+  const call: CallApi = async (method, path, { body: content, ifMatch } = {}) => {
+    const answer = await callApi(path, {
+      method,
+      bearer: token,
+      body: content,
+      ifMatch,
+      redirect: "error",
+      timeoutMs: TIMEOUT_MS,
+    });
     const lost: Answer =
       method === "GET"
         ? { outcome: "refused", message: "The API did not answer properly. Nothing was changed." }
         : NOT_KNOWN;
     if (!answer.ok) return { ok: false, answer: lost };
-    const { status, body } = answer.data;
+    const { status, body, code, etag } = answer.data;
     if (status === 401) return { ok: false, answer: ended };
     if (status === 403) {
       return { ok: false, answer: { outcome: "refused", message: "Your role does not allow this. Nothing was changed." } };
     }
-    return status >= 500 ? { ok: false, answer: lost } : { ok: true, status, body };
+    if (status >= 500) return { ok: false, answer: lost };
+    return { ok: true, status, body: status < 400 ? body : undefined, code, etag };
   };
   const answer = await change(sent, call);
   return answer === undefined ? plain(400, "This request cannot be read.") : said(answer);

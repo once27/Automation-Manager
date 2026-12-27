@@ -14,14 +14,21 @@ export type Offer = {
   bad: boolean;
   /** A gentler way, offered in the question. */
   instead: Offer | null;
+  /** What the person has to tick before it can be confirmed. */
+  tick?: string;
+  /** The question to ask next, when the API finds a reason to ask that the page did not know (`Answer.followUp`). */
+  followUp?: Offer;
   path: string;
-  body: Record<string, string | number | null>;
+  body: Record<string, string | number | boolean | null>;
 };
 
 const OUTCOMES = ["done", "changed", "refused", "ended", "unknown"] as const;
 
-/** Our own words only: nothing the API wrote is in it. `login` is the way back in when the session has ended. */
-export type Answer = { outcome: (typeof OUTCOMES)[number]; message: string; login?: string };
+/**
+ * Our own words only: nothing the API wrote is in it. `login` is the way back in when the session has ended.
+ * `followUp`: nothing was changed, and the offer's `followUp` has to be asked first.
+ */
+export type Answer = { outcome: (typeof OUTCOMES)[number]; message: string; login?: string; followUp?: true };
 
 export const NOT_KNOWN: Answer = {
   outcome: "unknown",
@@ -39,13 +46,14 @@ export function movedOn(open: Offer, offers: ReadonlyArray<Offer> | null): boole
 /** The dashboard's own answer, or undefined for anything else, such as an error page of a proxy. */
 export function readAnswer(value: unknown): Answer | undefined {
   if (typeof value !== "object" || value === null) return undefined;
-  const { outcome, message, login } = value as Record<string, unknown>;
+  const { outcome, message, login, followUp } = value as Record<string, unknown>;
   const known = OUTCOMES.find((name) => name === outcome);
   if (known === undefined || typeof message !== "string") return undefined;
   return {
     outcome: known,
     message,
     ...(typeof login === "string" && /^\/login(?:\?|$)/.test(login) ? { login } : {}),
+    ...(followUp === true ? { followUp: true as const } : {}),
   };
 }
 
@@ -70,11 +78,14 @@ async function post(fetcher: Fetch, { path, body }: Offer): Promise<Answer> {
   }
 }
 
-/** Sends one change at a time: null for a click while one is on its way. Never repeats one by itself. */
-export function createSender(fetcher: Fetch): (offer: Offer) => Promise<Answer> | null {
+/**
+ * Sends one change at a time: null for a click while one is on its way, or while the box of the question is not
+ * ticked. Never repeats one by itself.
+ */
+export function createSender(fetcher: Fetch): (offer: Offer, ticked?: boolean) => Promise<Answer> | null {
   let busy = false;
-  return (offer) => {
-    if (busy) return null;
+  return (offer, ticked = false) => {
+    if (busy || (offer.tick !== undefined && !ticked)) return null;
     busy = true;
     return post(fetcher, offer).finally(() => {
       busy = false;

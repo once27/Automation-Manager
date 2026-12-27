@@ -14,6 +14,7 @@ import { Button } from "./ui/button";
 export function Actions({ offers }: Readonly<{ offers: Offer[] | null }>) {
   const router = useRouter();
   const [open, setOpen] = useState<Offer | null>(null);
+  const [ticked, setTicked] = useState(false);
   const [sending, setSending] = useState(false);
   const [answer, setAnswer] = useState<Answer | null>(null);
   const [send] = useState(() => createSender((path, init) => fetch(path, init)));
@@ -34,6 +35,7 @@ export function Actions({ offers }: Readonly<{ offers: Offer[] | null }>) {
   function ask(offer: Offer) {
     if (sending) return;
     setAnswer(null);
+    setTicked(false);
     setOpen(offer);
   }
 
@@ -45,13 +47,19 @@ export function Actions({ offers }: Readonly<{ offers: Offer[] | null }>) {
   }
 
   async function confirm() {
-    const sent = open && send(open);
-    if (!sent) return; // one is on its way
+    if (!open) return;
+    const sent = send(open, ticked);
+    if (!sent) return; // one is on its way, or the box is not ticked
     setSending(true);
     const got = await sent;
     setSending(false);
-    setOpen(null);
-    setAnswer(got);
+    if (got.followUp && open.followUp) {
+      setTicked(false);
+      setOpen(open.followUp);
+    } else {
+      setOpen(null);
+      setAnswer(got);
+    }
     router.refresh();
   }
 
@@ -95,11 +103,24 @@ export function Actions({ offers }: Readonly<{ offers: Offer[] | null }>) {
               The state has changed since you were asked. Close this and look again.
             </p>
           ) : null}
+          {open.tick ? (
+            <label className="tick">
+              <input
+                type="checkbox"
+                checked={ticked}
+                aria-disabled={sending}
+                onChange={(event) => {
+                  if (!sending) setTicked(event.target.checked);
+                }}
+              />
+              {open.tick}
+            </label>
+          ) : null}
           <div className="answers">
             {/* A disabled button would lose the focus, so while it is being sent a click only does nothing. */}
             <Button
               className={open.bad ? "border-bad text-bad" : undefined}
-              aria-disabled={sending}
+              aria-disabled={sending || (open.tick !== undefined && !ticked)}
               onClick={() => void confirm()}
             >
               {sending ? "Being sent" : open.confirm}

@@ -6,6 +6,7 @@ import { DataTable } from "../../components/data-table";
 import { Evidence, openPath, withAttempts, type FileOfJob } from "../../components/evidence";
 import { EventLog } from "../../components/event-log";
 import { FlightChart } from "../../components/flight-path";
+import { JobActions } from "../../components/job-actions";
 import { ProblemPanel } from "../../components/problem";
 import { StatusPill } from "../../components/status";
 import { Steps } from "../../components/steps";
@@ -34,6 +35,7 @@ import {
   shortId,
 } from "../../lib/format";
 import { parseArtifactPage, parseAttemptPage, parseEventPage, parseJobDetail, parseWorker } from "../../lib/guards";
+import { lastRunUnknown } from "../../lib/job-actions";
 import { resultRow } from "../../lib/result";
 import { ranSeconds, tellStory, type Story } from "../../lib/story";
 import type { JobAttempt, JobEvent, JobSummary, Page } from "../../lib/types";
@@ -80,9 +82,12 @@ export default async function JobPage({ params, searchParams }: PageProps<"/jobs
   ]);
   if (!jobResult.ok) {
     if (jobResult.problem.kind === "not_found") notFound();
+    // Three parts, as below, with the actions in the middle: otherwise React would forget an open question, or the
+    // answer to the last one, just when the job cannot be read.
     return (
       <>
         <h1>Job {id}</h1>
+        <JobActions id={id} job={null} outcomeUnknown={false} />
         <ProblemPanel problem={jobResult.problem} />
       </>
     );
@@ -111,142 +116,152 @@ export default async function JobPage({ params, searchParams }: PageProps<"/jobs
 
   return (
     <>
-      <p className="eyebrow crumbs">
-        <Link href="/">Overview</Link> / <Link href="/jobs">Jobs</Link> / {shortId(id)}
-      </p>
-      {isMissing(job.workflow_name) ? (
-        <h1>{`Job ${shortId(id)}`}</h1>
-      ) : (
-        <h1>
-          {job.workflow_name}
-          {isMissing(job.workflow_version) ? null : <span className="muted"> {job.workflow_version}</span>}
-        </h1>
-      )}
-      <p>
-        <StatusPill status={job.status} kind="job" testid="job-status" />{" "}
-        <span className="muted" data-testid="job-times">
-          {timesText(job, story, now)}
-        </span>
-      </p>
-      {job.status === "QUEUED" ? (
-        <p className="note">
-          Why it is waiting: <span data-testid="waiting-reason">{reasonLabel(job.scheduling_reason)}</span>
+      <>
+        <p className="eyebrow crumbs">
+          <Link href="/">Overview</Link> / <Link href="/jobs">Jobs</Link> / {shortId(id)}
         </p>
-      ) : null}
+        {isMissing(job.workflow_name) ? (
+          <h1>{`Job ${shortId(id)}`}</h1>
+        ) : (
+          <h1>
+            {job.workflow_name}
+            {isMissing(job.workflow_version) ? null : <span className="muted"> {job.workflow_version}</span>}
+          </h1>
+        )}
+        <p>
+          <StatusPill status={job.status} kind="job" testid="job-status" />{" "}
+          <span className="muted" data-testid="job-times">
+            {timesText(job, story, now)}
+          </span>
+        </p>
+        {job.status === "QUEUED" ? (
+          <p className="note">
+            Why it is waiting: <span data-testid="waiting-reason">{reasonLabel(job.scheduling_reason)}</span>
+          </p>
+        ) : null}
+      </>
 
-      {/* Only words this dashboard knows are shown: anybody can make a link to this page. */}
-      {isFileProblem(fileProblem) ? (
-        <div className="problem" role="alert">
-          <p data-testid="file-problem">{fileProblem === "no-right" ? traceRefused(restricted) : FILE_PROBLEMS[fileProblem]}</p>
-        </div>
-      ) : null}
+      <JobActions
+        id={id}
+        job={job}
+        outcomeUnknown={lastRunUnknown(attempts !== null && !attempts.hasMore ? attempts.shown : null, allEvents)}
+      />
 
-      <div className="stack">
-        <WhatHappened story={story} names={names} />
-        <div className="two">
-          <Steps story={story} names={names} missing={missing ?? "Nothing is recorded about the steps of this job."} />
-          <Evidence
-            jobId={id}
-            files={files}
-            result={resultRow(job)}
-            restricted={restricted}
-            severalAttempts={attempts !== null && attempts.shown.length > 1}
-            failed={story.tone === "bad"}
-            over={Object.hasOwn(OUTCOMES, job.status ?? "")}
-          />
-        </div>
-        <Timeline job={job} attempts={attempts?.shown ?? []} events={allEvents} missing={missing} names={names} now={now} />
-
-        {/* Open when a part of it could not be loaded, or the reader pages through the events. */}
-        <details
-          className="tech min-w-0 rounded-2xl border border-line bg-card p-5 shadow-card"
-          open={offset > 0 || !attemptsResult.ok || !eventsResult.ok || !artifactsResult.ok}
-        >
-          <summary data-testid="technical">{technicalText(allEvents)}</summary>
-          <div className="stack">
-            {attemptsResult.ok ? (
-              <AttemptsSection items={attemptsResult.data.items} now={now} />
-            ) : (
-              <Card>
-                <h2>Attempts</h2>
-                <ProblemPanel problem={attemptsResult.problem} />
-              </Card>
-            )}
-
-            {artifactsResult.ok ? (
-              <ArtifactsSection jobId={id} items={files ?? []} now={now} />
-            ) : (
-              <Card>
-                <h2>Artifacts</h2>
-                <ProblemPanel problem={artifactsResult.problem} />
-              </Card>
-            )}
-
-            <Card>
-              <div className="head">
-                <h2>Events</h2>
-                <span className="muted">oldest first</span>
-              </div>
-              {!eventsResult.ok ? (
-                <ProblemPanel problem={eventsResult.problem} />
-              ) : (
-                <EventsSection id={id} offset={offset} items={eventsResult.data.items} attempts={attempts?.shown ?? []} />
-              )}
-            </Card>
-
-            <Card>
-              <h2 className="mb-3">Details</h2>
-              <dl className="facts">
-                <div>
-                  <dt>ID</dt>
-                  <dd className="mono">{id}</dd>
-                </div>
-                <div>
-                  <dt>Workflow</dt>
-                  <dd>
-                    {job.workflow_family_id && isUuid(job.workflow_family_id) && !isMissing(job.workflow_name) ? (
-                      <Link href={`/jobs?workflow_id=${job.workflow_family_id}`}>{job.workflow_name}</Link>
-                    ) : (
-                      <Value value={job.workflow_name} />
-                    )}{" "}
-                    <Value value={job.workflow_version} />
-                  </dd>
-                </div>
-                <div>
-                  <dt>State</dt>
-                  <dd className="mono">
-                    <Value value={job.status} />
-                  </dd>
-                </div>
-                <div>
-                  <dt>Attempts / most allowed</dt>
-                  <dd>
-                    <Ratio left={job.attempt_count} right={job.max_attempts} />
-                  </dd>
-                </div>
-                <div>
-                  <dt>Created (UTC)</dt>
-                  <dd>
-                    <Value value={job.created_at} />
-                  </dd>
-                </div>
-                <div>
-                  <dt>Updated (UTC)</dt>
-                  <dd>
-                    <Value value={job.updated_at} />
-                  </dd>
-                </div>
-                <div>
-                  <dt>Version</dt>
-                  <dd>
-                    <Value value={job.version} />
-                  </dd>
-                </div>
-              </dl>
-            </Card>
+      <>
+        {/* Only words this dashboard knows are shown: anybody can make a link to this page. */}
+        {isFileProblem(fileProblem) ? (
+          <div className="problem" role="alert">
+            <p data-testid="file-problem">{fileProblem === "no-right" ? traceRefused(restricted) : FILE_PROBLEMS[fileProblem]}</p>
           </div>
-        </details>
-      </div>
+        ) : null}
+
+        <div className="stack">
+          <WhatHappened story={story} names={names} />
+          <div className="two">
+            <Steps story={story} names={names} missing={missing ?? "Nothing is recorded about the steps of this job."} />
+            <Evidence
+              jobId={id}
+              files={files}
+              result={resultRow(job)}
+              restricted={restricted}
+              severalAttempts={attempts !== null && attempts.shown.length > 1}
+              failed={story.tone === "bad"}
+              over={Object.hasOwn(OUTCOMES, job.status ?? "")}
+            />
+          </div>
+          <Timeline job={job} attempts={attempts?.shown ?? []} events={allEvents} missing={missing} names={names} now={now} />
+
+          {/* Open when a part of it could not be loaded, or the reader pages through the events. */}
+          <details
+            className="tech min-w-0 rounded-2xl border border-line bg-card p-5 shadow-card"
+            open={offset > 0 || !attemptsResult.ok || !eventsResult.ok || !artifactsResult.ok}
+          >
+            <summary data-testid="technical">{technicalText(allEvents)}</summary>
+            <div className="stack">
+              {attemptsResult.ok ? (
+                <AttemptsSection items={attemptsResult.data.items} now={now} />
+              ) : (
+                <Card>
+                  <h2>Attempts</h2>
+                  <ProblemPanel problem={attemptsResult.problem} />
+                </Card>
+              )}
+
+              {artifactsResult.ok ? (
+                <ArtifactsSection jobId={id} items={files ?? []} now={now} />
+              ) : (
+                <Card>
+                  <h2>Artifacts</h2>
+                  <ProblemPanel problem={artifactsResult.problem} />
+                </Card>
+              )}
+
+              <Card>
+                <div className="head">
+                  <h2>Events</h2>
+                  <span className="muted">oldest first</span>
+                </div>
+                {!eventsResult.ok ? (
+                  <ProblemPanel problem={eventsResult.problem} />
+                ) : (
+                  <EventsSection id={id} offset={offset} items={eventsResult.data.items} attempts={attempts?.shown ?? []} />
+                )}
+              </Card>
+
+              <Card>
+                <h2 className="mb-3">Details</h2>
+                <dl className="facts">
+                  <div>
+                    <dt>ID</dt>
+                    <dd className="mono">{id}</dd>
+                  </div>
+                  <div>
+                    <dt>Workflow</dt>
+                    <dd>
+                      {job.workflow_family_id && isUuid(job.workflow_family_id) && !isMissing(job.workflow_name) ? (
+                        <Link href={`/jobs?workflow_id=${job.workflow_family_id}`}>{job.workflow_name}</Link>
+                      ) : (
+                        <Value value={job.workflow_name} />
+                      )}{" "}
+                      <Value value={job.workflow_version} />
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>State</dt>
+                    <dd className="mono">
+                      <Value value={job.status} />
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Attempts / most allowed</dt>
+                    <dd>
+                      <Ratio left={job.attempt_count} right={job.max_attempts} />
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Created (UTC)</dt>
+                    <dd>
+                      <Value value={job.created_at} />
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Updated (UTC)</dt>
+                    <dd>
+                      <Value value={job.updated_at} />
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Version</dt>
+                    <dd>
+                      <Value value={job.version} />
+                    </dd>
+                  </div>
+                </dl>
+              </Card>
+            </div>
+          </details>
+        </div>
+      </>
     </>
   );
 }

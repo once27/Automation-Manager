@@ -154,6 +154,7 @@
   }
   a:focus-visible,
   button:focus-visible,
+  input:focus-visible,
   summary:focus-visible,
   [tabindex]:focus-visible {
     outline: 3px solid var(--accent);
@@ -856,6 +857,16 @@
   }
   .question p {
     max-width: 44rem;
+  }
+  .tick {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    max-width: 44rem;
+  }
+  .tick input {
+    flex: none;
+    accent-color: var(--accent);
   }
   .answers {
     display: flex;
