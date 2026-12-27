@@ -6,7 +6,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { job, makeHandler } from "./fake-api.mjs";
+import { apiKey, job, makeHandler, poolEtag } from "./fake-api.mjs";
 
 export const contract = JSON.parse(readFileSync(new URL("./login-contract.json", import.meta.url), "utf8"));
 export const PROVIDER = "https://login.example";
@@ -18,9 +18,23 @@ const formats = Object.fromEntries(Object.entries(contract.formats).map(([name, 
 export const ROLE_SCOPES = {
   viewer: ["workflow:read", "job:read", "worker:read"],
   operator: ["workflow:read", "job:read", "worker:read", "result:read", "job:write", "worker:write"],
+  admin: [
+    "workflow:read", "job:read", "worker:read", "result:read", "job:write", "worker:write",
+    "workflow:write", "worker:provision", "pool:write", "audit:read", "key:read", "key:write",
+  ],
 };
+/** The API never puts these into a key that a person makes. */
+export const NEVER_GIVEN = ["key:write", "trace:read", "worker:provision"];
 const CHANGE = /^\/api\/v1\/workers\/([^/]+)\/(drain|enable|disable)$/;
 const JOB_CHANGE = /^\/api\/v1\/jobs\/([^/]+)\/(cancel|retry)$/;
+const POOL = /^\/api\/v1\/worker-pools\/([^/]+)$/;
+const WORKERS_POOL = /^\/api\/v1\/workers\/([^/]+)\/pool$/;
+const REVOKE = /^\/api\/v1\/api-keys\/([^/]+)\/revoke$/;
+/** The changes that carry JSON. */
+const isPoolChange = (method, path) =>
+  (method === "POST" && path === "/api/v1/worker-pools") || (method === "PATCH" && POOL.test(path)) || (method === "PUT" && WORKERS_POOL.test(path));
+const isNewKey = (method, path) => method === "POST" && path === "/api/v1/api-keys";
+const refusal = (status, code) => ({ status, body: { error: { code, message: "API-MESSAGE-NOT-SHOWN" } } });
 
 /** The answer the contract gives for an error code. */
 export function contractError(code, requestId = randomUUID()) {
@@ -55,7 +69,7 @@ function checkBody(route, text) {
 /**
  * `state.people` maps what the provider's code stands for to a person: `{ email, subject, role, tenants }`, the first
  * tenant being the usual one. `state.fail` maps a route name to a function whose answer, or promise of one, is sent instead.
- * `state.fail.change` is asked before a worker or a job is changed; undefined lets it happen.
+ * `state.fail.change` is asked before anything is changed; undefined lets it happen. `state.secrets` holds the API keys that were made.
  * A code works once and only with the nonce and verifier of the start that `state.starts` recorded last or before.
  */
 export async function startLoginApi() {
@@ -66,9 +80,11 @@ export async function startLoginApi() {
     sessions: new Map(),
     usedCodes: new Set(),
     fail: {},
+    secrets: [],
     people: {
       ada: { email: "ada@acme.example", subject: "1076915035", role: "operator", tenants: ["acme", "globex"] },
       bob: { email: null, subject: "bob-at-provider", role: "viewer", tenants: ["globex"] },
+      cleo: { email: "cleo@acme.example", subject: "cleo-at-provider", role: "admin", tenants: ["acme"] },
     },
     tenants: {
       acme: { name: "Acme", handler: makeHandler({ jobs: [job({ workflow_name: "acme.only" })] }) },
@@ -131,7 +147,62 @@ export async function startLoginApi() {
     return { status: 202, headers: { ETag: `"${detail.version}"` }, body: detail };
   }
 
+  /** A new pool, a change of one, and a worker's pool, as the API does them. */
+  async function changePools(url, method, person, tenant, ifMatch, sent) {
+    const failed = await state.fail.change?.(url, method);
+    if (failed !== undefined) return failed;
+    if (!ROLE_SCOPES[person.role].includes("pool:write")) return refusal(403, "INSUFFICIENT_SCOPE");
+    const { data } = state.tenants[tenant].handler;
+    if (method === "POST") {
+      if (data.pools.some(({ name }) => name === sent.name)) return refusal(409, "WORKER_POOL_NAME_CONFLICT");
+      const made = { id: randomUUID(), created_at: new Date().toISOString(), ...sent };
+      data.pools.push(made);
+      return { status: 201, headers: { ETag: poolEtag(made) }, body: made };
+    }
+    if (method === "PATCH") {
+      if (ifMatch === undefined) return refusal(428, "PRECONDITION_REQUIRED");
+      if (!/^"[0-9a-f]{32}"$/.test(ifMatch)) return refusal(400, "INVALID_IF_MATCH");
+      const found = data.pools.find(({ id }) => id === POOL.exec(url.pathname)[1]);
+      if (!found) return refusal(404, "WORKER_POOL_NOT_FOUND");
+      if (ifMatch !== poolEtag(found)) return refusal(412, "WORKER_POOL_VERSION_MISMATCH");
+      Object.assign(found, sent);
+      return { headers: { ETag: poolEtag(found) }, body: found };
+    }
+    const worker = data.workers.find(({ id }) => id === WORKERS_POOL.exec(url.pathname)[1]);
+    if (!worker) return refusal(404, "WORKER_NOT_FOUND");
+    if (sent.pool_id !== null && !data.pools.some(({ id }) => id === sent.pool_id)) return refusal(404, "WORKER_POOL_NOT_FOUND");
+    worker.pool_id = sent.pool_id;
+    return { body: worker };
+  }
+
+  /** Making and revoking API keys under the rules for people (ADR-0014). */
+  async function changeKeys(url, person, tenant, sent) {
+    const failed = await state.fail.change?.(url);
+    if (failed !== undefined) return failed;
+    const held = ROLE_SCOPES[person.role];
+    if (!held.includes("key:write")) return refusal(403, "INSUFFICIENT_SCOPE");
+    const { data } = state.tenants[tenant].handler;
+    if (sent === undefined) {
+      const key = data.keys.find(({ id }) => id === REVOKE.exec(url.pathname)[1]);
+      if (!key) return refusal(404, "API_KEY_NOT_FOUND");
+      if (!key.scopes.every((scope) => held.includes(scope))) return refusal(403, "API_KEY_SCOPE_NOT_HELD");
+      key.status = "revoked";
+      return { status: 204, body: null };
+    }
+    if ("role" in sent === "scopes" in sent) return refusal(422, "VALIDATION_ERROR");
+    const scopes = sent.scopes ?? ROLE_SCOPES[sent.role];
+    if (!scopes.every((scope) => held.includes(scope) && !NEVER_GIVEN.includes(scope))) return refusal(403, "API_KEY_SCOPE_NOT_HELD");
+    const ends = Date.parse(sent.expires_at);
+    if (!(ends > Date.now() && ends <= Date.now() + 90 * 86_400_000)) return refusal(403, "API_KEY_EXPIRY_NOT_ALLOWED");
+    const secret = `bf_${oneTime()}`;
+    state.secrets.push(secret);
+    const made = apiKey({ id: randomUUID(), name: sent.name, key_prefix: secret.slice(0, 16), scopes, expires_at: sent.expires_at });
+    data.keys.push(made);
+    return { status: 201, headers: { "Cache-Control": "no-store" }, body: { api_key: made, secret } };
+  }
+
   function handle(url, request, body) {
+    const withJson = isPoolChange(request.method, url.pathname) || isNewKey(request.method, url.pathname);
     const route = Object.keys(contract.routes).find(
       (name) => contract.routes[name].path === url.pathname && contract.routes[name].method === request.method,
     );
@@ -139,7 +210,9 @@ export async function startLoginApi() {
       const wrong = checkBody(route, body);
       if (wrong) state.violations.push(wrong);
       if (body && request.headers["content-type"] !== "application/json") state.violations.push(`${route}: not sent as JSON`);
-    } else if (request.method === "POST" && (CHANGE.test(url.pathname) || JOB_CHANGE.test(url.pathname))) {
+    } else if (withJson) {
+      if (request.headers["content-type"] !== "application/json") state.violations.push(`${url.pathname}: not sent as JSON`);
+    } else if (request.method === "POST" && [CHANGE, JOB_CHANGE, REVOKE].some((path) => path.test(url.pathname))) {
       if (body !== "") state.violations.push(`${url.pathname}: a body was sent`);
     } else if (request.method !== "GET") state.violations.push(`${request.method} ${url.pathname}`);
 
@@ -174,10 +247,16 @@ export async function startLoginApi() {
           .map((slug) => ({ slug, name: state.tenants[slug].name })),
       });
     }
+    if (isPoolChange(request.method, url.pathname)) {
+      return changePools(url, request.method, person, tenant, request.headers["if-match"], JSON.parse(body));
+    }
+    if (isNewKey(request.method, url.pathname)) return changeKeys(url, person, tenant, JSON.parse(body));
     if (request.method === "POST") {
+      if (REVOKE.test(url.pathname)) return changeKeys(url, person, tenant);
       if (JOB_CHANGE.test(url.pathname)) return changeJob(url, person, tenant, request.headers["if-match"]);
       return changeWorker(url, person, tenant);
     }
+    if (url.pathname.startsWith("/api/v1/api-keys") && !ROLE_SCOPES[person.role].includes("key:read")) return refusal(403, "INSUFFICIENT_SCOPE");
     return state.fail.data?.(url) ?? state.tenants[tenant].handler(url) ?? { status: 404, body: { error: { code: "NOT_FOUND" } } };
   }
 

@@ -22,7 +22,8 @@ export type Problem = {
   loginHref?: string;
 };
 
-export type ApiResult<T> = { ok: true; data: T } | { ok: false; problem: Problem };
+/** `etag`: the version of what was read, where the API gives one. */
+export type ApiResult<T> = { ok: true; data: T; etag?: string } | { ok: false; problem: Problem };
 
 const DEFAULT_API_URL = "http://127.0.0.1:8000";
 const TIMEOUT_MS = 5_000;

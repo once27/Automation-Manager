@@ -9,6 +9,7 @@
 // No runtime imports, so tests can load this file directly.
 
 import type {
+  ApiKeyRow,
   EndedJobs,
   JobArtifact,
   JobAttempt,
@@ -219,6 +220,19 @@ export const parseArtifactPage = page(parseArtifact);
 export const parseWorkerPage = page(parseWorker);
 export const parseWorkflowPage = page(parseWorkflow);
 export const parsePoolPage = page(parsePool);
+
+export const parseKey = entity<ApiKeyRow>((raw, id) => ({
+  id,
+  name: text(raw.name),
+  key_prefix: text(raw.key_prefix),
+  scopes: Array.isArray(raw.scopes) && raw.scopes.every((scope) => typeof scope === "string") ? raw.scopes : null,
+  status: text(raw.status),
+  created_at: text(raw.created_at),
+  last_used_at: text(raw.last_used_at),
+  expires_at: isTimestamp(raw.expires_at) ? raw.expires_at : null,
+  ends_unknown: raw.expires_at !== null && !isTimestamp(raw.expires_at),
+}));
+export const parseKeyPage = page(parseKey);
 
 /** Every state, checked against `JobState` by the compiler (this file cannot import the list at runtime). */
 const STATES: Record<JobState, true> = {

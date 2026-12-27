@@ -1,6 +1,6 @@
 import "server-only";
 import type { NextRequest } from "next/server";
-import { NOT_KNOWN, type Answer } from "./actions";
+import { NO_PEOPLE_YET, NOT_KNOWN, type Answer } from "./actions";
 import { callApi } from "./api-call";
 import { isFromElsewhere } from "./files";
 import { cookieNames, isSessionToken, localPath, loginPath } from "./login";
@@ -28,7 +28,12 @@ export type Said =
       /** For the `ifMatch` of the next change. */
       etag?: string;
     }
-  | { ok: false; answer: Answer };
+  | {
+      ok: false;
+      answer: Answer;
+      /** Of a refusal (403): which one, where a route has better words for it. */
+      code?: string;
+    };
 export type CallApi = (
   method: "GET" | "POST" | "PUT" | "PATCH",
   path: string,
@@ -110,7 +115,11 @@ export async function act(
     const { status, body, code, etag } = answer.data;
     if (status === 401) return { ok: false, answer: ended };
     if (status === 403) {
-      return { ok: false, answer: { outcome: "refused", message: "Your role does not allow this. Nothing was changed." } };
+      const message =
+        code === NO_PEOPLE_YET
+          ? "This BrowserFleet API does not let people do this yet, only API keys. Upgrade it, or use the command line. Nothing was changed."
+          : "Your role does not allow this. Nothing was changed.";
+      return { ok: false, answer: { outcome: "refused", message }, code };
     }
     if (status >= 500) return { ok: false, answer: lost };
     return { ok: true, status, body: status < 400 ? body : undefined, code, etag };

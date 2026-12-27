@@ -1,12 +1,16 @@
 import type { Metadata } from "next";
+import Link from "next/link";
 import { DataTable } from "../components/data-table";
+import { PoolLabels } from "../components/pool-labels";
 import { ProblemPanel } from "../components/problem";
 import { Time } from "../components/time";
+import { buttonVariants } from "../components/ui/button";
 import { Value } from "../components/value";
 import { apiGet } from "../lib/api";
-import { countLabel, currentTimeMs, label } from "../lib/format";
+import { countLabel, currentTimeMs, isUuid, label } from "../lib/format";
 import { parsePoolPage, parseWorkerPage } from "../lib/guards";
-import { atLeast, labelValue, poolUse } from "../lib/pools";
+import { atLeast, poolUse } from "../lib/pools";
+import { reader } from "../lib/session";
 
 export const metadata: Metadata = { title: "Pools" };
 
@@ -14,30 +18,11 @@ const LIMIT = 1000;
 // Free text of up to 1000 characters: it wraps inside its column instead of widening the table.
 const TEXT = "max-w-xs wrap-break-word";
 
-function Labels({ labels }: Readonly<{ labels: Record<string, unknown> }>) {
-  const entries = Object.entries(labels);
-  if (entries.length === 0) {
-    return (
-      <span className="muted" data-testid="pool-no-labels">
-        none
-      </span>
-    );
-  }
-  return (
-    <ul className={TEXT}>
-      {entries.map(([key, value]) => (
-        <li key={key} data-testid="pool-label">
-          {key}=<Value value={labelValue(value)} />
-        </li>
-      ))}
-    </ul>
-  );
-}
-
 export default async function PoolsPage() {
-  const [pools, workers] = await Promise.all([
+  const [pools, workers, { person }] = await Promise.all([
     apiGet("/api/v1/worker-pools", { limit: LIMIT }, parsePoolPage),
     apiGet("/api/v1/workers", { limit: LIMIT }, parseWorkerPage),
+    reader(),
   ]);
   if (!pools.ok) {
     return (
@@ -56,6 +41,13 @@ export default async function PoolsPage() {
   return (
     <>
       <h1>Pools ({countLabel(items.length, LIMIT)})</h1>
+      {person?.scopes.includes("pool:write") ? (
+        <p>
+          <Link className={buttonVariants()} href="/pools/new">
+            New pool
+          </Link>
+        </p>
+      ) : null}
       <div className="stack">
         {workers.ok ? null : <ProblemPanel problem={workers.problem} />}
         <DataTable
@@ -67,8 +59,14 @@ export default async function PoolsPage() {
             return (
               <tr key={pool.id}>
                 <td>
-                  <div className={TEXT} data-testid="pool-name">
-                    {label(pool.name, pool.id)}
+                  <div className={TEXT}>
+                    {isUuid(pool.id) ? (
+                      <Link href={`/pools/${pool.id}`} data-testid="pool-name">
+                        {label(pool.name, pool.id)}
+                      </Link>
+                    ) : (
+                      <span data-testid="pool-name">{label(pool.name, pool.id)}</span>
+                    )}
                   </div>
                 </td>
                 <td>
@@ -77,7 +75,7 @@ export default async function PoolsPage() {
                   </div>
                 </td>
                 <td>
-                  <Labels labels={pool.labels} />
+                  <PoolLabels labels={pool.labels} />
                 </td>
                 <td data-testid="pool-workers">
                   <Value value={used && atLeast(used.workers, capped)} />

@@ -175,6 +175,22 @@ export type WorkerPool = {
   created_at: string | null;
 };
 
+/** One API key, as the list shows it. The API never gives the key itself again. */
+export type ApiKeyRow = {
+  id: string;
+  name: string | null;
+  /** The first characters of the key, by which people recognise it. */
+  key_prefix: string | null;
+  /** What it may do. Null when the API did not say it properly; never read as "nothing". */
+  scopes: string[] | null;
+  status: string | null;
+  created_at: string | null;
+  last_used_at: string | null;
+  /** Null: it has no end. `ends_unknown` tells that from an end that cannot be read. */
+  expires_at: string | null;
+  ends_unknown: boolean;
+};
+
 export type Page<T> = { items: T[] };
 
 /** Who is logged in, as the header shows it. */

@@ -1,6 +1,7 @@
 import "server-only";
 import { connection } from "next/server";
 import { cookies, headers } from "next/headers";
+import { NO_PEOPLE_YET } from "./actions";
 import { callApi, fail, type ApiResult, type Problem } from "./api-call";
 import { loginMode } from "./hosts";
 import { PATH_HEADER, cookieNames, isSessionToken, localPath, loginPath } from "./login";
@@ -70,7 +71,7 @@ export async function apiGet<T>(
 
   const answer = await callApi(`${path}${suffix}`, { method: "GET", bearer });
   if (!answer.ok) return answer;
-  const { status, body, code, requestId } = answer.data;
+  const { status, body, code, etag, requestId } = answer.data;
 
   if (status < 200 || status > 299) {
     const base = { code, requestId };
@@ -83,7 +84,11 @@ export async function apiGet<T>(
       });
     }
     if (status === 403) {
-      return fail({ kind: "forbidden", message: person ? "Your role does not allow this page." : forbiddenMessage(path), ...base });
+      const refused =
+        code === NO_PEOPLE_YET
+          ? "This BrowserFleet API does not show this to people who log in yet, only to API keys. Upgrade it, or use the command line."
+          : "Your role does not allow this page.";
+      return fail({ kind: "forbidden", message: person ? refused : forbiddenMessage(path), ...base });
     }
     if (status === 404) {
       return fail({ kind: "not_found", message: "Not found.", ...base });
@@ -96,5 +101,5 @@ export async function apiGet<T>(
   if (data === undefined) {
     return fail({ kind: "invalid", message: "The API did not return a valid response.", requestId });
   }
-  return { ok: true, data };
+  return { ok: true, data, etag };
 }

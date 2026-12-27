@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { KeysCard } from "../components/keys-card";
 import { ProblemPanel } from "../components/problem";
 import { Card } from "../components/ui/card";
 import { apiGet } from "../lib/api";
@@ -28,6 +29,7 @@ export default async function SettingsPage() {
           <ProblemPanel problem={settings.problem} />
         )}
         <JobHistory />
+        <KeysCard />
       </div>
     </>
   );

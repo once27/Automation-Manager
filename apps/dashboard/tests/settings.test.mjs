@@ -76,6 +76,7 @@ test("forever says whether it was set for the tenant or is the default, and the 
 test("how long jobs are kept has no value, and nothing asks for the API keys", async () => {
   const { body } = await dashboard.get("/settings");
   assert.match(testid(body, "setting-history"), /^This is set for the whole installation, not for each tenant\. The dashboard cannot read the value/);
+  assert.equal(testid(body, "setting-keys"), "API keys are shown here only to administrators who log in, and this dashboard has no login.");
   assert.equal(api.state.requests.some(({ path }) => path.includes("api-keys")), false, "the key is not used to ask for keys");
 });
 
