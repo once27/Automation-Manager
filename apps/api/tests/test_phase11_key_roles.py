@@ -7,7 +7,7 @@ from uuid import UUID
 
 import pytest
 from browserfleet_api import cli
-from browserfleet_api.db.models import Artifact
+from browserfleet_api.db.models import Artifact, Job, Workflow
 from browserfleet_api.main import app
 from browserfleet_api.scopes import ROLE_SCOPES, SCOPES, Role
 from database_support import migrated_engine  # noqa: F401  (fixture)
@@ -36,6 +36,8 @@ DECIDED = {
     "workflow:write": ADMIN,
     "job:read": ALL,
     "job:write": CHANGERS,
+    # Results of workflow versions that are restricted (owner, 2026-12-26).
+    "result:read": CHANGERS,
     # Passwords and cookies of the sites a job visited: named for each key.
     "trace:read": set[str](),
     "worker:read": ALL,
@@ -53,6 +55,7 @@ PROBES = {
     "workflow:write": ("POST", "/workflows", 422),
     "job:read": ("GET", "/jobs", 200),
     "job:write": ("POST", "/jobs", 422),
+    "result:read": ("GET", "/artifacts/{restricted}/download-url", 200),
     "trace:read": ("GET", "/artifacts/{trace}/download-url", 200),
     "worker:read": ("GET", "/workers", 200),
     "worker:write": ("POST", f"/workers/{UNKNOWN}/drain", 404),
@@ -87,6 +90,16 @@ def _trace(world: World) -> UUID:
     return run.artifact_id
 
 
+def _restricted(world: World) -> UUID:
+    """The screenshot of a job whose results are restricted."""
+    run = make_run(world.factory, world.tenant_id)
+    run.record(world.factory, RecordingStore())
+    with world.factory.begin() as session:
+        job = session.get_one(Job, run.job_id)
+        session.get_one(Workflow, job.workflow_id).result_access = "restricted"
+    return run.artifact_id
+
+
 def _list(world: World) -> Any:
     return world.http("GET", "/api-keys", 200).json()["items"]
 
@@ -109,11 +122,11 @@ def test_a_role_from_the_cli_can_do_exactly_its_part(
     # The log says what was given out, not the name of the list.
     assert world.rows()[-1].metadata_json["scopes"] == list(ROLE_SCOPES[role])
     assert set(PROBES) == set(SCOPES)
-    trace = _trace(world)
+    trace, restricted = _trace(world), _restricted(world)
     for scope, (method, path, status) in PROBES.items():
         allowed = role in DECIDED[scope]
         options: dict[str, Any] = {"json": {}} if status == 422 else {}
-        path = path.format(trace=trace)
+        path = path.format(trace=trace, restricted=restricted)
         # The probe is a good one: the key with every scope gets past the check.
         call(world, None, method, path, status, **options)
         answer = call(world, key, method, path, status if allowed else 403, **options)
@@ -159,6 +172,19 @@ def test_a_role_never_gives_a_scope_that_the_caller_lacks(
         )
     caller = add_key(world, "key:write", *scopes)
     call(world, caller, "POST", "/api-keys", 201, json=by_role(role))
+
+
+def test_an_admin_key_from_before_result_read_cannot_give_out_operator(
+    world: World,
+) -> None:
+    older = add_key(world, *(s for s in ROLE_SCOPES["admin"] if s != "result:read"))
+    code = "API_KEY_SCOPE_NOT_HELD"
+    refused(world, older, "/api-keys", 403, code, by_role("operator"))
+    call(world, older, "POST", "/api-keys", 201, json=by_role("viewer"))
+    # The way out that the guide names: the scopes by name, without that one.
+    named = [s for s in ROLE_SCOPES["operator"] if s != "result:read"]
+    body = {"name": "n", "scopes": named, "expires_at": None}
+    call(world, older, "POST", "/api-keys", 201, json=body)
 
 
 def test_the_rules_for_the_expiry_hold_for_a_role(world: World) -> None:

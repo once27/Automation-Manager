@@ -68,6 +68,16 @@ def test_the_known_states_compare_with_the_wire_strings() -> None:
     )
 
 
+def test_a_withheld_result_is_not_taken_for_none() -> None:
+    withheld = Job.model_validate(
+        job("SUCCEEDED", result_withheld=True, result_access="restricted")
+    )
+    assert (withheld.result, withheld.result_withheld) == (None, True)
+    assert withheld.result_access == "restricted"
+    older = Job.model_validate(job("SUCCEEDED"))  # a server that does not say
+    assert (older.result_withheld, older.result_access) == (False, None)
+
+
 def test_pages_of_jobs_events_and_attempts() -> None:
     event: dict[str, object] = {
         "id": "44444444-4444-4444-8444-444444444444",

@@ -5,7 +5,7 @@ dispatch (``jobs/dispatch_message.py``).
 """
 
 import codecs
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -13,6 +13,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from browserfleet_api.db.models import Job, Tenant
+from browserfleet_api.result_access import may_see_results
 
 
 class ArtifactKind(StrEnum):
@@ -38,8 +39,10 @@ class KindRules:
     content_check: Callable[[], ContentCheck]
     # Read back in slots of their own, so that they never hold up the small files.
     large: bool = False
-    # What a key needs for a download link, on top of ``job:read``.
+    # What a download link needs on top of ``job:read``.
     download_scope: str | None = None
+    # Whether it shows the pages that the job's result was read from.
+    shows_pages: bool = False
 
 
 def _utf8_text() -> ContentCheck:
@@ -82,15 +85,26 @@ KIND_RULES = {
         content_check=_zip_file,
         large=True,
         download_scope="trace:read",
+        shows_pages=True,
     ),
 }
 
 
-def download_scope(artifact_type: str) -> str | None:
-    """The scope a download link for this type needs on top of ``job:read``."""
-    if artifact_type not in KIND_RULES:
-        return None  # a screenshot
-    return KIND_RULES[ArtifactKind(artifact_type)].download_scope
+def may_download(
+    scopes: Collection[str], artifact_type: str, result_access: str | None
+) -> bool:
+    """Whether a caller who may read the job may have a link to this file of it.
+
+    A file that shows the pages is as restricted as the result (``result_access.py``).
+    The log is not: it holds fixed texts, and never what a page said.
+    """
+    rules = (
+        KIND_RULES[ArtifactKind(artifact_type)] if artifact_type in KIND_RULES else None
+    )
+    if rules is not None and rules.download_scope not in (None, *scopes):
+        return False
+    shows_pages = rules is None or rules.shows_pages  # it has no rules: a screenshot
+    return not shows_pages or may_see_results(scopes, result_access)
 
 
 def artifact_kinds(session: Session, job: Job) -> tuple[ArtifactKind, ...]:

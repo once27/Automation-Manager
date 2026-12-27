@@ -35,6 +35,7 @@ from browserfleet_api.jobs.schemas import (
     JobLinks,
     JobListResponse,
     JobReasonCount,
+    JobResultResponse,
     JobStatsResponse,
     JobSubmission,
     JobSummary,
@@ -60,6 +61,7 @@ from browserfleet_api.jobs.state_machine import (
 )
 from browserfleet_api.jobs.stats import read_job_stats
 from browserfleet_api.request_body import is_storable
+from browserfleet_api.result_access import may_see_results
 from browserfleet_api.scheduler.capacity import counts_as_active
 from browserfleet_api.structured_logs import bind_log_context
 from browserfleet_api.tracing import SpanName, record_span
@@ -254,9 +256,26 @@ def _summary(
     )
 
 
+def _shown_result(
+    principal: Principal, workflow: Workflow, result: dict[str, Any] | None
+) -> tuple[dict[str, Any] | None, bool]:
+    """The result as this caller may see it, and whether one is kept from them.
+
+    Every result that leaves through a route goes through here.
+    """
+    if result is None or may_see_results(principal.scopes, workflow.result_access):
+        return result, False
+    return None, True
+
+
 def _detail(
-    session: Session, job: Job, workflow: Workflow, family: WorkflowFamily
+    session: Session,
+    principal: Principal,
+    job: Job,
+    workflow: Workflow,
+    family: WorkflowFamily,
 ) -> JobDetailResponse:
+    result, withheld = _shown_result(principal, workflow, job.result_payload)
     last_runs = read_last_runs(session, tenant_id=job.tenant_id, jobs=[job])
     last_run = last_runs.get(job.id, NO_LAST_RUN)
     return JobDetailResponse(
@@ -268,7 +287,9 @@ def _detail(
         artifacts=job.artifact_policy,
         deadline_at=job.deadline_at,
         priority=job.priority,
-        result_payload=job.result_payload,
+        result_payload=result,
+        result_withheld=withheld,
+        result_access=workflow.result_access,
     )
 
 
@@ -762,9 +783,35 @@ def get_job(
         )
     except JobDomainError as error:
         _raise_job_error(error)
-    result = _detail(session, job, workflow, family)
+    result = _detail(session, principal, job, workflow, family)
     _set_etag(response, job.version)
     return result
+
+
+@router.get("/{job_id}/result", response_model=JobResultResponse)
+def get_job_result(
+    job_id: UUID,
+    principal: JobReader,
+    session: Annotated[Session, Depends(_session)],
+) -> JobResultResponse:
+    """Return only what the job's workflow handed back.
+
+    Without the right to see it, the answer says so; it is not an error.
+    """
+    try:
+        job, workflow, _ = _job_context(
+            session, tenant_id=principal.tenant_id, job_id=job_id
+        )
+    except JobDomainError as error:
+        _raise_job_error(error)
+    result, withheld = _shown_result(principal, workflow, job.result_payload)
+    return JobResultResponse(
+        job_id=job.id,
+        status=parse_storage_state(job.status),
+        result=result,
+        result_withheld=withheld,
+        result_access=workflow.result_access,
+    )
 
 
 @router.get("/{job_id}/events", response_model=JobEventListResponse)
@@ -817,7 +864,9 @@ def list_job_attempts(
 ) -> JobAttemptListResponse:
     """List safe attempt metadata; queued Phase 2 jobs have no attempts yet."""
     try:
-        _job_context(session, tenant_id=principal.tenant_id, job_id=job_id)
+        _, workflow, _ = _job_context(
+            session, tenant_id=principal.tenant_id, job_id=job_id
+        )
     except JobDomainError as error:
         _raise_job_error(error)
     rows = session.scalars(
@@ -830,8 +879,10 @@ def list_job_attempts(
         .limit(limit)
         .offset(offset)
     )
-    return JobAttemptListResponse(
-        items=[
+    items: list[JobAttemptResponse] = []
+    for attempt in rows:
+        result, withheld = _shown_result(principal, workflow, attempt.result_payload)
+        items.append(
             JobAttemptResponse(
                 id=attempt.id,
                 attempt_number=attempt.attempt_number,
@@ -842,13 +893,11 @@ def list_job_attempts(
                 error_code=attempt.error_code,
                 error_message=attempt.error_message,
                 outcome_unknown=attempt.outcome_unknown,
-                result_payload=attempt.result_payload,
+                result_payload=result,
+                result_withheld=withheld,
             )
-            for attempt in rows
-        ],
-        limit=limit,
-        offset=offset,
-    )
+        )
+    return JobAttemptListResponse(items=items, limit=limit, offset=offset)
 
 
 def _mutate_job(
@@ -871,7 +920,7 @@ def _mutate_job(
                 expected_version=expected_version,
             )
             workflow, family = _workflow_for_job(session, job)
-            result = _detail(session, job, workflow, family)
+            result = _detail(session, principal, job, workflow, family)
             # A repeated cancel succeeds and changes nothing.
             if job.version != expected_version:
                 record(

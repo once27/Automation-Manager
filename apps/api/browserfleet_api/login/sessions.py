@@ -43,6 +43,7 @@ class OpenSession:
     tenant_id: UUID
     user_id: UUID
     role: str  # as it is now, not as it was at the login
+    read_traces: bool  # the same
     seen_long_ago: bool  # ``record_seen`` is due
 
 
@@ -59,6 +60,7 @@ class SessionDetails:
     subject: str = field(repr=False)
     email: str | None = field(repr=False)
     role: str
+    read_traces: bool
     tenant_slug: str
     tenant_name: str
     expires_at: datetime
@@ -90,6 +92,7 @@ def find_session(
             UserSession.tenant_id,
             UserSession.user_id,
             User.role,
+            User.read_traces,
             UserSession.last_seen_at <= func.now() - SEEN_RESOLUTION,
         )
         .join(User, User.id == UserSession.user_id)
@@ -162,6 +165,7 @@ def describe_session(session: Session, session_id: UUID) -> SessionDetails | Non
         subject=user.oidc_subject or "",  # a session comes from a login, so it has one
         email=user.email,
         role=user.role,
+        read_traces=user.read_traces,
         tenant_slug=tenant.slug,
         tenant_name=tenant.name,
         expires_at=stored.expires_at,

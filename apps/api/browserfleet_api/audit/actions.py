@@ -13,6 +13,7 @@ from typing import Any, cast
 from uuid import UUID
 
 from browserfleet_api.jobs.stats import ENDED_STATES
+from browserfleet_api.result_access import RESULT_ACCESS
 from browserfleet_api.scopes import ROLE_SCOPES, SCOPES
 from browserfleet_api.workers.provisioning import (
     WORKER_ENVIRONMENTS,
@@ -58,6 +59,7 @@ class Action(StrEnum):
     WORKFLOW_VERSION_CREATED = "workflow.version_created"
     WORKFLOW_DISABLED = "workflow.disabled"
     WORKFLOW_CHECKSUM_CHANGED = "workflow.checksum_changed"
+    WORKFLOW_RESULT_ACCESS_CHANGED = "workflow.result_access_changed"
     JOB_CANCEL_REQUESTED = "job.cancel_requested"
     JOB_RETRY_REQUESTED = "job.retry_requested"
     JOB_DELETED = "job.deleted"
@@ -66,6 +68,7 @@ class Action(StrEnum):
     ACCESS_RULE_REMOVED = "access_rule.removed"
     USER_CREATED = "user.created"
     USER_ROLE_CHANGED = "user.role_changed"
+    USER_TRACE_ACCESS_CHANGED = "user.trace_access_changed"
     USER_SIGNED_IN = "user.signed_in"
     USER_DISABLED = "user.disabled"
     USER_ENABLED = "user.enabled"
@@ -131,6 +134,12 @@ def _word(*allowed: str) -> Check:
     return check
 
 
+def _result_access(value: Any) -> str | None:
+    if value is not None and value not in RESULT_ACCESS:
+        raise TypeError("must be null or one of a fixed list of words")
+    return value
+
+
 def _checksum(value: Any) -> str | None:
     if value is not None and not is_checksum(value):
         raise TypeError("must be a SHA-256 checksum")
@@ -158,8 +167,13 @@ _PREVIOUS_STATUS: Mapping[str, Check] = {"previous_status": _word(*WORKER_STATUS
 _ACCESS_RULE: Mapping[str, Check] = {
     "kind": _word(*ACCESS_RULE_KINDS),
     "role": _word(*ROLE_SCOPES),
+    "read_traces": _flag,
 }
-_WORKFLOW_VERSION: Mapping[str, Check] = {"version_id": _id, "retry_safe": _flag}
+_WORKFLOW_VERSION: Mapping[str, Check] = {
+    "version_id": _id,
+    "retry_safe": _flag,
+    "result_access": _result_access,  # null: not stated
+}
 
 SPECS: Mapping[Action, ActionSpec] = {
     Action.TENANT_CREATED: ActionSpec(TargetType.TENANT, {}),
@@ -240,6 +254,14 @@ SPECS: Mapping[Action, ActionSpec] = {
         TargetType.WORKFLOW,
         {"version_id": _id, "old_checksum": _checksum, "new_checksum": _checksum},
     ),
+    Action.WORKFLOW_RESULT_ACCESS_CHANGED: ActionSpec(
+        TargetType.WORKFLOW,
+        {
+            "version_id": _id,
+            "old_access": _result_access,
+            "new_access": _result_access,
+        },
+    ),
     # Also of a job that no worker had, which is cancelled at once.
     Action.JOB_CANCEL_REQUESTED: ActionSpec(TargetType.JOB, {}),
     # What the caller sent, whether or not the retry needed it.
@@ -264,7 +286,9 @@ SPECS: Mapping[Action, ActionSpec] = {
     Action.ACCESS_RULE_CREATED: ActionSpec(TargetType.ACCESS_RULE, _ACCESS_RULE),
     Action.ACCESS_RULE_REMOVED: ActionSpec(TargetType.ACCESS_RULE, _ACCESS_RULE),
     # At a login, by the person. The first one is also a ``user.signed_in``.
-    Action.USER_CREATED: ActionSpec(TargetType.USER, {"role": _word(*ROLE_SCOPES)}),
+    Action.USER_CREATED: ActionSpec(
+        TargetType.USER, {"role": _word(*ROLE_SCOPES), "read_traces": _flag}
+    ),
     Action.USER_ROLE_CHANGED: ActionSpec(
         TargetType.USER,
         {
@@ -272,6 +296,10 @@ SPECS: Mapping[Action, ActionSpec] = {
             "old_role": _word("owner", *ROLE_SCOPES),
             "new_role": _word(*ROLE_SCOPES),
         },
+    ),
+    # What it is now. Before, it was the opposite.
+    Action.USER_TRACE_ACCESS_CHANGED: ActionSpec(
+        TargetType.USER, {"read_traces": _flag}
     ),
     Action.USER_SIGNED_IN: ActionSpec(TargetType.USER, {}),
     Action.USER_DISABLED: ActionSpec(TargetType.USER, {}),

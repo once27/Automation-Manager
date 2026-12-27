@@ -8,6 +8,7 @@ SCOPES = (
     "workflow:write",
     "job:read",
     "job:write",
+    "result:read",
     "trace:read",
     "worker:read",
     "worker:write",
@@ -24,9 +25,11 @@ Role = Literal["viewer", "operator", "admin"]
 # here reaches later keys only. What a role leaves out hands out a secret, decides what
 # may run or where, or shows who may do what (ADR-0014).
 # ``trace:read`` is in none of them: a trace holds the passwords and cookies of the sites
-# a job visited, so it is given to a key by name.
+# a job visited, so it is given to a key by name, and to people with an access rule.
+# ``result:read`` counts only for workflow versions that are restricted
+# (``result_access.py``).
 _VIEWER = ("workflow:read", "job:read", "worker:read")
-_OPERATOR = (*_VIEWER, "job:write", "worker:write")
+_OPERATOR = (*_VIEWER, "result:read", "job:write", "worker:write")
 _ADMIN = (
     *_OPERATOR,
     "workflow:write",

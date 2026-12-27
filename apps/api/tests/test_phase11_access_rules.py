@@ -215,7 +215,7 @@ def test_a_login_makes_the_person_once_and_names_them(
         assert user.last_login_at is not None
     rows = [row for row in world.rows() if row.actor_type == "user"]
     assert [(row.action, row.metadata_json) for row in rows] == [
-        ("user.created", {"role": "viewer"}),
+        ("user.created", {"role": "viewer", "read_traces": False}),
         ("user.signed_in", {}),
         ("user.signed_in", {}),
         ("user.role_changed", {"old_role": "viewer", "new_role": "admin"}),
