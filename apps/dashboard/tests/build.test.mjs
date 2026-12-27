@@ -16,7 +16,7 @@ const DIST_DIR = ".next-build-check";
 // throwaway file (which extends the real one) so the checked-in tsconfig.json is never rewritten, even if the
 // test run is killed. It is git-ignored.
 const BUILD_TSCONFIG = "tsconfig.build-check.json";
-const ROUTES = ["/", "/jobs", "/jobs/[id]", "/jobs/[id]/files/[artifact]", "/jobs/[id]/log/[artifact]", "/workers", "/workers/[id]", "/pools", "/workflows", "/workflows/[id]", "/login", "/auth/start", "/auth/callback", "/auth/logout"];
+const ROUTES = ["/", "/jobs", "/jobs/[id]", "/jobs/[id]/files/[artifact]", "/jobs/[id]/log/[artifact]", "/workers", "/workers/[id]", "/pools", "/workflows", "/workflows/[id]", "/login", "/auth/start", "/auth/callback", "/auth/logout", "/actions/workers/[id]"];
 
 function files(directory) {
   const found = [];

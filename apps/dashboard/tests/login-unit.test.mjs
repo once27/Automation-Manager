@@ -171,7 +171,10 @@ test("the dashboard reads the answers of the contract", () => {
   assert.deepEqual(parseLoginStart(start.ok.body), start.ok.body);
   assert.equal(parseLoginSession(complete.ok.body), complete.ok.body.session_token);
   const { user, tenant, role, other_tenants } = session.ok.body;
-  assert.deepEqual(parsePerson(session.ok.body), { name: user.email, tenant: tenant.name, role, others: other_tenants });
+  assert.deepEqual(parsePerson(session.ok.body), { name: user.email, tenant: tenant.name, role, scopes: session.ok.body.scopes, others: other_tenants });
+  for (const scopes of [undefined, null, "worker:write", [1, null]]) {
+    assert.deepEqual(parsePerson({ ...session.ok.body, scopes }).scopes, [], "nothing readable allows nothing");
+  }
   assert.equal(parsePerson({ ...session.ok.body, user: { ...user, email: null } }).name, user.subject);
   assert.equal(isSubject(contract.errors.LOGIN_REFUSED.details.subject), true);
 });

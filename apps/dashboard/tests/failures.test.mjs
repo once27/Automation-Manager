@@ -352,6 +352,9 @@ test("client components never import the API module and no NEXT_PUBLIC variable 
   assert.match(api, /^import "server-only";/m);
   assert.match(api, /method: "GET"/);
   assert.doesNotMatch(api, /method: "(POST|PUT|PATCH|DELETE)"/);
+  const act = readFileSync(join(appDirectory, "app/lib/act.ts"), "utf8");
+  assert.match(act, /^import "server-only";/m);
+  assert.doesNotMatch(act, /API_KEY|process\.env/, "changes never use the dashboard's key");
 });
 
 test("hidden job and workflow fields are absent from every page's HTML and RSC payload", { timeout: 90_000 }, async () => {
