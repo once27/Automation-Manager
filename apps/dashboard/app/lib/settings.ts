@@ -36,7 +36,7 @@ export function readSettings({ max_concurrent_jobs: limit, artifact_retention: f
       why:
         limit === null
           ? "No limit was set for this tenant."
-          : `At most ${limit === 1 ? "this one job" : "this many jobs"} of the tenant can be on workers at once.`,
+          : `No further job starts while ${limit === 1 ? "one job" : "this many jobs"} of the tenant ${limit === 1 ? "is" : "are"} on workers. Lowering the limit stops nothing that already runs.`,
       about: `More jobs can always be submitted: they wait for their turn.${
         limit === null ? " How many run at once depends on the workers and pools." : ""
       }`,

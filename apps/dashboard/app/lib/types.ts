@@ -61,6 +61,7 @@ export type JobDetail = JobSummary & {
   result_access: ResultAccess | null;
   /** There is a result, and this reader may not see it. */
   result_withheld: boolean;
+  deadline_at: string | null;
 };
 
 export type JobResult = {
