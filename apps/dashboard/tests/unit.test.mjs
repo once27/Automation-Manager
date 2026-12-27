@@ -63,10 +63,14 @@ import {
 import { REFRESH_INTERVAL_MS, createRefresher, refreshesItself, startAutoRefresh } from "../app/lib/refresh-logic.ts";
 import { MAX_CHARACTERS, MAX_LINES, readLog } from "../app/lib/job-log.ts";
 import { headline, needsALook, newestOf } from "../app/lib/overview.ts";
+import { OFFLINE_SECONDS, wentOffline } from "../app/lib/overview.ts";
+import { parseTenantSettings } from "../app/lib/guards.ts";
+import { readSettings } from "../app/lib/settings.ts";
 import { MAX_CHARACTERS as MAX_RESULT_CHARACTERS, MAX_VALUES, readResult, resultRow, withoutValues } from "../app/lib/result.ts";
 import { ERROR_SENTENCES, listedReason, ranSeconds, tellStory } from "../app/lib/story.ts";
 import { JOB_STATES, WORKER_STATUSES } from "../app/lib/types.ts";
 import { jobStats } from "./support/fake-api.mjs";
+import { tenantSettings } from "./support/fake-api.mjs";
 
 const NOW = Date.parse("2026-12-15T12:00:00Z");
 const ago = (seconds) => new Date(NOW - seconds * 1000).toISOString();
@@ -1552,4 +1556,64 @@ test("a chart without a reading has no line, one gap and no numbers, and a value
   assert.equal(empty.numbers, null);
   const high = usageChart(history([bucketAt(10)]), () => ({ average: 9, highest: 9 }), 4);
   assert.equal(high.average, "M595.8 0.0L600.0 0.0");
+});
+
+test("a worker went offline in the last 24 hours only if it is off now and was heard from in that time", () => {
+  const gone = (change) => wentOffline([{ status: "OFFLINE", age: 7200, stale: true, silent: false, ...change }]).length;
+  assert.equal(OFFLINE_SECONDS, 86400);
+  assert.equal(gone({}), 1);
+  assert.equal(gone({ age: 5, stale: false }), 1, "it said goodbye a moment ago");
+  assert.equal(gone({ age: 86400 }), 1);
+  assert.equal(gone({ age: 86401 }), 0);
+  assert.equal(gone({ age: null }), 0, "never heard from, or at a time that cannot be read");
+  assert.equal(gone({ status: "DRAINING" }), 1, "drained, then stopped");
+  assert.equal(gone({ status: "DRAINING", age: 5, stale: false }), 0, "still draining");
+  assert.equal(gone({ status: "DRAINING", silent: true }), 0, "it holds jobs, so it needs a look");
+  for (const status of WORKER_STATUSES.filter((name) => name !== "OFFLINE" && name !== "DRAINING")) {
+    assert.equal(gone({ status }), 0, status);
+  }
+  for (const status of [null, "BRAND_NEW"]) assert.equal(gone({ status }), 0, String(status));
+  const all = [300, 5, 7200].map((age) => ({ status: "OFFLINE", age, stale: age > 60, silent: false }));
+  assert.deepEqual(wentOffline(all).map(({ age }) => age), [5, 300, 7200], "the latest first");
+});
+
+test("settings that are missing or odd are invalid, never no limit or for ever", () => {
+  const good = tenantSettings();
+  assert.deepEqual(parseTenantSettings({ ...good, secret: "x" }), good, "only the known fields are copied");
+  const kept = (days, source) => ({ artifact_retention: { days, source } });
+  for (const [days, source] of [[1, "tenant"], [null, "forever"], [null, "default"], [30, "default"]]) {
+    assert(parseTenantSettings(tenantSettings(kept(days, source))), `${days} ${source}`);
+  }
+  assert(parseTenantSettings(tenantSettings({ max_concurrent_jobs: null })));
+  for (const odd of [
+    null,
+    [],
+    {},
+    ...[undefined, 0, -1, 1.5, "10", true].map((max_concurrent_jobs) => tenantSettings({ max_concurrent_jobs })),
+    ...[[undefined, "default"], [0, "tenant"], ["30", "tenant"], [30, "BRAND_NEW"], [30, undefined], [null, "tenant"], [30, "forever"]].map(
+      (pair) => tenantSettings(kept(...pair)),
+    ),
+    tenantSettings({ artifact_retention: null }),
+    ...[null, { allowed: "true", max_days: 7 }, { allowed: true }, { allowed: true, max_days: null }, { max_days: 7 }].map((traces) =>
+      tenantSettings({ traces }),
+    ),
+  ]) {
+    assert.equal(parseTenantSettings(odd), undefined, JSON.stringify(odd));
+  }
+});
+
+test("each setting says its value and where it comes from", () => {
+  const read = (change) => Object.fromEntries(readSettings(tenantSettings(change)).map((setting) => [setting.id, setting]));
+  const files = (days, source) => read({ artifact_retention: { days, source } }).files;
+  assert.equal(read({}).jobs.value, "10 jobs");
+  assert.equal(read({ max_concurrent_jobs: 1 }).jobs.value, "1 job");
+  assert.equal(read({ max_concurrent_jobs: 1200 }).jobs.value, "1,200 jobs");
+  assert.equal(read({ max_concurrent_jobs: null }).jobs.value, "No limit");
+  assert.deepEqual([files(1, "tenant").value, files(1, "tenant").why], ["1 day", "This period was set for this tenant."]);
+  assert.match(files(30, "default").why, /^This is the default of this installation/);
+  assert.deepEqual([files(null, "default").value, files(null, "forever").value], ["Forever", "Forever"]);
+  assert.match(files(null, "default").why, /this installation has no default/);
+  assert.match(files(null, "forever").why, /was set for this tenant/);
+  assert.equal(read({ traces: { allowed: true, max_days: 1 } }).traces.value, "Allowed, kept for 1 day");
+  assert.equal(read({}).traces.value, "Not allowed");
 });

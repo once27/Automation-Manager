@@ -91,3 +91,28 @@ export function newestOf<T extends { created_at: string | null }>(lists: Readonl
     .sort((a, b) => (time(b) || 0) - (time(a) || 0))
     .slice(0, size);
 }
+
+/** How long the overview lists a worker that is offline, from its last heartbeat. */
+export const OFFLINE_SECONDS = 86_400;
+
+type MaybeGone = {
+  status: string | null;
+  /** Seconds since its last heartbeat, or null when there is none. */
+  age: number | null;
+  stale: boolean;
+  silent: boolean;
+};
+
+/**
+ * The workers that went offline in the last 24 hours, the latest first. The API does not say when that was, so the last
+ * heartbeat stands in for it; a worker that never sent one was never online. A worker that is drained and then stopped
+ * keeps the status DRAINING, so it is known by its silence. One that is quiet but still has jobs needs a look instead.
+ */
+export function wentOffline<T extends MaybeGone>(workers: ReadonlyArray<T>): T[] {
+  return workers
+    .filter(
+      ({ status, age, stale, silent }) =>
+        age !== null && age <= OFFLINE_SECONDS && (status === "OFFLINE" || (status === "DRAINING" && stale && !silent)),
+    )
+    .sort((a, b) => (a.age ?? 0) - (b.age ?? 0));
+}

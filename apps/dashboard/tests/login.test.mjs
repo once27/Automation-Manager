@@ -9,7 +9,7 @@ import { ask, askWhenUp, assertRefused } from "./support/hosts.mjs";
 import { h1Count, testid, testids, titleOf } from "./support/html.mjs";
 import { PROVIDER, contract, contractError, openBrowser, startLoginApi } from "./support/login-api.mjs";
 
-const PAGES = ["/", "/jobs", `/jobs/${JOB_ID}`, "/workers", "/pools", "/workflows"];
+const PAGES = ["/", "/jobs", `/jobs/${JOB_ID}`, "/workers", "/pools", "/workflows", "/settings"];
 const TIMEOUT = { timeout: 180_000 };
 const REQUEST_ID = "0b9d1f0e-1111-4222-8333-444455556666";
 

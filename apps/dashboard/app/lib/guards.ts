@@ -28,6 +28,7 @@ import type {
   WorkflowVersion,
 } from "./types";
 import type { Placement, UsageBucket, UsageHistory, WorkerDetail } from "./types";
+import type { TenantSettings } from "./types";
 
 type Raw = Record<string, unknown>;
 
@@ -101,7 +102,12 @@ function resultAccess(value: unknown): ResultAccess | null {
 export function parseJobDetail(value: unknown): JobDetail | undefined {
   const job = parseJob(value);
   if (!job || !isRecord(value)) return undefined;
-  return { ...job, result_access: resultAccess(value.result_access), result_withheld: value.result_withheld === true };
+  return {
+    ...job,
+    result_access: resultAccess(value.result_access),
+    result_withheld: value.result_withheld === true,
+    deadline_at: text(value.deadline_at),
+  };
 }
 
 /**
@@ -344,4 +350,25 @@ export function parseUsageHistory(value: unknown): UsageHistory | undefined {
     });
   }
   return { as_of: value.as_of, window_seconds: 86400, bucket_seconds: bucketSeconds, items };
+}
+
+function fromOne(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 1;
+}
+
+/**
+ * The tenant's settings. Stricter than the rule at the top, as null has a meaning here: a value that is missing or odd
+ * must not read as "no limit" or "for ever", so it makes the whole response invalid.
+ */
+export function parseTenantSettings(value: unknown): TenantSettings | undefined {
+  if (!isRecord(value)) return undefined;
+  const { max_concurrent_jobs: limit } = value;
+  const { days, source } = record(value.artifact_retention);
+  const { allowed, max_days: traceDays } = record(value.traces);
+  if (limit !== null && !fromOne(limit)) return undefined;
+  if (days !== null && !fromOne(days)) return undefined;
+  if (source !== "tenant" && source !== "default" && source !== "forever") return undefined;
+  if ((source === "tenant" && days === null) || (source === "forever" && days !== null)) return undefined;
+  if (typeof allowed !== "boolean" || !fromOne(traceDays)) return undefined;
+  return { max_concurrent_jobs: limit, artifact_retention: { days, source }, traces: { allowed, max_days: traceDays } };
 }

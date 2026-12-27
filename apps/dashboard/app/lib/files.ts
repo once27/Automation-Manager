@@ -32,17 +32,21 @@ export const FILE_PROBLEMS = {
   "no-right":
     "Your access does not include recordings (Playwright traces), because they can hold passwords and cookies. It needs the extra right “trace:read”. Ask whoever runs BrowserFleet for you.",
   restricted:
-    "The screenshot is restricted like the result, because it shows the same page. It needs the right “result:read”. Ask an administrator for it.",
+    "The screenshot is restricted like the result, because it shows the same page. It needs the right “result:read”. Ask whoever runs BrowserFleet for you.",
   gone: "This file has expired and is no longer stored.",
   storage: "The file could not be fetched from storage. Please try again in a minute.",
   api: "BrowserFleet did not give out the file. Please try again in a minute.",
   again: "Files are only opened from this page. Open the file again here.",
 } as const;
 
-/** For somebody without the right to a trace. The API asks for a second right when the job's results are restricted. */
+/**
+ * For somebody without the right to a trace. When the job's results are restricted the API asks for two rights and does
+ * not say which one is missing.
+ */
 export function traceRefused(restricted: boolean): string {
-  const second = " It also needs “result:read”, because the results of this workflow version are restricted.";
-  return `${FILE_PROBLEMS["no-right"]}${restricted ? second : ""}`;
+  return restricted
+    ? "You cannot open this recording (Playwright trace). It needs two rights, and at least one is missing: “trace:read”, because it can hold passwords and cookies, and “result:read”, because the results of this workflow version are restricted. Ask whoever runs BrowserFleet for you."
+    : FILE_PROBLEMS["no-right"];
 }
 
 export type FileProblem = keyof typeof FILE_PROBLEMS;

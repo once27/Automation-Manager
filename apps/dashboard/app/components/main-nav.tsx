@@ -9,6 +9,7 @@ const LINKS = [
   { href: "/workers", text: "Workers" },
   { href: "/pools", text: "Pools" },
   { href: "/workflows", text: "Workflows" },
+  { href: "/settings", text: "Settings" },
 ];
 
 /** Takes no props: a client component's props are serialised into the page, and this one needs no data. */

@@ -51,6 +51,7 @@ test("each answer of the API has its own words", { timeout: 120_000 }, async () 
     [none("FAILED"), "This job has no result, because it failed.", /the API gives it with the attempt/],
     [none("TIMED_OUT"), "This job has no result, because it ran out of time.", /the API gives it with the attempt/],
     [none("CANCELLED"), "This job has no result, because it was cancelled.", /the API gives it with the attempt/],
+    [{ ...none("FAILED"), result_access: "restricted" }, "This job has no result, because it failed.", /with the attempt, to those with the right “result:read”\.$/],
     [none("SUCCEEDED"), "The job succeeded, but no result is stored for it.", null],
     [{ status: "SUCCEEDED", result: {}, result_access: "job_readers" }, "The workflow returned an empty result.", null],
   ];
@@ -217,7 +218,7 @@ test("with login: the right is the person's, and an ended session leads back to 
     data.jobDetail = jobDetail(NO_RIGHT);
     ({ body } = await browser.get(PATH));
     assert.equal(testid(body, "result-told"), "You cannot see this result.");
-    assert.match(testid(body, "result-lead") ?? "", /your access does not include them\. Ask an administrator for the right “result:read”\./);
+    assert.match(testid(body, "result-lead") ?? "", /your access does not include them\. It needs the right “result:read”\. Ask whoever runs BrowserFleet for you\./);
 
     loginApi.state.sessions.clear();
     ({ body } = await browser.get(PATH));

@@ -61,6 +61,7 @@ export type JobDetail = JobSummary & {
   result_access: ResultAccess | null;
   /** There is a result, and this reader may not see it. */
   result_withheld: boolean;
+  deadline_at: string | null;
 };
 
 export type JobResult = {
@@ -210,3 +211,13 @@ export type UsageBucket = {
 
 /** The last 24 hours of one worker. Stretches without a report are left out of `items`. */
 export type UsageHistory = { as_of: string; window_seconds: number; bucket_seconds: number; items: UsageBucket[] };
+
+/** What the operator has set for the tenant. Unlike other fields, none is ever unknown: see `parseTenantSettings`. */
+export type TenantSettings = {
+  /** The most jobs on workers at once; null is "no limit". */
+  max_concurrent_jobs: number | null;
+  /** How long a new file is kept, and where that comes from; null is "for ever". */
+  artifact_retention: { days: number | null; source: "tenant" | "default" | "forever" };
+  /** Whether jobs may record traces, and how many days a new one is kept. */
+  traces: { allowed: boolean; max_days: number };
+};
