@@ -50,7 +50,9 @@ import {
   parseAttemptPage,
   parseEventPage,
   parseJob,
+  parseJobDetail,
   parseJobPage,
+  parseJobResult,
   parseJobStats,
   parsePool,
   parseWorker,
@@ -61,6 +63,7 @@ import {
 import { REFRESH_INTERVAL_MS, createRefresher, refreshesItself, startAutoRefresh } from "../app/lib/refresh-logic.ts";
 import { MAX_CHARACTERS, MAX_LINES, readLog } from "../app/lib/job-log.ts";
 import { headline, needsALook, newestOf } from "../app/lib/overview.ts";
+import { MAX_CHARACTERS as MAX_RESULT_CHARACTERS, MAX_VALUES, readResult, resultRow, withoutValues } from "../app/lib/result.ts";
 import { ERROR_SENTENCES, listedReason, ranSeconds, tellStory } from "../app/lib/story.ts";
 import { JOB_STATES, WORKER_STATUSES } from "../app/lib/types.ts";
 import { jobStats } from "./support/fake-api.mjs";
@@ -188,6 +191,86 @@ test("parseJob keeps only the displayed fields", () => {
   assert.equal(JSON.stringify(job).includes("SECRET"), false);
 });
 
+test("a job's detail says who may see its result, and never holds the result", () => {
+  const detail = (changes) => {
+    const { result_access, result_withheld } = parseJobDetail(jobRaw(changes));
+    return [result_access, result_withheld];
+  };
+  assert.deepEqual(detail({}), [null, false], "an older API");
+  assert.deepEqual(detail({ result_access: null, result_withheld: false }), ["not_said", false]);
+  assert.deepEqual(detail({ result_access: "restricted", result_withheld: true }), ["restricted", true]);
+  assert.deepEqual(detail({ result_access: "job_readers", result_withheld: "yes" }), ["job_readers", false]);
+  for (const odd of ["Restricted", "", 1, {}, []]) assert.equal(detail({ result_access: odd })[0], "other");
+  assert.equal(JSON.stringify(parseJobDetail(jobRaw({ result_access: "job_readers" }))).includes("SECRET"), false);
+  assert.equal(parseJobDetail({ result_access: null }), undefined);
+});
+
+const resultRaw = (changes = {}) => ({
+  job_id: "j1", status: "SUCCEEDED", result: { a: "SECRET" }, result_withheld: false, result_access: "job_readers", ...changes,
+});
+
+test("a result is kept only when somebody has said who may see it", () => {
+  for (const access of ["job_readers", "restricted", "brand_new"]) {
+    assert.deepEqual(parseJobResult(resultRaw({ result_access: access })).values, { a: "SECRET" }, access);
+  }
+  for (const changes of [{ result_access: null }, { result_access: undefined }, { result_withheld: true }]) {
+    const found = parseJobResult(resultRaw(changes));
+    assert.deepEqual([found.exists, found.values], [true, null]);
+    assert.equal(JSON.stringify(found).includes("SECRET"), false);
+  }
+  assert.deepEqual(parseJobResult(resultRaw({ result: null })), {
+    status: "SUCCEEDED", result_access: "job_readers", withheld: false, exists: false, values: null,
+  });
+  for (const wrong of [null, [], resultRaw({ result: [1] }), resultRaw({ result: "x" }), resultRaw({ result: undefined }), resultRaw({ result_withheld: undefined })]) {
+    assert.equal(parseJobResult(wrong), undefined);
+  }
+});
+
+test("a kind of access this dashboard does not know is not called restricted", () => {
+  const { note, open } = resultRow({ status: "SUCCEEDED", result_access: "other", result_withheld: false });
+  assert.deepEqual([note, open], ["What the workflow returned.", true]);
+  assert.equal(withoutValues(parseJobResult(resultRaw({ result_access: "brand_new" })), true), null, "what the API gives is shown");
+});
+
+test("a job without a result says why, and claims nothing about a state it does not know", () => {
+  const told = (status) => {
+    const { told: first, lead } = withoutValues(parseJobResult(resultRaw({ status, result: null })), true);
+    return `${first} ${lead ?? ""}`.trim();
+  };
+  const ended = { FAILED: "it failed", TIMED_OUT: "it ran out of time", CANCELLED: "it was cancelled" };
+  for (const state of JOB_STATES) {
+    if (state === "SUCCEEDED") assert.equal(told(state), "The job succeeded, but no result is stored for it.");
+    else if (state in ended) assert(told(state).startsWith(`This job has no result, because ${ended[state]}.`), state);
+    else assert.match(told(state), /^There is no result yet\. The job is still [a-z ]+\.$/, state);
+  }
+  for (const odd of [null, "toString", "BRAND_NEW"]) assert.match(told(odd), /does not know the state/);
+});
+
+test("a result is read as text, cut where it is too much, and warns of numbers that were rounded", () => {
+  const read = (values) => readResult(values).shown;
+  const one = (value) => read({ v: value })[0];
+  assert.deepEqual(one("a <b>"), { name: "v", text: "a <b>", json: false, cut: false, rounded: false });
+  assert.deepEqual([null, "", 0, false].map((value) => one(value).text), [null, "", "0", "false"]);
+  assert.deepEqual([one([1]).text, one([1]).json], ["[\n  1\n]", true]);
+  assert.deepEqual(read(JSON.parse('{"__proto__": 1, "constructor": 2}')).map(({ name, text }) => [name, text]), [
+    ["__proto__", "1"],
+    ["constructor", "2"],
+  ]);
+
+  const exact = "y".repeat(MAX_RESULT_CHARACTERS);
+  assert.deepEqual([one(exact).text, one(exact).cut], [exact, false]);
+  assert.deepEqual([one(`${exact}z`).text, one(`${exact}z`).cut], [exact, true]);
+  assert.equal(one(`${exact.slice(1)}\u{1F600}`).text, exact.slice(1), "no half of a character is left");
+
+  const many = Object.fromEntries(Array.from({ length: MAX_VALUES + 1 }, (_, index) => [`n${index}`, index]));
+  assert.deepEqual([readResult(many).shown.length, readResult(many).total], [MAX_VALUES, MAX_VALUES + 1]);
+
+  for (const number of ["9007199254740993", "-9007199254740993", "[{\"a\": 12345678901234567890}]"]) {
+    assert.equal(one(JSON.parse(number)).rounded, true, number);
+  }
+  for (const fine of [9007199254740991, 1.5, "9007199254740993"]) assert.equal(one(fine).rounded, false, String(fine));
+});
+
 test("parseJob coerces surprising values and never lets an object through", () => {
   const job = parseJob(
     jobRaw({ version: { evil: 1 }, workflow_name: ["a"], attempt_count: null, status: 7, max_attempts: "3" }),
@@ -223,7 +306,7 @@ test("workflow flags stay unknown unless they are booleans, and hidden version f
     versions: [{ id: "v1", version: "1.0.0", enabled: true, package_ref: "p", entrypoint: "e", checksum: "c", config_schema: {} }],
   });
   assert.deepEqual(detail?.versions, [
-    { id: "v1", version: "1.0.0", enabled: true, retry_safe: null, created_at: null },
+    { id: "v1", version: "1.0.0", enabled: true, retry_safe: null, result_access: null, created_at: null },
   ]);
   assert.equal(parseWorkflowDetail({ id: "f1" }), undefined, "no versions list");
   assert.equal(parseWorkflowDetail({ id: "f1", versions: [{}] }), undefined, "a version without an id");
@@ -1122,9 +1205,10 @@ test("an artifact keeps only its attempt, type, size, checksum and time", () => 
     items: [{ id: "a", artifact_type: "screenshot", size_bytes: 5, checksum: "c", created_at: "t", content_type: "image/png", object_key: "k", url: "u", attempt_id: "x" }],
   });
   assert.deepEqual(page?.items, [
-    { id: "a", attempt_id: "x", artifact_type: "screenshot", size_bytes: 5, checksum: "c", created_at: "t" },
+    { id: "a", attempt_id: "x", artifact_type: "screenshot", size_bytes: 5, checksum: "c", created_at: "t", download_withheld: false },
   ]);
   assert.equal(parseArtifactPage({ items: [{ id: "a", size_bytes: "5", checksum: {} }] })?.items[0].size_bytes, null);
+  assert.equal(parseArtifactPage({ items: [{ id: "a", download_withheld: true }] })?.items[0].download_withheld, true);
   assert.equal(parseArtifactPage({ items: "wrong" }), undefined);
 });
 
@@ -1214,9 +1298,9 @@ test("a log that is broken, hostile or huge is still only text", () => {
   assert.deepEqual(readLog("", String), { lines: [], more: 0 });
 });
 
-test("the login page and a log do not refresh themselves", () => {
-  assert.deepEqual(["/login", "/jobs/j/log/a"].map(refreshesItself), [false, false]);
-  assert.deepEqual(["/", "/jobs", "/jobs/j", "/workers/log"].map(refreshesItself), [true, true, true, true]);
+test("the login page, a log and a result do not refresh themselves", () => {
+  assert.deepEqual(["/login", "/jobs/j/log/a", "/jobs/j/result"].map(refreshesItself), [false, false, false]);
+  assert.deepEqual(["/", "/jobs", "/jobs/j", "/workers/log", "/jobs/result"].map(refreshesItself), [true, true, true, true, true]);
 });
 
 test("an attempt's duration needs both times, in order", () => {

@@ -4,11 +4,11 @@
 export const REFRESH_INTERVAL_MS = 5_000;
 
 /**
- * Whether the page at this path refreshes itself. The login page has nothing to refresh, and every render of a log
- * asks for a link to the file, which is audited.
+ * Whether the page at this path refreshes itself. The login page has nothing to refresh, every render of a log
+ * asks for a link to the file, which is audited, and a result is loaded only when somebody asks for it.
  */
 export function refreshesItself(path: string): boolean {
-  return path !== "/login" && !/^\/jobs\/[^/]+\/log\//.test(path);
+  return path !== "/login" && !/^\/jobs\/[^/]+\/(?:log|result)(?:\/|$)/.test(path);
 }
 
 export type RefresherDeps = {

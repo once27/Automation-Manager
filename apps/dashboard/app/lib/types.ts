@@ -1,5 +1,6 @@
-// Only the fields the dashboard renders, after coercion by guards.ts. Job `input`, `result`, `execution`
-// and `requirements` are not declared and never copied, so they cannot be rendered by accident.
+// Only the fields the dashboard renders, after coercion by guards.ts. Job `input`, `execution` and
+// `requirements` are not declared and never copied, so they cannot be rendered by accident. A job's result is only
+// in `JobResult`, which its own page alone asks for.
 // This file must stay free of imports so tests can load it directly.
 
 export const JOB_STATES = [
@@ -49,6 +50,29 @@ export type JobSummary = {
   last_error_code: string | null;
 };
 
+/**
+ * Who may see the results of a workflow version: `not_said` when nobody has said it, `other` for an answer this
+ * dashboard does not know. The API decides at every request; here it only chooses words, and what is not shown.
+ */
+export type ResultAccess = "not_said" | "job_readers" | "restricted" | "other";
+
+/** One job. `result_access` is null when the API is too old to say. */
+export type JobDetail = JobSummary & {
+  result_access: ResultAccess | null;
+  /** There is a result, and this reader may not see it. */
+  result_withheld: boolean;
+};
+
+export type JobResult = {
+  status: string | null;
+  result_access: ResultAccess | null;
+  withheld: boolean;
+  /** Whether the API gave a result, also one that is not shown. */
+  exists: boolean;
+  /** What the workflow returned: untrusted, and only ever shown as text. Null unless it may be shown. */
+  values: Record<string, unknown> | null;
+};
+
 /** How many jobs ended in one window of time, by how they ended. */
 export type EndedJobs = { succeeded: number; failed: number; timed_out: number; cancelled: number };
 
@@ -96,6 +120,8 @@ export type JobArtifact = {
   size_bytes: number | null;
   checksum: string | null;
   created_at: string | null;
+  /** This reader would be refused the file. */
+  download_withheld: boolean;
 };
 
 export type Worker = {
@@ -132,6 +158,8 @@ export type WorkflowVersion = {
   version: string | null;
   enabled: boolean | null;
   retry_safe: boolean | null;
+  /** Null when the API is too old to say. */
+  result_access: ResultAccess | null;
   created_at: string | null;
 };
 

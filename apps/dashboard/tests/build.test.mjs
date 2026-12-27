@@ -4,7 +4,7 @@ import { once } from "node:events";
 import { readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
-import { API_KEY, JOB_ID, MISSING_ID, WORKER_ID, WORKFLOW_ID, defaultHandler, startFakeApi } from "./support/fake-api.mjs";
+import { API_KEY, JOB_ID, MISSING_ID, WORKER_ID, WORKFLOW_ID, defaultHandler, jobDetail, startFakeApi } from "./support/fake-api.mjs";
 import { appDirectory, startDashboard } from "./support/dashboard.mjs";
 import { ask, assertBuiltFilesChecked, assertHostCheck } from "./support/hosts.mjs";
 import { h1Count, testid, titleOf } from "./support/html.mjs";
@@ -16,7 +16,7 @@ const DIST_DIR = ".next-build-check";
 // throwaway file (which extends the real one) so the checked-in tsconfig.json is never rewritten, even if the
 // test run is killed. It is git-ignored.
 const BUILD_TSCONFIG = "tsconfig.build-check.json";
-const ROUTES = ["/", "/jobs", "/jobs/[id]", "/jobs/[id]/files/[artifact]", "/jobs/[id]/log/[artifact]", "/workers", "/workers/[id]", "/pools", "/workflows", "/workflows/[id]", "/login", "/auth/start", "/auth/callback", "/auth/logout"];
+const ROUTES = ["/", "/jobs", "/jobs/[id]", "/jobs/[id]/files/[artifact]", "/jobs/[id]/log/[artifact]", "/jobs/[id]/result", "/workers", "/workers/[id]", "/pools", "/workflows", "/workflows/[id]", "/login", "/auth/start", "/auth/callback", "/auth/logout"];
 
 function files(directory) {
   const found = [];
@@ -167,7 +167,9 @@ test("a production build makes no API calls, bundles no key and renders every ro
       { command: "start" },
     );
     try {
-      const pages = ["/", "/jobs", "/workers", `/jobs/${JOB_ID}`, `/workers/${WORKER_ID}`, "/pools", "/workflows", `/workflows/${WORKFLOW_ID}`];
+      // A result that is shown, so that the classes of its page are checked too.
+      defaultHandler.data.jobDetail = jobDetail({ status: "SUCCEEDED", result_access: "restricted", result: { count: 2 ** 60, rows: [1] } });
+      const pages = ["/", "/jobs", "/workers", `/jobs/${JOB_ID}`, `/jobs/${JOB_ID}/result`, `/workers/${WORKER_ID}`, "/pools", "/workflows", `/workflows/${WORKFLOW_ID}`];
       const views = ["/jobs?workflow_id=33333333-3333-4333-8333-333333333333", `/jobs/${JOB_ID}?events=200`];
       for (const page of [...pages, ...views, "/no-such-page"]) {
         const { body } = await server.get(page);

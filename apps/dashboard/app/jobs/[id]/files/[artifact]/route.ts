@@ -4,7 +4,14 @@ import { isUuid } from "../../../../lib/format";
 import { plain } from "../../../../lib/replies";
 import { openStoredFile } from "../../../../lib/stored-file";
 
-const STATUS: Record<FileProblem, number> = { "no-right": 403, gone: 404, storage: 502, api: 502, again: 403 };
+const STATUS: Record<FileProblem, number> = {
+  "no-right": 403,
+  restricted: 403,
+  gone: 404,
+  storage: 502,
+  api: 502,
+  again: 403,
+};
 
 /** A path of this dashboard. It stays relative: without login nothing says under which name the browser came. */
 function sendTo(path: string): Response {
