@@ -8,7 +8,8 @@ route without one fails ``test_every_route_has_a_case``, which says what to add:
 
 * ``Hidden``: the request names something by id, in the path or in the body. With an
   id of tenant A, tenant B gets the 404 a random id gets, and A's rows stay as they are.
-* ``Listed``: a list or a count. B's answer is the same before and after A exists.
+* ``Listed``: a list, a count or the tenant's own settings. B's answer is the same
+  before and after A exists.
 * ``Created``: makes something. B can use A's names and keys, and A's rows stay as
   they are.
 
@@ -48,6 +49,7 @@ from browserfleet_api.db.models import (
     Artifact,
     Job,
     JobAttempt,
+    User,
     WorkerCredential,
     WorkerPool,
 )
@@ -133,7 +135,7 @@ class Hidden:
 
 @dataclass(frozen=True, slots=True)
 class Listed:
-    """A list or a count."""
+    """A list, a count or the tenant's settings: nothing in the path names it."""
 
     scope: str
     # Every filter that takes an id, with the name in ``Side.ids``.
@@ -225,9 +227,14 @@ CASES: dict[str, Case] = {
     "PATCH /api/v1/worker-pools/{pool_id}": Hidden(
         "pool:write", json={"max_concurrency": 9}, if_match="pool_id"
     ),
+    "GET /api/v1/tenant/settings": Listed("worker:read"),
     "GET /api/v1/audit-logs": Listed(
         "audit:read",
-        filters={"target_id": "worker_id", "actor_api_key_id": "api_key_id"},
+        filters={
+            "target_id": "worker_id",
+            "actor_api_key_id": "api_key_id",
+            "actor_user_id": "user_id",
+        },
     ),
     "GET /api/v1/api-keys": Listed("key:read"),
     "POST /api/v1/api-keys": Created(
@@ -445,6 +452,7 @@ def _seed(engine: Engine, name: str, *, extra_jobs: int = 0) -> Side:
     idempotency_key = f"{name}-key"
     with Session(engine, expire_on_commit=False) as session, session.begin():
         tenant = make_tenant(session)
+        tenant.max_concurrent_jobs = 100 + extra_jobs  # never reached
         pool = WorkerPool(tenant_id=tenant.id, name=f"{name}-pool", max_concurrency=5)
         session.add(pool)
         session.flush()
@@ -467,16 +475,21 @@ def _seed(engine: Engine, name: str, *, extra_jobs: int = 0) -> Side:
         worker_credential = WorkerCredential(
             tenant_id=tenant.id, worker_id=worker.id, **_digest(credential)
         )
-        session.add_all([api_key, other_key, worker_credential])
+        user = User(tenant_id=tenant.id, role="admin")
+        session.add_all([api_key, other_key, worker_credential, user])
         session.flush()
-        record(
-            session,
+        for actor in (
             Actor("api_key", api_key_id=api_key.id),
-            tenant_id=tenant.id,
-            action=Action.WORKER_DRAIN_REQUESTED,
-            target_id=worker.id,
-            previous_status="ONLINE",
-        )
+            Actor("user", user_id=user.id),
+        ):
+            record(
+                session,
+                actor,
+                tenant_id=tenant.id,
+                action=Action.WORKER_DRAIN_REQUESTED,
+                target_id=worker.id,
+                previous_status="ONLINE",
+            )
 
         def job(key: str | None = None) -> Job:
             """What ``_submission`` asks for, as the route stores it."""
@@ -563,6 +576,7 @@ def _seed(engine: Engine, name: str, *, extra_jobs: int = 0) -> Side:
                 "pool_id": pool.id,
                 "api_key_id": api_key.id,
                 "other_api_key_id": other_key.id,
+                "user_id": user.id,
             },
             etags={
                 "job_id": f'"{jobs["running"].version}"',
