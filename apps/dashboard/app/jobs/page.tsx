@@ -5,11 +5,23 @@ import { ProblemPanel } from "../components/problem";
 import { StatusPill } from "../components/status";
 import { Time } from "../components/time";
 import { buttonVariants } from "../components/ui/button";
-import { Ratio, Value } from "../components/value";
+import { Value } from "../components/value";
 import { apiGet } from "../lib/api";
 import { reasonLabel } from "../lib/fleet";
-import { currentTimeMs, isMissing, isUuid, pageSlice, parseOffset, secondsBetween, shortId } from "../lib/format";
+import {
+  currentTimeMs,
+  isMissing,
+  isUuid,
+  label,
+  pageSlice,
+  parseOffset,
+  ranFor,
+  secondsBetween,
+  shortId,
+  statusWord,
+} from "../lib/format";
 import { parseJobPage } from "../lib/guards";
+import { REASON_NOTE, listedReason } from "../lib/story";
 import { JOB_STATES } from "../lib/types";
 
 export const metadata: Metadata = { title: "Jobs" };
@@ -62,7 +74,7 @@ export default async function JobsPage({ searchParams }: PageProps<"/jobs">) {
           </Link>
           {JOB_STATES.map((state) => (
             <Link key={state} href={href(state, family, 0)} aria-current={status === state ? "page" : undefined}>
-              {state}
+              {statusWord(state)}
             </Link>
           ))}
         </nav>
@@ -83,7 +95,10 @@ export default async function JobsPage({ searchParams }: PageProps<"/jobs">) {
         ) : (
           "Newest first."
         )}{" "}
-        {status ? `Filtered to ${status}.` : "All shows every state, including any this dashboard does not list."}
+        {status ? `Only this state: ${statusWord(status)}.` : "All shows every state, including any this dashboard does not list."}
+      </p>
+      <p className="note" data-testid="columns-note">
+        {`“Ran for” is the last run only, without waiting. In “Attempts”, the first number counts each time the job was given to a worker, also when it did not begin there; the second is how many runs may begin. ${REASON_NOTE}`}
       </p>
       {statusIgnored ? (
         <p className="note" role="status" data-testid="status-ignored">
@@ -101,42 +116,49 @@ export default async function JobsPage({ searchParams }: PageProps<"/jobs">) {
         <div className="stack">
           <DataTable
             caption="Jobs"
-            columns={["Job", "Workflow", "Status", "Attempts", "Created", "Updated"]}
+            columns={["Job", "Status", "Ran for", "Attempts", "Submitted"]}
           >
-            {shown.map((job) => (
-              <tr key={job.id}>
-                <td>
-                  <span className="name mono" title={job.id}>
-                    <Link href={`/jobs/${encodeURIComponent(job.id)}`}>{job.id}</Link>
-                  </span>
-                </td>
-                <td>
-                  {job.workflow_family_id && isUuid(job.workflow_family_id) && !isMissing(job.workflow_name) ? (
-                    <Link href={href(status, job.workflow_family_id, 0)}>{job.workflow_name}</Link>
-                  ) : (
-                    <Value value={job.workflow_name} />
-                  )}{" "}
-                  <span className="muted"><Value value={job.workflow_version} /></span>
-                </td>
-                <td>
-                  <StatusPill status={job.status} kind="job" testid="job-status" />
-                  {job.status === "QUEUED" ? (
-                    <span className="sub" data-testid="waiting-reason">
-                      {reasonLabel(job.scheduling_reason)}
+            {shown.map((job) => {
+              const reason = listedReason(job);
+              return (
+                <tr key={job.id}>
+                  <td>
+                    <span className="name" title={job.id}>
+                      <Link href={`/jobs/${encodeURIComponent(job.id)}`}>{label(job.workflow_name, "Job")}</Link>
                     </span>
-                  ) : null}
-                </td>
-                <td>
-                  <Ratio left={job.attempt_count} right={job.max_attempts} />
-                </td>
-                <td>
-                  <Time value={job.created_at} now={now} />
-                </td>
-                <td>
-                  <Time value={job.updated_at} now={now} />
-                </td>
-              </tr>
-            ))}
+                    <span className="sub">
+                      <span className="mono">{shortId(job.id)}</span>
+                      {isMissing(job.workflow_version) ? null : ` · version ${job.workflow_version}`}
+                    </span>
+                  </td>
+                  <td>
+                    <StatusPill status={job.status} kind="job" testid="job-status" />
+                    {job.status === "QUEUED" ? (
+                      <span className="sub" data-testid="waiting-reason">
+                        {reasonLabel(job.scheduling_reason)}
+                      </span>
+                    ) : null}
+                    {reason === null ? null : (
+                      <span className="sub why" data-testid="failure-reason">
+                        {reason}
+                      </span>
+                    )}
+                  </td>
+                  <td data-testid="ran-for">
+                    <Value value={ranFor(job, now)} />
+                  </td>
+                  <td>
+                    <Value value={job.attempt_count} /> of <Value value={job.max_attempts} />
+                    {job.attempt_count !== null && job.max_attempts !== null && job.attempt_count > job.max_attempts ? (
+                      <span className="sub">not all began</span>
+                    ) : null}
+                  </td>
+                  <td>
+                    <Time value={job.created_at} now={now} />
+                  </td>
+                </tr>
+              );
+            })}
           </DataTable>
           {shown.length === 0 ? <p>No jobs match.</p> : null}
           <p className="paging">

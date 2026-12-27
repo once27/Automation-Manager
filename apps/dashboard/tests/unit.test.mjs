@@ -1,6 +1,7 @@
 // Pure modules, loaded straight from the TypeScript sources (Node strips the types). They must not import
 // each other at runtime, which is also why these tests need no Next.js server and run in about a second.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
   PLACEHOLDER,
@@ -15,15 +16,21 @@ import {
   json,
   label,
   pageSlice,
+  percent,
+  ranFor,
   ratio,
   relative,
   secondsBetween,
   secondsSince,
+  shortDuration,
   shortId,
   show,
   statusTone,
+  statusWord,
+  whole,
 } from "../app/lib/format.ts";
 import { sendsKeyInClear } from "../app/lib/api-address.ts";
+import { FILE_RULES, cappedStream, fileHeaders, fileKind, isFileProblem, isFromElsewhere } from "../app/lib/files.ts";
 import { LANE_CAP, finishedAfter, flightPath } from "../app/lib/flight-path.ts";
 import {
   FLEET_CARD_CAP,
@@ -35,9 +42,11 @@ import {
   isSilent,
   reasonCounts,
   slotView,
+  workerWord,
 } from "../app/lib/fleet.ts";
 import {
   parseArtifactPage,
+  parseDownloadUrl,
   parseAttemptPage,
   parseEventPage,
   parseJob,
@@ -49,7 +58,10 @@ import {
   parseWorkflow,
   parseWorkflowDetail,
 } from "../app/lib/guards.ts";
-import { REFRESH_INTERVAL_MS, createRefresher, startAutoRefresh } from "../app/lib/refresh-logic.ts";
+import { REFRESH_INTERVAL_MS, createRefresher, refreshesItself, startAutoRefresh } from "../app/lib/refresh-logic.ts";
+import { MAX_CHARACTERS, MAX_LINES, readLog } from "../app/lib/job-log.ts";
+import { headline, needsALook, newestOf } from "../app/lib/overview.ts";
+import { ERROR_SENTENCES, listedReason, ranSeconds, tellStory } from "../app/lib/story.ts";
 import { JOB_STATES, WORKER_STATUSES } from "../app/lib/types.ts";
 import { jobStats } from "./support/fake-api.mjs";
 
@@ -161,7 +173,10 @@ test("parseJob keeps only the displayed fields", () => {
     "attempt_count",
     "created_at",
     "id",
+    "last_error_code",
+    "last_run_duration_ms",
     "max_attempts",
+    "run_started_at",
     "scheduling_reason",
     "status",
     "updated_at",
@@ -329,6 +344,7 @@ test("attemptError shows the code, then the message only when there is one", () 
 test("parseJobStats keeps the counts, works out the unknown states and drops the rest", () => {
   const raw = jobStats();
   assert.deepEqual(parseJobStats(raw), {
+    as_of: Date.parse("2026-12-22T10:00:00Z"),
     total: 200001,
     by_status: raw.by_status,
     other: 1,
@@ -376,6 +392,8 @@ test("parseJobStats rejects a response with a part missing or that does not add 
     ["null", null],
     ["a list", []],
     ["no states", jobStats({ by_status: null })],
+    ["no time", jobStats({ as_of: undefined })],
+    ["a time that is not one", jobStats({ as_of: "soon" })],
     ["reasons not a list", jobStats({ queued_by_reason: {} })],
     ["a reason entry that is not an object", jobStats({ queued_by_reason: [null] })],
     ["a reason left out", jobStats({ queued_by_reason: [{ count: 1 }] })],
@@ -519,6 +537,10 @@ test("online is ONLINE or BUSY; silent is ONLINE, BUSY or DRAINING with a stale 
   assert.deepEqual(WORKER_STATUSES.filter((status) => isSilent(status, false)), []);
   assert.equal(isOnline(null), false);
   assert.equal(isSilent(null, true), false);
+  assert.equal(isSilent("DRAINING", true, 1), true);
+  for (const none of [0, null]) assert.equal(isSilent("DRAINING", true, none), false, "stopped after its drain");
+  assert.equal(isSilent("DRAINING", false, 1), false);
+  assert.equal(isSilent("ONLINE", true, 0), true);
 });
 
 test("a list can be one worker's active jobs only if it is short enough and every row is in an active state", () => {
@@ -533,6 +555,83 @@ test("a list can be one worker's active jobs only if it is short enough and ever
   );
   assert.equal(couldBeActiveJobs(rows(1, "BRAND_NEW")), false);
   assert.equal(couldBeActiveJobs(rows(1, null)), false);
+});
+
+test("a worker's status in words claims no more than the status, and an unknown one is not echoed", () => {
+  for (const status of WORKER_STATUSES) assert.notEqual(workerWord(status, false), "Other / unknown", status);
+  assert.equal(workerWord("ONLINE", false), "Online");
+  assert.equal(workerWord("BUSY", true), "Quiet");
+  assert.equal(workerWord("DRAINING", true), "Draining");
+  for (const odd of [null, "toString", "BRAND_NEW"]) assert.equal(workerWord(odd, false), "Other / unknown");
+});
+
+test("failures need a look from a tenth of the last hour's jobs and from three", () => {
+  const looks = (succeeded, failed, timed_out) =>
+    needsALook({ workers: [], online: true, waiting: 5, lastHour: { succeeded, failed, timed_out, cancelled: 50 } });
+  assert.equal(looks(27, 2, 1).length, 1, "exactly a tenth");
+  assert.equal(looks(28, 2, 1).length, 0, "under a tenth");
+  assert.equal(looks(0, 2, 0).length, 0, "all of them, but only two");
+  assert.equal(looks(0, 0, 0).length, 0);
+  assert.equal(looks(0, 0, 3)[0].href, "/jobs?status=TIMED_OUT");
+  assert.equal(looks(0, 1, 2)[0].href, "/jobs?status=FAILED");
+});
+
+test("waiting jobs need a look only when it is known that no worker is online", () => {
+  const looks = (online, waiting) => needsALook({ workers: [], online, waiting, lastHour: null }).map(({ what }) => what);
+  assert.deepEqual(looks(false, 1), ["1 job waits, and no worker is online"]);
+  assert.deepEqual(looks(false, 1200), ["1,200 jobs wait, and no worker is online"]);
+  assert.deepEqual(looks(false, null), ["Jobs wait, and no worker is online"]);
+  for (const [online, waiting] of [[false, 0], [true, 9], [null, 9]]) assert.deepEqual(looks(online, waiting), []);
+});
+
+test("a quiet worker's entry tells only what is known, and the heading rules out nothing it did not check", () => {
+  const entry = { name: "w", href: "/workers", status: "ONLINE", silent: true, seen: null, active_jobs: null };
+  const [look] = needsALook({ workers: [entry], online: true, waiting: 0, lastHour: null });
+  assert.equal(look.detail, "the time of its last heartbeat cannot be read");
+  assert.equal(headline(0, true), "Nothing needs a look");
+  assert.equal(headline(0, false), "Overview");
+  assert.equal(headline(1, true), "1 thing needs a look");
+  assert.equal(headline(2, false), "At least 2 things need a look");
+});
+
+test("the newest jobs of two lists, those without a time last", () => {
+  const at = (id, created_at) => ({ id, created_at });
+  const lists = [[at("c", "2026-12-15T10:03:00Z"), at("a", "2026-12-15T10:01:00Z")], [at("x", null), at("b", "2026-12-15T10:02:00Z")]];
+  assert.deepEqual(newestOf(lists, 3).map(({ id }) => id), ["c", "b", "a"]);
+  assert.deepEqual(newestOf(lists, 9).map(({ id }) => id), ["c", "b", "a", "x"]);
+});
+
+test("a share never rounds to all or nothing, and numbers have commas", () => {
+  assert.deepEqual(
+    [[0, 9], [9, 9], [2800, 3200], [1, 1000], [999, 1000], [99, 100]].map(([part, all]) => percent(part, all)),
+    ["0%", "100%", "88%", "Less than 1%", "More than 99%", "99%"],
+  );
+  assert.equal(whole(1234567), "1,234,567");
+});
+
+test("how long a job ran is said only when it is known", () => {
+  const now = Date.parse("2026-12-15T10:10:00Z");
+  const ran = (change) =>
+    ranFor({ status: "FAILED", attempt_count: 1, last_run_duration_ms: null, run_started_at: null, last_error_code: null, ...change }, now);
+  assert.equal(ran({ last_run_duration_ms: 0 }), "< 1 s");
+  assert.equal(ran({ status: "CANCELLED", last_run_duration_ms: 8000 }), "8 s");
+  assert.equal(ran({ attempt_count: 0 }), "never ran");
+  assert.equal(ran({ last_error_code: "WORKER_LOST" }), "not known");
+  assert.equal(ran({}), null);
+  assert.equal(ran({ status: "RUNNING", run_started_at: "2026-12-15T10:09:19Z" }), "running for 41 s");
+  assert.equal(ran({ status: "RUNNING", run_started_at: "2026-12-15T10:11:00Z" }), "running for less than a second");
+  for (const status of ["QUEUED", "RETRY_PENDING", "BRAND_NEW", null]) assert.equal(ran({ status, attempt_count: 0 }), null, status);
+});
+
+test("a list gives a reason only for a job that failed or timed out, in the job page's words", () => {
+  const reason = (status, last_error_code, attempt_count = 1) => listedReason({ status, last_error_code, attempt_count });
+  assert.equal(reason("FAILED", "WORKER_LOST"), ERROR_SENTENCES.WORKER_LOST);
+  assert.equal(reason("TIMED_OUT", "DEADLINE_PASSED"), ERROR_SENTENCES.DEADLINE_PASSED);
+  assert.equal(reason("TIMED_OUT", "DEADLINE_PASSED", 2), "Its deadline passed before its last attempt began.");
+  assert.equal(reason("FAILED", "toString"), "The run ended with an error this page does not know.");
+  for (const [status, code] of [["FAILED", null], ["FAILED", " "], ["CANCELLED", "WORKER_LOST"], [null, "WORKER_LOST"]]) {
+    assert.equal(reason(status, code), null);
+  }
 });
 
 test("waiting reasons get fixed labels, unlisted ones are merged, most common first", () => {
@@ -749,6 +848,263 @@ test("only the last attempts get a lane", () => {
   assert.equal(path.lanes[0].id, "a3");
 });
 
+test("a lost run has no duration: its two times come from two clocks", () => {
+  const events = [
+    ev(0, "job.queued", "QUEUED"),
+    ev(10, "job.dispatched", "DISPATCHED", "a1"),
+    ev(20, "job.started", "RUNNING", "a1"),
+    ev(90, "job.failed", "FAILED", "a1"),
+  ];
+  const lost = { ...att("a1", 1, 20, 90, "WORKER_LOST"), status: "LOST" };
+  assert.equal(flightPath(events, [lost], "FAILED", NOW).lanes[0].ran, null);
+  assert.equal(ranSeconds(lost), null);
+  assert.equal(ranSeconds({ ...lost, status: "FAILED" }), 70);
+  assert.equal(ranSeconds({ ...lost, status: "FAILED", finished_at: at(10) }), null);
+});
+
+test("job states are in words, and an unknown one and a worker's status stay as sent", () => {
+  assert.deepEqual(JOB_STATES.map((state) => statusWord(state)), [
+    "Waiting",
+    "Sent to worker",
+    "Running",
+    "Stopping",
+    "Waiting to retry",
+    "Succeeded",
+    "Failed",
+    "Cancelled",
+    "Timed out",
+  ]);
+  for (const other of ["BRAND_NEW", "constructor", "", null]) assert.equal(statusWord(other), other);
+  for (const status of WORKER_STATUSES) assert.equal(statusWord(status, "worker"), status);
+  assert.deepEqual([0, 0.99, 1, 252].map((seconds) => shortDuration(seconds)), ["< 1 s", "< 1 s", "1 s", "4m 12s"]);
+  assert.equal(shortDuration(0.2, true), "less than a second");
+});
+
+/** A job of one attempt: waited 2 s, was accepted within a second, and ended at 11 s. */
+const run = (ending, { code = null, message = null, attempt = {}, progress = true, closing = {}, status, max = 1 } = {}) => {
+  const last = ev(11, ending, status, "a1");
+  Object.assign(last.payload, closing);
+  const progressed = (seconds, text) => ({ ...ev(seconds, "job.progress", undefined, "a1"), payload: { percent: 50, message: text } });
+  return {
+    status,
+    maxAttempts: max,
+    attempts: [{ ...att("a1", 1, 3603, 3611, code), status, error_message: message, outcome_unknown: false, ...attempt }],
+    allAttempts: true,
+    events: [
+      ev(0, "job.queued", "QUEUED"),
+      ev(2, "job.dispatched", "DISPATCHED", "a1"),
+      ev(2.4, "job.accepted", undefined, "a1"),
+      ev(3, "job.started", "RUNNING", "a1"),
+      ...(progress ? [progressed(4, "browser ready"), progressed(4, "running workflow")] : []),
+      last,
+    ],
+    now: NOW + 60_000,
+    words: (seconds) => shortDuration(seconds, true),
+  };
+};
+const leadOf = (story) => story.lead.map((piece) => (typeof piece === "string" ? piece : `<${piece.worker}>`)).join("");
+const stepsOf = (story) => story.steps.map(({ mark, text, note, seconds }) => [mark, text, note ?? null, seconds]);
+const NOT_FOUND = "demo workflow failed: Page.goto: net::ERR_NAME_NOT_RESOLVED";
+
+test("a failed job is told as in the approved design", () => {
+  const story = tellStory(run("job.failed", { status: "FAILED", code: "WORKFLOW_ERROR", message: NOT_FOUND }));
+  assert.equal(story.tone, "bad");
+  assert.equal(story.told, "The page could not be opened: no server was found under its name.");
+  assert.equal(
+    leadOf(story),
+    "The job waited 2 s and then ran for 8 s on <worker-a1>. The browser started normally. The run failed while the workflow was opening a page. This was its only allowed run.",
+  );
+  assert.equal(story.advice.length, 2);
+  assert.deepEqual(story.reported, { by: "worker", code: "WORKFLOW_ERROR", message: NOT_FOUND });
+  assert.deepEqual(stepsOf(story), [
+    ["done", "Waited for a free worker", null, 2],
+    ["done", "Sent to", "the worker accepted it", 0.4],
+    ["done", "Browser started", null, 1],
+    ["failed", "Workflow ran, and failed", "while opening a page", 7],
+    ["none", "Result", "none, because the workflow failed", null],
+  ]);
+  assert.deepEqual([story.endedAt, story.ranSeconds, story.runningSeconds], [at(11), 8, null]);
+});
+
+test("a succeeded job is told as in the approved design", () => {
+  const story = tellStory(run("job.completed", { status: "SUCCEEDED" }));
+  assert.equal(story.tone, "good");
+  assert.equal(story.told, "The workflow finished and returned a result.");
+  assert.equal(
+    leadOf(story),
+    "The job waited 2 s and then ran for 8 s on <worker-a1>. The browser started normally. It worked on the first attempt.",
+  );
+  assert.deepEqual(stepsOf(story).slice(-2), [["done", "Workflow ran", null, 7], ["done", "Result saved", null, null]]);
+  assert.equal(story.reported, null);
+});
+
+test("every error code of the API has a sentence, and no sentence is for a code it does not have", () => {
+  const source = readFileSync(new URL("../../api/browserfleet_api/jobs/categories.py", import.meta.url), "utf8");
+  const codes = [...source.matchAll(/^    "([A-Z_]+)": ErrorCategory\./gm)].map((match) => match[1]);
+  assert(codes.length > 10, "the codes are found");
+  assert.deepEqual(Object.keys(ERROR_SENTENCES).sort(), codes.sort());
+  for (const code of codes) {
+    const story = tellStory(run("job.failed", { status: "FAILED", code }));
+    assert.equal(story.told, ERROR_SENTENCES[code], code);
+  }
+});
+
+test("known reasons of a workflow failure are told, and anything else only as the worker's words", () => {
+  const told = (message) => tellStory(run("job.failed", { status: "FAILED", code: "WORKFLOW_ERROR", message })).told;
+  for (const [message, expected] of [
+    ["Page.goto: net::ERR_CONNECTION_REFUSED", /its server refused the connection/],
+    ["x: Page.goto: net::ERR_CERT_DATE_INVALID", /certificate/],
+    ["x: Page.goto: TimeoutError", /^The page did not load in time\.$/],
+    ["x: Locator.click: TimeoutError", /^Something on the page was not there, or not ready, in time\.$/],
+    ["x: TimeoutError", /^A step of the workflow did not finish in time\.$/],
+    ["x: Page.goto: invalid URL", /its address is not valid/],
+    ["'url' must be an http or https address", /not a web address/],
+  ]) {
+    assert.match(told(message), expected, message);
+  }
+  for (const message of [null, "", "net::ERR_BRAND_NEW", "net::ERR_constructor", "x: Page.goto: net::ERR_TO_STRING", "<b>TimeoutError"]) {
+    assert.equal(told(message), "The workflow reported a failure.", String(message));
+  }
+  for (const code of ["BRAND_NEW", "constructor", "__proto__"]) {
+    const story = tellStory(run("job.failed", { status: "FAILED", code, message: "words" }));
+    assert.equal(story.told, "The run ended with an error this page does not know.");
+    assert.deepEqual(story.reported, { by: "worker", code, message: "words" });
+  }
+});
+
+test("a report that is missing leaves its step out, and is not taken for a browser that did not start", () => {
+  const story = tellStory(run("job.failed", { status: "FAILED", code: "EXECUTION_ERROR", progress: false }));
+  assert.equal(story.told, "The run failed before the worker reported that the browser was ready.");
+  assert.deepEqual(story.steps.map((step) => step.text), ["Waited for a free worker", "Sent to", "Result"]);
+  assert.equal(tellStory(run("job.failed", { status: "FAILED", code: "EXECUTION_ERROR" })).told, ERROR_SENTENCES.EXECUTION_ERROR);
+
+  // The API records no progress while a cancel is pending.
+  const input = run("job.failed", { status: "FAILED", code: "EXECUTION_ERROR", progress: false });
+  const events = input.events.toSpliced(-1, 0, ev(5, "job.cancel_requested", "CANCEL_REQUESTED"));
+  assert.equal(tellStory({ ...input, events }).told, ERROR_SENTENCES.EXECUTION_ERROR);
+  const stopping = tellStory({ ...input, status: "CANCEL_REQUESTED", events: events.slice(0, -1) });
+  assert.equal(stopping.steps.at(-1).text, "Run is being stopped");
+  const going = tellStory({ ...input, status: "RUNNING", events: input.events.slice(0, -1) });
+  assert.deepEqual(stepsOf(going).at(-1).slice(0, 3), ["open", "Run is going on", "the worker has not reported yet that the browser is ready"]);
+});
+
+test("a lost worker: no duration is made up, and a late answer is told beside the job's own end", () => {
+  const lost = { status: "FAILED", code: "WORKER_LOST", closing: { error_code: "WORKER_LOST" } };
+  const story = tellStory(run("job.failed", { ...lost, attempt: { status: "LOST", outcome_unknown: true } }));
+  assert.equal(story.told, "Its worker stopped answering. What the run had done is not known.");
+  assert.equal(story.ranSeconds, null);
+  assert.match(leadOf(story), /then ran on <worker-a1>\. How long it ran is not known\./);
+  assert.match(leadOf(story), /Part of the work may already have been done\./);
+  assert.equal(story.reported.by, "server");
+
+  const late = tellStory(run("job.failed", { ...lost, code: null, attempt: { status: "SUCCEEDED" } }));
+  assert.equal(late.told, ERROR_SENTENCES.WORKER_LOST);
+  assert.match(leadOf(late), /reported later that this run had finished its work\. The job itself stays failed\./);
+  assert.deepEqual(late.reported, { by: "server", code: "WORKER_LOST", message: null });
+  const waiting = { ...lost, status: "RETRY_PENDING", code: null, attempt: { status: "SUCCEEDED" } };
+  assert.match(leadOf(tellStory(run("job.retry_scheduled", waiting))), /The job itself still waits to be tried again\./);
+
+  // The worker never said that it began.
+  const silent = tellStory(run("job.failed", { ...lost, attempt: { status: "LOST", started_at: null, outcome_unknown: true } }));
+  assert.match(leadOf(silent), /was then allowed to begin on <worker-a1>\. Whether it began is not known\./);
+  assert.doesNotMatch(leadOf(silent), /\bran\b/);
+});
+
+test("a lost run that its worker hands back later never began, and is not back in the queue", () => {
+  const attempt = { status: "REJECTED", started_at: null };
+  const handedBack = { code: "DISPATCH_REJECTED", message: "no grant arrived", progress: false, closing: { error_code: "WORKER_LOST" }, attempt };
+  for (const [status, ending] of [["FAILED", "job.failed"], ["CANCELLED", "job.cancelled"], ["RETRY_PENDING", "job.retry_scheduled"]]) {
+    const story = tellStory(run(ending, { ...handedBack, status }));
+    assert.match(leadOf(story), /The worker reported later that it never began\./, status);
+    assert.doesNotMatch(`${story.told} ${leadOf(story)}`, /queue|not known|may already/, status);
+    assert.equal(story.steps[1].note, "it reported later that the job never began there");
+  }
+});
+
+test("a job that ends while it waits is not explained by an older run", () => {
+  const failed = run("job.retry_scheduled", { status: "RETRY_PENDING", code: "WORKFLOW_ERROR", message: NOT_FOUND });
+  const pending = tellStory(failed);
+  assert.equal(pending.told, "The job waits to be tried again.");
+  assert.match(leadOf(pending), /no server was found under its name\.$/);
+  assert.deepEqual(stepsOf(pending).at(-1), ["open", "Waiting to be tried again", null, 49]);
+
+  const overdue = ev(40, "job.timed_out", "TIMED_OUT");
+  overdue.payload.error_code = "DEADLINE_PASSED";
+  const deadline = tellStory({ ...failed, status: "TIMED_OUT", events: [...failed.events, ev(20, "job.retry_ready", "QUEUED"), overdue] });
+  assert.equal(deadline.told, "Its deadline passed before it could be tried again.");
+  const before = "It had run before, on <worker-a1>. How that ended: The page could not be opened: no server was found under its name.";
+  assert.equal(leadOf(deadline), `It waited 20 s and was not sent to a worker in that time. ${before}`);
+  assert.equal(deadline.steps.at(-1).note, "none, because it was not run again");
+  assert.deepEqual([deadline.ranSeconds, deadline.reported], [null, { by: "server", code: "DEADLINE_PASSED", message: null }]);
+
+  const cancelled = tellStory({ ...failed, status: "CANCELLED", events: [...failed.events, ev(20, "job.cancelled", "CANCELLED")] });
+  assert.equal(cancelled.told, "It was cancelled while it waited to be tried again.");
+  assert.equal(leadOf(cancelled), before, "it was not in the queue, so no waiting time is made up");
+  assert.equal(cancelled.steps[0].text, "Waited to be tried again");
+  assert.equal(cancelled.reported, null);
+
+  const refused = ev(21, "job.failed", "FAILED");
+  refused.payload.error_code = "JOB_NOT_DISPATCHABLE";
+  const attempts = [{ ...failed.attempts[0], outcome_unknown: true }];
+  const unsent = tellStory({ ...failed, attempts, status: "FAILED", events: [...failed.events, ev(20, "job.retry_ready", "QUEUED"), refused] });
+  assert.match(unsent.told, /could not be sent to a worker again\.$/);
+  assert.match(leadOf(unsent), /It had run before, .* Part of the work may already have been done\.$/);
+
+  // Sent out again, but not begun: the run before is still told.
+  const second = { ...att("a2", 2, null, 3640, "CANCELLED_BEFORE_START"), status: "CANCELLED", outcome_unknown: false };
+  const again = tellStory({
+    ...failed,
+    status: "CANCELLED",
+    attempts: [...attempts, second],
+    events: [...failed.events, ev(20, "job.retry_ready", "QUEUED"), ev(30, "job.dispatched", "DISPATCHED", "a2"), ev(40, "job.cancelled", "CANCELLED", "a2")],
+  });
+  assert.equal(again.told, "It was cancelled before its workflow started again.");
+  assert.match(leadOf(again), /^Attempt 2 waited 10 s and was sent to <worker-a2>, but its workflow did not start there\. It had run before, on <worker-a1>\./);
+  assert.match(leadOf(again), /may already have been done/);
+
+  // Without the events, the latest attempt is only believed if its code can have ended the job.
+  const unsure = tellStory({ ...failed, status: "TIMED_OUT", events: null });
+  assert.deepEqual([unsure.told, unsure.steps, unsure.reported], ["It ran out of time.", null, null]);
+});
+
+test("a cancel before the start, a job that goes on and a job that never left the queue", () => {
+  const before = tellStory(
+    run("job.cancelled", { status: "CANCELLED", code: "CANCELLED_BEFORE_START", progress: false, attempt: { started_at: null } }),
+  );
+  assert.equal(before.told, ERROR_SENTENCES.CANCELLED_BEFORE_START);
+  assert.match(leadOf(before), /was sent to <worker-a1>, but its workflow did not start there\./);
+  assert.equal(before.ranSeconds, null);
+
+  const { events, ...rest } = run("job.failed", { status: "FAILED" });
+  const running = tellStory({ ...rest, status: "RUNNING", events: events.slice(0, -1) });
+  assert.deepEqual([running.told, running.runningSeconds, running.ranSeconds], ["The job is running.", 57, null]);
+  assert.deepEqual(stepsOf(running).at(-1), ["open", "Workflow is running", null, 56]);
+
+  const refused = ev(5, "job.failed", "FAILED");
+  refused.payload.error_code = "JOB_NOT_DISPATCHABLE";
+  const never = tellStory({ ...rest, attempts: [], events: [events[0], refused] });
+  assert.equal(never.told, ERROR_SENTENCES.JOB_NOT_DISPATCHABLE);
+  assert.doesNotMatch(leadOf(never), /before/);
+  assert.deepEqual(never.steps.map((step) => step.text), ["Could not be sent to a worker", "Result"]);
+});
+
+test("a story is told from nothing, and hostile text selects nothing", () => {
+  const nothing = { maxAttempts: null, attempts: [], allAttempts: true, events: [], now: NOW, words: String };
+  for (const status of [...JOB_STATES, null, "BRAND_NEW", "__proto__"]) {
+    const story = tellStory({ ...nothing, status });
+    assert(story.told.length > 0, String(status));
+    assert.equal(story.told.includes("BRAND_NEW"), false);
+    assert(tellStory({ ...nothing, status, events: null, attempts: null, allAttempts: false }).told.length > 0);
+  }
+  assert.equal(tellStory({ ...nothing, status: "FAILED" }).told, "The job failed. No error details are recorded for this job.");
+  const story = tellStory({
+    ...nothing,
+    status: "FAILED",
+    events: [ev(0, "job.dispatched", "constructor", "x"), ev(null, "job.failed", "FAILED", "__proto__")],
+  });
+  assert.deepEqual([story.ranSeconds, story.endedAt], [null, null]);
+});
+
 test("parseEvent keeps the attempt id as text or nothing", () => {
   const parse = (attempt_id) => parseEventPage({ items: [{ id: "e1", attempt_id }] }).items[0].attempt_id;
   assert.equal(parse("a1"), "a1");
@@ -761,13 +1117,106 @@ test("parseJob keeps the workflow family id as text or nothing", () => {
   assert.equal(parseJob(jobRaw({ workflow_family_id: { x: 1 } }))?.workflow_family_id, null);
 });
 
-test("an artifact keeps only type, size, checksum and time", () => {
+test("an artifact keeps only its attempt, type, size, checksum and time", () => {
   const page = parseArtifactPage({
     items: [{ id: "a", artifact_type: "screenshot", size_bytes: 5, checksum: "c", created_at: "t", content_type: "image/png", object_key: "k", url: "u", attempt_id: "x" }],
   });
-  assert.deepEqual(page?.items, [{ id: "a", artifact_type: "screenshot", size_bytes: 5, checksum: "c", created_at: "t" }]);
+  assert.deepEqual(page?.items, [
+    { id: "a", attempt_id: "x", artifact_type: "screenshot", size_bytes: 5, checksum: "c", created_at: "t" },
+  ]);
   assert.equal(parseArtifactPage({ items: [{ id: "a", size_bytes: "5", checksum: {} }] })?.items[0].size_bytes, null);
   assert.equal(parseArtifactPage({ items: "wrong" }), undefined);
+});
+
+test("a download link is an http address or nothing", () => {
+  assert.equal(parseDownloadUrl({ url: "https://s.example/a?sig=1" }), "https://s.example/a?sig=1");
+  for (const url of ["file:///etc/passwd", "javascript:alert(1)", "/a", "https://", 5, null, undefined]) {
+    assert.equal(parseDownloadUrl({ url }), undefined, String(url));
+  }
+  assert.equal(parseDownloadUrl(null), undefined);
+});
+
+test("only the three known kinds of file are passed on, each with fixed headers", () => {
+  assert.deepEqual(["screenshot", "log", "trace"].map(fileKind), ["screenshot", "log", "trace"]);
+  for (const other of [null, "", "html", "constructor", "Screenshot"]) assert.equal(fileKind(other), null, String(other));
+  assert.deepEqual(fileHeaders("trace", "11111111-1111-4111-8111-111111111111"), {
+    "Content-Type": "application/zip",
+    "Content-Disposition": 'attachment; filename="job-11111111-trace.zip"',
+    "Cache-Control": "private, no-store",
+  });
+  assert.deepEqual(Object.keys(FILE_RULES).filter((kind) => FILE_RULES[kind].inline), ["screenshot"]);
+  assert.deepEqual(["gone", "toString", ["gone"], undefined].map(isFileProblem), [true, false, false, false]);
+});
+
+test("a request of another website is known by its header", () => {
+  assert.deepEqual([null, "same-origin", "none"].map(isFromElsewhere), [false, false, false]);
+  assert.deepEqual(["cross-site", "same-site", "", "x"].map(isFromElsewhere), [true, true, true, true]);
+});
+
+test("a stored file is passed on up to its limit, and a broken one tells nothing about storage", async () => {
+  const bytes = (count) => new Uint8Array(count);
+  const source = (...parts) => ({
+    read: async () => {
+      const value = parts.shift();
+      if (value instanceof Error) throw value;
+      return value ? { done: false, value } : { done: true };
+    },
+  });
+  const read = async (stream) => (await new Response(stream).arrayBuffer()).byteLength;
+  let stops = 0;
+  const stop = () => (stops += 1);
+  assert.equal(await read(cappedStream(bytes(4), source(bytes(6)), 10, stop)), 10);
+  assert.equal(await read(cappedStream(bytes(0), source(), 10, stop)), 0);
+  assert.equal(stops, 0);
+  await assert.rejects(read(cappedStream(bytes(4), source(bytes(7)), 10, stop)), /larger than its kind allows/);
+  await assert.rejects(read(cappedStream(bytes(11), source(), 10, stop)), /larger than its kind allows/);
+  assert.equal(stops, 2, "the transfer from storage is ended");
+  await assert.rejects(read(cappedStream(bytes(1), source(new Error("https://storage/SIGNED")), 10, stop)), (error) => {
+    assert.doesNotMatch(String(error.stack), /SIGNED/);
+    return /cut off/.test(error.message);
+  });
+  await cappedStream(bytes(1), source(bytes(1)), 10, stop).cancel();
+  assert.equal(stops, 3, "a reader who leaves ends the transfer");
+});
+
+const logLine = (event, more = {}) =>
+  JSON.stringify({ timestamp: "2026-12-26T09:46:33.102Z", event, message: "raw text", job_id: "JOB-ID", attempt_number: 1, ...more });
+const oneLine = (text) => readLog(text, (bytes) => `${bytes} bytes`).lines[0];
+
+test("a log is told in sentences, and a workflow's own lines as they are", () => {
+  const told = (event, more) => {
+    const { text, details, bad } = oneLine(logLine(event, more));
+    return [text, details, bad];
+  };
+  assert.equal(oneLine(logLine("run.granted")).time, "09:46:33.102");
+  assert.deepEqual(told("browser.started", { duration_ms: 1120 }), ["The browser started", "took 1.1 s", false]);
+  assert.deepEqual(told("workflow.failed", { message: "No such button" }), ["The workflow failed", "No such button", true]);
+  assert.deepEqual(told("trace.saved", { size_bytes: 9 }), ["The recording was saved", "9 bytes", false]);
+  assert.deepEqual(told("run.finished", { outcome: "failed", error_code: "TIMEOUT", duration_ms: 61_000 }), [
+    "The run ended: failed",
+    "TIMEOUT, ran 1m 1s",
+    true,
+  ]);
+  assert.deepEqual(told("run.finished", { outcome: "completed" }), ["The run ended: succeeded", null, false]);
+  assert.deepEqual(told("step", { message: "Opened page 2", page: 2, worker_id: "W", odd: { a: 1 } }), ["Opened page 2", "page 2", false]);
+  assert.deepEqual(told("constructor", { message: "" }), ["constructor", null, false]);
+  assert.deepEqual(told("run.finished", { outcome: "toString" }), ["raw text", "outcome toString", false]);
+});
+
+test("a log that is broken, hostile or huge is still only text", () => {
+  for (const raw of ["not json", "[1]", "null", "5", '{"event":']) {
+    assert.deepEqual(oneLine(raw), { time: null, text: raw, details: null, bad: false }, raw);
+  }
+  assert.equal(oneLine(logLine("x", { timestamp: "yesterday" })).time, null);
+  assert.equal(oneLine("y".repeat(1024 ** 2)).text.length, MAX_CHARACTERS + 1);
+  const { lines, more } = readLog("a\n\n".repeat(MAX_LINES + 3), String);
+  assert.deepEqual([lines.length, more], [MAX_LINES, 3]);
+  assert.deepEqual(readLog("", String), { lines: [], more: 0 });
+});
+
+test("the login page and a log do not refresh themselves", () => {
+  assert.deepEqual(["/login", "/jobs/j/log/a"].map(refreshesItself), [false, false]);
+  assert.deepEqual(["/", "/jobs", "/jobs/j", "/workers/log"].map(refreshesItself), [true, true, true, true]);
 });
 
 test("an attempt's duration needs both times, in order", () => {
@@ -829,4 +1278,194 @@ test("plain http is only for this machine, however its address is written", () =
   ]) {
     assert.equal(sendsKeyInClear(new URL(url)), true, url);
   }
+});
+
+// The worker page: its words, its charts and the two responses behind them.
+import { parseUsageHistory, parseWorkerDetail } from "../app/lib/guards.ts";
+import { usageChart } from "../app/lib/usage-chart.ts";
+import {
+  alsoReported,
+  kindText,
+  offersOf,
+  percentOf,
+  placementAnswer,
+  sizeText,
+  withoutHeaded,
+} from "../app/lib/worker-words.ts";
+
+const HEARD = { text: "6 s ago", valid: true };
+const answerTo = (placement, context = {}) =>
+  placementAnswer(
+    { can_take_jobs: false, reason: null, job_limit: 4, ...placement },
+    { active: 2, heard: HEARD, headlessOnly: false, ...context },
+  );
+
+test("a worker that can take jobs says how many more", () => {
+  const yes = (context, placement) => answerTo({ can_take_jobs: true, ...placement }, context).answer;
+  assert.equal(yes({ active: 2 }), "Yes, 2 more jobs.");
+  assert.equal(yes({ active: 3 }), "Yes, 1 more job.");
+  assert.equal(yes({ active: 0 }), "Yes, 4 jobs.");
+  assert.equal(yes({ active: 0, headlessOnly: true }, { job_limit: 1 }), "Yes, 1 job, headless only.");
+  // Read at different moments, or not known: no number rather than a wrong one.
+  assert.equal(yes({ active: 4 }), "Yes.");
+  assert.equal(yes({ active: null }), "Yes.");
+  assert.equal(yes({}, { job_limit: null }), "Yes.");
+});
+
+test("each reason has its own words, and one that is not known is not passed through", () => {
+  const reasons = [
+    "DISABLED",
+    "DRAINING",
+    "ERROR",
+    "NOT_CONNECTED",
+    "UNSUPPORTED_VERSION",
+    "OFFERS_NOTHING",
+    "FULL",
+    "POOL_FULL",
+    "TENANT_LIMIT_REACHED",
+  ];
+  const unknown = answerTo({ reason: "constructor" });
+  assert.equal(unknown.answer, "No.");
+  assert.deepEqual(answerTo({ reason: null }), unknown);
+  const answers = reasons.map((reason) => answerTo({ reason }).answer);
+  assert.equal(new Set([...answers, unknown.answer]).size, reasons.length + 1);
+
+  assert.equal(answerTo({ reason: "FULL", job_limit: 1 }).answer, "Not now. Its only slot is in use.");
+  assert.equal(answerTo({ reason: "FULL", job_limit: null }).answer, "Not now. All its slots are in use.");
+  assert.match(answerTo({ reason: "DRAINING" }, { active: 1 }).why, /^It finishes the job it has/);
+  assert.match(answerTo({ reason: "DRAINING" }, { active: 0 }).why, /^It takes no new job/);
+  const lost = (heard) => answerTo({ reason: "NOT_CONNECTED" }, { heard }).why;
+  assert.match(lost(HEARD), /^It was last heard from 6 s ago\. Check/);
+  assert.match(lost({ text: "never", valid: false }), /^It has not been heard from yet\. Check/);
+  assert.match(lost({ text: "invalid date", valid: false }), /^Check/);
+});
+
+test("the platform, size and load are in words only when they are known", () => {
+  assert.equal(kindText("windows", "windows_native"), "Windows, installed directly");
+  assert.equal(kindText("windows", "docker"), null);
+  assert.equal(kindText(null, null), null);
+  assert.equal(sizeText({ cpu_cores: 1, memory_mb: 512 }), "1 CPU core, 512 MB memory");
+  assert.equal(sizeText({ cpu_cores: 2, memory_mb: 2560 }), "2 CPU cores, 2.5 GB memory");
+  assert.equal(sizeText({ cpu_cores: "2" }), null);
+  assert.equal(percentOf({ cpu: 0.005 }, "cpu"), 1);
+  for (const bad of [undefined, null, "0.5", -0.1, 1.1, Number.NaN]) assert.equal(percentOf({ cpu: bad }, "cpu"), null);
+});
+
+test("a list that is missing, empty or odd is told apart, and odd values are kept as sent", () => {
+  const offers = offersOf({ browsers: [], execution_modes: ["headless", 5], workflows: [{ name: "a" }] });
+  assert.deepEqual(offers.browsers, []);
+  assert.equal(offers.modes, "unreadable");
+  assert.equal(offers.sessions, "missing");
+  assert.equal(offers.workflows, "unreadable");
+  assert.deepEqual(offersOf({ browsers: ["constructor"] }).browsers, ["constructor"]);
+
+  const reported = JSON.parse('{"browsers": [], "execution_modes": 5, "session_modes": null, "features": [], "__proto__": 1}');
+  assert.deepEqual(
+    alsoReported({ capabilities: reported, resource_capacity: { cpu_cores: "8" }, resource_usage: { cpu: 0.5, disk: 0.1 } }),
+    [
+      { name: "execution_modes", value: 5 },
+      { name: "__proto__", value: 1 },
+      { name: "resource_capacity.cpu_cores", value: "8" },
+      { name: "resource_usage.disk", value: 0.1 },
+    ],
+  );
+});
+
+test("only a Windows worker that names its modes is said to lack headed", () => {
+  const of = (environment, execution_modes) => withoutHeaded({ environment, capabilities: { execution_modes } });
+  assert.equal(of("windows_native", ["headless"]), true);
+  assert.equal(of("windows_native", ["headless", "headed"]), false);
+  assert.equal(of("windows_native", undefined), false);
+  assert.equal(of("docker", ["headless"]), false);
+});
+
+test("the placement is kept only with a real yes or no", () => {
+  const placement = (value) => parseWorkerDetail({ id: "w1", placement: value }).placement;
+  assert.deepEqual(placement({ can_take_jobs: false, reason: "FULL", job_limit: 4, secret: 1 }), {
+    can_take_jobs: false,
+    reason: "FULL",
+    job_limit: 4,
+  });
+  assert.deepEqual(placement({ can_take_jobs: true, reason: null, job_limit: 1.5 }).job_limit, null);
+  for (const odd of [undefined, null, "yes", {}, { can_take_jobs: "true" }]) assert.equal(placement(odd), null);
+  assert.equal(parseWorkerDetail({ name: "no id" }), undefined);
+});
+
+const DAY_END = "2026-12-26T12:00:00Z";
+const bucketAt = (minutesAgo, values = {}) => ({
+  from: new Date(Date.parse(DAY_END) - minutesAgo * 60_000).toISOString(),
+  cpu_avg: 0.5,
+  cpu_max: 0.75,
+  memory_avg: 0.5,
+  memory_max: 0.5,
+  active_jobs_max: 1,
+  ...values,
+});
+const history = (items, overrides = {}) => ({
+  as_of: DAY_END,
+  window_seconds: 86400,
+  bucket_seconds: 600,
+  items,
+  ...overrides,
+});
+
+test("the usage history is rejected when it cannot be drawn, and a bad reading becomes none", () => {
+  const parsed = parseUsageHistory(history([bucketAt(10, { cpu_avg: 1.5, cpu_max: "1", active_jobs_max: -1, extra: 1 })]));
+  assert.deepEqual(parsed.items, [
+    { from: bucketAt(10).from, cpu_avg: null, cpu_max: null, memory_avg: 0.5, memory_max: 0.5, active_jobs_max: null },
+  ]);
+  assert.deepEqual(parseUsageHistory(history([])).items, []);
+  const rejected = [
+    null,
+    history("odd"),
+    history([null]),
+    history([bucketAt(10, { from: "yesterday" })]),
+    history([], { as_of: null }),
+    history([], { window_seconds: 604800 }),
+    history([], { bucket_seconds: 0 }),
+    history(Array.from({ length: 146 }, () => bucketAt(10))),
+  ];
+  for (const value of rejected) assert.equal(parseUsageHistory(value), undefined, JSON.stringify(value)?.slice(0, 80));
+});
+
+const cpuChart = (items, overrides) =>
+  usageChart(history(items, overrides), (bucket) => ({ average: bucket.cpu_avg, highest: bucket.cpu_max }), 1);
+
+test("a chart draws one reading as a short line and the rest of the day as a gap", () => {
+  const chart = cpuChart([bucketAt(10)]);
+  assert.equal(chart.average, "M595.8 50.0L600.0 50.0");
+  assert.equal(chart.highest, "M595.8 25.0L600.0 25.0");
+  assert.equal(chart.area, "M595.8 50.0L600.0 50.0L600.0 100.0L595.8 100.0Z");
+  assert.deepEqual(chart.gaps, [{ x: 0, width: 595.8 }]);
+  assert.equal(chart.gapSeconds, 86400 - 600);
+  assert.deepEqual(chart.numbers, { average: 0.5, highest: 0.75 });
+});
+
+test("a chart breaks its line at a gap, whatever the order of the buckets", () => {
+  const chart = cpuChart([bucketAt(10), bucketAt(720), bucketAt(20), bucketAt(30, { cpu_avg: null, cpu_max: null })]);
+  assert.equal((chart.average.match(/M/g) ?? []).length, 2);
+  assert.equal(chart.gaps.length, 2);
+  assert.equal(chart.gaps[0].width, 300, "from 24 to 12 hours ago");
+  assert.equal(chart.gapSeconds, 86400 - 3 * 600);
+});
+
+test("a chart stays inside its window and calls neither end of the day a gap", () => {
+  // As the API answers at 12:03: the oldest bucket began before the window, and the current one is not over.
+  const items = Array.from({ length: 145 }, (_, index) => bucketAt(1440 - index * 10));
+  const chart = cpuChart(items, { as_of: "2026-12-26T12:03:00Z" });
+  assert.deepEqual(chart.gaps, []);
+  assert.equal(chart.gapSeconds, 0);
+  assert.match(chart.average, /^M0\.0 50\.0L/);
+  assert.match(chart.average, /L600\.0 50\.0$/);
+  // The current bucket has no sample yet.
+  assert.deepEqual(cpuChart(items.slice(0, -1), { as_of: "2026-12-26T12:03:00Z" }).gaps, []);
+});
+
+test("a chart without a reading has no line, one gap and no numbers, and a value over the top stays inside", () => {
+  const empty = cpuChart([]);
+  assert.equal(empty.average + empty.highest + empty.area, "");
+  assert.deepEqual(empty.gaps, [{ x: 0, width: 600 }]);
+  assert.equal(empty.numbers, null);
+  const high = usageChart(history([bucketAt(10)]), () => ({ average: 9, highest: 9 }), 4);
+  assert.equal(high.average, "M595.8 0.0L600.0 0.0");
 });

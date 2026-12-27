@@ -40,6 +40,13 @@ export type JobSummary = {
   version: number | null;
   /** Why the scheduler has not placed a queued job yet (API_ENDPOINTS.md, "Scheduling"). */
   scheduling_reason: string | null;
+  // API_ENDPOINTS.md, "The last run". An API older than these leaves them out: null.
+  /** How long the last run of an ended job took, without waiting. */
+  last_run_duration_ms: number | null;
+  /** When the current run was granted. Only while the job is RUNNING. */
+  run_started_at: string | null;
+  /** The error code of the latest attempt of a job that failed or timed out. */
+  last_error_code: string | null;
 };
 
 /** How many jobs ended in one window of time, by how they ended. */
@@ -47,6 +54,8 @@ export type EndedJobs = { succeeded: number; failed: number; timed_out: number; 
 
 /** Exact counts of all jobs. Unlike other fields, a count is never null: see `parseJobStats`. */
 export type JobStats = {
+  /** The time on the database's clock when the jobs were counted, in milliseconds. */
+  as_of: number;
   total: number;
   by_status: Record<JobState, number>;
   /** Jobs in a state this dashboard does not know. */
@@ -78,9 +87,11 @@ export type JobEvent = {
   created_at: string | null;
 };
 
-/** What is known about a stored file. The dashboard never asks for a link to its content. */
+/** What is known about a stored file. */
 export type JobArtifact = {
   id: string;
+  /** The attempt that left it. Used to find the attempt's number, never shown. */
+  attempt_id: string | null;
   artifact_type: string | null;
   size_bytes: number | null;
   checksum: string | null;
@@ -145,3 +156,27 @@ export type Person = {
   role: string;
   others: Array<{ slug: string; name: string }>;
 };
+
+/** Whether a worker can be given a job now, as the scheduler sees it. */
+export type Placement = {
+  can_take_jobs: boolean;
+  /** Why not. Only selects a text (`worker-words.ts`); it is never shown itself. */
+  reason: string | null;
+  job_limit: number | null;
+};
+
+/** One worker. `placement` is null when the API is too old to say. */
+export type WorkerDetail = Worker & { placement: Placement | null };
+
+/** A stretch of the usage history. CPU and memory are shares of the whole machine, 0 to 1; null is "no reading". */
+export type UsageBucket = {
+  from: string;
+  cpu_avg: number | null;
+  cpu_max: number | null;
+  memory_avg: number | null;
+  memory_max: number | null;
+  active_jobs_max: number | null;
+};
+
+/** The last 24 hours of one worker. Stretches without a report are left out of `items`. */
+export type UsageHistory = { as_of: string; window_seconds: number; bucket_seconds: number; items: UsageBucket[] };

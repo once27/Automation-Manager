@@ -23,6 +23,7 @@ import type {
   WorkflowSummary,
   WorkflowVersion,
 } from "./types";
+import type { Placement, UsageBucket, UsageHistory, WorkerDetail } from "./types";
 
 type Raw = Record<string, unknown>;
 
@@ -82,6 +83,9 @@ export const parseJob = entity<JobSummary>((raw, id) => ({
   updated_at: text(raw.updated_at),
   version: num(raw.version),
   scheduling_reason: text(raw.scheduling_reason),
+  last_run_duration_ms: num(raw.last_run_duration_ms),
+  run_started_at: text(raw.run_started_at),
+  last_error_code: text(raw.last_error_code),
 }));
 
 export const parseAttempt = entity<JobAttempt>((raw, id) => ({
@@ -107,11 +111,18 @@ export const parseEvent = entity<JobEvent>((raw, id) => ({
 
 export const parseArtifact = entity<JobArtifact>((raw, id) => ({
   id,
+  attempt_id: text(raw.attempt_id),
   artifact_type: text(raw.artifact_type),
   size_bytes: num(raw.size_bytes),
   checksum: text(raw.checksum),
   created_at: text(raw.created_at),
 }));
+
+/** The signed link to a file: an http or https address, or the whole response is invalid. It never leaves the server. */
+export function parseDownloadUrl(value: unknown): string | undefined {
+  const { url } = record(value);
+  return typeof url === "string" && /^https?:\/\//i.test(url) && URL.canParse(url) ? url : undefined;
+}
 
 export const parseWorker = entity<Worker>((raw, id) => ({
   id,
@@ -215,6 +226,8 @@ export function parseJobStats(value: unknown): JobStats | undefined {
   const lastHour = endedWithin(value.ended, 3600);
   const lastDay = endedWithin(value.ended, 86400);
   if (byStatus === undefined || lastHour === undefined || lastDay === undefined) return undefined;
+  const asOf = typeof value.as_of === "string" ? Date.parse(value.as_of) : Number.NaN;
+  if (Number.isNaN(asOf)) return undefined;
 
   const reasons: JobStats["queued_by_reason"] = [];
   for (const entry of value.queued_by_reason) {
@@ -228,6 +241,7 @@ export function parseJobStats(value: unknown): JobStats | undefined {
   const other = top.total - Object.values(byStatus).reduce((sum, count) => sum + count, 0);
   if (other < 0) return undefined;
   return {
+    as_of: asOf,
     total: top.total,
     by_status: byStatus,
     other,
@@ -251,4 +265,51 @@ export function parsePerson(value: unknown): Person | undefined {
     if (typeof slug === "string" && slug && typeof title === "string" && title) others.push({ slug, name: title });
   }
   return { name, tenant, role, others };
+}
+
+/** Null when the answer itself is missing: an API too old to give one, or one this dashboard cannot read. */
+function placementOf(value: unknown): Placement | null {
+  if (!isRecord(value) || typeof value.can_take_jobs !== "boolean") return null;
+  return { can_take_jobs: value.can_take_jobs, reason: text(value.reason), job_limit: whole(value.job_limit) };
+}
+
+export function parseWorkerDetail(value: unknown): WorkerDetail | undefined {
+  const worker = parseWorker(value);
+  return worker && isRecord(value) ? { ...worker, placement: placementOf(value.placement) } : undefined;
+}
+
+function whole(value: unknown): number | null {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+function share(value: unknown): number | null {
+  return typeof value === "number" && value >= 0 && value <= 1 ? value : null;
+}
+
+function isTimestamp(value: unknown): value is string {
+  return typeof value === "string" && /^\d{4}-\d{2}-\d{2}T/.test(value) && !Number.isNaN(Date.parse(value));
+}
+
+/**
+ * The usage history. A time that cannot be placed on the chart makes the response invalid, and so does another
+ * window than the 24 hours the page names. A reading that cannot be one becomes "no reading".
+ */
+export function parseUsageHistory(value: unknown): UsageHistory | undefined {
+  if (!isRecord(value) || !Array.isArray(value.items) || !isTimestamp(value.as_of)) return undefined;
+  const bucketSeconds = whole(value.bucket_seconds);
+  if (value.window_seconds !== 86400 || bucketSeconds === null || bucketSeconds < 60) return undefined;
+  if (value.items.length > Math.ceil(86400 / bucketSeconds) + 1) return undefined;
+  const items: UsageBucket[] = [];
+  for (const raw of value.items) {
+    if (!isRecord(raw) || !isTimestamp(raw.from)) return undefined;
+    items.push({
+      from: raw.from,
+      cpu_avg: share(raw.cpu_avg),
+      cpu_max: share(raw.cpu_max),
+      memory_avg: share(raw.memory_avg),
+      memory_max: share(raw.memory_max),
+      active_jobs_max: whole(raw.active_jobs_max),
+    });
+  }
+  return { as_of: value.as_of, window_seconds: 86400, bucket_seconds: bucketSeconds, items };
 }

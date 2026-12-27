@@ -15,6 +15,7 @@ import {
   jobDetail,
   makeHandler,
   many,
+  secondsAgo,
   startFakeApi,
 } from "./support/fake-api.mjs";
 import { startDashboard } from "./support/dashboard.mjs";
@@ -61,7 +62,7 @@ const link = (html, text) => new RegExp(`<a[^>]*href="([^"]*)"[^>]*>${text}</a>`
 test("the jobs list shows jobs, the newest-first note and the accessible structure", { timeout: 90_000 }, async () => {
   const { status, body } = await dashboard.get("/jobs");
   assert.equal(status, 200);
-  assert.deepEqual(testids(body, "job-status"), ["RUNNING"]);
+  assert.deepEqual(testids(body, "job-status"), ["Running"]);
   assert.match(body, /example\.page_title/);
   assert.match(body, new RegExp(`href="/jobs/${JOB_ID}"`));
   assert.match(visibleText(body), /Newest first\./);
@@ -73,13 +74,13 @@ test("the jobs list shows jobs, the newest-first note and the accessible structu
   assert.match(body, /class="table-wrap"/);
   assert.match(body, /<nav[^>]*aria-label="Filter jobs by status"/);
   assert.match(body, /<a(?=[^>]*aria-current="page")[^>]*>All<\/a>/);
-  assert.doesNotMatch(body, /<a(?=[^>]*aria-current="page")[^>]*>FAILED<\/a>/);
+  assert.doesNotMatch(body, /<a(?=[^>]*aria-current="page")[^>]*>Failed<\/a>/);
 });
 
 test("the status filter marks the active filter and is passed to the API, invalid values are not", async () => {
   const { body } = await dashboard.get("/jobs?status=FAILED&offset=50");
   assert.equal(api.state.requests.at(-1).search, "?status=FAILED&limit=51&offset=50&order=newest");
-  assert.match(body, /<a(?=[^>]*aria-current="page")[^>]*>FAILED<\/a>/);
+  assert.match(body, /<a(?=[^>]*aria-current="page")[^>]*>Failed<\/a>/);
   assert.doesNotMatch(body, /<a(?=[^>]*aria-current="page")[^>]*>All<\/a>/);
   assert.equal(testid(body, "status-ignored"), undefined, "a valid filter shows no notice");
 
@@ -145,7 +146,7 @@ test("unknown job states and null fields render as plain text and placeholders",
   const text = visibleText(body);
   assert.doesNotMatch(text, /\bnull\b/);
   assert.doesNotMatch(text, /\[object Object\]/);
-  assert.match(text, /— \/ 3/);
+  assert.match(text, /— of 3/);
 });
 
 test("an API error on the list keeps the heading and the navigation", async () => {
@@ -160,7 +161,7 @@ test("an API error on the list keeps the heading and the navigation", async () =
 test("the job detail shows summary, attempts and events but not input or result", async () => {
   const { status, body } = await dashboard.get(`/jobs/${JOB_ID}`);
   assert.equal(status, 200);
-  assert.equal(testid(body, "job-status"), "RUNNING");
+  assert.equal(testid(body, "job-status"), "Running");
   assert.match(body, /ATTEMPT_CODE/);
   assert.match(body, /attempt failed message/);
   assert.match(body, /job\.status_changed/);
@@ -225,9 +226,10 @@ test("when events fail the job and attempts are still shown", async () => {
   failing = "events";
   const { status, body } = await dashboard.get(`/jobs/${JOB_ID}`);
   assert.equal(status, 200);
-  assert.equal(testid(body, "job-status"), "RUNNING");
+  assert.equal(testid(body, "job-status"), "Running");
   assert.match(body, /ATTEMPT_CODE/);
   assert.equal(testid(body, "problem-kind"), "server");
+  assert.match(body, /<details(?=[^>]*class="tech)[^>]* open=""/, "a problem is not hidden in the closed part");
   assert.match(body, /req-500/);
   assert.equal(h1Count(body), 1);
 });
@@ -235,7 +237,7 @@ test("when events fail the job and attempts are still shown", async () => {
 test("when attempts fail the job and events are still shown", async () => {
   failing = "attempts";
   const { body } = await dashboard.get(`/jobs/${JOB_ID}`);
-  assert.equal(testid(body, "job-status"), "RUNNING");
+  assert.equal(testid(body, "job-status"), "Running");
   assert.match(body, /job\.status_changed/);
   assert.equal(testid(body, "problem-kind"), "server");
 });
@@ -327,9 +329,16 @@ test("a failed job shows its error, the timeline and what each event belonged to
   failedJob();
   const { body } = await dashboard.get(`/jobs/${JOB_ID}`);
   assert.match(body, /<h1[^>]*>example\.page_title/);
-  assert.equal(testid(body, "job-status"), "FAILED");
-  assert.match(testid(body, "callout-title") ?? "", /^EXECUTION_ERROR · attempt 2$/);
-  assert.match(testid(body, "callout-message") ?? "", /did not show the table/);
+  assert.equal(testid(body, "job-status"), "Failed");
+  assert.equal(testid(body, "told"), "The run failed before the worker reported that the browser was ready.");
+  assert.equal(testid(body, "reported-code"), "EXECUTION_ERROR");
+  assert.match(testid(body, "reported-message") ?? "", /did not show the table/);
+  assert.match(testid(body, "job-times") ?? "", /^finished \d+ (d|h|min|s) ago · ran for 48 s$/);
+  assert.match(visibleText(body), /Attempt 2 waited 10 s and then ran for 48 s on worker-one \./);
+  assert.equal(testids(body, "no-steps").length, 0);
+  assert.equal((body.match(/data-testid="step"/g) ?? []).length, 3);
+  assert.match(testid(body, "technical") ?? "", /^Technical details: attempts table, 6 events/);
+  assert.doesNotMatch(body, /<details[^>]* open/, "everything raw is closed");
   assert.match(testid(body, "timeline-summary") ?? "", /^1m 40s from submit to failure$/);
   const track = chart(body);
   assert(track, "a timeline is drawn");
@@ -363,10 +372,12 @@ test("an attempt handed back after the grant is drawn as never started, not as r
 // The alert's border must be a utility: a rule in the components layer loses to the card's own border colour.
 const alertClasses = (body) => /<section[^>]*class="([^"]*\balert\b[^"]*)"/.exec(body)?.[1].split(/\s+/);
 
-test("the callout is loud for a failed job, quiet for an unfinished one and absent after success", async () => {
+test("what happened is loud for a failed job, green after success and quiet for one that goes on", async () => {
   handler.data.jobDetail = jobDetail({ status: "RUNNING" });
   let { body } = await dashboard.get(`/jobs/${JOB_ID}`);
-  assert.match(testid(body, "callout-title") ?? "", /^Last attempt error: ATTEMPT_CODE/);
+  assert.equal(testid(body, "told"), "The job is running.");
+  assert.equal(testid(body, "reported-code"), "ATTEMPT_CODE");
+  assert.match(visibleText(body), /An earlier attempt did not work/);
   assert.doesNotMatch(body, /class="[^"]*\balert\b/);
   assert.doesNotMatch(body, /\bborder-bad\b/);
   handler.data.jobDetail = jobDetail({ status: "FAILED" });
@@ -375,7 +386,10 @@ test("the callout is loud for a failed job, quiet for an unfinished one and abse
   assert(!alertClasses(body).includes("border-line"));
   handler.data.jobDetail = jobDetail({ status: "SUCCEEDED" });
   ({ body } = await dashboard.get(`/jobs/${JOB_ID}`));
-  assert.equal(testid(body, "callout-title"), undefined);
+  assert.equal(testid(body, "told"), "The workflow finished and returned a result.");
+  assert.equal(testid(body, "reported-code"), undefined);
+  assert.match(body, /<section[^>]*class="[^"]*\bgood\b[^"]*border-ok/);
+  assert.doesNotMatch(body, /result page|Show the result/i, "nothing promises to show the result");
   handler.data.jobDetail = jobDetail({ status: "FAILED", workflow_name: null });
   handler.data.attempts = [];
   ({ body } = await dashboard.get(`/jobs/${JOB_ID}`));
@@ -383,6 +397,15 @@ test("the callout is loud for a failed job, quiet for an unfinished one and abse
   assert(!alertClasses(body).includes("border-line"));
   assert.match(body, /No error details are recorded for this job\./);
   assert.match(body, new RegExp(`<h1[^>]*>Job ${JOB_ID.slice(0, 8)}</h1>`));
+});
+
+test("the last worker is named, and its short id stands in when the name cannot be read", async () => {
+  failedJob();
+  handler.data.attempts[1].worker_id = MISSING_ID;
+  const { status, body } = await dashboard.get(`/jobs/${JOB_ID}`);
+  assert.equal(status, 200);
+  assert.match(body, new RegExp(`<a[^>]*href="/workers/${MISSING_ID}"[^>]*>${MISSING_ID.slice(0, 8)}</a>`));
+  assert.equal(testid(body, "problem-kind"), undefined);
 });
 
 test("no timeline is drawn from part of the events, and the page says why", async () => {
@@ -436,6 +459,47 @@ test("the tab title of a missing job says so, and a detail view reads the job on
   assert.equal(count() - before, 1);
 });
 
+test("the list says how long each job ran and why it failed, and no more than the API gives", async () => {
+  const ended = (id, status, ms, code, change = {}) => job({ id, status, last_run_duration_ms: ms, last_error_code: code, ...change });
+  handler.data.jobs = [
+    ended("done", "SUCCEEDED", 14000, null),
+    ended("quick", "FAILED", 400, "WORKFLOW_ERROR"),
+    ended("lost", "FAILED", null, "WORKER_LOST"),
+    ended("never", "CANCELLED", null, null, { attempt_count: 0 }),
+    ended("odd", "FAILED", -5, "<b>BRAND_NEW_CODE</b>"),
+    ended("late", "TIMED_OUT", null, "DEADLINE_PASSED"),
+    ended("later", "TIMED_OUT", 5000, "DEADLINE_PASSED", { attempt_count: 2 }),
+    job({ id: "now", run_started_at: secondsAgo(125) }),
+    job({ id: "waits", status: "RETRY_PENDING", attempt_count: 4 }),
+  ];
+  const { body } = await dashboard.get("/jobs");
+  assert.deepEqual(testids(body, "ran-for").reverse(), ["14 s", "&lt; 1 s", "not known", "never ran", "—", "—", "5 s", testids(body, "ran-for")[1], "—"]);
+  assert.match(testids(body, "ran-for")[1], /^running for 2m \ds$/);
+  assert.deepEqual(testids(body, "failure-reason").reverse(), [
+    "The workflow reported a failure.",
+    "Its worker stopped answering.",
+    "The run ended with an error this page does not know.",
+    "Its deadline passed before it could start.",
+    "Its deadline passed before its last attempt began.",
+  ]);
+  const text = visibleText(body);
+  assert.match(text, /4 of 3 not all began/);
+  assert.match(testid(body, "columns-note"), /given to a worker, also when it did not begin there; the second is how many runs may begin\. The reason is that of the job(&#x27;|')s last attempt/);
+  assert.equal(text.split("not all began").length, 2);
+  assert.equal(body.includes("BRAND_NEW_CODE"), false);
+});
+
+test("an older API without the last run gives placeholders, not a reason or a time", async () => {
+  handler.data.jobs = [
+    job({ id: "f", status: "FAILED" }),
+    job({ id: "r", status: "RUNNING" }),
+    job({ id: "s", status: "SUCCEEDED" }),
+  ];
+  const { body } = await dashboard.get("/jobs");
+  assert.deepEqual(testids(body, "ran-for"), ["—", "—", "—"]);
+  assert.deepEqual(testids(body, "failure-reason"), []);
+});
+
 const FAMILY = "33333333-3333-4333-8333-333333333333";
 const OTHER_FAMILY = "12121212-1212-4212-8212-121212121212";
 const listSearch = () => api.state.requests.filter((request) => request.path === "/api/v1/jobs").at(-1).search;
@@ -457,12 +521,10 @@ test("a queued job says why it waits, on the list and on its page, under fixed l
   assert.equal(testid((await dashboard.get(`/jobs/${JOB_ID}`)).body, "waiting-reason"), undefined);
 });
 
-test("the workflow name filters the list by family, and the filter is kept with status and paging", async () => {
+test("the list is filtered by a workflow family, and the filter is kept with status and paging", async () => {
   let { body } = await dashboard.get("/jobs");
-  assert.equal(link(body, "example.page_title"), `/jobs?workflow_id=${FAMILY}`);
+  assert.equal(link(body, "example.page_title"), `/jobs/${JOB_ID}`, "the name leads to the job, its page to the filter");
   assert.equal(testid(body, "workflow-filter"), undefined);
-  ({ body } = await dashboard.get("/jobs?status=RUNNING"));
-  assert.equal(link(body, "example.page_title"), `/jobs?status=RUNNING&workflow_id=${FAMILY}`);
 
   handler.data.jobs = [
     ...jobs(120, () => ({ status: "FAILED" })),
@@ -474,7 +536,7 @@ test("the workflow name filters the list by family, and the filter is kept with 
   assert.equal(testid(body, "workflow-filter"), "Workflow: example.page_title");
   assert.equal(link(body, "Clear"), "/jobs?status=FAILED");
   assert.equal(link(body, "All"), `/jobs?workflow_id=${FAMILY}`);
-  assert.equal(link(body, "QUEUED"), `/jobs?status=QUEUED&workflow_id=${FAMILY}`);
+  assert.equal(link(body, "Waiting"), `/jobs?status=QUEUED&workflow_id=${FAMILY}`);
   assert.equal(link(body, "Previous"), `/jobs?status=FAILED&workflow_id=${FAMILY}`);
   assert.equal(link(body, "Next"), `/jobs?status=FAILED&workflow_id=${FAMILY}&offset=100`);
 });
@@ -543,7 +605,7 @@ test("an older API that ignores the order still shows its jobs, with a message i
   assert.equal(testid(body, "order-unsupported"), OLDER_API);
   assert.match(body, /<span(?=[^>]*data-testid="order-unsupported")[^>]*role="status"/);
   assert.doesNotMatch(visibleText(body), /Newest first/);
-  assert.match(visibleText(body), /Filtered to FAILED\./);
+  assert.match(visibleText(body), /Only this state: Failed\./);
 
   // Only the extra row, which is not shown, is newer than the rest.
   handler.data.jobs = minutesApart(51, (index) => (index < 50 ? { created_at: "2026-12-15T10:00:00Z" } : {}));
@@ -595,7 +657,7 @@ test("the fake API orders jobs like the real one, and like an older one on reque
 
 test("a family id that is not a UUID never becomes a link, and the detail page links the workflow", async () => {
   handler.data.jobs = [job({ workflow_family_id: '"><script>' })];
-  assert.equal(link((await dashboard.get("/jobs")).body, "example.page_title"), undefined);
+  assert.doesNotMatch((await dashboard.get("/jobs")).body, /href="[^"]*script/);
   assert.equal(link((await dashboard.get(`/jobs/${JOB_ID}`)).body, "example.page_title"), `/jobs?workflow_id=${FAMILY}`);
 });
 
@@ -605,11 +667,13 @@ test("the attempts table shows how long each attempt ran, and a placeholder when
     attempt({ id: "d-2", attempt_number: 2, started_at: "2026-12-15T10:05:00Z", finished_at: null }),
     attempt({ id: "d-3", attempt_number: 3, started_at: null, finished_at: "2026-12-15T10:06:00Z" }),
     attempt({ id: "d-4", attempt_number: 4, started_at: "2026-12-15T10:07:00Z", finished_at: "2026-12-15T10:06:00Z" }),
+    // Two clocks: the worker's start and the database's end.
+    attempt({ id: "d-5", attempt_number: 5, status: "LOST", started_at: "2026-12-15T10:08:00Z", finished_at: "2026-12-15T10:09:00Z" }),
   ];
   const { body } = await dashboard.get(`/jobs/${JOB_ID}`);
   assert.match(body, /<th scope="col">Duration<\/th>/);
   const cells = [...body.matchAll(/<td data-testid="attempt-duration">([\s\S]*?)<\/td>/g)].map((match) => visibleText(match[1]).trim());
-  assert.deepEqual(cells, ["4m 12s", "—", "—", "—"]);
+  assert.deepEqual(cells, ["4m 12s", "—", "—", "—", "not known"]);
   assert.doesNotMatch(visibleText(body), /NaN/);
 });
 
@@ -639,6 +703,8 @@ test("a later event page draws no timeline even when the job has few events", as
   const { body } = await dashboard.get(`/jobs/${JOB_ID}?events=2`);
   assert.equal(chart(body), undefined);
   assert.equal(testid(body, "timeline-summary"), undefined);
+  assert.match(testid(body, "no-steps") ?? "", /first page of events/);
+  assert.match(body, /<details(?=[^>]*class="tech)[^>]* open=""/, "the events that were asked for are in view");
   assert.match(testid(body, "no-timeline") ?? "", /first page of events/);
 });
 
@@ -659,7 +725,7 @@ test("an event offset past the end is an empty page with a way back, and junk is
 
 const artifactTable = (body) => /<caption>Artifacts<\/caption>[\s\S]*?<\/table>/.exec(body)?.[0];
 
-test("the job page lists each artifact's type, size, checksum and time, with no link to its content", async () => {
+test("the job page lists each artifact's type, size, checksum and time, and asks for no link to its content", async () => {
   handler.data.artifacts = [
     artifact({ object_key: "OBJECT-KEY-HIDDEN", url: "https://storage.invalid/URL-HIDDEN" }),
     artifact({ id: "a-2", artifact_type: '"><img src=x>', size_bytes: 12, checksum: null, created_at: null }),
@@ -672,12 +738,69 @@ test("the job page lists each artifact's type, size, checksum and time, with no 
   for (const shown of ["screenshot", "47.1 KiB", "9f2c".repeat(16), "2026-12-15 10:00:04 UTC", "12 B"]) {
     assert(text.includes(shown), shown);
   }
-  assert.doesNotMatch(table, /<a[\s>]|<img/);
+  assert.doesNotMatch(table, /<img/);
+  assert.deepEqual([...table.matchAll(/<a [^>]*href="([^"]*)"/g)].map((found) => found[1]), [
+    `/jobs/${JOB_ID}/files/${artifact().id}`,
+  ], "only a known kind of file can be opened");
   assert.doesNotMatch(text, /\bnull\b/);
   for (const hidden of ["OBJECT-KEY-HIDDEN", "URL-HIDDEN", "image/png"]) assert.equal(body.includes(hidden), false, hidden);
   const paths = api.state.requests.slice(before).map((request) => request.path);
   assert(paths.includes(`/api/v1/jobs/${JOB_ID}/artifacts`));
   assert.equal(paths.filter((path) => /download-url|^\/api\/v1\/artifacts/.test(path)).length, 0);
+});
+
+const LOG_ID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+const TRACE_ID = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+
+test("a failed job shows its newest screenshot, log and recording", async () => {
+  const second = attempt({ id: "55555555-5555-4555-8555-000000000002", attempt_number: 2, status: "FAILED" });
+  const newer = { id: "dddddddd-dddd-4ddd-8ddd-dddddddddddd", attempt_id: second.id };
+  handler.data.jobDetail = jobDetail({ status: "FAILED", attempt_count: 2 });
+  handler.data.attempts = [attempt({ status: "FAILED" }), second];
+  handler.data.artifacts = [
+    artifact(),
+    artifact({ id: LOG_ID, artifact_type: "log" }),
+    artifact({ id: TRACE_ID, artifact_type: "trace", size_bytes: 3 * 1024 ** 2 }),
+    artifact(newer),
+  ];
+  const { body } = await dashboard.get(`/jobs/${JOB_ID}`);
+  const text = visibleText(body);
+  const shown = `/jobs/${JOB_ID}/files/${newer.id}`;
+  assert.match(text, /What the browser showed/);
+  assert.match(text, /Screenshot at the moment of the failure, attempt 2\./);
+  assert.match(text, /3\.0 MiB · attempt 1\. Can hold passwords and cookies/);
+  const pictures = body.match(/<img [^>]*>/g) ?? [];
+  assert.equal(pictures.length, 1);
+  assert(pictures[0].includes(`src="${shown}"`) && pictures[0].includes('loading="lazy"'), pictures[0]);
+  assert.doesNotMatch(body, /<link[^>]*rel="preload"[^>]*as="image"/, "nothing asks for the picture a second time");
+  assert.equal(link(body, "Open full size"), shown);
+  assert.equal(link(body, "Read the log"), `/jobs/${JOB_ID}/log/${LOG_ID}`);
+  assert.equal(link(body, "Download"), `/jobs/${JOB_ID}/files/${TRACE_ID}`);
+  assert.doesNotMatch(text, /\bresult\b/i, "the page promises no result");
+});
+
+test("the files of a job that did not fail: a closed screenshot, or what there is to say", async () => {
+  handler.data.jobDetail = jobDetail({ status: "SUCCEEDED" });
+  handler.data.attempts = [attempt({ status: "SUCCEEDED" })];
+  handler.data.artifacts = [artifact()];
+  const { body } = await dashboard.get(`/jobs/${JOB_ID}`);
+  assert.match(body, /<details class="shots"><summary>Screenshot at the end \(47\.1 KiB\)<\/summary>/);
+  assert.match(visibleText(body), /Screenshot at the end of the run, attempt 1\./);
+  handler.data.artifacts = [];
+  assert.match(visibleText((await dashboard.get(`/jobs/${JOB_ID}`)).body), /No screenshot is stored\./);
+  handler.data.jobDetail = jobDetail();
+  assert.match(visibleText((await dashboard.get(`/jobs/${JOB_ID}`)).body), /Files arrive when a run ends\./);
+  failing = "artifacts";
+  assert.match(visibleText((await dashboard.get(`/jobs/${JOB_ID}`)).body), /The files could not be loaded\./);
+});
+
+test("why a file did not open is told only from fixed texts", async () => {
+  const told = async (query) => testid((await dashboard.get(`/jobs/${JOB_ID}${query}`)).body, "file-problem");
+  assert.match(await told("?file=no-right"), /trace:read/);
+  assert.match(await told("?file=gone"), /expired/);
+  for (const query of ["", "?file=", "?file=toString", "?file=__proto__", "?file=Call%20555", "?file=gone&file=gone"]) {
+    assert.equal(await told(query), undefined, query);
+  }
 });
 
 test("artifacts: none says so, more than 200 are cut with a note", async () => {
@@ -698,7 +821,7 @@ test("when artifacts fail, only that section says so", async () => {
   assert.match(body, /<h2[^>]*>Artifacts<\/h2>/);
   assert.match(body, /<caption>Attempts<\/caption>/);
   assert.match(body, /job\.status_changed/);
-  assert.equal(testid(body, "job-status"), "RUNNING");
+  assert.equal(testid(body, "job-status"), "Running");
 });
 
 test("the new views also sent only authenticated GET requests", () => {

@@ -142,6 +142,27 @@ export function statusTone(status: string | null, kind: StatusKind): Tone {
   return status !== null && Object.hasOwn(TONES[kind], status) ? TONES[kind][status] : "unknown";
 }
 
+const JOB_WORDS: Record<string, string> = {
+  QUEUED: "Waiting",
+  DISPATCHED: "Sent to worker",
+  RUNNING: "Running",
+  CANCEL_REQUESTED: "Stopping",
+  RETRY_PENDING: "Waiting to retry",
+  SUCCEEDED: "Succeeded",
+  FAILED: "Failed",
+  CANCELLED: "Cancelled",
+  TIMED_OUT: "Timed out",
+  // Only an attempt can be in these.
+  REJECTED: "Handed back",
+  EXPIRED: "Not accepted",
+  LOST: "Worker lost",
+};
+
+/** A job's or an attempt's state in words. An unknown one, and a worker's status, stay as the API sent them. */
+export function statusWord(status: string | null, kind: StatusKind = "job"): string | null {
+  return status !== null && kind === "job" && Object.hasOwn(JOB_WORDS, status) ? JOB_WORDS[status] : status;
+}
+
 /** "2026-12-15 10:00:00 UTC", or null when the value is not a parsable ISO timestamp. */
 export function formatUtc(iso: unknown): string | null {
   if (typeof iso !== "string" || !/^\d{4}-\d{2}-\d{2}/.test(iso)) return null;
@@ -160,6 +181,12 @@ export function formatDuration(seconds: number): string {
   return `${Math.floor(total / 86400)} d ${Math.floor((total % 86400) / 3600)} h`;
 }
 
+/** As `formatDuration`, but never "0 s": `inText` is for the middle of a sentence. */
+export function shortDuration(seconds: number, inText = false): string {
+  if (seconds >= 0 && seconds < 1) return inText ? "less than a second" : "< 1 s";
+  return formatDuration(seconds);
+}
+
 /**
  * Seconds from one ISO timestamp to a later one, or null when either is missing or unparsable, or they are
  * out of order.
@@ -169,6 +196,47 @@ export function secondsBetween(from: unknown, to: unknown): number | null {
     typeof iso === "string" && /^\d{4}-\d{2}-\d{2}/.test(iso) ? Date.parse(iso) : Number.NaN,
   );
   return end >= start ? (end - start) / 1000 : null;
+}
+
+const ENDED = ["SUCCEEDED", "FAILED", "CANCELLED", "TIMED_OUT"];
+
+/**
+ * How long a job's last run took, in words, or null when that cannot be said: the job waits, or the API does not
+ * give the time.
+ */
+export function ranFor(
+  job: {
+    status: string | null;
+    attempt_count: number | null;
+    last_run_duration_ms: number | null;
+    run_started_at: string | null;
+    last_error_code: string | null;
+  },
+  now: number,
+): string | null {
+  if (job.status === "RUNNING") {
+    const seconds = secondsSince(job.run_started_at, now);
+    return seconds === null ? null : `running for ${shortDuration(seconds, true)}`;
+  }
+  if (job.status === null || !ENDED.includes(job.status)) return null;
+  const took = job.last_run_duration_ms;
+  if (took !== null && took >= 0) return shortDuration(took / 1000);
+  if (job.attempt_count === 0) return "never ran";
+  return job.last_error_code === "WORKER_LOST" ? "not known" : null;
+}
+
+/** A whole number with a comma between thousands. */
+export function whole(count: number): string {
+  return count.toLocaleString("en-US");
+}
+
+/** A part of a whole in percent. Rounding never makes it read as all or nothing. */
+export function percent(part: number, all: number): string {
+  if (part === 0) return "0%";
+  if (part === all) return "100%";
+  const share = (part / all) * 100;
+  if (share < 1) return "Less than 1%";
+  return share > 99 ? "More than 99%" : `${Math.round(share)}%`;
 }
 
 const SIZE_UNITS = ["KiB", "MiB", "GiB", "TiB"];
