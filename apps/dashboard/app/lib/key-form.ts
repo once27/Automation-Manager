@@ -121,7 +121,7 @@ export function keyRefusal(code: string | undefined): string | undefined {
   return code !== undefined && Object.hasOwn(REFUSED, code) ? REFUSED[code] : undefined;
 }
 
-export const REVOKED = "Done: you revoked the key.";
+export const REVOKED = "Done: the key is revoked.";
 export const CANNOT_REVOKE = "This key can do more than your role allows, so only the command line can revoke it. Nothing was changed.";
 
 export function parseRevoke(value: unknown): true | undefined {

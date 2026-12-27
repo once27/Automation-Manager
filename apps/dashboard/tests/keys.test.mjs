@@ -325,6 +325,10 @@ describe("the page and the routes, with login", TIMEOUT, () => {
     assert.equal(await place(), 1);
     api.state.fail = { session: () => ({ status: 500, body: {} }) };
     assert.equal(await place(), 1);
+    // Not knowing the person is no change of a key: an open question must not say so.
+    const { body } = await browser.get("/settings/keys", { dest: "empty", headers: { RSC: "1" } });
+    assert.match(body, /"offers":null/);
+    assert.doesNotMatch(body, /"offers":\[/);
   });
 
   test("a session that has ended leads to the login and back, and nothing is made", async () => {

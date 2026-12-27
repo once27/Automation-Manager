@@ -29,8 +29,13 @@ export function KeyForm({ may, offered }: Readonly<{ may: boolean; offered: stri
 
   // Going to another page of the dashboard ends this component. Another website or a reload does not have to: the
   // browser may keep the whole page to go back to.
+  // A key that was asked for before that is not shown either.
+  const left = useRef(0);
   useEffect(() => {
-    const forget = () => flushSync(() => setSecret(null));
+    const forget = () => {
+      left.current += 1;
+      flushSync(() => setSecret(null));
+    };
     window.addEventListener("pagehide", forget);
     return () => window.removeEventListener("pagehide", forget);
   }, []);
@@ -47,10 +52,12 @@ export function KeyForm({ may, offered }: Readonly<{ may: boolean; offered: stri
     if (sending) return;
     const read = readKey(text, offered);
     setWrong("wrong" in read ? read.wrong : []);
+    setAnswer(null); // it was about the key before this one
     if ("wrong" in read) return;
+    const before = left.current;
     const reply = await submit("/actions/keys", read.key);
     if (reply === null) return;
-    const made = reply.answer.outcome === "done" ? secretOf(reply.raw) : undefined;
+    const made = reply.answer.outcome === "done" && left.current === before ? secretOf(reply.raw) : undefined;
     if (made !== undefined) {
       setSecret(made);
       setText(NEW_KEY);

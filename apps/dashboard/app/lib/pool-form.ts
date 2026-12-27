@@ -181,16 +181,16 @@ export function parsePoolEdit(value: unknown): { etag: string; edit: PoolEdit } 
 
 /** The pool that was made. `id` leads to its page. */
 export type PoolMade = Answer & { id?: string };
-/** `stored`: what somebody else saved meanwhile. */
+/** `stored`: what was saved meanwhile, by somebody else or by a save of their own whose answer was lost. */
 export type PoolChanged = Answer & { stored?: StoredPool };
 
 export const NAME_TAKEN = "A pool with this name exists already. Nothing was made. Choose another name.";
 export const NOT_ACCEPTED = "The API did not accept what was typed. Nothing was changed.";
 export const POOL_CHANGED = "Done: you changed the pool.";
 export const CHANGED_MEANWHILE =
-  "Somebody changed this pool after you opened the form. Nothing of yours was saved, and what you typed is still here. Compare it with what is stored now, then save again if yours should count.";
+  "This pool has changed since you opened the form, by somebody else or by an earlier save of yours. This save was not stored, and what you typed is still here. Compare it with what is stored now, then save again if yours should count.";
 export const CHANGED_UNREADABLE =
-  "Somebody changed this pool after you opened the form. Nothing of yours was saved, and what is stored now could not be read. Copy what you typed, close the form and open it again.";
+  "This pool has changed since you opened the form, by somebody else or by an earlier save of yours. This save was not stored, and what is stored now could not be read. Copy what you typed, close the form and open it again.";
 /** There is no pool to look at on the page of a new one. */
 export const POOL_LOST: Answer = {
   outcome: "unknown",

@@ -84,6 +84,7 @@ export function NewPool({ may }: Readonly<{ may: boolean }>) {
     if (sending) return;
     const read = readNewPool(text);
     setWrong("wrong" in read ? read.wrong : []);
+    setAnswer(null); // it was about the pool before this one
     if ("wrong" in read) return;
     const reply = await submit("/actions/pools", read.fields);
     if (reply === null) return;
@@ -180,7 +181,7 @@ export function ChangePool({ id, now, may }: Readonly<{ id: string; now: StoredP
       <Inputs text={text} onText={setText} sending={sending} />
       {now && now.etag !== opened.etag && !sending ? (
         <p className="warn" role="status">
-          Somebody changed this pool after you opened this form. If you save, you are shown what is stored now first.
+          This pool has changed since you opened this form, by somebody else or by an earlier save of yours. If you save, you are shown what is stored now first.
         </p>
       ) : null}
       <Wrong lines={wrong} />
@@ -193,7 +194,9 @@ export function ChangePool({ id, now, may }: Readonly<{ id: string; now: StoredP
         <Button
           aria-disabled={sending}
           onClick={() => {
-            if (!sending) setOpened(null);
+            if (sending) return;
+            setOpened(null);
+            setAnswer(null); // it speaks of a form that is still open
           }}
         >
           Leave it as it is

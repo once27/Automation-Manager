@@ -62,14 +62,15 @@ export default async function KeysPage() {
               <p data-testid="look-only">{`Only administrators make and revoke keys. Your role is ${person.role}.`}</p>
             ) : null}
           </Card>
-          {keys === null ? null : keys.ok ? <KeyList keys={keys.data} held={held} /> : <ProblemPanel problem={keys.problem} />}
+          {keys === null ? null : keys.ok ? <KeyList keys={keys.data} held={person === null ? null : held} /> : <ProblemPanel problem={keys.problem} />}
         </div>
       ) : null}
     </>
   );
 }
 
-function KeyList({ keys: { items, cut }, held }: Readonly<{ keys: Keys; held: string[] }>) {
+/** `held` is null while it is not known who is logged in. */
+function KeyList({ keys: { items, cut }, held }: Readonly<{ keys: Keys; held: string[] | null }>) {
   const now = currentTimeMs();
   const ordered = orderKeys(items);
   return (
@@ -95,8 +96,8 @@ function KeyList({ keys: { items, cut }, held }: Readonly<{ keys: Keys; held: st
   );
 }
 
-function OneKey({ row, held, now }: Readonly<{ row: ApiKeyRow; held: string[]; now: number }>) {
-  const revoking = isUuid(row.id) ? keyRevoking(row, held) : null;
+function OneKey({ row, held, now }: Readonly<{ row: ApiKeyRow; held: string[] | null; now: number }>) {
+  const revoking = isUuid(row.id) && held !== null ? keyRevoking(row, held) : null;
   const seconds = secondsSince(row.last_used_at, now);
   const used = row.last_used_at === null ? "Never used" : seconds === null ? "Last use not known" : `Last used ${relative(seconds)}`;
   const ends = row.ends_unknown ? "Its end is not known" : row.expires_at === null ? "Has no end" : `End: ${formatUtc(row.expires_at)}`;
@@ -122,8 +123,9 @@ function OneKey({ row, held, now }: Readonly<{ row: ApiKeyRow; held: string[]; n
           It can do more than your role, or that could not be read. It is for the command line: revoke-api-key ends it.
         </span>
       ) : null}
-      {/* Also without a button, so that the answer to the last click stays. */}
-      <Actions offers={revoking !== null && revoking !== "command line" ? [revoking.offer] : []} />
+      {/* Also without a button, so that the answer to the last click stays, as long as the key is among those shown.
+          Null while the person is not known: that does not mean that the key has changed. */}
+      <Actions offers={held === null ? null : revoking !== null && revoking !== "command line" ? [revoking.offer] : []} />
     </li>
   );
 }

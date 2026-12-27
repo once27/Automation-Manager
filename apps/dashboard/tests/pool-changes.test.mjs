@@ -330,6 +330,8 @@ describe("the pages and routes, with login", TIMEOUT, () => {
     assert.deepEqual(JSON.parse((await send("/actions/pools", fresh)).body), POOL_LOST);
     assert.deepEqual(JSON.parse((await send(EDIT, change({ max_concurrency: 1 }))).body), NOT_KNOWN);
     assert.equal(changes().length, 2, "never repeated by itself");
+    // The lost one may have been stored, so the next answer must not say that it was somebody else.
+    for (const words of [CHANGED_MEANWHILE, CHANGED_UNREADABLE]) assert.match(words, /by somebody else or by an earlier save of yours\. This save was not stored/);
     api.state.fail.change = () => ({ status: 422, body: { error: { message: "API-MESSAGE-NOT-SHOWN" } } });
     assert.equal(JSON.parse((await send("/actions/pools", fresh)).body).message, "The API did not accept what was typed. Nothing was changed.");
     api.state.fail = {};
