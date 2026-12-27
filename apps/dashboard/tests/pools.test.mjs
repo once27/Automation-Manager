@@ -56,7 +56,7 @@ test("the pools list shows each pool and asks for pools and workers once", { tim
   assert.match(visibleText(body), /2026-12-15 09:00:00 UTC/);
   assert.equal(testid(body, "problem-kind"), undefined);
   assert.equal(testid(body, "outside-pools"), undefined);
-  assert.doesNotMatch(body, /href="\/pools\//, "there is no pool detail page");
+  assert.deepEqual(body.match(/href="\/pools\/[^"]*"/g), [`href="/pools/${POOL_ID}"`], "a link to the pool, and none to a new one");
 });
 
 test("workers and running jobs are summed per pool, whatever the worker's status and the id's case", async () => {

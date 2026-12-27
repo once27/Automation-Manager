@@ -155,6 +155,8 @@
   a:focus-visible,
   button:focus-visible,
   input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible,
   summary:focus-visible,
   [tabindex]:focus-visible {
     outline: 3px solid var(--accent);
@@ -876,6 +878,63 @@
   }
   .outcome {
     flex-basis: 100%;
+  }
+
+  /* Forms, and the one time a new API key is shown */
+  .form {
+    display: grid;
+    gap: 14px;
+    max-width: 44rem;
+    margin-top: 12px;
+  }
+  .form [aria-disabled="true"] {
+    opacity: 0.6;
+    cursor: default;
+  }
+  .field {
+    display: grid;
+    gap: 4px;
+  }
+  .field > label,
+  .choices > legend {
+    font-weight: 600;
+  }
+  .field > :is(input, textarea, select) {
+    width: 100%;
+    padding: 7px 10px;
+    border: 1px solid var(--control);
+    border-radius: 8px;
+    background: var(--card);
+    color: var(--fg);
+  }
+  .field > .note {
+    margin: 0;
+  }
+  .choices {
+    display: grid;
+    gap: 6px;
+  }
+  .choices > legend {
+    margin-bottom: 6px;
+  }
+  .secret {
+    display: block;
+    padding: 10px 12px;
+    font-size: 14px;
+    overflow-wrap: anywhere;
+    user-select: all;
+  }
+  .keys > li {
+    padding: 14px 0;
+    border-bottom: 1px solid var(--line);
+    overflow-wrap: anywhere;
+  }
+  .keys > li:last-child {
+    border-bottom: 0;
+  }
+  .keys .sub {
+    margin-top: 2px;
+    white-space: normal;
   }
 
   /* A job's files, and its log */

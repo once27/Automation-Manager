@@ -1,10 +1,11 @@
 import "server-only";
 import { cookies } from "next/headers";
+import { connection } from "next/server";
 import { cache } from "react";
 import { callApi, type ApiAnswer } from "./api-call";
 import { sendsKeyInClear } from "./api-address";
 import { parsePerson } from "./guards";
-import type { LoginMode } from "./hosts";
+import { loginMode, type LoginMode } from "./hosts";
 import {
   cookieNames,
   isRequestId,
@@ -100,3 +101,14 @@ export const currentPerson = cache(async (mode: Oidc): Promise<Person | "none" |
   if (answer.data.status === 401) return "none";
   return (answer.data.status === 200 ? parsePerson(answer.data.body) : undefined) ?? "unknown";
 });
+
+/**
+ * How this dashboard is used, and by whom. `person` is null without login, and also when nobody is logged in or it is
+ * not known who: then nothing may be said about their role. Never answered at build time, where no settings are known.
+ */
+export async function reader(): Promise<{ mode: LoginMode; person: Person | null }> {
+  await connection();
+  const mode = loginMode(process.env);
+  const found = mode.kind === "oidc" ? await currentPerson(mode) : "none";
+  return { mode, person: typeof found === "string" ? null : found };
+}

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { once } from "node:events";
 
@@ -127,6 +128,31 @@ export function pool(overrides = {}) {
     labels: { tier: "standard" },
     max_concurrency: 4,
     created_at: "2026-12-15T09:00:00Z",
+    ...overrides,
+  };
+}
+
+/** The version of a pool: like the API's, 32 hexadecimal digits in quotes that follow from what can be changed. */
+export function poolEtag({ name, description, labels, max_concurrency }) {
+  const content = JSON.stringify([name, description, Object.entries(labels ?? {}).sort(), max_concurrency]);
+  return `"${createHash("sha256").update(content).digest("hex").slice(0, 32)}"`;
+}
+
+export const KEY_ID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+
+/** One API key as the list has it. */
+export function apiKey(overrides = {}) {
+  return {
+    id: KEY_ID,
+    name: "nightly",
+    key_prefix: "bf_Xk2p9QvLw0RtA",
+    scopes: ["job:read", "job:write"],
+    status: "active",
+    created_at: "2026-12-15T09:00:00Z",
+    last_used_at: null,
+    expires_at: "2027-01-14T09:00:00Z",
+    revoked_at: null,
+    replaced_by_id: null,
     ...overrides,
   };
 }
@@ -312,7 +338,7 @@ function statsOf(jobs) {
 
 /**
  * Routes backed by a mutable dataset: `handler.data.jobs`, `.workers`, `.attempts`, `.events`, `.artifacts`,
- * `.jobDetail`, `.workflows`, `.versions` (of every workflow), `.pools`. Like the real API it honours `limit` and `offset` (not on artifacts, which are not paged),
+ * `.jobDetail`, `.workflows`, `.versions` (of every workflow), `.pools`, `.keys`. Like the real API it honours `limit` and `offset` (not on artifacts, which are not paged),
  * filters jobs by `status`, by `workflow_id` (the family id) and by `active_worker_id`, and answers 422 for an invalid value of any. Timestamps written with `secondsAgo(n)` are resolved per request.
  *
  * `.activeJobs` maps a job id to the id of the worker holding it now. It is separate from the jobs because the
@@ -351,6 +377,7 @@ export function makeHandler(initial = {}) {
     workflows: [workflow()],
     versions: [workflowVersion()],
     pools: [pool()],
+    keys: [apiKey()],
     ...initial,
   };
   function handler(url) {
@@ -374,8 +401,9 @@ export function makeHandler(initial = {}) {
     const poolMatch = /^\/api\/v1\/worker-pools\/([^/]+)$/.exec(path);
     if (poolMatch) {
       const found = data.pools.find((item) => item.id === poolMatch[1]);
-      return found ? { body: found } : envelope(404, "WORKER_POOL_NOT_FOUND");
+      return found ? { body: found, headers: { ETag: poolEtag(found) } } : envelope(404, "WORKER_POOL_NOT_FOUND");
     }
+    if (path === "/api/v1/api-keys") return listResponse(url, data.keys);
     if (path === "/api/v1/workflows") return listResponse(url, data.workflows);
     const workflowMatch = /^\/api\/v1\/workflows\/([^/]+)$/.exec(path);
     if (workflowMatch) {

@@ -8,6 +8,7 @@ import {
   API_KEY,
   JOB_ID,
   NO_ANSWER,
+  POOL_ID,
   SECRET_INPUT,
   SECRET_RESULT,
   WORKER_ID,
@@ -21,7 +22,7 @@ import {
 import { appDirectory, startDashboard } from "./support/dashboard.mjs";
 import { h1Count, testid, titleOf } from "./support/html.mjs";
 
-const PAGES = ["/", "/jobs", "/workers", "/pools", "/workflows", "/settings"];
+const PAGES = ["/", "/jobs", "/workers", "/pools", `/pools/${POOL_ID}`, "/workflows", "/settings"];
 const WORKFLOW_PAGE = "/workflows/33333333-3333-4333-8333-333333333333";
 
 test("missing key shows a setup message naming the variable and sends no request", { timeout: 90_000 }, async () => {

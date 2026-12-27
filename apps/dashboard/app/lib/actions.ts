@@ -36,6 +36,12 @@ export const NOT_KNOWN: Answer = {
 };
 
 /**
+ * The API's code for a route that is not open to people at all, whatever their role: this API is older than the
+ * dashboard's button for it.
+ */
+export const NO_PEOPLE_YET = "API_KEY_REQUIRED";
+
+/**
  * Whether the thing is no longer as an open question describes it. `offers` is null while the page could not find out
  * what is so now, which proves nothing.
  */
@@ -62,7 +68,12 @@ const TIMEOUT_MS = 40_000;
 
 type Fetch = (path: string, init: RequestInit) => Promise<{ json: () => Promise<unknown> }>;
 
-async function post(fetcher: Fetch, { path, body }: Offer): Promise<Answer> {
+/** What is sent, and where. */
+type Change = { path: string; body: Record<string, unknown> };
+/** The answer, and all that came with it: a form's answer can hold more, which the form reads and checks itself. */
+export type Reply = { answer: Answer; raw?: unknown };
+
+async function post(fetcher: Fetch, { path, body }: Change): Promise<Reply> {
   try {
     const response = await fetcher(path, {
       method: "POST",
@@ -72,10 +83,24 @@ async function post(fetcher: Fetch, { path, body }: Offer): Promise<Answer> {
       redirect: "error",
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
-    return readAnswer(await response.json()) ?? NOT_KNOWN;
+    const raw = await response.json();
+    const answer = readAnswer(raw);
+    return answer ? { answer, raw } : { answer: NOT_KNOWN };
   } catch {
-    return NOT_KNOWN;
+    return { answer: NOT_KNOWN };
   }
+}
+
+/** Sends one change of a form at a time: null while one is on its way. Never repeats one by itself. */
+export function createFormSender(fetcher: Fetch): (change: Change) => Promise<Reply> | null {
+  let busy = false;
+  return (change) => {
+    if (busy) return null;
+    busy = true;
+    return post(fetcher, change).finally(() => {
+      busy = false;
+    });
+  };
 }
 
 /**
@@ -83,12 +108,9 @@ async function post(fetcher: Fetch, { path, body }: Offer): Promise<Answer> {
  * ticked. Never repeats one by itself.
  */
 export function createSender(fetcher: Fetch): (offer: Offer, ticked?: boolean) => Promise<Answer> | null {
-  let busy = false;
+  const send = createFormSender(fetcher);
   return (offer, ticked = false) => {
-    if (busy || (offer.tick !== undefined && !ticked)) return null;
-    busy = true;
-    return post(fetcher, offer).finally(() => {
-      busy = false;
-    });
+    if (offer.tick !== undefined && !ticked) return null;
+    return send(offer)?.then(({ answer }) => answer) ?? null;
   };
 }

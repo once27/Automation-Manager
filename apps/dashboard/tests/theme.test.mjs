@@ -145,7 +145,7 @@ test("each part of the bar of finished jobs has a fill or an edge of at least 3:
 // sits on the plain page colour, where the pairs checked above apply.
 test("the breadcrumbs are backed by the plain page colour", () => {
   assert.equal(declarations(block(css, ".crumbs")).background, "var(--bg)");
-  for (const page of ["jobs/[id]/page.tsx", "workers/[id]/page.tsx"]) {
+  for (const page of ["jobs/[id]/page.tsx", "workers/[id]/page.tsx", "pools/[id]/page.tsx", "settings/keys/page.tsx"]) {
     assert.match(readFileSync(join(appRoot, page), "utf8"), /<p className="eyebrow crumbs">\s*<Link/, page);
   }
 });
@@ -193,12 +193,21 @@ test("the stylesheet imports only Tailwind, has no default palette and loads not
   }
 });
 
-test("only the five known files are client components, and the two display ones take no props", () => {
+test("only the eight known files are client components, and the two display ones take no props", () => {
   const clients = sourceFiles(appRoot)
     .filter((file) => /^\s*["']use client["']/m.test(readFileSync(file, "utf8")))
     .map((file) => relative(appRoot, file).replaceAll("\\", "/"))
     .sort();
-  assert.deepEqual(clients, ["components/actions.tsx", "components/main-nav.tsx", "components/theme-toggle.tsx", "error.tsx", "refresh.tsx"]);
+  assert.deepEqual(clients, [
+    "components/actions.tsx",
+    "components/key-form.tsx",
+    "components/main-nav.tsx",
+    "components/pool-form.tsx",
+    "components/theme-toggle.tsx",
+    "components/worker-move.tsx",
+    "error.tsx",
+    "refresh.tsx",
+  ]);
   assert.match(readFileSync(join(appRoot, "components/main-nav.tsx"), "utf8"), /export function MainNav\(\)/);
   assert.match(readFileSync(join(appRoot, "components/theme-toggle.tsx"), "utf8"), /export function ThemeToggle\(\)/);
   const layout = readFileSync(join(appRoot, "layout.tsx"), "utf8");
