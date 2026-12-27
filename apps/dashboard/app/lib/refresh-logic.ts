@@ -3,6 +3,14 @@
 
 export const REFRESH_INTERVAL_MS = 5_000;
 
+/**
+ * Whether the page at this path refreshes itself. The login page has nothing to refresh, and every render of a log
+ * asks for a link to the file, which is audited.
+ */
+export function refreshesItself(path: string): boolean {
+  return path !== "/login" && !/^\/jobs\/[^/]+\/log\//.test(path);
+}
+
 export type RefresherDeps = {
   visibility: () => string;
   pending: () => boolean;

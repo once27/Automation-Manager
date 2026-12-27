@@ -235,7 +235,7 @@ test("the worker detail lists the jobs the worker holds now, each linking to its
   assert.equal(status, 200);
   assert.deepEqual(jobRequests(before), [ACTIVE_JOBS_REQUEST]);
   assert.deepEqual(linkedJobs(body), [JOB_ID, cancelling, unnamed], "a job on another worker is not listed");
-  assert.deepEqual(testids(body, "job-status"), ["RUNNING", "CANCEL_REQUESTED", "DISPATCHED"]);
+  assert.deepEqual(testids(body, "job-status"), ["Running", "Stopping", "Sent to worker"]);
   assert.match(body, /<caption>Jobs it holds now<\/caption>/);
   assert.deepEqual(
     [...body.matchAll(/<th scope="col">([^<]*)<\/th>/g)].map((match) => match[1]),
@@ -399,6 +399,8 @@ test("each heartbeat has a shape for its state, and stale is drawn quietly on a 
     worker({ id: "d", name: "d", status: "REGISTERING", last_heartbeat_at: null }),
     worker({ id: "e", name: "e", status: "DISABLED", last_heartbeat_at: secondsAgo(300) }),
     worker({ id: "f", name: "f", status: "ERROR", last_heartbeat_at: secondsAgo(300) }),
+    worker({ id: "g", name: "g", status: "DRAINING", active_jobs: 1, last_heartbeat_at: secondsAgo(300) }),
+    worker({ id: "h", name: "h", status: "DRAINING", active_jobs: 0, last_heartbeat_at: secondsAgo(300) }),
   ];
   const { body } = await dashboard.get("/workers");
   assert.deepEqual([...body.matchAll(/class="beat" data-state="([a-z]+)"/g)].map((match) => match[1]), [
@@ -408,11 +410,13 @@ test("each heartbeat has a shape for its state, and stale is drawn quietly on a 
     "never",
     "stale",
     "stale",
+    "silent",
+    "stale",
   ]);
-  // Quiet only for the two states that mean the worker is off.
+  // Quiet only for the two states that mean the worker is off, and for a draining one without jobs.
   assert.deepEqual(
     [...body.matchAll(/<strong class="warn( quietly)?"/g)].map((match) => match[1] ?? ""),
-    ["", " quietly", " quietly", ""],
+    ["", " quietly", " quietly", "", "", " quietly"],
   );
 });
 
@@ -591,6 +595,19 @@ test("the load is in percent, and that of a worker that is gone is called its la
   assert.equal(testid(body, "load-title"), "Load at its last report, 3 h ago");
   assert.equal(testid(body, "load-cpu"), "not reported", "a share above 1 is no reading");
   assert.match(testid(body, "worker-why"), /^It was last heard from 3 h ago\./);
+});
+
+test("a drained worker that was stopped is no alarm on its page, unless it still holds jobs", async () => {
+  const drained = (active_jobs) => [worker({ status: "DRAINING", active_jobs, last_heartbeat_at: secondsAgo(4000) })];
+  const mark = (body) => /class="beat" data-state="([a-z]+)"/.exec(body)?.[1];
+  handler.data.workers = drained(0);
+  const stopped = await detail();
+  assert.equal(mark(stopped), "stale");
+  assert.match(stopped, /class="warn quietly"> stale</);
+  handler.data.workers = drained(1);
+  const holding = await detail();
+  assert.equal(mark(holding), "silent");
+  assert.match(holding, /class="warn"> stale</);
 });
 
 test("what the worker offers is in words, and what the page does not know is shown as sent", async () => {

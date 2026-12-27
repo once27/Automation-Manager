@@ -3,15 +3,20 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import { cache } from "react";
 import { DataTable } from "../../components/data-table";
+import { Evidence, openPath, withAttempts, type FileOfJob } from "../../components/evidence";
 import { EventLog } from "../../components/event-log";
 import { FlightChart } from "../../components/flight-path";
 import { ProblemPanel } from "../../components/problem";
 import { StatusPill } from "../../components/status";
+import { Steps } from "../../components/steps";
 import { Time } from "../../components/time";
 import { buttonVariants } from "../../components/ui/button";
 import { Card } from "../../components/ui/card";
 import { Ratio, Value } from "../../components/value";
+import { WhatHappened } from "../../components/what-happened";
+import type { WorkerNames } from "../../components/worker-name";
 import { apiGet, type ApiResult } from "../../lib/api";
+import { FILE_PROBLEMS, isFileProblem } from "../../lib/files";
 import { reasonLabel } from "../../lib/fleet";
 import { finishedAfter, flightPath } from "../../lib/flight-path";
 import {
@@ -24,12 +29,13 @@ import {
   pageSlice,
   parseOffset,
   relative,
-  secondsBetween,
   secondsSince,
+  shortDuration,
   shortId,
 } from "../../lib/format";
-import { parseArtifactPage, parseAttemptPage, parseEventPage, parseJob } from "../../lib/guards";
-import type { JobArtifact, JobAttempt, JobEvent, JobSummary, Page } from "../../lib/types";
+import { parseArtifactPage, parseAttemptPage, parseEventPage, parseJob, parseWorker } from "../../lib/guards";
+import { ranSeconds, tellStory, type Story } from "../../lib/story";
+import type { JobAttempt, JobEvent, JobSummary, Page } from "../../lib/types";
 
 // Up to 200 attempts, events and artifacts are shown, and the page says when more exist. The API returns them
 // oldest first. Events are paged (`?events=<offset>`), so one row more than a page is asked for; artifacts are
@@ -47,6 +53,14 @@ export async function generateMetadata({ params }: PageProps<"/jobs/[id]">): Pro
   return { title: !result.ok && result.problem.kind === "not_found" ? "Not found" : `Job ${id}` };
 }
 
+/** The worker's name for the page. The page never fails because of it: without a name the short id stands in. */
+async function workerNames(id: string | null | undefined): Promise<WorkerNames> {
+  // Anything but a UUID stays out of the request path.
+  if (!id || !isUuid(id)) return {};
+  const result = await apiGet(`/api/v1/workers/${id}`, {}, parseWorker);
+  return result.ok && !isMissing(result.data.name) ? { [id]: String(result.data.name) } : {};
+}
+
 function eventsHref(id: string, offset: number): string {
   return offset > 0 ? `/jobs/${id}?events=${offset}` : `/jobs/${id}`;
 }
@@ -54,7 +68,8 @@ function eventsHref(id: string, offset: number): string {
 export default async function JobPage({ params, searchParams }: PageProps<"/jobs/[id]">) {
   const { id } = await params;
   if (!isUuid(id)) notFound();
-  const offset = parseOffset((await searchParams).events);
+  const { events: eventsParam, file: fileProblem } = await searchParams;
+  const offset = parseOffset(eventsParam);
 
   const [jobResult, attemptsResult, eventsResult, artifactsResult] = await Promise.all([
     getJob(id),
@@ -75,8 +90,22 @@ export default async function JobPage({ params, searchParams }: PageProps<"/jobs
   // execution and requirements, which this page never sees.
   const job = jobResult.data;
   const now = currentTimeMs();
-  const age = secondsSince(job.created_at, now);
   const attempts = attemptsResult.ok ? pageSlice(attemptsResult.data.items, LIST_LIMIT) : null;
+  // From part of the events the story would be wrong: finished work would look as if it still ran.
+  const allEvents =
+    eventsResult.ok && offset === 0 && eventsResult.data.items.length <= LIST_LIMIT ? eventsResult.data.items : null;
+  const story = tellStory({
+    status: job.status,
+    maxAttempts: job.max_attempts,
+    attempts: attempts?.shown ?? null,
+    allAttempts: attempts !== null && !attempts.hasMore,
+    events: allEvents,
+    now,
+    words: (seconds) => shortDuration(seconds, true),
+  });
+  const files = artifactsResult.ok ? withAttempts(artifactsResult.data.items, attempts?.shown ?? []) : null;
+  const names = await workerNames(attempts?.shown.at(-1)?.worker_id);
+  const missing = missingEvents(eventsResult, offset);
 
   return (
     <>
@@ -93,9 +122,8 @@ export default async function JobPage({ params, searchParams }: PageProps<"/jobs
       )}
       <p>
         <StatusPill status={job.status} kind="job" testid="job-status" />{" "}
-        <span className="mono muted">
-          job {shortId(id)} · <Ratio left={job.attempt_count} right={job.max_attempts} /> attempts
-          {age === null ? null : ` · created ${relative(age)}`}
+        <span className="muted" data-testid="job-times">
+          {timesText(job, story, now)}
         </span>
       </p>
       {job.status === "QUEUED" ? (
@@ -104,115 +132,143 @@ export default async function JobPage({ params, searchParams }: PageProps<"/jobs
         </p>
       ) : null}
 
+      {/* Only words this dashboard knows are shown: anybody can make a link to this page. */}
+      {isFileProblem(fileProblem) ? (
+        <div className="problem" role="alert">
+          <p data-testid="file-problem">{FILE_PROBLEMS[fileProblem]}</p>
+        </div>
+      ) : null}
+
       <div className="stack">
-        {attempts ? <ErrorCallout job={job} attempts={attempts.shown} /> : null}
-        <Timeline job={job} attempts={attempts?.shown ?? []} events={eventsResult} offset={offset} now={now} />
+        <WhatHappened story={story} names={names} />
+        <div className="two">
+          <Steps story={story} names={names} missing={missing ?? "Nothing is recorded about the steps of this job."} />
+          <Evidence
+            jobId={id}
+            files={files}
+            severalAttempts={attempts !== null && attempts.shown.length > 1}
+            failed={story.tone === "bad"}
+            over={Object.hasOwn(OUTCOMES, job.status ?? "")}
+          />
+        </div>
+        <Timeline job={job} attempts={attempts?.shown ?? []} events={allEvents} missing={missing} names={names} now={now} />
 
-        {attemptsResult.ok ? (
-          <AttemptsSection items={attemptsResult.data.items} now={now} />
-        ) : (
-          <Card>
-            <h2>Attempts</h2>
-            <ProblemPanel problem={attemptsResult.problem} />
-          </Card>
-        )}
+        {/* Open when a part of it could not be loaded, or the reader pages through the events. */}
+        <details
+          className="tech min-w-0 rounded-2xl border border-line bg-card p-5 shadow-card"
+          open={offset > 0 || !attemptsResult.ok || !eventsResult.ok || !artifactsResult.ok}
+        >
+          <summary data-testid="technical">{technicalText(allEvents)}</summary>
+          <div className="stack">
+            {attemptsResult.ok ? (
+              <AttemptsSection items={attemptsResult.data.items} now={now} />
+            ) : (
+              <Card>
+                <h2>Attempts</h2>
+                <ProblemPanel problem={attemptsResult.problem} />
+              </Card>
+            )}
 
-        {artifactsResult.ok ? (
-          <ArtifactsSection items={artifactsResult.data.items} now={now} />
-        ) : (
-          <Card>
-            <h2>Artifacts</h2>
-            <ProblemPanel problem={artifactsResult.problem} />
-          </Card>
-        )}
+            {artifactsResult.ok ? (
+              <ArtifactsSection jobId={id} items={files ?? []} now={now} />
+            ) : (
+              <Card>
+                <h2>Artifacts</h2>
+                <ProblemPanel problem={artifactsResult.problem} />
+              </Card>
+            )}
 
-        <Card>
-          <div className="head">
-            <h2>Flight log</h2>
-            <span className="muted">events, oldest first</span>
+            <Card>
+              <div className="head">
+                <h2>Events</h2>
+                <span className="muted">oldest first</span>
+              </div>
+              {!eventsResult.ok ? (
+                <ProblemPanel problem={eventsResult.problem} />
+              ) : (
+                <EventsSection id={id} offset={offset} items={eventsResult.data.items} attempts={attempts?.shown ?? []} />
+              )}
+            </Card>
+
+            <Card>
+              <h2 className="mb-3">Details</h2>
+              <dl className="facts">
+                <div>
+                  <dt>ID</dt>
+                  <dd className="mono">{id}</dd>
+                </div>
+                <div>
+                  <dt>Workflow</dt>
+                  <dd>
+                    {job.workflow_family_id && isUuid(job.workflow_family_id) && !isMissing(job.workflow_name) ? (
+                      <Link href={`/jobs?workflow_id=${job.workflow_family_id}`}>{job.workflow_name}</Link>
+                    ) : (
+                      <Value value={job.workflow_name} />
+                    )}{" "}
+                    <Value value={job.workflow_version} />
+                  </dd>
+                </div>
+                <div>
+                  <dt>State</dt>
+                  <dd className="mono">
+                    <Value value={job.status} />
+                  </dd>
+                </div>
+                <div>
+                  <dt>Attempts / most allowed</dt>
+                  <dd>
+                    <Ratio left={job.attempt_count} right={job.max_attempts} />
+                  </dd>
+                </div>
+                <div>
+                  <dt>Created (UTC)</dt>
+                  <dd>
+                    <Value value={job.created_at} />
+                  </dd>
+                </div>
+                <div>
+                  <dt>Updated (UTC)</dt>
+                  <dd>
+                    <Value value={job.updated_at} />
+                  </dd>
+                </div>
+                <div>
+                  <dt>Version</dt>
+                  <dd>
+                    <Value value={job.version} />
+                  </dd>
+                </div>
+              </dl>
+            </Card>
           </div>
-          {!eventsResult.ok ? (
-            <ProblemPanel problem={eventsResult.problem} />
-          ) : (
-            <EventsSection id={id} offset={offset} items={eventsResult.data.items} attempts={attempts?.shown ?? []} />
-          )}
-        </Card>
-
-        <Card>
-          <h2 className="mb-3">Details</h2>
-          <dl className="facts">
-            <div>
-              <dt>ID</dt>
-              <dd className="mono">{id}</dd>
-            </div>
-            <div>
-              <dt>Workflow</dt>
-              <dd>
-                {job.workflow_family_id && isUuid(job.workflow_family_id) && !isMissing(job.workflow_name) ? (
-                  <Link href={`/jobs?workflow_id=${job.workflow_family_id}`}>{job.workflow_name}</Link>
-                ) : (
-                  <Value value={job.workflow_name} />
-                )}{" "}
-                <Value value={job.workflow_version} />
-              </dd>
-            </div>
-            <div>
-              <dt>Created (UTC)</dt>
-              <dd>
-                <Value value={job.created_at} />
-              </dd>
-            </div>
-            <div>
-              <dt>Updated (UTC)</dt>
-              <dd>
-                <Value value={job.updated_at} />
-              </dd>
-            </div>
-            <div>
-              <dt>Version</dt>
-              <dd>
-                <Value value={job.version} />
-              </dd>
-            </div>
-          </dl>
-        </Card>
+        </details>
       </div>
     </>
   );
 }
 
-/** The last attempt that recorded an error: loud for a failed job, quiet while the job is still going. */
-function ErrorCallout({ job, attempts }: Readonly<{ job: JobSummary; attempts: JobAttempt[] }>) {
-  const failed = job.status === "FAILED" || job.status === "TIMED_OUT";
-  if (job.status === "SUCCEEDED" || job.status === "CANCELLED") return null;
-  const attempt = attempts.findLast((item) => !isMissing(item.error_code));
-  if (!attempt) {
-    if (!failed) return null;
-    return (
-      <Card className="alert border-bad">
-        <p>No error details are recorded for this job.</p>
-      </Card>
-    );
-  }
-  const title = [
-    attempt.error_code,
-    attempt.attempt_number === null ? null : `attempt ${attempt.attempt_number}`,
-    attempt.outcome_unknown ? "outcome unknown" : null,
-  ]
-    .filter(Boolean)
-    .join(" · ");
-  return (
-    <Card className={failed ? "alert border-bad" : undefined}>
-      <h2 className="eyebrow" data-testid="callout-title">
-        {failed ? title : `Last attempt error: ${title}`}
-      </h2>
-      {isMissing(attempt.error_message) ? null : (
-        <p className="text-base" data-testid="callout-message">
-          {attempt.error_message}
-        </p>
-      )}
-    </Card>
-  );
+/** "finished 3 min ago · ran for 8 s", from the times that are known. */
+function timesText(job: JobSummary, story: Story, now: number): string {
+  const ended = secondsSince(story.endedAt, now);
+  const created = secondsSince(job.created_at, now);
+  const parts = [
+    ended === null ? (created === null ? null : `submitted ${relative(created)}`) : `finished ${relative(ended)}`,
+    story.ranSeconds === null ? null : `ran for ${shortDuration(story.ranSeconds)}`,
+    story.runningSeconds === null ? null : `running for ${shortDuration(story.runningSeconds)}`,
+  ];
+  return parts.filter((part) => part !== null).join(" · ");
+}
+
+/** Why the steps and the timeline cannot be shown, or null when every event is known. */
+function missingEvents(events: ApiResult<Page<JobEvent>>, offset: number): string | null {
+  if (!events.ok) return "The events could not be loaded.";
+  if (offset > 0) return "This is only shown with the first page of events.";
+  return events.data.items.length > LIST_LIMIT ? `This job has more than ${LIST_LIMIT} events, too many to show this.` : null;
+}
+
+function technicalText(events: JobEvent[] | null): string {
+  const counted = events === null ? "events" : events.length === 1 ? "1 event" : `${events.length} events`;
+  return `Technical details: attempts table, ${counted} with their payloads, files, IDs`;
 }
 
 const OUTCOMES: Record<string, string> = {
@@ -226,42 +282,39 @@ function Timeline({
   job,
   attempts,
   events,
-  offset,
+  missing,
+  names,
   now,
 }: Readonly<{
   job: JobSummary;
   attempts: JobAttempt[];
-  events: ApiResult<Page<JobEvent>>;
-  offset: number;
+  events: JobEvent[] | null;
+  missing: string | null;
+  names: WorkerNames;
   now: number;
 }>) {
-  // A timeline drawn from part of the events would show finished work as still running.
-  const complete = events.ok && offset === 0 && events.data.items.length <= LIST_LIMIT;
-  const path = complete ? flightPath(events.data.items, attempts, job.status, now) : null;
-  const seconds = complete ? finishedAfter(events.data.items, job.status, job.created_at) : null;
-  const reason = !events.ok
-    ? "The events could not be loaded, so there is no timeline."
-    : offset > 0
-      ? "The timeline is only drawn from the first page of events."
-      : !complete
-        ? `This job has more than ${LIST_LIMIT} events, so no timeline is drawn.`
-        : "The events hold nothing to draw a timeline from.";
+  const path = events ? flightPath(events, attempts, job.status, now) : null;
+  const seconds = events ? finishedAfter(events, job.status, job.created_at) : null;
 
   return (
     <Card>
       <div className="head">
-        <h2>Flight path</h2>
-        {seconds === null || job.status === null ? null : (
-          <span className="muted" data-testid="timeline-summary">
-            {`${formatDuration(seconds)} from submit to ${OUTCOMES[job.status]}`}
-          </span>
-        )}
+        <h2>Timeline</h2>
+        <span className="muted">
+          {seconds === null || job.status === null ? null : (
+            <>
+              <span data-testid="timeline-summary">{`${formatDuration(seconds)} from submit to ${OUTCOMES[job.status]}`}</span>
+              {" · "}
+            </>
+          )}
+          database times, UTC
+        </span>
       </div>
       {path ? (
-        <FlightChart path={path} />
+        <FlightChart path={path} names={names} />
       ) : (
         <p className="muted" data-testid="no-timeline">
-          {reason}
+          {missing ?? "The events hold nothing to draw a timeline from."}
         </p>
       )}
     </Card>
@@ -295,7 +348,7 @@ function AttemptsSection({ items, now }: Readonly<{ items: JobAttempt[]; now: nu
               <Time value={attempt.finished_at} now={now} />
             </td>
             <td data-testid="attempt-duration">
-              <Duration from={attempt.started_at} to={attempt.finished_at} />
+              <Duration attempt={attempt} />
             </td>
             <td>
               {attemptError(attempt.error_code, attempt.error_message)}
@@ -314,17 +367,18 @@ function AttemptsSection({ items, now }: Readonly<{ items: JobAttempt[]; now: nu
   );
 }
 
-/** How long an attempt ran, from its own two times; both come from the worker's clock. */
-function Duration({ from, to }: Readonly<{ from: string | null; to: string | null }>) {
-  const seconds = secondsBetween(from, to);
+/** How long an attempt ran, on its worker's clock. */
+function Duration({ attempt }: Readonly<{ attempt: JobAttempt }>) {
+  if (attempt.status === "LOST") return <>not known</>;
+  const seconds = ranSeconds(attempt);
   return <Value value={seconds === null ? null : formatDuration(seconds)} />;
 }
 
-function ArtifactsSection({ items, now }: Readonly<{ items: JobArtifact[]; now: number }>) {
+function ArtifactsSection({ jobId, items, now }: Readonly<{ jobId: string; items: FileOfJob[]; now: number }>) {
   const { shown, hasMore } = pageSlice(items, LIST_LIMIT);
   return (
     <div>
-      <DataTable caption="Artifacts" columns={["Type", "Size", "Checksum", "Created"]}>
+      <DataTable caption="Artifacts" columns={["Type", "Size", "Checksum", "Created", "File"]}>
         {shown.map((artifact) => (
           <tr key={artifact.id}>
             <td>
@@ -339,6 +393,9 @@ function ArtifactsSection({ items, now }: Readonly<{ items: JobArtifact[]; now: 
             <td>
               <Time value={artifact.created_at} now={now} />
             </td>
+            <td>
+              <FileLink jobId={jobId} artifact={artifact} />
+            </td>
           </tr>
         ))}
       </DataTable>
@@ -350,6 +407,12 @@ function ArtifactsSection({ items, now }: Readonly<{ items: JobArtifact[]; now: 
       ) : null}
     </div>
   );
+}
+
+/** A plain <a>, as in Evidence: opening a file is audited. */
+function FileLink({ jobId, artifact }: Readonly<{ jobId: string; artifact: FileOfJob }>) {
+  const open = openPath(jobId, artifact);
+  return open ? <a href={open.href}>{open.text}</a> : <Value value={null} />;
 }
 
 function EventsSection({

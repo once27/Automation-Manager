@@ -14,7 +14,7 @@ export type Lane = {
   id: string;
   number: number | null;
   workerId: string | null;
-  /** Seconds the run took on the worker's clock, when it recorded both ends. */
+  /** Seconds the run took on the worker's clock, when that recorded both ends: a lost run's end is the database's. */
   ran: number | null;
   started: boolean;
   segments: Segment[];
@@ -29,6 +29,7 @@ type EventTimes = {
 };
 type AttemptTimes = {
   id: string;
+  status: string | null;
   attempt_number: number | null;
   worker_id: string | null;
   error_code: string | null;
@@ -129,7 +130,7 @@ export function flightPath(
       id,
       number: attempt?.attempt_number ?? null,
       workerId: attempt?.worker_id ?? null,
-      ran: ranFrom !== null && ranTo !== null && ranTo >= ranFrom ? Math.round((ranTo - ranFrom) / 1000) : null,
+      ran: attempt?.status !== "LOST" && ranFrom !== null && ranTo !== null && ranTo >= ranFrom ? Math.round((ranTo - ranFrom) / 1000) : null,
       started: begun !== undefined,
       segments: present(segments),
     });

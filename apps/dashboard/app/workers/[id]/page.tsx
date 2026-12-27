@@ -69,7 +69,8 @@ export default async function WorkerPage({ params }: PageProps<"/workers/[id]">)
   ]);
   const now = currentTimeMs();
   const beat = heartbeat(worker.last_heartbeat_at, now);
-  const silent = isSilent(worker.status, beat.stale);
+  const silent = isSilent(worker.status, beat.stale, worker.active_jobs);
+  const expected = isOff(worker.status) || (worker.status === "DRAINING" && !silent);
   // What the scheduler goes by; an older API gives only the number the worker was registered with.
   const slots = worker.placement?.job_limit ?? worker.max_concurrency;
   const kind = kindText(worker.platform, worker.environment);
@@ -147,7 +148,7 @@ export default async function WorkerPage({ params }: PageProps<"/workers/[id]">)
                   <span data-testid="worker-heartbeat">{beat.text}</span>
                 </span>
                 {beat.valid ? ` (${worker.last_heartbeat_at})` : ""}
-                {beat.stale ? <strong className={isOff(worker.status) && beat.valid ? "warn quietly" : "warn"}> stale</strong> : null}
+                {beat.stale ? <strong className={expected && beat.valid ? "warn quietly" : "warn"}> stale</strong> : null}
               </dd>
             </div>
             <div>

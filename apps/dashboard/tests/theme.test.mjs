@@ -85,6 +85,8 @@ const TEXT = [
   ...["ok", "info", "warn", "bad"].map((tone) => [tone, "card"]),
   ["fg", "bad-bg"],
   ["muted", "bad-bg"],
+  ["fg", "ok-bg"],
+  ["muted", "ok-bg"],
   ["on-accent", "accent"],
   ["on-accent", "bad"],
 ];
@@ -128,6 +130,14 @@ test("light: muted text stays readable where the grid lines cross under a glow",
     const ground = rgb.map((v, i) => v * alpha + cross[i] * (1 - alpha));
     const ratio = contrast(colour(light, "muted"), ground);
     assert(ratio >= 4.5, `muted over ${glow} and grid is ${ratio.toFixed(2)}`);
+  }
+});
+
+test("each part of the bar of finished jobs has a fill or an edge of at least 3:1 on the card", () => {
+  const drawnBy = { "bar-ok": ["background", "ok"], "bar-bad": ["background", "bad"], "bar-late": ["border", "warn"] };
+  for (const [name, [property, token]] of Object.entries(drawnBy)) {
+    assert.match(declarations(block(css, `.${name}`))[property], new RegExp(`var\\(--${token}\\)$`), name);
+    for (const tokens of [light, darkByButton]) assert(contrast(colour(tokens, token), colour(tokens, "card")) >= 3, name);
   }
 });
 

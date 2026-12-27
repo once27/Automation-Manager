@@ -38,7 +38,9 @@ export default async function WorkersPage() {
         >
           {workers.map((worker) => {
             const beat = heartbeat(worker.last_heartbeat_at, now);
-            const silent = isSilent(worker.status, beat.stale);
+            const silent = isSilent(worker.status, beat.stale, worker.active_jobs);
+            // Off, or draining without jobs: it may have been stopped on purpose.
+            const expected = isOff(worker.status) || (worker.status === "DRAINING" && !silent);
             const utc = beat.valid ? formatUtc(worker.last_heartbeat_at) : null;
             return (
               <tr key={worker.id}>
@@ -69,7 +71,7 @@ export default async function WorkersPage() {
                     </span>
                   </span>{" "}
                   {beat.stale ? (
-                    <strong className={isOff(worker.status) && beat.valid ? "warn quietly" : "warn"} data-testid="worker-heartbeat-stale">
+                    <strong className={expected && beat.valid ? "warn quietly" : "warn"} data-testid="worker-heartbeat-stale">
                       stale
                     </strong>
                   ) : null}

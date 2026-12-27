@@ -36,6 +36,8 @@ DASHBOARD_FILES = (
     "pnpm-workspace.yaml",
     ".node-version",
     ".gitattributes",
+    # A dashboard test compares its sentences with the error codes in it.
+    "apps/api/browserfleet_api/jobs/categories.py",
 )
 
 
