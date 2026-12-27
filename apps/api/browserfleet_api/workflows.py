@@ -25,6 +25,7 @@ from browserfleet_api.auth import Principal, require_access
 from browserfleet_api.db.models import Workflow, WorkflowFamily
 from browserfleet_api.errors import APIError
 from browserfleet_api.request_body import RequestBody
+from browserfleet_api.result_access import ResultAccess, is_restricted
 from browserfleet_api.workflow_checksums import (
     ChecksumMode,
     checksum_mode,
@@ -50,6 +51,8 @@ class WorkflowVersionInput(RequestBody):
     config_schema: dict[str, Any] = Field(default_factory=dict)
     # Whether a run of this version may be repeated (ADR-0010). Set here only.
     retry_safe: StrictBool = False
+    # Who may see its results. Null: not stated.
+    result_access: ResultAccess | None = None
 
     @field_validator("version", "package_ref", "entrypoint", "checksum")
     @classmethod
@@ -94,6 +97,7 @@ class WorkflowVersionResponse(BaseModel):
     checksum: str
     config_schema: dict[str, Any]
     retry_safe: bool
+    result_access: str | None
     enabled: bool
     created_at: datetime
 
@@ -156,6 +160,7 @@ def _version_response(version: Workflow) -> WorkflowVersionResponse:
         checksum=version.checksum,
         config_schema=version.config_schema,
         retry_safe=version.retry_safe,
+        result_access=version.result_access,
         enabled=version.enabled,
         created_at=version.created_at,
     )
@@ -227,6 +232,21 @@ def _get_family(
     return family
 
 
+def _inherited_result_access(
+    session: Session, family: WorkflowFamily
+) -> ResultAccess | None:
+    """For a new version that does not say. The caller holds the family's lock."""
+    others = session.scalars(
+        select(Workflow.result_access)
+        .where(
+            Workflow.tenant_id == family.tenant_id,
+            Workflow.workflow_family_id == family.id,
+        )
+        .distinct()
+    )
+    return "restricted" if any(is_restricted(each) for each in others) else None
+
+
 @router.post("", response_model=WorkflowDetail, status_code=status.HTTP_201_CREATED)
 def create_workflow(
     body: WorkflowCreate,
@@ -249,6 +269,7 @@ def create_workflow(
                 checksum=body.checksum,
                 config_schema=body.config_schema,
                 retry_safe=body.retry_safe,
+                result_access=body.result_access,
             )
             session.add(version)
             session.flush()
@@ -262,6 +283,7 @@ def create_workflow(
                 target_id=family.id,
                 version_id=version.id,
                 retry_safe=version.retry_safe,
+                result_access=version.result_access,
             )
             result = _workflow_detail(family, [version])
     except IntegrityError as error:
@@ -324,7 +346,11 @@ def create_workflow_version(
     principal: WorkflowWriter,
     session: DatabaseSession,
 ) -> WorkflowVersionResponse:
-    """Add an immutable version to an active tenant-owned family."""
+    """Add an immutable version to an active tenant-owned family.
+
+    If another version of it is restricted, one that does not say who may see its
+    results is restricted too.
+    """
     try:
         with session.begin():
             family = _get_family(
@@ -346,6 +372,8 @@ def create_workflow_version(
                 checksum=body.checksum,
                 config_schema=body.config_schema,
                 retry_safe=body.retry_safe,
+                result_access=body.result_access
+                or _inherited_result_access(session, family),
             )
             session.add(version)
             session.flush()
@@ -358,6 +386,7 @@ def create_workflow_version(
                 target_id=family.id,
                 version_id=version.id,
                 retry_safe=version.retry_safe,
+                result_access=version.result_access,
             )
             result = _version_response(version)
     except IntegrityError as error:

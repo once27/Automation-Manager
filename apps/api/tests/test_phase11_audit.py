@@ -254,15 +254,27 @@ def _version_id(world: World) -> str:
 
 def _http_create_workflow(world: World) -> tuple[UUID, dict[str, Any]]:
     made = world.http(
-        "POST", "/workflows", 201, json={"name": f"{MARK} flow", **VERSION}
+        "POST",
+        "/workflows",
+        201,
+        json={"name": f"{MARK} flow", **VERSION, "result_access": "restricted"},
     ).json()
-    return UUID(made["id"]), {"version_id": _version_id(world), "retry_safe": True}
+    return UUID(made["id"]), {
+        "version_id": _version_id(world),
+        "retry_safe": True,
+        "result_access": "restricted",
+    }
 
 
 def _http_add_version(world: World) -> tuple[UUID, dict[str, Any]]:
     family_id = world.workflow()
-    world.http("POST", f"/workflows/{family_id}/versions", 201, json=VERSION)
-    return family_id, {"version_id": _version_id(world), "retry_safe": True}
+    body = {**VERSION, "result_access": "restricted"}
+    world.http("POST", f"/workflows/{family_id}/versions", 201, json=body)
+    return family_id, {
+        "version_id": _version_id(world),
+        "retry_safe": True,
+        "result_access": "restricted",
+    }
 
 
 def _http_disable_workflow(world: World) -> tuple[UUID, dict[str, Any]]:
@@ -508,7 +520,7 @@ def _cli_resume(world: World) -> tuple[UUID, dict[str, Any]]:
     return world.tenant_id, {}
 
 
-def _cli_checksum(world: World) -> tuple[UUID, dict[str, Any]]:
+def _with_version(world: World) -> tuple[UUID, UUID]:
     family_id = world.workflow()
     with world.factory.begin() as session:
         version = Workflow(
@@ -519,7 +531,24 @@ def _cli_checksum(world: World) -> tuple[UUID, dict[str, Any]]:
         )
         session.add(version)
         session.flush()
-        version_id = version.id
+        return family_id, version.id
+
+
+def _cli_result_access(world: World) -> tuple[UUID, dict[str, Any]]:
+    family_id, version_id = _with_version(world)
+    world.cli(
+        "set-workflow-result-access", "--name", f"{MARK} flow",
+        "--version", f"{MARK}-1", "--access", "restricted",
+    )  # fmt: skip
+    return family_id, {
+        "version_id": str(version_id),
+        "old_access": None,
+        "new_access": "restricted",
+    }
+
+
+def _cli_checksum(world: World) -> tuple[UUID, dict[str, Any]]:
+    family_id, version_id = _with_version(world)
     checksum = "sha256:" + "ab" * 32
     world.cli(
         "set-workflow-checksum", "--name", f"{MARK} flow", "--version", f"{MARK}-1",
@@ -533,10 +562,13 @@ def _cli_checksum(world: World) -> tuple[UUID, dict[str, Any]]:
 
 
 def _cli_add_rule(world: World) -> tuple[UUID, dict[str, Any]]:
-    world.cli("add-access-rule", "--group", f"{MARK} staff", "--role", "operator")
+    world.cli(
+        "add-access-rule", "--group", f"{MARK} staff", "--role", "operator",
+        "--read-traces",
+    )  # fmt: skip
     with world.factory() as session:
         rule_id = session.scalars(select(AccessRule.id)).one()
-    return rule_id, {"kind": "group", "role": "operator"}
+    return rule_id, {"kind": "group", "role": "operator", "read_traces": True}
 
 
 def _cli_remove_rule(world: World) -> tuple[UUID, dict[str, Any]]:
@@ -548,7 +580,7 @@ def _cli_remove_rule(world: World) -> tuple[UUID, dict[str, Any]]:
         session.flush()
         rule_id = rule.id
     world.cli("remove-access-rule", "--rule-id", str(rule_id))
-    return rule_id, {"kind": "subject", "role": "viewer"}
+    return rule_id, {"kind": "subject", "role": "viewer", "read_traces": False}
 
 
 def _user_switch(command: str, before: str) -> Case:
@@ -587,13 +619,20 @@ CLI_CASES: dict[Action, Case] = {
     Action.WORKER_REGION_CHANGED: _cli_region,
     Action.POOL_CREATED: _cli_create_pool,
     Action.WORKFLOW_CHECKSUM_CHANGED: _cli_checksum,
+    Action.WORKFLOW_RESULT_ACCESS_CHANGED: _cli_result_access,
     Action.ACCESS_RULE_CREATED: _cli_add_rule,
     Action.ACCESS_RULE_REMOVED: _cli_remove_rule,
     Action.USER_DISABLED: _user_switch("disable-user", "active"),
     Action.USER_ENABLED: _user_switch("enable-user", "disabled"),
 }
-# A login is neither a request with a key nor a command: test_phase11_access_rules.py.
-LOGIN_ACTIONS = {Action.USER_CREATED, Action.USER_ROLE_CHANGED, Action.USER_SIGNED_IN}
+# A login is neither a request with a key nor a command: test_phase11_access_rules.py
+# and test_phase12_result_access.py.
+LOGIN_ACTIONS = {
+    Action.USER_CREATED,
+    Action.USER_ROLE_CHANGED,
+    Action.USER_TRACE_ACCESS_CHANGED,
+    Action.USER_SIGNED_IN,
+}
 
 
 @pytest.mark.parametrize(
@@ -1004,6 +1043,9 @@ def test_the_log_line_names_who_and_what(world: World, lines: Lines) -> None:
     assert line["request_id"] == answer.headers["X-Request-ID"] == str(row.request_id)
 
 
+_RULE = {"kind": "group", "role": "viewer", "read_traces": False}
+
+
 @pytest.mark.parametrize(
     ("action", "details"),
     [
@@ -1012,8 +1054,14 @@ def test_the_log_line_names_who_and_what(world: World, lines: Lines) -> None:
         (Action.WORKER_DISABLED, {"previous_status": MARK}),
         (Action.WORKER_DISABLED, {"previous_status": None}),
         (Action.WORKER_POOL_CHANGED, {"old_pool_id": MARK, "new_pool_id": None}),
-        (Action.ACCESS_RULE_CREATED, {"kind": MARK, "role": "viewer"}),
-        (Action.ACCESS_RULE_CREATED, {"kind": "group", "role": "owner"}),
+        *(
+            (Action.ACCESS_RULE_CREATED, {**_RULE, **wrong})
+            for wrong in ({"kind": MARK}, {"role": "owner"}, {"read_traces": MARK})
+        ),
+        (
+            Action.WORKFLOW_RESULT_ACCESS_CHANGED,
+            {"version_id": None, "old_access": None, "new_access": MARK},
+        ),
         (Action.USER_SIGNED_IN, {"email": MARK}),
         (Action.WORKER_REGION_CHANGED, {"cleared": MARK}),
         (Action.WORKER_REGION_CHANGED, {"cleared": 1}),

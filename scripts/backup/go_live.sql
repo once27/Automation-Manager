@@ -8,12 +8,14 @@
 -- connected to either. It takes over from the old one what a restore undoes and what
 -- cannot wait: revoked and expired secrets, how long screenshots are kept, because the
 -- API's clean-up deletes the objects for good, and who may log in: a disabled person
--- stays disabled, an access rule that was removed is removed, and every session ends. It
--- then checks that, and as its last step renames <live>_restored to <live>. Until then no
--- service finds its database.
+-- stays disabled, an access rule that was removed is removed, and every session ends. A
+-- workflow version whose results were restricted is restricted again; a mark is only ever
+-- added. It then checks that, and as its last step renames <live>_restored to <live>.
+-- Until then no service finds its database.
 --
 -- Without the old database, add -v old_is_lost=yes: every secret is revoked, every access
--- rule removed and every screenshot kept until an operator decides again.
+-- rule removed and every screenshot kept until an operator decides again. Which results
+-- were restricted since the backup cannot be known: restrict them before an API starts.
 --
 -- It stops at the first error with an exit code other than 0, and can be run again.
 \set ON_ERROR_STOP on
@@ -58,6 +60,14 @@ SELECT to_regclass('access_rules') IS NOT NULL AS has_login \gset
 \copy (SELECT id, tenant_id, created_at, NULL, NULL, role, status FROM users WHERE status <> 'active') TO 'barred_people'
 \copy (SELECT id FROM users WHERE false) TO 'access_rules'
 \endif
+-- A release before the mark has no restricted version.
+SELECT EXISTS (SELECT FROM pg_attribute WHERE attrelid = 'workflows'::regclass
+    AND attname = 'result_access' AND NOT attisdropped) AS has_marks \gset
+\if :has_marks
+\copy (SELECT id, result_access IS NOT DISTINCT FROM 'restricted' AS restricted, workflow_family_id FROM workflows) TO 'workflows'
+\else
+\copy (SELECT id, false, workflow_family_id FROM workflows) TO 'workflows'
+\endif
 
 \c :restored
 CREATE TEMP TABLE old_api_keys (id uuid PRIMARY KEY, revoked_at timestamptz, expires_at timestamptz);
@@ -67,12 +77,14 @@ CREATE TEMP TABLE old_artifacts (id uuid PRIMARY KEY, retention_until timestampt
 CREATE TEMP TABLE old_barred_people (id uuid PRIMARY KEY, tenant_id uuid, created_at timestamptz,
     oidc_issuer text, oidc_subject text, role text, status text);
 CREATE TEMP TABLE old_access_rules (id uuid PRIMARY KEY);
+CREATE TEMP TABLE old_workflows (id uuid PRIMARY KEY, restricted boolean, workflow_family_id uuid);
 \copy old_api_keys FROM 'api_keys'
 \copy old_worker_credentials FROM 'worker_credentials'
 \copy old_tenants FROM 'tenants'
 \copy old_artifacts FROM 'artifacts'
 \copy old_barred_people FROM 'barred_people'
 \copy old_access_rules FROM 'access_rules'
+\copy old_workflows FROM 'workflows'
 \cd /tmp
 \set removed `rm -r :lists`
 
@@ -123,6 +135,16 @@ WHERE oidc_subject IS NOT NULL
   AND id NOT IN (SELECT id FROM users)
   AND tenant_id IN (SELECT id FROM tenants)
 ON CONFLICT ON CONSTRAINT uq_users_tenant_oidc_identity DO UPDATE SET status = excluded.status;
+-- Whose results are restricted. A version that only the restored database has is
+-- restricted too, whatever it says, if the old one restricts any version of its workflow:
+-- nobody can tell what was decided about it, and an operator can open it again.
+CREATE TEMP VIEW to_restrict AS
+SELECT new.id FROM workflows AS new LEFT JOIN old_workflows AS old USING (id)
+WHERE new.result_access IS DISTINCT FROM 'restricted'
+  AND (old.restricted
+       OR old.id IS NULL AND new.workflow_family_id IN
+          (SELECT workflow_family_id FROM old_workflows WHERE restricted));
+UPDATE workflows SET result_access = 'restricted' WHERE id IN (SELECT id FROM to_restrict);
 
 -- Whatever way the values got here, or did not. Keep this check when the statements
 -- above are replaced by commands.
@@ -134,6 +156,7 @@ DECLARE
     sessions bigint;
     rules bigint;
     people bigint;
+    open_results bigint;
 BEGIN
     -- Tenants are never deleted, so another or an empty database is noticed here.
     SELECT count(*) INTO strangers FROM tenants
@@ -178,6 +201,11 @@ BEGIN
         RAISE EXCEPTION 'not put into service: % session(s) and % access rule(s) are left that the old database refuses, % disabled person(s) could log in',
             sessions, rules, people;
     END IF;
+    SELECT count(*) INTO open_results FROM to_restrict;
+    IF open_results > 0 THEN
+        RAISE EXCEPTION 'not put into service: the results of % workflow version(s) would be open that the old database restricts',
+            open_results;
+    END IF;
 END
 $check$;
 COMMIT;
@@ -186,7 +214,8 @@ SELECT (SELECT count(*) FROM old_api_keys WHERE revoked_at IS NOT NULL) AS keys_
        (SELECT count(*) FROM old_worker_credentials WHERE revoked_at IS NOT NULL) AS credentials_revoked_in_old,
        (SELECT count(*) FROM artifacts JOIN old_artifacts USING (id)) AS artifacts_in_both,
        (SELECT count(*) FROM old_barred_people) AS people_disabled_in_old,
-       (SELECT count(*) FROM access_rules) AS access_rules_kept;
+       (SELECT count(*) FROM access_rules) AS access_rules_kept,
+       (SELECT count(*) FROM workflows WHERE result_access = 'restricted') AS versions_restricted;
 
 \endif
 

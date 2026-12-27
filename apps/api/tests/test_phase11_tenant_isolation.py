@@ -186,6 +186,7 @@ CASES: dict[str, Case] = {
     ),
     "GET /api/v1/jobs/stats": Listed("job:read", ignore=("as_of",)),
     "GET /api/v1/jobs/{job_id}": Hidden("job:read"),
+    "GET /api/v1/jobs/{job_id}/result": Hidden("job:read"),
     "GET /api/v1/jobs/{job_id}/events": Hidden("job:read"),
     "GET /api/v1/jobs/{job_id}/attempts": Hidden("job:read"),
     "GET /api/v1/jobs/{job_id}/artifacts": Hidden("job:read"),

@@ -17,9 +17,9 @@ const formats = Object.fromEntries(Object.entries(contract.formats).map(([name, 
 /** What each role may do, as in the API's `scopes.py`. */
 export const ROLE_SCOPES = {
   viewer: ["workflow:read", "job:read", "worker:read"],
-  operator: ["workflow:read", "job:read", "worker:read", "job:write", "worker:write"],
+  operator: ["workflow:read", "job:read", "worker:read", "result:read", "job:write", "worker:write"],
   admin: [
-    "workflow:read", "job:read", "worker:read", "job:write", "worker:write",
+    "workflow:read", "job:read", "worker:read", "result:read", "job:write", "worker:write",
     "workflow:write", "worker:provision", "pool:write", "audit:read", "key:read", "key:write",
   ],
 };
