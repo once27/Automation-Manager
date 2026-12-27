@@ -71,6 +71,15 @@ with BrowserFleet(base_url="https://browserfleet.example.com", api_key=key) as c
         print(job.result)
 ```
 
+`job.result` is also `None` if your API key may not see it: then
+`job.result_withheld` is true. This happens when the workflow version is marked as
+restricted (`job.result_access == "restricted"`) and the key lacks the scope
+`result:read`. It is no error, so check it before you read `None` as "no result".
+A download link for a screenshot or trace of such a job raises an error with status
+403; `download_withheld` in the list of artifacts says so beforehand. An SDK from
+before these fields shows only `None`: upgrade your programs before a version is
+marked.
+
 A workflow is named with its version; there is no "latest". The shipped worker
 runs only `demo_extraction` 1.0.0, whose input needs an http(s) `url`.
 Registering another workflow with `client.workflows.create` does not give any

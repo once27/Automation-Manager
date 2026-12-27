@@ -65,6 +65,25 @@ def test_retry_safe_is_sent_only_when_asked_for_and_read_back() -> None:
     assert added.retry_safe is True
 
 
+def test_result_access_is_sent_only_when_given_and_read_back() -> None:
+    script = Script(
+        ok({**_family(), "versions": [_version()]}, 201),
+        ok({**_version("1.1.0"), "result_access": "restricted"}, 201),
+    )
+    client = make_client(script)
+
+    created = client.workflows.create("demo_extraction", "1.0.0", **_FIELDS)
+    added = client.workflows.add_version(
+        FAMILY, "1.1.0", result_access="restricted", **_FIELDS
+    )
+
+    first, second = (sent_body(request) for request in script.requests)
+    assert "result_access" not in first
+    assert second["result_access"] == "restricted"
+    assert created.versions[0].result_access is None  # an older server
+    assert added.result_access == "restricted"
+
+
 def test_create_add_version_list_and_get() -> None:
     script = Script(
         ok({**_family(), "versions": [_version()]}, 201),

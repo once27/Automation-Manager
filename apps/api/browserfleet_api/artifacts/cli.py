@@ -119,7 +119,8 @@ def _set_artifact_capture(args: argparse.Namespace) -> str:
         f"{'on' if previous else 'off'} -> {args.traces}\n"
     ) + (
         "A trace holds everything the browser saw and typed, passwords and cookies "
-        "included. Give trace:read only to keys that may see that."
+        "included. Give trace:read only to keys that may see that, and add-access-rule "
+        "--read-traces only to such people."
         if traces
         else "Traces that are already stored stay until they expire."
     )

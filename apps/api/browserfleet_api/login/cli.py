@@ -56,6 +56,14 @@ def add_login_commands(
         help="one person's fixed ID at the provider (sub), not the email address",
     )
     add.add_argument("--role", required=True, choices=tuple(ROLE_SCOPES))
+    add.add_argument(
+        "--read-traces",
+        action="store_true",
+        help=(
+            "also let them download Playwright traces, which hold everything the "
+            "browser saw and typed, passwords and cookies included; no role does"
+        ),
+    )
     add.set_defaults(run=_add_access_rule)
 
     rules = commands.add_parser(
@@ -98,6 +106,7 @@ def _add_access_rule(args: argparse.Namespace) -> str:
             kind=kind,
             value=args.subject if args.group is None else args.group,
             role=args.role,
+            read_traces=args.read_traces,
         )
         rule_id = rule.id
     if not added:
@@ -150,16 +159,20 @@ def _shown(value: str | None) -> str:
     return "-" if value is None else value.encode("unicode_escape").decode("ascii")
 
 
+def _role(of: AccessRule | User) -> str:
+    return f"{of.role} with traces" if of.read_traces else of.role
+
+
 def _rule_line(rule: AccessRule) -> str:
     return (
-        f"{rule.id}  {rule.role}  created {time_text(rule.created_at)}  "
+        f"{rule.id}  {_role(rule)}  created {time_text(rule.created_at)}  "
         f"{rule.kind} {_shown(rule.value)}"
     )
 
 
 def _user_line(user: User) -> str:
     return (
-        f"{user.id}  {user.status}  {user.role}  "
+        f"{user.id}  {user.status}  {_role(user)}  "
         f"last login {time_text(user.last_login_at)}  "
         f"subject {_shown(user.oidc_subject)}  email {_shown(user.email)}"
     )

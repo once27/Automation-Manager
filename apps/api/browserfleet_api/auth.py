@@ -58,7 +58,8 @@ class UserPrincipal:
     tenant_id: UUID
     user_id: UUID
     session_id: UUID
-    # Of their role at this request. A role nobody has given a meaning to has none.
+    # As at this request: of their role, and ``trace:read`` if a rule gave it. A role
+    # nobody has given a meaning to has none.
     scopes: frozenset[str]
     request_id: UUID | None = None
 
@@ -150,7 +151,7 @@ def _person(request: Request, token: str) -> UserPrincipal:
         tenant_id=found.tenant_id,
         user_id=found.user_id,
         session_id=found.session_id,
-        scopes=scopes_of_role(found.role),
+        scopes=scopes_of_person(found.role, read_traces=found.read_traces),
         request_id=as_uuid(getattr(request.state, "request_id", None)),
     )
 
@@ -207,14 +208,12 @@ def _key(request: Request, raw_key: str) -> APIKeyPrincipal:
     )
 
 
-def scopes_of_role(role: str) -> frozenset[str]:
+def scopes_of_person(role: str, *, read_traces: bool) -> frozenset[str]:
     """Empty for ``owner``, which the database allows and nothing gives."""
-    return frozenset(
-        scope
-        for name, scopes in ROLE_SCOPES.items()
-        if name == role
-        for scope in scopes
-    )
+    for name, scopes in ROLE_SCOPES.items():
+        if name == role:
+            return frozenset((*scopes, "trace:read") if read_traces else scopes)
+    return frozenset()
 
 
 def _require_scope(principal: Principal, scope: str) -> None:

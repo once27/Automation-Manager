@@ -5,12 +5,14 @@ it has approved itself, under the same name and version.
 """
 
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from browserfleet.jobs import page_params, resource_id
 from browserfleet.models import Page, Workflow, WorkflowDetail, WorkflowVersion
 from browserfleet.transport import Retry, Transport, encode_body, parse_body
+
+ResultAccess = Literal["job_readers", "restricted"]
 
 
 def _version_body(
@@ -20,6 +22,7 @@ def _version_body(
     checksum: str,
     config_schema: Mapping[str, Any] | None,
     retry_safe: bool,
+    result_access: ResultAccess | None,
 ) -> dict[str, Any]:
     body: dict[str, Any] = {
         "version": version,
@@ -32,6 +35,8 @@ def _version_body(
     # Left out when not asked for: an older server refuses fields it does not know.
     if retry_safe:
         body["retry_safe"] = True
+    if result_access is not None:
+        body["result_access"] = result_access
     return body
 
 
@@ -55,17 +60,27 @@ class Workflows:
         checksum: str,
         config_schema: Mapping[str, Any] | None = None,
         retry_safe: bool = False,
+        result_access: ResultAccess | None = None,
     ) -> WorkflowDetail:
         """Register a workflow family with its first version.
 
         ``retry_safe=True`` lets the server run a failed job of this version again
         by itself. Say so only if it is safe even when an earlier run did all or
         part of its work, or is still running. It cannot be changed afterwards.
+
+        ``result_access="restricted"`` keeps the results and screenshots of this
+        version from everybody without ``result:read``.
         """
         body = {
             "name": name,
             **_version_body(
-                version, package_ref, entrypoint, checksum, config_schema, retry_safe
+                version,
+                package_ref,
+                entrypoint,
+                checksum,
+                config_schema,
+                retry_safe,
+                result_access,
             ),
         }
         response = self._transport.request(
@@ -83,10 +98,21 @@ class Workflows:
         checksum: str,
         config_schema: Mapping[str, Any] | None = None,
         retry_safe: bool = False,
+        result_access: ResultAccess | None = None,
     ) -> WorkflowVersion:
-        """Add a version. ``retry_safe`` is as in ``create``."""
+        """Add a version. ``retry_safe`` and ``result_access`` are as in ``create``.
+
+        Without ``result_access``, it is restricted if another version of the workflow
+        is.
+        """
         body = _version_body(
-            version, package_ref, entrypoint, checksum, config_schema, retry_safe
+            version,
+            package_ref,
+            entrypoint,
+            checksum,
+            config_schema,
+            retry_safe,
+            result_access,
         )
         response = self._transport.request(
             "POST",

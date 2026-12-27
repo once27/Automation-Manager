@@ -21,7 +21,7 @@ from browserfleet_api.auth import (
     UserPrincipal,
     invalid_session,
     require_session,
-    scopes_of_role,
+    scopes_of_person,
 )
 from browserfleet_api.errors import APIError
 from browserfleet_api.login.access import log_in
@@ -239,7 +239,7 @@ def get_session(request: Request, person: Person) -> SessionResponse:
             id=person.tenant_id, slug=found.tenant_slug, name=found.tenant_name
         ),
         role=found.role,
-        scopes=sorted(scopes_of_role(found.role)),
+        scopes=sorted(scopes_of_person(found.role, read_traces=found.read_traces)),
         expires_at=found.expires_at,
         other_tenants=[
             OtherTenantResponse(slug=other.slug, name=other.name)

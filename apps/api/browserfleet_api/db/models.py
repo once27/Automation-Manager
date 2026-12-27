@@ -96,6 +96,10 @@ class User(UUIDPrimaryKey, CreatedAt, Base):
     email: Mapped[str | None] = mapped_column(String(320))
     # As of the last login. ``owner`` is given by nothing and allows nothing yet.
     role: Mapped[str] = mapped_column(String(30), nullable=False)
+    # As of the last login: whether a rule gives ``trace:read`` beside the role.
+    read_traces: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
     status: Mapped[str] = mapped_column(
         String(30), nullable=False, server_default="active"
     )
@@ -123,6 +127,10 @@ class AccessRule(UUIDPrimaryKey, CreatedAt, Base):
     # A value of the groups claim, or one person's ``sub``; compared exactly.
     value: Mapped[str] = mapped_column(String(255), nullable=False)
     role: Mapped[str] = mapped_column(String(30), nullable=False)
+    # Also gives ``trace:read``, which no role has.
+    read_traces: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
 
 
 class UserSession(UUIDPrimaryKey, CreatedAt, Base):
@@ -364,6 +372,10 @@ class Workflow(UUIDPrimaryKey, CreatedAt, Base):
             ondelete="RESTRICT",
             name="fk_workflows_tenant_family",
         ),
+        CheckConstraint(
+            "result_access IN ('job_readers', 'restricted')",
+            name="ck_workflows_result_access",
+        ),
     )
 
     tenant_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
@@ -384,6 +396,8 @@ class Workflow(UUIDPrimaryKey, CreatedAt, Base):
     retry_safe: Mapped[bool] = mapped_column(
         Boolean, nullable=False, server_default=text("false")
     )
+    # Who may see its results (``result_access.py``). Null: nobody has said.
+    result_access: Mapped[str | None] = mapped_column(String(30))
 
 
 class Job(UUIDPrimaryKey, CreatedUpdatedAt, Base):
