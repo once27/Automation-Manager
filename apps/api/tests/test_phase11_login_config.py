@@ -129,6 +129,22 @@ def test_http_is_accepted_for_this_machine(environ: dict[str, str], host: str) -
     assert settings is not None and settings.plain_http
 
 
+@pytest.mark.parametrize(
+    "issuer",
+    ["http://127.0.0.1:9400", "http://LOCALHOST:9400", "https://[::1]:9400/realm"],
+)
+def test_a_provider_on_this_machine_needs_a_dashboard_on_it(
+    environ: dict[str, str], issuer: str
+) -> None:
+    environ[ISSUER_ENV] = issuer
+
+    with pytest.raises(LoginConfigError, match="could not reach the login page"):
+        load_login_settings(environ)
+
+    environ[DASHBOARD_URL_ENV] = "http://localhost:3000"
+    assert load_login_settings(environ) is not None
+
+
 def test_the_dashboard_address_has_no_path(environ: dict[str, str]) -> None:
     environ[DASHBOARD_URL_ENV] = "https://fleet.example.com/dashboard"
 

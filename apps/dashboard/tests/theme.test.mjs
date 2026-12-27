@@ -193,12 +193,12 @@ test("the stylesheet imports only Tailwind, has no default palette and loads not
   }
 });
 
-test("only the four known files are client components, and the two display ones take no props", () => {
+test("only the five known files are client components, and the two display ones take no props", () => {
   const clients = sourceFiles(appRoot)
     .filter((file) => /^\s*["']use client["']/m.test(readFileSync(file, "utf8")))
     .map((file) => relative(appRoot, file).replaceAll("\\", "/"))
     .sort();
-  assert.deepEqual(clients, ["components/main-nav.tsx", "components/theme-toggle.tsx", "error.tsx", "refresh.tsx"]);
+  assert.deepEqual(clients, ["components/actions.tsx", "components/main-nav.tsx", "components/theme-toggle.tsx", "error.tsx", "refresh.tsx"]);
   assert.match(readFileSync(join(appRoot, "components/main-nav.tsx"), "utf8"), /export function MainNav\(\)/);
   assert.match(readFileSync(join(appRoot, "components/theme-toggle.tsx"), "utf8"), /export function ThemeToggle\(\)/);
   const layout = readFileSync(join(appRoot, "layout.tsx"), "utf8");

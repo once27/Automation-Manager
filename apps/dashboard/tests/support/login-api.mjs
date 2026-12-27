@@ -14,6 +14,14 @@ export const PROVIDER = "https://login.example";
 const oneTime = () => randomBytes(32).toString("base64url");
 const formats = Object.fromEntries(Object.entries(contract.formats).map(([name, form]) => [name, new RegExp(form)]));
 
+/** What each role may do, as in the API's `scopes.py`. */
+export const ROLE_SCOPES = {
+  viewer: ["workflow:read", "job:read", "worker:read"],
+  operator: ["workflow:read", "job:read", "worker:read", "result:read", "job:write", "worker:write"],
+};
+const CHANGE = /^\/api\/v1\/workers\/([^/]+)\/(drain|enable|disable)$/;
+const JOB_CHANGE = /^\/api\/v1\/jobs\/([^/]+)\/(cancel|retry)$/;
+
 /** The answer the contract gives for an error code. */
 export function contractError(code, requestId = randomUUID()) {
   const { status, details } = contract.errors[code];
@@ -47,6 +55,7 @@ function checkBody(route, text) {
 /**
  * `state.people` maps what the provider's code stands for to a person: `{ email, subject, role, tenants }`, the first
  * tenant being the usual one. `state.fail` maps a route name to a function whose answer, or promise of one, is sent instead.
+ * `state.fail.change` is asked before a worker or a job is changed; undefined lets it happen.
  * A code works once and only with the nonce and verifier of the start that `state.starts` recorded last or before.
  */
 export async function startLoginApi() {
@@ -80,6 +89,48 @@ export async function startLoginApi() {
     return answer("complete", { session_token });
   }
 
+  /** Drain, enable and disable as the API does them. `state.fail.change` is asked first. */
+  function changeWorker(url, person, tenant) {
+    const failed = state.fail.change?.(url);
+    if (failed !== undefined) return failed;
+    const error = (status, code) => ({ status, body: { error: { code, message: "API-MESSAGE-NOT-SHOWN" } } });
+    if (!ROLE_SCOPES[person.role].includes("worker:write")) return error(403, "INSUFFICIENT_SCOPE");
+    const [, id, action] = CHANGE.exec(url.pathname);
+    const worker = state.tenants[tenant].handler.data.workers.find((item) => item.id === id);
+    if (!worker || (action === "drain" && worker.status === "DISABLED")) return error(404, "WORKER_NOT_FOUND");
+    worker.status = { drain: "DRAINING", enable: "OFFLINE", disable: "DISABLED" }[action];
+    return action === "drain" ? { body: worker } : { status: 204, body: null };
+  }
+
+  /** Cancel and retry as the API does them, in its order. The other 409 answers come from `state.fail.change`. */
+  function changeJob(url, person, tenant, ifMatch) {
+    const failed = state.fail.change?.(url);
+    if (failed !== undefined) return failed;
+    const error = (status, code) => ({ status, body: { error: { code, message: "API-MESSAGE-NOT-SHOWN" } } });
+    if (!ROLE_SCOPES[person.role].includes("job:write")) return error(403, "INSUFFICIENT_SCOPE");
+    if (ifMatch === undefined) return error(428, "PRECONDITION_REQUIRED");
+    if (!/^"[1-9]\d{0,18}"$/.test(ifMatch)) return error(400, "INVALID_IF_MATCH");
+    const [, id, action] = JOB_CHANGE.exec(url.pathname);
+    const { data } = state.tenants[tenant].handler;
+    const detail = data.jobDetail;
+    if (detail.id !== id) return error(404, "JOB_NOT_FOUND");
+    if (ifMatch !== `"${detail.version}"`) return error(412, "JOB_VERSION_MISMATCH");
+    const ended = ["SUCCEEDED", "FAILED", "TIMED_OUT", "CANCELLED"].includes(detail.status);
+    if (action === "cancel") {
+      if (["CANCEL_REQUESTED", "CANCELLED"].includes(detail.status)) return { body: detail };
+      if (ended) return error(409, "JOB_TERMINAL");
+      detail.status = ["QUEUED", "RETRY_PENDING"].includes(detail.status) ? "CANCELLED" : "CANCEL_REQUESTED";
+    } else {
+      if (!["FAILED", "TIMED_OUT"].includes(detail.status)) return error(409, ended ? "JOB_TERMINAL" : "INVALID_JOB_TRANSITION");
+      const confirmed = url.searchParams.get("confirm_unknown_outcome") === "true";
+      if (!confirmed && data.attempts.at(-1)?.outcome_unknown) return error(409, "OUTCOME_UNKNOWN");
+      detail.status = "QUEUED";
+      detail.max_attempts += 1;
+    }
+    detail.version += 1;
+    return { status: 202, headers: { ETag: `"${detail.version}"` }, body: detail };
+  }
+
   function handle(url, request, body) {
     const route = Object.keys(contract.routes).find(
       (name) => contract.routes[name].path === url.pathname && contract.routes[name].method === request.method,
@@ -88,6 +139,8 @@ export async function startLoginApi() {
       const wrong = checkBody(route, body);
       if (wrong) state.violations.push(wrong);
       if (body && request.headers["content-type"] !== "application/json") state.violations.push(`${route}: not sent as JSON`);
+    } else if (request.method === "POST" && (CHANGE.test(url.pathname) || JOB_CHANGE.test(url.pathname))) {
+      if (body !== "") state.violations.push(`${url.pathname}: a body was sent`);
     } else if (request.method !== "GET") state.violations.push(`${request.method} ${url.pathname}`);
 
     if (route === "start" || route === "complete") {
@@ -115,10 +168,15 @@ export async function startLoginApi() {
         user: { ...example.user, email: person.email, subject: person.subject },
         tenant: { ...example.tenant, slug: tenant, name: state.tenants[tenant].name },
         role: person.role,
+        scopes: ROLE_SCOPES[person.role],
         other_tenants: person.tenants
           .filter((slug) => slug !== tenant)
           .map((slug) => ({ slug, name: state.tenants[slug].name })),
       });
+    }
+    if (request.method === "POST") {
+      if (JOB_CHANGE.test(url.pathname)) return changeJob(url, person, tenant, request.headers["if-match"]);
+      return changeWorker(url, person, tenant);
     }
     return state.fail.data?.(url) ?? state.tenants[tenant].handler(url) ?? { status: 404, body: { error: { code: "NOT_FOUND" } } };
   }
@@ -127,7 +185,14 @@ export async function startLoginApi() {
     let body = "";
     for await (const chunk of request.setEncoding("utf8")) body += chunk;
     const url = new URL(request.url ?? "/", "http://fake");
-    state.requests.push({ method: request.method, path: url.pathname, authorization: request.headers.authorization, body });
+    state.requests.push({
+      method: request.method,
+      path: url.pathname,
+      search: url.search,
+      authorization: request.headers.authorization,
+      ifMatch: request.headers["if-match"],
+      body,
+    });
     let result;
     try {
       result = await handle(url, request, body);
@@ -173,11 +238,12 @@ export function openBrowser(ask, base, origin) {
     else jar.set(name, { value: pair.slice(pair.indexOf("=") + 1), flags });
   }
 
-  async function send(path, { method = "GET", headers = {}, from = origin, dest = "document" } = {}) {
+  async function send(path, { method = "GET", headers = {}, from = origin, dest = "document", body } = {}) {
     const cookies = [...jar].map(([name, { value }]) => `${name}=${value}`).join("; ");
     const response = await ask(base, path, {
       host,
       method,
+      body,
       headers: {
         ...(dest === null ? {} : { "Sec-Fetch-Dest": dest }),
         ...(cookies ? { Cookie: cookies } : {}),

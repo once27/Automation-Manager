@@ -7,11 +7,12 @@ import { NewestFailures } from "./components/newest-failures";
 import { ProblemPanel } from "./components/problem";
 import { RightNow } from "./components/right-now";
 import { Card } from "./components/ui/card";
+import { WentOffline } from "./components/went-offline";
 import { apiGet, type ApiResult } from "./lib/api";
 import { isOff, isOnline, isSilent, reasonCounts } from "./lib/fleet";
-import { countByStatus, currentTimeMs, heartbeat, isUuid, label, secondsBetween, whole } from "./lib/format";
+import { countByStatus, currentTimeMs, heartbeat, isUuid, label, secondsBetween, secondsSince, whole } from "./lib/format";
 import { parseJobPage, parseJobStats, parseWorkerPage } from "./lib/guards";
-import { NEWEST_FAILURES, headline, needsALook, newestOf } from "./lib/overview";
+import { NEWEST_FAILURES, headline, needsALook, newestOf, wentOffline } from "./lib/overview";
 import { WORKER_STATUSES, type JobStats, type JobSummary } from "./lib/types";
 
 // The root layout's title template does not apply to a page in the same segment, so the full title is given.
@@ -77,19 +78,29 @@ export default async function OverviewPage() {
   const silent = fleet.filter((entry) => entry.silent).length;
   const { counts, other } = countByStatus(workers.data.items, WORKER_STATUSES);
 
+  const listed = fleet.map(({ worker, beat, silent }) => ({
+    name: label(worker.name, worker.id),
+    href: isUuid(worker.id) ? `/workers/${worker.id}` : "/workers",
+    status: worker.status,
+    silent,
+    seen: beat.valid ? beat.text : null,
+    active_jobs: worker.active_jobs,
+  }));
   const looks = needsALook({
-    workers: fleet.map(({ worker, beat, silent }) => ({
-      name: label(worker.name, worker.id),
-      href: isUuid(worker.id) ? `/workers/${worker.id}` : "/workers",
-      status: worker.status,
-      silent,
-      seen: beat.valid ? beat.text : null,
-      active_jobs: worker.active_jobs,
-    })),
+    workers: listed,
     online: capped ? null : fleet.some(({ worker }) => isOnline(worker.status)),
     waiting: jobs ? jobs.by_status.QUEUED : oldest ? null : 0,
     lastHour: jobs && jobs.last_hour,
   });
+  const gone = wentOffline(
+    fleet.map(({ worker, beat }, index) => ({
+      ...listed[index],
+      id: worker.id,
+      seen: beat.text,
+      age: secondsSince(worker.last_heartbeat_at, now),
+      stale: beat.stale,
+    })),
+  );
   const problem = failuresProblem(failures);
 
   return (
@@ -110,13 +121,14 @@ export default async function OverviewPage() {
       {looks.length === 0 && jobs && !capped ? (
         <p className="note" data-testid="looked-at">
           Checked: workers that have gone quiet or report an error, jobs that wait while no worker is online, and the
-          failures of the last hour. A worker that is offline, or draining without jobs, is not counted: it may have been
-          stopped on purpose.
+          failures of the last hour. A worker that goes offline is listed on this page for 24 hours but not counted: it may
+          have been stopped on purpose.
         </p>
       ) : null}
 
       <div className="stack">
         {looks.length > 0 ? <NeedsALook looks={looks} /> : null}
+        {gone.length > 0 ? <WentOffline workers={gone} capped={capped} /> : null}
         <RightNow
           counts={jobs && jobs.by_status}
           other={jobs ? jobs.other : 0}

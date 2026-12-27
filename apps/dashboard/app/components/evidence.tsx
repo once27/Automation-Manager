@@ -1,11 +1,13 @@
 import type { ReactNode } from "react";
-import { fileKind, type FileKind } from "../lib/files";
+import { FILE_PROBLEMS, fileKind, traceRefused, type FileKind } from "../lib/files";
 import { formatBytes, isUuid } from "../lib/format";
 import type { JobArtifact, JobAttempt } from "../lib/types";
+import { cn } from "../lib/utils";
 import { buttonVariants } from "./ui/button";
 import { Card } from "./ui/card";
 
-// Every link here is a plain <a>, never <Link>: opening a file writes an audit entry, so nothing may be fetched ahead.
+// Every link here is a plain <a>, never <Link>: opening a file writes an audit entry, and a result is loaded only when
+// somebody asks for it, so nothing may be fetched ahead.
 
 /** A stored file with the attempt that left it, if that is known, in place of the attempt's id. */
 export type FileOfJob = Omit<JobArtifact, "attempt_id"> & { attempt: Pick<JobAttempt, "attempt_number" | "status"> | null };
@@ -27,9 +29,14 @@ export function openPath(jobId: string, artifact: FileOfJob): { href: string; te
   return { href: filePath(jobId, artifact), text: kind === "trace" ? "Download" : "Open" };
 }
 
-function FileRow({ title, note, children }: Readonly<{ title: string; note: ReactNode; children: ReactNode }>) {
+function FileRow({
+  title,
+  note,
+  className,
+  children,
+}: Readonly<{ title: string; note: ReactNode; className?: string; children: ReactNode }>) {
   return (
-    <div className="file">
+    <div className={cn("file", className)}>
       <div>
         <b>{title}</b>
         <span className="sub">{note}</span>
@@ -40,12 +47,15 @@ function FileRow({ title, note, children }: Readonly<{ title: string; note: Reac
 }
 
 /**
- * The newest screenshot, log and recording of a job. The screenshot of a failed job is in view, any other one is
- * fetched when its part is opened. React keeps the <img> when the page refreshes itself, so it is fetched once.
+ * The way to the result, and the newest screenshot, log and recording of a job. The screenshot of a failed job is in
+ * view, any other one is fetched when its part is opened. React keeps the <img> when the page refreshes itself, so it
+ * is fetched once. A file that the API keeps from the reader is explained, and never asked for.
  */
 export function Evidence({
   jobId,
   files: stored,
+  result,
+  restricted,
   severalAttempts,
   failed,
   over,
@@ -53,6 +63,10 @@ export function Evidence({
   jobId: string;
   /** Null when they could not be loaded. */
   files: FileOfJob[] | null;
+  /** Null when there is nothing to say about a result. */
+  result: { note: string; open: boolean } | null;
+  /** Whether the results of the job's workflow version are restricted. */
+  restricted: boolean;
   severalAttempts: boolean;
   failed: boolean;
   over: boolean;
@@ -68,7 +82,7 @@ export function Evidence({
   const join = (...parts: Array<string | null>) => parts.filter((part) => part !== null).join(" · ");
 
   let picture: ReactNode = null;
-  if (screenshot) {
+  if (screenshot && !screenshot.download_withheld) {
     const source = screenshot.attempt;
     const number = source?.attempt_number ?? null;
     const moment =
@@ -100,40 +114,62 @@ export function Evidence({
 
   let nothing = "No screenshot is stored.";
   if (stored === null) nothing = "The files could not be loaded.";
+  else if (screenshot) nothing = FILE_PROBLEMS.restricted;
   else if (!over) nothing = "Files arrive when a run ends.";
 
   return (
     <Card>
       <div className="head">
-        <h2>{failed ? "What the browser showed" : "Files"}</h2>
-        {failed && screenshot ? (
+        <h2>{failed ? "What the browser showed" : result ? "Result and files" : "Files"}</h2>
+        {failed && screenshot && picture !== null ? (
           <a className={buttonVariants()} href={filePath(jobId, screenshot)}>
             Open full size
           </a>
         ) : null}
       </div>
+      {result ? (
+        <FileRow title="Result" note={<span data-testid="result-note">{result.note}</span>} className="border-t-0 pt-0">
+          {result.open ? (
+            <a className={buttonVariants()} href={`/jobs/${jobId}/result`}>
+              Show the result
+            </a>
+          ) : null}
+        </FileRow>
+      ) : null}
       {picture}
-      {picture === null ? <p className="muted">{nothing}</p> : null}
+      {picture === null ? (
+        <p className="muted" data-testid="no-picture">
+          {nothing}
+        </p>
+      ) : null}
       {log ? (
-        <FileRow title="Log of the run" note={join("readable here", of(log))}>
-          <a className={buttonVariants()} href={`/jobs/${jobId}/log/${log.id}`}>
-            Read the log
-          </a>
+        <FileRow title="Log of the run" note={log.download_withheld ? "Your access does not include it." : join("readable here", of(log))}>
+          {log.download_withheld ? null : (
+            <a className={buttonVariants()} href={`/jobs/${jobId}/log/${log.id}`}>
+              Read the log
+            </a>
+          )}
         </FileRow>
       ) : null}
       {trace ? (
         <FileRow
           title="Recording (Playwright trace)"
           note={
-            <>
-              {join(size(trace), of(trace))}. Can hold passwords and cookies, so it needs a permission of its own. Opens on
-              your own PC: <code>playwright show-trace</code>
-            </>
+            trace.download_withheld ? (
+              <span data-testid="trace-refused">{traceRefused(restricted)}</span>
+            ) : (
+              <>
+                {join(size(trace), of(trace))}. Can hold passwords and cookies, so it needs a permission of its own. Opens on
+                your own PC: <code>playwright show-trace</code>
+              </>
+            )
           }
         >
-          <a className={buttonVariants()} href={filePath(jobId, trace)}>
-            Download
-          </a>
+          {trace.download_withheld ? null : (
+            <a className={buttonVariants()} href={filePath(jobId, trace)}>
+              Download
+            </a>
+          )}
         </FileRow>
       ) : null}
     </Card>

@@ -154,6 +154,7 @@
   }
   a:focus-visible,
   button:focus-visible,
+  input:focus-visible,
   summary:focus-visible,
   [tabindex]:focus-visible {
     outline: 3px solid var(--accent);
@@ -829,6 +830,52 @@
   }
   .tech > summary {
     font-weight: 600;
+  }
+
+  /* Buttons that change something, the question they ask first, and what came of it */
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 12px;
+  }
+  .actions:empty {
+    display: none;
+  }
+  .actions [aria-disabled="true"] {
+    opacity: 0.6;
+    cursor: default;
+  }
+  .question {
+    display: grid;
+    gap: 8px;
+    flex-basis: 100%; /* A row of its own. A max-width here would let it move up beside the buttons. */
+    padding: 16px;
+    border: 1px solid var(--control);
+    border-radius: 14px;
+    background: var(--card);
+  }
+  .question p {
+    max-width: 44rem;
+  }
+  .tick {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    max-width: 44rem;
+  }
+  .tick input {
+    flex: none;
+    accent-color: var(--accent);
+  }
+  .answers {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 4px;
+  }
+  .outcome {
+    flex-basis: 100%;
   }
 
   /* A job's files, and its log */

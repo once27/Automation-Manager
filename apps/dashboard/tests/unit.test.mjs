@@ -50,7 +50,9 @@ import {
   parseAttemptPage,
   parseEventPage,
   parseJob,
+  parseJobDetail,
   parseJobPage,
+  parseJobResult,
   parseJobStats,
   parsePool,
   parseWorker,
@@ -61,9 +63,14 @@ import {
 import { REFRESH_INTERVAL_MS, createRefresher, refreshesItself, startAutoRefresh } from "../app/lib/refresh-logic.ts";
 import { MAX_CHARACTERS, MAX_LINES, readLog } from "../app/lib/job-log.ts";
 import { headline, needsALook, newestOf } from "../app/lib/overview.ts";
+import { OFFLINE_SECONDS, wentOffline } from "../app/lib/overview.ts";
+import { parseTenantSettings } from "../app/lib/guards.ts";
+import { readSettings } from "../app/lib/settings.ts";
+import { MAX_CHARACTERS as MAX_RESULT_CHARACTERS, MAX_VALUES, readResult, resultRow, withoutValues } from "../app/lib/result.ts";
 import { ERROR_SENTENCES, listedReason, ranSeconds, tellStory } from "../app/lib/story.ts";
 import { JOB_STATES, WORKER_STATUSES } from "../app/lib/types.ts";
 import { jobStats } from "./support/fake-api.mjs";
+import { tenantSettings } from "./support/fake-api.mjs";
 
 const NOW = Date.parse("2026-12-15T12:00:00Z");
 const ago = (seconds) => new Date(NOW - seconds * 1000).toISOString();
@@ -188,6 +195,86 @@ test("parseJob keeps only the displayed fields", () => {
   assert.equal(JSON.stringify(job).includes("SECRET"), false);
 });
 
+test("a job's detail says who may see its result, and never holds the result", () => {
+  const detail = (changes) => {
+    const { result_access, result_withheld } = parseJobDetail(jobRaw(changes));
+    return [result_access, result_withheld];
+  };
+  assert.deepEqual(detail({}), [null, false], "an older API");
+  assert.deepEqual(detail({ result_access: null, result_withheld: false }), ["not_said", false]);
+  assert.deepEqual(detail({ result_access: "restricted", result_withheld: true }), ["restricted", true]);
+  assert.deepEqual(detail({ result_access: "job_readers", result_withheld: "yes" }), ["job_readers", false]);
+  for (const odd of ["Restricted", "", 1, {}, []]) assert.equal(detail({ result_access: odd })[0], "other");
+  assert.equal(JSON.stringify(parseJobDetail(jobRaw({ result_access: "job_readers" }))).includes("SECRET"), false);
+  assert.equal(parseJobDetail({ result_access: null }), undefined);
+});
+
+const resultRaw = (changes = {}) => ({
+  job_id: "j1", status: "SUCCEEDED", result: { a: "SECRET" }, result_withheld: false, result_access: "job_readers", ...changes,
+});
+
+test("a result is kept only when somebody has said who may see it", () => {
+  for (const access of ["job_readers", "restricted", "brand_new"]) {
+    assert.deepEqual(parseJobResult(resultRaw({ result_access: access })).values, { a: "SECRET" }, access);
+  }
+  for (const changes of [{ result_access: null }, { result_access: undefined }, { result_withheld: true }]) {
+    const found = parseJobResult(resultRaw(changes));
+    assert.deepEqual([found.exists, found.values], [true, null]);
+    assert.equal(JSON.stringify(found).includes("SECRET"), false);
+  }
+  assert.deepEqual(parseJobResult(resultRaw({ result: null })), {
+    status: "SUCCEEDED", result_access: "job_readers", withheld: false, exists: false, values: null,
+  });
+  for (const wrong of [null, [], resultRaw({ result: [1] }), resultRaw({ result: "x" }), resultRaw({ result: undefined }), resultRaw({ result_withheld: undefined })]) {
+    assert.equal(parseJobResult(wrong), undefined);
+  }
+});
+
+test("a kind of access this dashboard does not know is not called restricted", () => {
+  const { note, open } = resultRow({ status: "SUCCEEDED", result_access: "other", result_withheld: false });
+  assert.deepEqual([note, open], ["What the workflow returned.", true]);
+  assert.equal(withoutValues(parseJobResult(resultRaw({ result_access: "brand_new" })), true), null, "what the API gives is shown");
+});
+
+test("a job without a result says why, and claims nothing about a state it does not know", () => {
+  const told = (status) => {
+    const { told: first, lead } = withoutValues(parseJobResult(resultRaw({ status, result: null })), true);
+    return `${first} ${lead ?? ""}`.trim();
+  };
+  const ended = { FAILED: "it failed", TIMED_OUT: "it ran out of time", CANCELLED: "it was cancelled" };
+  for (const state of JOB_STATES) {
+    if (state === "SUCCEEDED") assert.equal(told(state), "The job succeeded, but no result is stored for it.");
+    else if (state in ended) assert(told(state).startsWith(`This job has no result, because ${ended[state]}.`), state);
+    else assert.match(told(state), /^There is no result yet\. The job is still [a-z ]+\.$/, state);
+  }
+  for (const odd of [null, "toString", "BRAND_NEW"]) assert.match(told(odd), /does not know the state/);
+});
+
+test("a result is read as text, cut where it is too much, and warns of numbers that were rounded", () => {
+  const read = (values) => readResult(values).shown;
+  const one = (value) => read({ v: value })[0];
+  assert.deepEqual(one("a <b>"), { name: "v", text: "a <b>", json: false, cut: false, rounded: false });
+  assert.deepEqual([null, "", 0, false].map((value) => one(value).text), [null, "", "0", "false"]);
+  assert.deepEqual([one([1]).text, one([1]).json], ["[\n  1\n]", true]);
+  assert.deepEqual(read(JSON.parse('{"__proto__": 1, "constructor": 2}')).map(({ name, text }) => [name, text]), [
+    ["__proto__", "1"],
+    ["constructor", "2"],
+  ]);
+
+  const exact = "y".repeat(MAX_RESULT_CHARACTERS);
+  assert.deepEqual([one(exact).text, one(exact).cut], [exact, false]);
+  assert.deepEqual([one(`${exact}z`).text, one(`${exact}z`).cut], [exact, true]);
+  assert.equal(one(`${exact.slice(1)}\u{1F600}`).text, exact.slice(1), "no half of a character is left");
+
+  const many = Object.fromEntries(Array.from({ length: MAX_VALUES + 1 }, (_, index) => [`n${index}`, index]));
+  assert.deepEqual([readResult(many).shown.length, readResult(many).total], [MAX_VALUES, MAX_VALUES + 1]);
+
+  for (const number of ["9007199254740993", "-9007199254740993", "[{\"a\": 12345678901234567890}]"]) {
+    assert.equal(one(JSON.parse(number)).rounded, true, number);
+  }
+  for (const fine of [9007199254740991, 1.5, "9007199254740993"]) assert.equal(one(fine).rounded, false, String(fine));
+});
+
 test("parseJob coerces surprising values and never lets an object through", () => {
   const job = parseJob(
     jobRaw({ version: { evil: 1 }, workflow_name: ["a"], attempt_count: null, status: 7, max_attempts: "3" }),
@@ -223,7 +310,7 @@ test("workflow flags stay unknown unless they are booleans, and hidden version f
     versions: [{ id: "v1", version: "1.0.0", enabled: true, package_ref: "p", entrypoint: "e", checksum: "c", config_schema: {} }],
   });
   assert.deepEqual(detail?.versions, [
-    { id: "v1", version: "1.0.0", enabled: true, retry_safe: null, created_at: null },
+    { id: "v1", version: "1.0.0", enabled: true, retry_safe: null, result_access: null, created_at: null },
   ]);
   assert.equal(parseWorkflowDetail({ id: "f1" }), undefined, "no versions list");
   assert.equal(parseWorkflowDetail({ id: "f1", versions: [{}] }), undefined, "a version without an id");
@@ -1122,9 +1209,10 @@ test("an artifact keeps only its attempt, type, size, checksum and time", () => 
     items: [{ id: "a", artifact_type: "screenshot", size_bytes: 5, checksum: "c", created_at: "t", content_type: "image/png", object_key: "k", url: "u", attempt_id: "x" }],
   });
   assert.deepEqual(page?.items, [
-    { id: "a", attempt_id: "x", artifact_type: "screenshot", size_bytes: 5, checksum: "c", created_at: "t" },
+    { id: "a", attempt_id: "x", artifact_type: "screenshot", size_bytes: 5, checksum: "c", created_at: "t", download_withheld: false },
   ]);
   assert.equal(parseArtifactPage({ items: [{ id: "a", size_bytes: "5", checksum: {} }] })?.items[0].size_bytes, null);
+  assert.equal(parseArtifactPage({ items: [{ id: "a", download_withheld: true }] })?.items[0].download_withheld, true);
   assert.equal(parseArtifactPage({ items: "wrong" }), undefined);
 });
 
@@ -1214,9 +1302,9 @@ test("a log that is broken, hostile or huge is still only text", () => {
   assert.deepEqual(readLog("", String), { lines: [], more: 0 });
 });
 
-test("the login page and a log do not refresh themselves", () => {
-  assert.deepEqual(["/login", "/jobs/j/log/a"].map(refreshesItself), [false, false]);
-  assert.deepEqual(["/", "/jobs", "/jobs/j", "/workers/log"].map(refreshesItself), [true, true, true, true]);
+test("the login page, a log and a result do not refresh themselves", () => {
+  assert.deepEqual(["/login", "/jobs/j/log/a", "/jobs/j/result"].map(refreshesItself), [false, false, false]);
+  assert.deepEqual(["/", "/jobs", "/jobs/j", "/workers/log", "/jobs/result"].map(refreshesItself), [true, true, true, true, true]);
 });
 
 test("an attempt's duration needs both times, in order", () => {
@@ -1468,4 +1556,64 @@ test("a chart without a reading has no line, one gap and no numbers, and a value
   assert.equal(empty.numbers, null);
   const high = usageChart(history([bucketAt(10)]), () => ({ average: 9, highest: 9 }), 4);
   assert.equal(high.average, "M595.8 0.0L600.0 0.0");
+});
+
+test("a worker went offline in the last 24 hours only if it is off now and was heard from in that time", () => {
+  const gone = (change) => wentOffline([{ status: "OFFLINE", age: 7200, stale: true, silent: false, ...change }]).length;
+  assert.equal(OFFLINE_SECONDS, 86400);
+  assert.equal(gone({}), 1);
+  assert.equal(gone({ age: 5, stale: false }), 1, "it said goodbye a moment ago");
+  assert.equal(gone({ age: 86400 }), 1);
+  assert.equal(gone({ age: 86401 }), 0);
+  assert.equal(gone({ age: null }), 0, "never heard from, or at a time that cannot be read");
+  assert.equal(gone({ status: "DRAINING" }), 1, "drained, then stopped");
+  assert.equal(gone({ status: "DRAINING", age: 5, stale: false }), 0, "still draining");
+  assert.equal(gone({ status: "DRAINING", silent: true }), 0, "it holds jobs, so it needs a look");
+  for (const status of WORKER_STATUSES.filter((name) => name !== "OFFLINE" && name !== "DRAINING")) {
+    assert.equal(gone({ status }), 0, status);
+  }
+  for (const status of [null, "BRAND_NEW"]) assert.equal(gone({ status }), 0, String(status));
+  const all = [300, 5, 7200].map((age) => ({ status: "OFFLINE", age, stale: age > 60, silent: false }));
+  assert.deepEqual(wentOffline(all).map(({ age }) => age), [5, 300, 7200], "the latest first");
+});
+
+test("settings that are missing or odd are invalid, never no limit or for ever", () => {
+  const good = tenantSettings();
+  assert.deepEqual(parseTenantSettings({ ...good, secret: "x" }), good, "only the known fields are copied");
+  const kept = (days, source) => ({ artifact_retention: { days, source } });
+  for (const [days, source] of [[1, "tenant"], [null, "forever"], [null, "default"], [30, "default"]]) {
+    assert(parseTenantSettings(tenantSettings(kept(days, source))), `${days} ${source}`);
+  }
+  assert(parseTenantSettings(tenantSettings({ max_concurrent_jobs: null })));
+  for (const odd of [
+    null,
+    [],
+    {},
+    ...[undefined, 0, -1, 1.5, "10", true].map((max_concurrent_jobs) => tenantSettings({ max_concurrent_jobs })),
+    ...[[undefined, "default"], [0, "tenant"], ["30", "tenant"], [30, "BRAND_NEW"], [30, undefined], [null, "tenant"], [30, "forever"]].map(
+      (pair) => tenantSettings(kept(...pair)),
+    ),
+    tenantSettings({ artifact_retention: null }),
+    ...[null, { allowed: "true", max_days: 7 }, { allowed: true }, { allowed: true, max_days: null }, { max_days: 7 }].map((traces) =>
+      tenantSettings({ traces }),
+    ),
+  ]) {
+    assert.equal(parseTenantSettings(odd), undefined, JSON.stringify(odd));
+  }
+});
+
+test("each setting says its value and where it comes from", () => {
+  const read = (change) => Object.fromEntries(readSettings(tenantSettings(change)).map((setting) => [setting.id, setting]));
+  const files = (days, source) => read({ artifact_retention: { days, source } }).files;
+  assert.equal(read({}).jobs.value, "10 jobs");
+  assert.equal(read({ max_concurrent_jobs: 1 }).jobs.value, "1 job");
+  assert.equal(read({ max_concurrent_jobs: 1200 }).jobs.value, "1,200 jobs");
+  assert.equal(read({ max_concurrent_jobs: null }).jobs.value, "No limit");
+  assert.deepEqual([files(1, "tenant").value, files(1, "tenant").why], ["1 day", "This period was set for this tenant."]);
+  assert.match(files(30, "default").why, /^This is the default of this installation/);
+  assert.deepEqual([files(null, "default").value, files(null, "forever").value], ["Forever", "Forever"]);
+  assert.match(files(null, "default").why, /this installation has no default/);
+  assert.match(files(null, "forever").why, /was set for this tenant/);
+  assert.equal(read({ traces: { allowed: true, max_days: 1 } }).traces.value, "Allowed, kept for 1 day");
+  assert.equal(read({}).traces.value, "Not allowed");
 });

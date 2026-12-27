@@ -36,7 +36,7 @@ pythonpath = ["apps/api", "workers/agent", "packages/sdk-python/src", "scripts/l
 [tool.pyright]
 pythonVersion = "3.12"
 typeCheckingMode = "strict"
-include = ["apps/api", "workers/agent", "packages/sdk-python", "scripts/load/checks.py", "scripts/load/report.py", "scripts/backup"]
+include = ["apps/api", "workers/agent", "packages/sdk-python", "scripts/load/checks.py", "scripts/load/report.py", "scripts/backup", "scripts/login_dev_provider.py"]
 # The same import roots as pytest, so tests may use every package.
 extraPaths = ["apps/api", "workers/agent", "packages/sdk-python/src", "scripts/load", "scripts/backup"]
 exclude = ["**/__pycache__", ".venv"]

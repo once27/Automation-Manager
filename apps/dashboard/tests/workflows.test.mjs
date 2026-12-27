@@ -161,6 +161,15 @@ test("the detail shows the family and its versions, with one request", { timeout
   assert.equal(testid(body, "workflow-disabled-note"), undefined);
 });
 
+test("each version says who may see its results", async () => {
+  const answers = [null, "job_readers", "restricted", "brand_new", undefined];
+  handler.data.versions = answers.map((result_access, index) => workflowVersion({ id: `v${index}`, result_access }));
+  const { body } = await dashboard.get(DETAIL);
+  assert.match(body, /<th scope="col">Who sees results<\/th>/);
+  assert.deepEqual(testids(body, "version-result-access"), ["Not said yet", "Everybody who sees jobs", "Restricted", "—", "—"]);
+  assert.equal(body.includes("brand_new"), false);
+});
+
 test("a disabled family says that no version can be submitted, even one that reads enabled", async () => {
   handler.data.workflows = [workflow({ enabled: false })];
   const { body } = await dashboard.get(DETAIL);

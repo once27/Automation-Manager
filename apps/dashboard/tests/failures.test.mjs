@@ -21,7 +21,7 @@ import {
 import { appDirectory, startDashboard } from "./support/dashboard.mjs";
 import { h1Count, testid, titleOf } from "./support/html.mjs";
 
-const PAGES = ["/", "/jobs", "/workers", "/pools", "/workflows"];
+const PAGES = ["/", "/jobs", "/workers", "/pools", "/workflows", "/settings"];
 const WORKFLOW_PAGE = "/workflows/33333333-3333-4333-8333-333333333333";
 
 test("missing key shows a setup message naming the variable and sends no request", { timeout: 90_000 }, async () => {
@@ -294,7 +294,7 @@ test("a key without workflow:read still works on every page but Workflows", { ti
     BROWSERFLEET_DASHBOARD_API_KEY: API_KEY,
   });
   try {
-    for (const page of ["/", "/jobs", `/jobs/${JOB_ID}`, "/workers", `/workers/${WORKER_ID}`, "/pools"]) {
+    for (const page of ["/", "/jobs", `/jobs/${JOB_ID}`, "/workers", `/workers/${WORKER_ID}`, "/pools", "/settings"]) {
       const { status, body } = await dashboard.get(page);
       assert.equal(status, 200, page);
       assert.equal(testid(body, "problem-kind"), undefined, page);
@@ -315,7 +315,7 @@ test("the API key is absent from every page's HTML and RSC payload", { timeout: 
   try {
     const detail = "/jobs/11111111-1111-4111-8111-111111111111";
     const filtered = "/jobs?workflow_id=33333333-3333-4333-8333-333333333333";
-    for (const page of [...PAGES, filtered, detail, `${detail}?events=200`, WORKFLOW_PAGE, "/workers/22222222-2222-4222-8222-222222222222"]) {
+    for (const page of [...PAGES, filtered, detail, `${detail}?events=200`, `${detail}/result`, WORKFLOW_PAGE, "/workers/22222222-2222-4222-8222-222222222222"]) {
       for (const rsc of [false, true]) {
         const { body } = await dashboard.get(page, { rsc });
         assert.equal(body.includes(API_KEY), false, `${page} rsc=${rsc}`);
@@ -352,6 +352,9 @@ test("client components never import the API module and no NEXT_PUBLIC variable 
   assert.match(api, /^import "server-only";/m);
   assert.match(api, /method: "GET"/);
   assert.doesNotMatch(api, /method: "(POST|PUT|PATCH|DELETE)"/);
+  const act = readFileSync(join(appDirectory, "app/lib/act.ts"), "utf8");
+  assert.match(act, /^import "server-only";/m);
+  assert.doesNotMatch(act, /API_KEY|process\.env/, "changes never use the dashboard's key");
 });
 
 test("hidden job and workflow fields are absent from every page's HTML and RSC payload", { timeout: 90_000 }, async () => {

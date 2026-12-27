@@ -64,6 +64,8 @@ export function jobDetail(overrides = {}) {
     retry_policy: { max_attempts: 3 },
     artifacts: {},
     result: { title: SECRET_RESULT },
+    result_withheld: false,
+    result_access: null,
     ...overrides,
   };
 }
@@ -110,6 +112,7 @@ export function workflowVersion(overrides = {}) {
     checksum: "CHECKSUM-HIDDEN",
     config_schema: { note: "CONFIG-SCHEMA-HIDDEN" },
     retry_safe: false,
+    result_access: null,
     enabled: true,
     created_at: "2026-12-15T09:00:00Z",
     ...overrides,
@@ -164,6 +167,7 @@ export function artifact(overrides = {}) {
     size_bytes: 48_213,
     checksum: "9f2c".repeat(16),
     created_at: "2026-12-15T10:00:04Z",
+    download_withheld: false,
     ...overrides,
   };
 }
@@ -321,6 +325,9 @@ function statsOf(jobs) {
  *
  * A download link is given for every artifact in `.links` (its id to the address), and no other.
  *
+ * `/jobs/<id>/result` gives the four fields of `.jobDetail` that belong to it. `.lacksResult` makes the fake an older
+ * API, which has no such address.
+ *
  * `/jobs/stats` is worked out from `.jobs`, unless `.stats` holds the body to send instead. `.asOf` is the time
  * on the database's clock in either case. `.lacksStats` makes the
  * fake an older API, which takes "stats" for a job id and answers 422.
@@ -334,6 +341,7 @@ export function makeHandler(initial = {}) {
     stats: null,
     asOf: secondsAgo(0),
     lacksStats: false,
+    lacksResult: false,
     workers: [worker()],
     attempts: [attempt()],
     events: [event()],
@@ -361,6 +369,7 @@ export function makeHandler(initial = {}) {
       if (!found) return envelope(404, "WORKER_NOT_FOUND");
       return { body: { ...found, last_heartbeat_at: resolveTime(found.last_heartbeat_at), ...placementOf(data, found) } };
     }
+    if (path === "/api/v1/tenant/settings") return settingsAnswer(data);
     if (path === "/api/v1/worker-pools") return listResponse(url, data.pools);
     const poolMatch = /^\/api\/v1\/worker-pools\/([^/]+)$/.exec(path);
     if (poolMatch) {
@@ -403,12 +412,17 @@ export function makeHandler(initial = {}) {
       const link = data.links[linkMatch[1]];
       return link ? { body: { url: link, expires_in_seconds: 300 } } : envelope(404, "ARTIFACT_NOT_FOUND");
     }
-    const jobMatch = /^\/api\/v1\/jobs\/([^/]+)(\/attempts|\/events|\/artifacts)?$/.exec(path);
+    const jobMatch = /^\/api\/v1\/jobs\/([^/]+)(\/attempts|\/events|\/artifacts|\/result)?$/.exec(path);
     if (jobMatch) {
+      if (jobMatch[2] === "/result" && data.lacksResult) return undefined;
       if (jobMatch[1] !== data.jobDetail.id) return envelope(404, "JOB_NOT_FOUND");
       if (jobMatch[2] === "/attempts") return listResponse(url, data.attempts);
       if (jobMatch[2] === "/events") return listResponse(url, data.events);
       if (jobMatch[2] === "/artifacts") return { body: { items: data.artifacts } };
+      if (jobMatch[2] === "/result") {
+        const { id, status, result, result_withheld, result_access } = data.jobDetail;
+        return { body: { job_id: id, status, result, result_withheld, result_access } };
+      }
       return { body: data.jobDetail };
     }
     return undefined;
@@ -458,4 +472,23 @@ export function usageHistory({ missing = () => false, ...values } = {}) {
         ...values,
       })),
   };
+}
+
+// The Settings page. `handler.data.settings` is the body or a whole `envelope` to send (null: an older API, which has no
+// such route; unset: `tenantSettings()`).
+
+/** The API's answer to `GET /api/v1/tenant/settings`. */
+export function tenantSettings(overrides = {}) {
+  return {
+    max_concurrent_jobs: 10,
+    artifact_retention: { days: 30, source: "tenant" },
+    traces: { allowed: false, max_days: 7 },
+    ...overrides,
+  };
+}
+
+function settingsAnswer(data) {
+  if (data.settings === null) return undefined;
+  const answer = data.settings ?? tenantSettings();
+  return "status" in answer ? answer : { body: answer };
 }
