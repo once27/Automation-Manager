@@ -27,6 +27,8 @@ export type ApiResult<T> = { ok: true; data: T } | { ok: false; problem: Problem
 const DEFAULT_API_URL = "http://127.0.0.1:8000";
 const TIMEOUT_MS = 5_000;
 const SAFE_TOKEN = /^[A-Za-z0-9_.:-]{1,64}$/;
+// Only a strong ETag can be sent back in If-Match; the API takes no weak one (W/"...").
+const STRONG_ETAG = /^"[\x21\x23-\x7e]{1,200}"$/;
 
 function safeToken(value: unknown): string | undefined {
   return typeof value === "string" && SAFE_TOKEN.test(value) ? value : undefined;
@@ -82,15 +84,17 @@ export function apiAddress(): ApiResult<Address> {
 }
 
 type Call = {
-  method: "GET" | "POST" | "DELETE";
+  method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
   /** The key or the session. Left out for the two calls that make a session. */
   bearer?: string;
   body?: Record<string, unknown>;
+  /** The strong ETag of what the change was decided on. The API refuses it with 412 if that is no longer so. */
+  ifMatch?: string;
   redirect?: RequestRedirect;
   timeoutMs?: number;
 };
 
-export type ApiAnswer = { status: number; body: unknown; code?: string; requestId?: string };
+export type ApiAnswer = { status: number; body: unknown; code?: string; etag?: string; requestId?: string };
 
 /**
  * One call to the API: whatever it answered, or why there is no answer. Never throws, and never puts the bearer,
@@ -107,6 +111,7 @@ export async function callApi(path: string, call: Call): Promise<ApiResult<ApiAn
       headers: {
         ...(call.bearer === undefined ? {} : { Authorization: `Bearer ${call.bearer}` }),
         ...(call.body === undefined ? {} : { "Content-Type": "application/json" }),
+        ...(call.ifMatch === undefined ? {} : { "If-Match": call.ifMatch }),
         Accept: "application/json",
       },
       body: call.body === undefined ? undefined : JSON.stringify(call.body),
@@ -123,12 +128,14 @@ export async function callApi(path: string, call: Call): Promise<ApiResult<ApiAn
   } catch {
     body = undefined;
   }
+  const etag = response.headers.get("ETag");
   return {
     ok: true,
     data: {
       status: response.status,
       body,
       code: safeToken((body as { error?: { code?: unknown } } | undefined)?.error?.code),
+      etag: etag !== null && STRONG_ETAG.test(etag) ? etag : undefined,
       requestId: safeToken(response.headers.get("X-Request-ID")),
     },
   };
