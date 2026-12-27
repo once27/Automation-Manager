@@ -44,3 +44,11 @@ ROLE_SCOPES: Mapping[Role, tuple[str, ...]] = {
     "operator": _OPERATOR,
     "admin": _ADMIN,
 }
+
+
+def scopes_of_person(role: str, *, read_traces: bool) -> frozenset[str]:
+    """Empty for ``owner``, which the database allows and nothing gives."""
+    for name, scopes in ROLE_SCOPES.items():
+        if name == role:
+            return frozenset((*scopes, "trace:read") if read_traces else scopes)
+    return frozenset()

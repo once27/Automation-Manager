@@ -8,7 +8,8 @@ import argparse
 from collections.abc import Callable
 from uuid import UUID
 
-from browserfleet_api.api_keys.cli import tenant_transaction, time_text
+from browserfleet_api.api_keys.cli import key_line, tenant_transaction, time_text
+from browserfleet_api.api_keys.service import active_keys_made_by
 from browserfleet_api.audit.log import cli_actor
 from browserfleet_api.db.models import AccessRule, User
 from browserfleet_api.login.access import (
@@ -147,11 +148,24 @@ def _set_user_enabled(args: argparse.Namespace) -> str:
             user_id=args.user_id,
             enabled=args.enabled,
         )
+        # After the wait for the person's row: a key they were just making is there.
+        made = active_keys_made_by(session, tenant_id=tenant, user_id=args.user_id)
+        keys = [f"  {key_line(key)}" for key in made]
     word = "enabled" if args.enabled else "disabled"
     first = f"User {args.user_id} {word if changed else f'was already {word}'}"
     if args.enabled:
         return first
-    return f"{first}\nSessions ended: {ended} (in this tenant only)"
+    lines = [first, f"Sessions ended: {ended} (in this tenant only)"]
+    if keys:
+        lines += [
+            f"API keys this person made in this tenant that still work: {len(keys)}",
+            *keys,
+            "They were not revoked, because programs may use them. To end one:",
+            f"  revoke-api-key --tenant-slug {args.tenant_slug} --key-id <ID>",
+        ]
+    else:
+        lines.append("API keys this person made in this tenant that still work: none")
+    return "\n".join(lines)
 
 
 def _shown(value: str | None) -> str:

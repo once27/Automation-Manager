@@ -1,7 +1,8 @@
 """Who is calling: an API key, or a person who has logged in, and what they may do.
 
 ``require_access`` lets in both, each by its scopes. ``require_api_key`` lets in keys
-only: for what hands out a secret, and for a new route until somebody decides.
+only: for what hands out a secret and has no rules for people, and for a new route until
+somebody decides.
 """
 
 import hashlib
@@ -24,7 +25,7 @@ from browserfleet_api.login.sessions import (
     is_session_token,
     record_seen,
 )
-from browserfleet_api.scopes import ROLE_SCOPES
+from browserfleet_api.scopes import scopes_of_person
 from browserfleet_api.structured_logs import as_uuid, bind_log_context
 
 _bearer_scheme = HTTPBearer(auto_error=False)
@@ -206,14 +207,6 @@ def _key(request: Request, raw_key: str) -> APIKeyPrincipal:
         scopes=frozenset(api_key.scopes),
         request_id=as_uuid(getattr(request.state, "request_id", None)),
     )
-
-
-def scopes_of_person(role: str, *, read_traces: bool) -> frozenset[str]:
-    """Empty for ``owner``, which the database allows and nothing gives."""
-    for name, scopes in ROLE_SCOPES.items():
-        if name == role:
-            return frozenset((*scopes, "trace:read") if read_traces else scopes)
-    return frozenset()
 
 
 def _require_scope(principal: Principal, scope: str) -> None:

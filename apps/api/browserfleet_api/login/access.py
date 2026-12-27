@@ -12,8 +12,9 @@ the login has committed, and stores the session in that same transaction. So a c
 that ends the login (``remove_rule``, ``set_user_enabled``) either comes first, or waits
 and then finds the session.
 
-Locks are taken in one order: rules, person, sessions; within rules and within sessions
-by ID. Suspending a tenant (``tenants.py``) changes the tenant's row and then takes its
+Locks are taken in one order: rules, person, sessions, then API keys; within rules,
+sessions and keys by ID. The keys are those a person changes (``api_keys/service.py``).
+Suspending a tenant (``tenants.py``) changes the tenant's row and then takes its
 sessions; a login never waits for that row. A logout and the time of the last request
 take one session and nothing else.
 """

@@ -177,7 +177,7 @@ def _list_api_keys(args: argparse.Namespace) -> str:
     # Also of a suspended tenant: what could still be used once it is resumed?
     with tenant_transaction(args.tenant_slug, active_only=False) as (session, tenant):
         keys = list_keys(session, tenant_id=tenant)
-    return "\n".join(map(_line, keys)) or "no API keys"
+    return "\n".join(map(key_line, keys)) or "no API keys"
 
 
 def _create_api_key(args: argparse.Namespace) -> str:
@@ -243,7 +243,8 @@ def time_text(value: datetime | None) -> str:
     return value.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _line(key: ApiKey) -> str:
+def key_line(key: ApiKey) -> str:
+    """One key as ``list-api-keys`` shows it, without its secret."""
     # ``bootstrap-tenant`` accepts any name; escaped, it cannot steer the terminal.
     name = key.name.encode("unicode_escape").decode("ascii")
     parts = [

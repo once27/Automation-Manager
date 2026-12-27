@@ -238,8 +238,14 @@ CASES: dict[str, Case] = {
         },
     ),
     "GET /api/v1/api-keys": Listed("key:read"),
+    # With an end that a person may give too (test_phase11_people_routes.py).
     "POST /api/v1/api-keys": Created(
-        "key:write", lambda _: {"name": "k", "scopes": ["job:read"], "expires_at": None}
+        "key:write",
+        lambda _: {
+            "name": "k",
+            "scopes": ["job:read"],
+            "expires_at": (datetime.now(UTC) + timedelta(days=30)).isoformat(),
+        },
     ),
     "GET /api/v1/api-keys/{api_key_id}": Hidden("key:read"),
     "POST /api/v1/api-keys/{api_key_id}/rotate": Hidden(

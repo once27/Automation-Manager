@@ -83,12 +83,13 @@ OPEN = {
     "GET /api/v1/audit-logs": "admin",
     "GET /api/v1/api-keys": "admin",
     "GET /api/v1/api-keys/{api_key_id}": "admin",
+    # Under the rules of ADR-0014 for people: test_phase11_people_keys.py.
+    "POST /api/v1/api-keys": "admin",
+    "POST /api/v1/api-keys/{api_key_id}/revoke": "admin",
 }
-# Each makes or ends a secret. People get them with the rules of Phase 12 (ADR-0017).
+# Each makes or ends a secret, and has no rules for people (ADR-0017).
 KEYS_ONLY = {
-    "POST /api/v1/api-keys",
     "POST /api/v1/api-keys/{api_key_id}/rotate",
-    "POST /api/v1/api-keys/{api_key_id}/revoke",
     "POST /api/v1/workers/register",
     "POST /api/v1/workers/{worker_id}/credentials/rotate",
     "POST /api/v1/workers/{worker_id}/credentials/{credential_id}/revoke",
@@ -107,9 +108,7 @@ OTHER = {
     "DELETE /api/v1/auth/session",
 }
 KEYS_ONLY_ACTIONS = {
-    Action.API_KEY_CREATED,
     Action.API_KEY_ROTATED,
-    Action.API_KEY_REVOKED,
     Action.WORKER_REGISTERED,
     Action.WORKER_CREDENTIAL_ROTATED,
     Action.WORKER_CREDENTIAL_REVOKED,
@@ -316,15 +315,13 @@ def test_the_audit_log_can_be_filtered_by_person(world: World) -> None:
     assert read(stranger, actor_user_id=ann_id) == []
 
 
-def test_people_cannot_hand_out_secrets(world: World) -> None:
+def test_people_cannot_rotate_keys_or_touch_worker_secrets(world: World) -> None:
     """With requests that a key may make, and with the highest role."""
     person, _ = as_person(world, "admin")
     worker_id = world.worker()
     before = len(world.rows())
     asked: list[tuple[str, dict[str, Any]]] = [
-        ("/api-keys", {"name": "n", "scopes": ["job:read"], "expires_at": None}),
         (f"/api-keys/{world.key_id}/rotate", {"overlap_seconds": 60}),
-        (f"/api-keys/{world.key_id}/revoke", {}),
         (f"/workers/{worker_id}/credentials/rotate", {"overlap_seconds": 0}),
         (f"/workers/{worker_id}/credentials/{uuid4()}/revoke", {}),
         (
@@ -336,7 +333,7 @@ def test_people_cannot_hand_out_secrets(world: World) -> None:
         refused = person.http("POST", path, 403, json=body).json()["error"]
         assert refused["code"] == "API_KEY_REQUIRED", path
     assert len(world.rows()) == before
-    world.http("GET", "/jobs", 200)  # the key was not revoked
+    world.http("GET", "/jobs", 200)  # the key was not replaced
 
 
 def _add_workflow(world: World) -> None:

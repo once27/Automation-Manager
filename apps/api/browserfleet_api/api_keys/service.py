@@ -6,7 +6,12 @@ key can give out, replace and switch off only what it could do itself, and rotat
 never adds to the keys that can manage keys, or to how long they can. The key was
 checked in an earlier transaction, so it is locked and checked again here. Rows are
 locked in the order of their IDs, so two keys that change each other cannot deadlock.
-Nobody but a key and the CLI has rules here, so any other actor is refused.
+
+A person who is logged in has rules of their own, for making and revoking only: the
+scopes come from their role as it is now, without ``NOT_FROM_PEOPLE``, and a new key
+ends within ``MAX_PERSON_KEY_LIFE``. Person and session are locked, in that order and before any key
+(``login/access.py`` has the order), and checked again. Every other actor is refused, and
+so is a person wherever no session is passed on.
 """
 
 import hashlib
@@ -17,15 +22,22 @@ from datetime import UTC, datetime, timedelta
 from typing import Literal
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from browserfleet_api.audit.actions import Action
+from browserfleet_api.audit.actions import Action, TargetType
 from browserfleet_api.audit.log import Actor, record
-from browserfleet_api.db.models import ApiKey, Tenant
+from browserfleet_api.db.models import ApiKey, AuditLog, Tenant, User, UserSession
+from browserfleet_api.scopes import scopes_of_person
 
 MAX_KEY_NAME = 120
 MAX_OVERLAP_SECONDS = 7 * 24 * 60 * 60
+# Of a key that a person makes. It outlives their session, and also their account at the
+# login provider, so it must end by itself.
+MAX_PERSON_KEY_LIFE = timedelta(days=90)
+# In the role of an administrator, but not for a key that a person makes: the worker
+# credentials it could make never end, so a stolen login would become lasting access.
+NOT_FROM_PEOPLE = frozenset({"worker:provision"})
 # Only the admin CLI gives this out. A stolen key that has it cannot multiply itself:
 # a rotation passes it on, and ends the old key's use of it.
 CLI_ONLY_SCOPES = frozenset({"key:write"})
@@ -38,10 +50,10 @@ class ApiKeyError(Exception):
 
 
 class CallerKindError(ApiKeyError):
-    """Neither an API key nor the admin CLI asks: no rules exist for this caller."""
+    """No rules exist for this kind of caller here, so nothing is allowed."""
 
     def __init__(self) -> None:
-        super().__init__("only an API key or the admin CLI can change secrets")
+        super().__init__("this caller cannot change secrets")
 
 
 class CallerInactiveError(ApiKeyError):
@@ -52,13 +64,21 @@ class CallerReplacedError(ApiKeyError):
     """The key that asks has a successor, which alone may manage keys now."""
 
 
+class SessionEndedError(ApiKeyError):
+    """The asking person, their session or tenant ended after it was accepted."""
+
+
+class RoleLostError(ApiKeyError):
+    """The asking person's role no longer allows changing keys."""
+
+
 class KeyNotFoundError(ApiKeyError):
     def __init__(self) -> None:
         super().__init__("the API key was not found in this tenant")
 
 
 class ScopeNotHeldError(ApiKeyError):
-    """The change needs a scope that the asking key lacks or may not give out."""
+    """The change needs a scope that the caller lacks or may not give out."""
 
 
 class KeyInUseError(ApiKeyError):
@@ -81,7 +101,18 @@ class KeyAlreadyRotatedError(ApiKeyError):
 
 
 class ExpiryNotAllowedError(ApiKeyError):
-    """The new key would outlive the asking key, or prolong ``key:write``."""
+    """The new key would outlive the asking key, or prolong ``key:write``.
+
+    For a person: it would never end, or later than ``MAX_PERSON_KEY_LIFE`` from now.
+    """
+
+
+@dataclass(frozen=True, slots=True)
+class _Person:
+    """Somebody who is logged in, as of the moment their row was locked."""
+
+    role_scopes: frozenset[str]
+    held: frozenset[str]  # also what an access rule gives beside the role
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,6 +167,33 @@ def active_successors(
     return found
 
 
+def active_keys_made_by(
+    session: Session, *, tenant_id: UUID, user_id: UUID
+) -> list[ApiKey]:
+    """The keys this person made that still work, oldest first, by the audit log.
+
+    Not the successor of one: whoever rotated it got that secret.
+    """
+    made = (
+        select(AuditLog.id)
+        .where(
+            AuditLog.tenant_id == tenant_id,
+            AuditLog.target_type == TargetType.API_KEY.value,
+            AuditLog.target_id == ApiKey.id,
+            AuditLog.action == Action.API_KEY_CREATED.value,
+            AuditLog.actor_user_id == user_id,
+        )
+        .exists()
+    )
+    keys = session.scalars(
+        select(ApiKey)
+        .where(ApiKey.tenant_id == tenant_id, made)
+        .order_by(ApiKey.created_at, ApiKey.id)
+    )
+    now = datetime.now(UTC)
+    return [key for key in keys if key_status(key, now) == "active"]
+
+
 def create_key(
     session: Session,
     actor: Actor,
@@ -144,14 +202,25 @@ def create_key(
     name: str,
     scopes: Sequence[str],
     expires_at: datetime | None,
+    session_id: UUID | None = None,
 ) -> IssuedKey:
-    """Issue a key. ``expires_at`` null means that it never expires."""
-    caller, _ = _lock(session, actor, tenant_id=tenant_id)
+    """Issue a key. ``expires_at`` null means that it never expires.
+
+    ``session_id`` is the login session of a person who asks.
+    """
+    caller, _ = _lock(session, actor, tenant_id=tenant_id, session_id=session_id)
     if caller is not None:
-        _require_scopes(caller, scopes)
+        if isinstance(caller, _Person):
+            # Not what a rule gives them beside the role either: no trace:read.
+            _require_scopes(caller.role_scopes - NOT_FROM_PEOPLE, scopes)
+        else:
+            _require_scopes(caller.scopes, scopes)
         if CLI_ONLY_SCOPES.intersection(scopes):
             raise ScopeNotHeldError
-        _require_no_longer_life(caller, expires_at)
+        if isinstance(caller, _Person):
+            _require_near_end(expires_at)
+        else:
+            _require_no_longer_life(caller, expires_at)
     issued = _add_key(
         session, tenant_id=tenant_id, name=name, scopes=scopes, expires_at=expires_at
     )
@@ -186,10 +255,12 @@ def rotate_key(
     if not 0 <= overlap_seconds <= MAX_OVERLAP_SECONDS:
         raise ValueError(f"the overlap must be 0 to {MAX_OVERLAP_SECONDS} seconds")
     caller, old = _lock(session, actor, tenant_id=tenant_id, key_id=key_id)
+    if isinstance(caller, _Person):  # not without a session, which this never passes
+        raise CallerKindError
     if old is None:
         raise KeyNotFoundError
     if caller is not None:
-        _require_scopes(caller, old.scopes)
+        _require_scopes(caller.scopes, old.scopes)
     now = datetime.now(UTC)  # after the wait for the locks
     if key_status(old, now) != "active":
         raise KeyInactiveError
@@ -230,17 +301,27 @@ def rotate_key(
 
 
 def revoke_key(
-    session: Session, actor: Actor, *, tenant_id: UUID, key_id: UUID
+    session: Session,
+    actor: Actor,
+    *,
+    tenant_id: UUID,
+    key_id: UUID,
+    session_id: UUID | None = None,
 ) -> bool:
     """End a key at once and for good; false when it was revoked already.
 
     Only this key: a successor, and keys that were created with it, go on working.
+    ``session_id`` is the login session of a person who asks.
     """
-    caller, key = _lock(session, actor, tenant_id=tenant_id, key_id=key_id)
+    caller, key = _lock(
+        session, actor, tenant_id=tenant_id, key_id=key_id, session_id=session_id
+    )
     if key is None:
         raise KeyNotFoundError
-    if caller is not None:
-        _require_scopes(caller, key.scopes)
+    if isinstance(caller, _Person):
+        _require_scopes(caller.held, key.scopes)
+    elif caller is not None:
+        _require_scopes(caller.scopes, key.scopes)
         if caller.id == key.id:
             raise KeyInUseError
     if key.revoked_at is not None:
@@ -262,7 +343,8 @@ def require_active_caller(session: Session, actor: Actor, *, tenant_id: UUID) ->
     The key was accepted in an earlier transaction. It is locked until this one ends:
     either the change commits before the key is revoked, and the audit log names the key,
     or this raises ``CallerInactiveError``. Shared, so that one key can change several
-    things at once. Nothing to check for the CLI; any other kind of actor is refused.
+    things at once. Nothing to check for the CLI; any other kind of actor is refused, a
+    person too: the rules for people cover API keys only.
     """
     if not _asks_with_key(actor):
         return
@@ -295,15 +377,71 @@ def _require_active(
     return caller
 
 
-def _lock(
-    session: Session, actor: Actor, *, tenant_id: UUID, key_id: UUID | None = None
-) -> tuple[ApiKey | None, ApiKey | None]:
-    """Lock the asking key and the key to change; the first is null for the CLI.
+def _lock_person(
+    session: Session, *, tenant_id: UUID, user_id: UUID | None, session_id: UUID
+) -> _Person:
+    """Hold the person and then their session until this transaction ends.
 
-    The asking key is then checked again: it or its tenant may have been ended, or the
-    key replaced, while this waited.
+    Whatever ends the session (a disable, a removed rule, a logout, a suspension) came
+    first and is seen here, or waits for the change. One person's changes run one after
+    the other: with a shared lock on their row, a stream of requests that overlap could
+    keep a disable waiting. Rows that only name the person do not wait. The idle limit is not checked again: this request was accepted
+    and counts as use.
     """
-    by_key = _asks_with_key(actor)
+    user = session.scalar(
+        select(User)
+        .where(User.tenant_id == tenant_id, User.id == user_id)
+        .with_for_update(key_share=True)  # NO KEY UPDATE
+        .execution_options(populate_existing=True)
+    )
+    ends = session.scalar(
+        select(UserSession.expires_at)
+        .where(
+            UserSession.tenant_id == tenant_id,
+            UserSession.user_id == user_id,
+            UserSession.id == session_id,
+        )
+        .with_for_update(read=True)
+    )
+    # Read after the waits, on the clock that wrote the end.
+    now = session.scalar(select(func.clock_timestamp()))
+    tenant_status = session.scalar(select(Tenant.status).where(Tenant.id == tenant_id))
+    if (
+        user is None
+        or user.status != "active"
+        or ends is None
+        or now is None
+        or ends <= now
+        or tenant_status != "active"
+    ):
+        raise SessionEndedError
+    role_scopes = scopes_of_person(user.role, read_traces=False)
+    if "key:write" not in role_scopes:
+        raise RoleLostError
+    return _Person(
+        role_scopes, scopes_of_person(user.role, read_traces=user.read_traces)
+    )
+
+
+def _lock(
+    session: Session,
+    actor: Actor,
+    *,
+    tenant_id: UUID,
+    key_id: UUID | None = None,
+    session_id: UUID | None = None,
+) -> tuple[ApiKey | _Person | None, ApiKey | None]:
+    """Lock who asks and the key to change; the first is null for the CLI.
+
+    Who asks is then checked again: the key, the session or the tenant may have been
+    ended, or the key replaced, while this waited.
+    """
+    person = None
+    if actor.type == "user" and session_id is not None:
+        person = _lock_person(
+            session, tenant_id=tenant_id, user_id=actor.user_id, session_id=session_id
+        )
+    by_key = person is None and _asks_with_key(actor)
     wanted = {found for found in (actor.api_key_id, key_id) if found is not None}
     # NO KEY UPDATE: a plain FOR UPDATE would also hold up the audit row of every
     # other change made with one of these keys.
@@ -321,12 +459,17 @@ def _lock(
         caller = _require_active(session, found, tenant_id=tenant_id)
         if caller.replaced_by_id is not None:
             raise CallerReplacedError
-    return caller, locked.get(key_id) if key_id else None
+    return person or caller, locked.get(key_id) if key_id else None
 
 
-def _require_scopes(caller: ApiKey, scopes: Collection[str]) -> None:
-    if not set(scopes) <= set(caller.scopes):
+def _require_scopes(held: Collection[str], scopes: Collection[str]) -> None:
+    if not set(scopes) <= set(held):
         raise ScopeNotHeldError
+
+
+def _require_near_end(expires_at: datetime | None) -> None:
+    if expires_at is None or expires_at > datetime.now(UTC) + MAX_PERSON_KEY_LIFE:
+        raise ExpiryNotAllowedError
 
 
 def _require_no_longer_life(key: ApiKey, expires_at: datetime | None) -> None:

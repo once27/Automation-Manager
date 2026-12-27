@@ -25,6 +25,7 @@ from browserfleet_api.api_keys.service import (
     CLI_ONLY_SCOPES,
     MAX_KEY_NAME,
     MAX_OVERLAP_SECONDS,
+    MAX_PERSON_KEY_LIFE,
     CallerInactiveError,
     CallerReplacedError,
     ExpiryNotAllowedError,
@@ -34,7 +35,9 @@ from browserfleet_api.api_keys.service import (
     KeyInUseError,
     KeyNotFoundError,
     KeyStatus,
+    RoleLostError,
     ScopeNotHeldError,
+    SessionEndedError,
     create_key,
     get_key,
     key_status,
@@ -45,7 +48,10 @@ from browserfleet_api.api_keys.service import (
 from browserfleet_api.auth import (
     APIKeyPrincipal,
     Principal,
+    UserPrincipal,
+    insufficient_scope,
     invalid_api_key,
+    invalid_session,
     require_access,
     require_api_key,
 )
@@ -57,8 +63,10 @@ from browserfleet_api.workers.pools import check_name
 
 router = APIRouter(prefix="/api/v1/api-keys", tags=["api-keys"])
 KeyReader = Annotated[Principal, Depends(require_access("key:read"))]
-# Keys only: there are no rules yet for keys that a person makes (ADR-0017).
-KeyWriter = Annotated[APIKeyPrincipal, Depends(require_api_key("key:write"))]
+# Keys, and people under the rules of ``service.py`` (ADR-0014).
+KeyWriter = Annotated[Principal, Depends(require_access("key:write"))]
+# Keys only: the successor of a key without an end would have to get one.
+KeyRotator = Annotated[APIKeyPrincipal, Depends(require_api_key("key:write"))]
 
 # The largest OFFSET that PostgreSQL accepts.
 _MAX_OFFSET = 2**63 - 1
@@ -226,13 +234,22 @@ def _issued_response(issued: IssuedKey, response: Response) -> IssuedApiKeyRespo
     return IssuedApiKeyResponse(api_key=_key_response(issued.key), secret=issued.secret)
 
 
+def _login_session(principal: Principal) -> UUID | None:
+    return principal.session_id if isinstance(principal, UserPrincipal) else None
+
+
 @contextmanager
-def _http_errors() -> Generator[None]:
-    """Turn a refused change into its documented answer."""
+def _http_errors(principal: Principal) -> Generator[None]:
+    """Turn a refused change into its documented answer, in words that fit the caller."""
+    is_person = isinstance(principal, UserPrincipal)
     try:
         yield
     except CallerInactiveError:
         raise invalid_api_key() from None
+    except SessionEndedError:
+        raise invalid_session() from None
+    except RoleLostError:
+        raise insufficient_scope(principal) from None
     except CallerReplacedError:
         raise APIError(
             status_code=403,
@@ -253,7 +270,10 @@ def _http_errors() -> Generator[None]:
             status_code=403,
             code="API_KEY_SCOPE_NOT_HELD",
             message=(
-                "The change needs a permission that the calling API key does not "
+                "The change needs a permission that your role does not have or may not "
+                "give to a key. Use the admin CLI."
+                if is_person
+                else "The change needs a permission that the calling API key does not "
                 "have. A new key with key:write can only be created with the admin CLI."
             ),
         ) from None
@@ -280,7 +300,10 @@ def _http_errors() -> Generator[None]:
             status_code=403,
             code="API_KEY_EXPIRY_NOT_ALLOWED",
             message=(
-                "The new API key must not outlive the calling API key or, if it has "
+                "An API key that a person creates must have an end, at most "
+                f"{MAX_PERSON_KEY_LIFE.days} days ahead."
+                if is_person
+                else "The new API key must not outlive the calling API key or, if it has "
                 "key:write, the API key that it replaces."
             ),
         ) from None
@@ -305,7 +328,7 @@ def get_api_key(
     api_key_id: UUID, principal: KeyReader, session: DatabaseSession
 ) -> ApiKeyResponse:
     """Return one key only when it belongs to the authenticated tenant."""
-    with _http_errors():
+    with _http_errors(principal):
         key = get_key(session, tenant_id=principal.tenant_id, key_id=api_key_id)
     return _key_response(key)
 
@@ -319,8 +342,11 @@ def create_api_key(
     session: DatabaseSession,
     response: Response,
 ) -> IssuedApiKeyResponse:
-    """Create a key with scopes that the calling key has too, except ``key:write``."""
-    with _http_errors(), session.begin():
+    """Create a key with scopes that the caller has too, except ``key:write``.
+
+    A person gives scopes of their role, and an end at most 90 days ahead.
+    """
+    with _http_errors(principal), session.begin():
         issued = create_key(
             session,
             principal.actor,
@@ -328,6 +354,7 @@ def create_api_key(
             name=body.name,
             scopes=body.granted_scopes(),
             expires_at=body.expires_at,
+            session_id=_login_session(principal),
         )
     return _issued_response(issued, response)
 
@@ -340,7 +367,7 @@ def create_api_key(
 def rotate_api_key(
     api_key_id: UUID,
     body: ApiKeyRotate,
-    principal: KeyWriter,
+    principal: KeyRotator,
     session: DatabaseSession,
     response: Response,
 ) -> IssuedApiKeyResponse:
@@ -349,7 +376,7 @@ def rotate_api_key(
     A key can rotate itself, and then no longer manages keys. A lost answer cannot be
     asked for again.
     """
-    with _http_errors(), session.begin():
+    with _http_errors(principal), session.begin():
         issued = rotate_key(
             session,
             principal.actor,
@@ -367,7 +394,11 @@ def revoke_api_key(
     api_key_id: UUID, principal: KeyWriter, session: DatabaseSession
 ) -> None:
     """End a key at once. Repeating it changes nothing."""
-    with _http_errors(), session.begin():
+    with _http_errors(principal), session.begin():
         revoke_key(
-            session, principal.actor, tenant_id=principal.tenant_id, key_id=api_key_id
+            session,
+            principal.actor,
+            tenant_id=principal.tenant_id,
+            key_id=api_key_id,
+            session_id=_login_session(principal),
         )
