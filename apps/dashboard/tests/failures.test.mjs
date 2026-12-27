@@ -315,7 +315,7 @@ test("the API key is absent from every page's HTML and RSC payload", { timeout: 
   try {
     const detail = "/jobs/11111111-1111-4111-8111-111111111111";
     const filtered = "/jobs?workflow_id=33333333-3333-4333-8333-333333333333";
-    for (const page of [...PAGES, filtered, detail, `${detail}?events=200`, WORKFLOW_PAGE, "/workers/22222222-2222-4222-8222-222222222222"]) {
+    for (const page of [...PAGES, filtered, detail, `${detail}?events=200`, `${detail}/result`, WORKFLOW_PAGE, "/workers/22222222-2222-4222-8222-222222222222"]) {
       for (const rsc of [false, true]) {
         const { body } = await dashboard.get(page, { rsc });
         assert.equal(body.includes(API_KEY), false, `${page} rsc=${rsc}`);

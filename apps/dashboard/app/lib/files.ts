@@ -31,11 +31,19 @@ export function fileHeaders(kind: FileKind, jobId: string): Record<string, strin
 export const FILE_PROBLEMS = {
   "no-right":
     "Your access does not include recordings (Playwright traces), because they can hold passwords and cookies. It needs the extra right “trace:read”. Ask whoever runs BrowserFleet for you.",
+  restricted:
+    "The screenshot is restricted like the result, because it shows the same page. It needs the right “result:read”. Ask an administrator for it.",
   gone: "This file has expired and is no longer stored.",
   storage: "The file could not be fetched from storage. Please try again in a minute.",
   api: "BrowserFleet did not give out the file. Please try again in a minute.",
   again: "Files are only opened from this page. Open the file again here.",
 } as const;
+
+/** For somebody without the right to a trace. The API asks for a second right when the job's results are restricted. */
+export function traceRefused(restricted: boolean): string {
+  const second = " It also needs “result:read”, because the results of this workflow version are restricted.";
+  return `${FILE_PROBLEMS["no-right"]}${restricted ? second : ""}`;
+}
 
 export type FileProblem = keyof typeof FILE_PROBLEMS;
 

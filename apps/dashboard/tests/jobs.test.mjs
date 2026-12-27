@@ -389,7 +389,9 @@ test("what happened is loud for a failed job, green after success and quiet for 
   assert.equal(testid(body, "told"), "The workflow finished and returned a result.");
   assert.equal(testid(body, "reported-code"), undefined);
   assert.match(body, /<section[^>]*class="[^"]*\bgood\b[^"]*border-ok/);
-  assert.doesNotMatch(body, /result page|Show the result/i, "nothing promises to show the result");
+  assert.match(visibleText(body), /Result and files/);
+  assert.equal(testid(body, "result-note"), "Nobody has said yet who may see this workflow’s results.");
+  assert.equal(link(body, "Show the result"), undefined, "no button for a result that is not shown");
   handler.data.jobDetail = jobDetail({ status: "FAILED", workflow_name: null });
   handler.data.attempts = [];
   ({ body } = await dashboard.get(`/jobs/${JOB_ID}`));
@@ -776,7 +778,8 @@ test("a failed job shows its newest screenshot, log and recording", async () => 
   assert.equal(link(body, "Open full size"), shown);
   assert.equal(link(body, "Read the log"), `/jobs/${JOB_ID}/log/${LOG_ID}`);
   assert.equal(link(body, "Download"), `/jobs/${JOB_ID}/files/${TRACE_ID}`);
-  assert.doesNotMatch(text, /\bresult\b/i, "the page promises no result");
+  assert.equal(testid(body, "result-note"), undefined, "a failed job has no row for a result");
+  assert.equal(link(body, "Show the result"), undefined);
 });
 
 test("the files of a job that did not fail: a closed screenshot, or what there is to say", async () => {
@@ -794,10 +797,70 @@ test("the files of a job that did not fail: a closed screenshot, or what there i
   assert.match(visibleText((await dashboard.get(`/jobs/${JOB_ID}`)).body), /The files could not be loaded\./);
 });
 
+test("a job that succeeded leads to its result, or says why not", async () => {
+  const show = async (changes) => {
+    handler.data.jobDetail = jobDetail({ status: "SUCCEEDED", ...changes });
+    const { body } = await dashboard.get(`/jobs/${JOB_ID}`);
+    return [testid(body, "result-note"), link(body, "Show the result"), /Result and files/.test(visibleText(body))];
+  };
+  const path = `/jobs/${JOB_ID}/result`;
+  const before = api.state.requests.length;
+  assert.deepEqual(await show({ result_access: "job_readers" }), ["What the workflow returned.", path, true]);
+  assert.deepEqual(await show({ result_access: "restricted" }), ["What the workflow returned. Its results are restricted.", path, true]);
+  assert.deepEqual(await show({ result_access: "brand_new" }), ["What the workflow returned.", path, true]);
+  const withheld = { result_access: "restricted", result_withheld: true, result: null };
+  assert.deepEqual(await show(withheld), ["Restricted: your access does not include it.", undefined, true]);
+  assert.deepEqual(await show({ result_access: undefined, result_withheld: undefined }), [undefined, undefined, false], "an older API");
+  assert.deepEqual(await show({ status: "RUNNING", result: null, result_access: "job_readers" }), [undefined, undefined, false]);
+  const asked = api.state.requests.slice(before).filter(({ path: address }) => address.endsWith("/result"));
+  assert.equal(asked.length, 0, "the job page never asks for the result");
+});
+
+test("a file that is kept from you has no picture and no button", async () => {
+  const files = (withheld) => [
+    artifact({ download_withheld: withheld }),
+    artifact({ id: LOG_ID, artifact_type: "log" }),
+    artifact({ id: TRACE_ID, artifact_type: "trace", download_withheld: withheld }),
+  ];
+  const shot = `/jobs/${JOB_ID}/files/${artifact().id}`;
+  const trace = `/jobs/${JOB_ID}/files/${TRACE_ID}`;
+  for (const status of ["FAILED", "SUCCEEDED"]) {
+    handler.data.jobDetail = jobDetail({ status, result_access: "job_readers" });
+    handler.data.attempts = [attempt({ status })];
+    handler.data.artifacts = files(false);
+    let { body } = await dashboard.get(`/jobs/${JOB_ID}`);
+    assert(body.includes(`src="${shot}"`) && body.includes(`href="${trace}"`), "both can be opened at first");
+
+    // Marked while the page is open: the next refresh draws neither.
+    handler.data.jobDetail = jobDetail({ status, result_access: "restricted", result_withheld: true, result: null });
+    handler.data.artifacts = files(true);
+    for (const rsc of [false, true]) {
+      ({ body } = await dashboard.get(`/jobs/${JOB_ID}`, { rsc }));
+      for (const path of [shot, trace]) assert.equal(body.includes(path), false, `${status} rsc=${rsc} ${path}`);
+    }
+    ({ body } = await dashboard.get(`/jobs/${JOB_ID}`));
+    const why = testid(body, "no-picture") ?? "";
+    assert.match(why, /restricted like the result, because it shows the same page\. It needs the right “result:read”/);
+    assert.doesNotMatch(why, /trace:read/);
+    assert.match(testid(body, "trace-refused") ?? "", /“trace:read”.*It also needs “result:read”/);
+    assert.equal((artifactTable(body).match(/no access/g) ?? []).length, 2);
+    assert.equal(link(body, "Read the log"), `/jobs/${JOB_ID}/log/${LOG_ID}`, "the log is never restricted");
+  }
+  handler.data.jobDetail = jobDetail({ status: "SUCCEEDED" });
+  const { body } = await dashboard.get(`/jobs/${JOB_ID}`);
+  assert.match(testid(body, "trace-refused") ?? "", /“trace:read”/);
+  assert.doesNotMatch(testid(body, "trace-refused") ?? "", /result:read/, "only a restricted version asks for both");
+});
+
 test("why a file did not open is told only from fixed texts", async () => {
   const told = async (query) => testid((await dashboard.get(`/jobs/${JOB_ID}${query}`)).body, "file-problem");
   assert.match(await told("?file=no-right"), /trace:read/);
   assert.match(await told("?file=gone"), /expired/);
+  assert.match(await told("?file=restricted"), /“result:read”/);
+  assert.doesNotMatch(await told("?file=restricted"), /trace:read/);
+  assert.doesNotMatch(await told("?file=no-right"), /result:read/);
+  handler.data.jobDetail = jobDetail({ result_access: "restricted" });
+  assert.match(await told("?file=no-right"), /“trace:read”.*It also needs “result:read”/);
   for (const query of ["", "?file=", "?file=toString", "?file=__proto__", "?file=Call%20555", "?file=gone&file=gone"]) {
     assert.equal(await told(query), undefined, query);
   }

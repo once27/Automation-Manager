@@ -16,7 +16,7 @@ import { Ratio, Value } from "../../components/value";
 import { WhatHappened } from "../../components/what-happened";
 import type { WorkerNames } from "../../components/worker-name";
 import { apiGet, type ApiResult } from "../../lib/api";
-import { FILE_PROBLEMS, isFileProblem } from "../../lib/files";
+import { FILE_PROBLEMS, isFileProblem, traceRefused } from "../../lib/files";
 import { reasonLabel } from "../../lib/fleet";
 import { finishedAfter, flightPath } from "../../lib/flight-path";
 import {
@@ -33,7 +33,8 @@ import {
   shortDuration,
   shortId,
 } from "../../lib/format";
-import { parseArtifactPage, parseAttemptPage, parseEventPage, parseJob, parseWorker } from "../../lib/guards";
+import { parseArtifactPage, parseAttemptPage, parseEventPage, parseJobDetail, parseWorker } from "../../lib/guards";
+import { resultRow } from "../../lib/result";
 import { ranSeconds, tellStory, type Story } from "../../lib/story";
 import type { JobAttempt, JobEvent, JobSummary, Page } from "../../lib/types";
 
@@ -43,7 +44,7 @@ import type { JobAttempt, JobEvent, JobSummary, Page } from "../../lib/types";
 const LIST_LIMIT = 200;
 
 // The title and the page read the same record; `cache` makes that one request per view.
-const getJob = cache((id: string) => apiGet(`/api/v1/jobs/${id}`, {}, parseJob));
+const getJob = cache((id: string) => apiGet(`/api/v1/jobs/${id}`, {}, parseJobDetail));
 
 export async function generateMetadata({ params }: PageProps<"/jobs/[id]">): Promise<Metadata> {
   const { id } = await params;
@@ -86,8 +87,8 @@ export default async function JobPage({ params, searchParams }: PageProps<"/jobs
       </>
     );
   }
-  // parseJob copied only the displayed fields: the detail response also carries the job's input, result,
-  // execution and requirements, which this page never sees.
+  // parseJobDetail copied only the displayed fields: the detail response also carries the job's input, result,
+  // execution and requirements, which this page never sees. The result has a page of its own.
   const job = jobResult.data;
   const now = currentTimeMs();
   const attempts = attemptsResult.ok ? pageSlice(attemptsResult.data.items, LIST_LIMIT) : null;
@@ -104,6 +105,7 @@ export default async function JobPage({ params, searchParams }: PageProps<"/jobs
     words: (seconds) => shortDuration(seconds, true),
   });
   const files = artifactsResult.ok ? withAttempts(artifactsResult.data.items, attempts?.shown ?? []) : null;
+  const restricted = job.result_access === "restricted";
   const names = await workerNames(attempts?.shown.at(-1)?.worker_id);
   const missing = missingEvents(eventsResult, offset);
 
@@ -135,7 +137,7 @@ export default async function JobPage({ params, searchParams }: PageProps<"/jobs
       {/* Only words this dashboard knows are shown: anybody can make a link to this page. */}
       {isFileProblem(fileProblem) ? (
         <div className="problem" role="alert">
-          <p data-testid="file-problem">{FILE_PROBLEMS[fileProblem]}</p>
+          <p data-testid="file-problem">{fileProblem === "no-right" ? traceRefused(restricted) : FILE_PROBLEMS[fileProblem]}</p>
         </div>
       ) : null}
 
@@ -146,6 +148,8 @@ export default async function JobPage({ params, searchParams }: PageProps<"/jobs
           <Evidence
             jobId={id}
             files={files}
+            result={resultRow(job)}
+            restricted={restricted}
             severalAttempts={attempts !== null && attempts.shown.length > 1}
             failed={story.tone === "bad"}
             over={Object.hasOwn(OUTCOMES, job.status ?? "")}
@@ -411,6 +415,7 @@ function ArtifactsSection({ jobId, items, now }: Readonly<{ jobId: string; items
 
 /** A plain <a>, as in Evidence: opening a file is audited. */
 function FileLink({ jobId, artifact }: Readonly<{ jobId: string; artifact: FileOfJob }>) {
+  if (artifact.download_withheld) return <>no access</>;
   const open = openPath(jobId, artifact);
   return open ? <a href={open.href}>{open.text}</a> : <Value value={null} />;
 }

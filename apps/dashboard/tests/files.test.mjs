@@ -127,7 +127,7 @@ test("another website cannot cause a request for a link, and neither can HEAD", 
 test("a refusal is told on the job page, and to a picture by its status", async () => {
   const cases = [
     [TRACE, envelope(403, "INSUFFICIENT_SCOPE"), "no-right", 403],
-    [SHOT, envelope(403, "INSUFFICIENT_SCOPE"), "api", 502],
+    [SHOT, envelope(403, "INSUFFICIENT_SCOPE"), "restricted", 403],
     [SHOT, envelope(404, "ARTIFACT_NOT_FOUND"), "gone", 404],
     [SHOT, envelope(503, "ARTIFACT_STORAGE_UNAVAILABLE"), "storage", 502],
     [SHOT, envelope(500, "INTERNAL_ERROR"), "api", 502],
@@ -142,6 +142,9 @@ test("a refusal is told on the job page, and to a picture by its status", async 
   assert.equal(stored.length, 0);
   const told = await get(`/jobs/${JOB_ID}?file=no-right`);
   assert.match(testid(told.body, "file-problem") ?? "", /trace:read/);
+  const kept = testid((await get(`/jobs/${JOB_ID}?file=restricted`)).body, "file-problem") ?? "";
+  assert.match(kept, /result:read/);
+  assert.doesNotMatch(kept, /trace:read/, "that right would not help");
 });
 
 test("storage that fails, redirects or never answers is a clear problem", { timeout: 60_000 }, async () => {

@@ -1,5 +1,6 @@
 // Parse functions for API responses. Each builds a NEW object from the displayed fields only, so a field the
-// dashboard does not show (a job's input or result, for instance) is never carried into the page.
+// dashboard does not show (a job's input, for instance) is never carried into the page. A job's result is copied by
+// `parseJobResult` alone.
 //
 // Rule: a response is rejected (the caller shows "invalid response") when it cannot be keyed or iterated:
 // not an object, no string `id`, `items` not an array, or an item that is not an object. Every other field is
@@ -11,12 +12,15 @@ import type {
   EndedJobs,
   JobArtifact,
   JobAttempt,
+  JobDetail,
   JobEvent,
+  JobResult,
   JobState,
   JobStats,
   JobSummary,
   Page,
   Person,
+  ResultAccess,
   Worker,
   WorkerPool,
   WorkflowDetail,
@@ -88,6 +92,31 @@ export const parseJob = entity<JobSummary>((raw, id) => ({
   last_error_code: text(raw.last_error_code),
 }));
 
+function resultAccess(value: unknown): ResultAccess | null {
+  if (value === undefined) return null;
+  if (value === null) return "not_said";
+  return value === "job_readers" || value === "restricted" ? value : "other";
+}
+
+export function parseJobDetail(value: unknown): JobDetail | undefined {
+  const job = parseJob(value);
+  if (!job || !isRecord(value)) return undefined;
+  return { ...job, result_access: resultAccess(value.result_access), result_withheld: value.result_withheld === true };
+}
+
+/**
+ * A job's result. One that nobody has said who may see is dropped here, so that neither the page nor its payload can
+ * hold it. An answer that does not say whether a result is withheld is invalid.
+ */
+export function parseJobResult(value: unknown): JobResult | undefined {
+  if (!isRecord(value)) return undefined;
+  const { result, result_withheld: withheld } = value;
+  if (typeof withheld !== "boolean" || (result !== null && !isRecord(result))) return undefined;
+  const access = resultAccess(value.result_access);
+  const mayShow = !withheld && access !== null && access !== "not_said";
+  return { status: text(value.status), result_access: access, withheld, exists: result !== null, values: mayShow ? result : null };
+}
+
 export const parseAttempt = entity<JobAttempt>((raw, id) => ({
   id,
   attempt_number: num(raw.attempt_number),
@@ -116,6 +145,7 @@ export const parseArtifact = entity<JobArtifact>((raw, id) => ({
   size_bytes: num(raw.size_bytes),
   checksum: text(raw.checksum),
   created_at: text(raw.created_at),
+  download_withheld: raw.download_withheld === true,
 }));
 
 /** The signed link to a file: an http or https address, or the whole response is invalid. It never leaves the server. */
@@ -154,6 +184,7 @@ export const parseWorkflowVersion = entity<WorkflowVersion>((raw, id) => ({
   version: text(raw.version),
   enabled: flag(raw.enabled),
   retry_safe: flag(raw.retry_safe),
+  result_access: resultAccess(raw.result_access),
   created_at: text(raw.created_at),
 }));
 

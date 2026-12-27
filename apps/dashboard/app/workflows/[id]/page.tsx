@@ -11,6 +11,15 @@ import { Value } from "../../components/value";
 import { apiGet } from "../../lib/api";
 import { currentTimeMs, isUuid, label, shortId } from "../../lib/format";
 import { parseWorkflowDetail } from "../../lib/guards";
+import type { ResultAccess } from "../../lib/types";
+
+/** Who sees the results and screenshots of a version. A dash stands for an answer this dashboard does not know. */
+const WHO_SEES: Record<ResultAccess, string | null> = {
+  not_said: "Not said yet",
+  job_readers: "Everybody who sees jobs",
+  restricted: "Restricted",
+  other: null,
+};
 
 // The title and the page read the same record; `cache` makes that one request per view.
 const getWorkflow = cache((id: string) => apiGet(`/api/v1/workflows/${id}`, {}, parseWorkflowDetail));
@@ -77,7 +86,7 @@ export default async function WorkflowPage({ params }: PageProps<"/workflows/[id
             </div>
           </dl>
         </Card>
-        <DataTable caption="Versions" columns={["Version", "State", "Retry-safe", "Created"]}>
+        <DataTable caption="Versions" columns={["Version", "State", "Retry-safe", "Who sees results", "Created"]}>
           {workflow.versions.map((version) => (
             <tr key={version.id}>
               <td data-testid="version-name">
@@ -88,6 +97,9 @@ export default async function WorkflowPage({ params }: PageProps<"/workflows/[id
               </td>
               <td data-testid="version-retry-safe">
                 <Value value={version.retry_safe === null ? null : version.retry_safe ? "Yes" : "No"} />
+              </td>
+              <td data-testid="version-result-access">
+                <Value value={version.result_access === null ? null : WHO_SEES[version.result_access]} />
               </td>
               <td>
                 <Time value={version.created_at} now={now} />

@@ -42,6 +42,7 @@ export async function openStoredFile(
     const { kind: why, code, loginHref } = link.problem;
     if (loginHref) return failure({ problem: "session", loginHref });
     if (why === "forbidden" && kind === "trace") return failure({ problem: "no-right" });
+    if (why === "forbidden" && kind === "screenshot") return failure({ problem: "restricted" });
     if (why === "not_found") return failure({ problem: "gone" });
     return failure({ problem: code === "ARTIFACT_STORAGE_UNAVAILABLE" ? "storage" : "api" });
   }
