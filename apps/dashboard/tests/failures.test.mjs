@@ -21,7 +21,7 @@ import {
 import { appDirectory, startDashboard } from "./support/dashboard.mjs";
 import { h1Count, testid, titleOf } from "./support/html.mjs";
 
-const PAGES = ["/", "/jobs", "/workers", "/pools", "/workflows"];
+const PAGES = ["/", "/jobs", "/workers", "/pools", "/workflows", "/settings"];
 const WORKFLOW_PAGE = "/workflows/33333333-3333-4333-8333-333333333333";
 
 test("missing key shows a setup message naming the variable and sends no request", { timeout: 90_000 }, async () => {
@@ -294,7 +294,7 @@ test("a key without workflow:read still works on every page but Workflows", { ti
     BROWSERFLEET_DASHBOARD_API_KEY: API_KEY,
   });
   try {
-    for (const page of ["/", "/jobs", `/jobs/${JOB_ID}`, "/workers", `/workers/${WORKER_ID}`, "/pools"]) {
+    for (const page of ["/", "/jobs", `/jobs/${JOB_ID}`, "/workers", `/workers/${WORKER_ID}`, "/pools", "/settings"]) {
       const { status, body } = await dashboard.get(page);
       assert.equal(status, 200, page);
       assert.equal(testid(body, "problem-kind"), undefined, page);

@@ -317,7 +317,8 @@ test("the heading counts what needs a look, and each entry leads to its page", a
   ({ body } = await dashboard.get("/"));
   assert.equal(headline(body), "Nothing needs a look");
   assert.deepEqual(testids(body, "look"), []);
-  assert.match(testid(body, "looked-at"), /A worker that is offline, or draining without jobs, is not counted/);
+  assert.match(testid(body, "looked-at"), /A worker that goes offline is listed on this page for 24 hours but not counted/);
+  assert.equal(testid(body, "offline-count"), undefined, "none went offline");
   assert.equal(testid(body, "jobs-running"), "1 job is running.");
 });
 
@@ -337,6 +338,53 @@ test("a quiet draining worker needs a look only while it holds jobs, and its car
   assert.deepEqual(testids(body, "look"), ["drain-3 is draining and has gone quiet"]);
   assert.match(visibleText(body), /last heard from 2 h ago; 2 jobs are still assigned to it/);
   assert.deepEqual(testids(body, "fleet-status"), ["Draining", "Draining", "Online"], "the one with jobs first");
+});
+
+test("workers that went offline in the last 24 hours are listed, the latest first, without an alarm", async () => {
+  handler.data.jobs = [];
+  const off = (n, name, seconds, change = {}) =>
+    worker({ id: UUID(n), name, status: "OFFLINE", active_jobs: 0, last_heartbeat_at: secondsAgo(seconds), ...change });
+  handler.data.workers = [
+    worker({ id: UUID(1), name: "fine" }),
+    off(2, "crashed", 7200, { active_jobs: 1 }),
+    off(3, "just-stopped", 10),
+    off(4, "drained", 10_800, { status: "DRAINING" }),
+    off(5, "long-gone", 90_000),
+    off(6, "never-seen", 0, { last_heartbeat_at: null }),
+    off(7, "switched-off", 7200, { status: "DISABLED" }),
+  ];
+  let { body } = await dashboard.get("/");
+  assert.deepEqual(testids(body, "offline-worker"), ["just-stopped", "crashed", "drained"]);
+  const details = testids(body, "offline-detail");
+  assert.match(details[0], /^last heard from \d+ s ago$/);
+  assert.equal(details[1], "last heard from 2 h ago; 1 job is still assigned to it");
+  assert.equal(details[2], "last heard from 3 h ago; it is set to drain");
+  assert.equal(testid(body, "offline-count"), "3 workers");
+  assert.match(testid(body, "offline-note"), /still offline\. BrowserFleet does not know why/);
+  assert.match(body, new RegExp(`href="/workers/${UUID(2)}"[^>]*>Open the worker<`));
+  assert.equal(testid(body, "offline-more"), undefined);
+  assert.equal(headline(body), "Nothing needs a look");
+  assert.deepEqual(testids(body, "look"), []);
+  assert.doesNotMatch(body, /class="[^"]*\b(?:border-bad|border-warn|bg-bad-bg|bg-warn-bg)\b[^"]*"[^>]*>Offline</);
+
+  // On the database's clock, which is a day ahead of this machine's, nobody was heard from lately.
+  handler.data.asOf = secondsAgo(-86_500);
+  ({ body } = await dashboard.get("/"));
+  assert.deepEqual(testids(body, "offline-worker"), []);
+});
+
+test("many workers that went offline are counted, not all named", async () => {
+  handler.data.jobs = [];
+  const gone = (count) => workers(count, (index) => ({ status: "OFFLINE", active_jobs: 0, last_heartbeat_at: secondsAgo(100 + index) }));
+  handler.data.workers = gone(8);
+  let { body } = await dashboard.get("/");
+  assert.deepEqual(testids(body, "offline-worker"), ["w0", "w1", "w2", "w3", "w4"]);
+  assert.equal(testid(body, "offline-count"), "8 workers");
+  assert.equal(testid(body, "offline-more"), "and 3 more workers");
+
+  handler.data.workers = gone(1000);
+  ({ body } = await dashboard.get("/"));
+  assert.equal(testid(body, "offline-count"), "at least 1000 workers");
 });
 
 test("ages are measured on the database's clock, and without it nothing is said to be well", async () => {

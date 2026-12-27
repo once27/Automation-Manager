@@ -369,6 +369,7 @@ export function makeHandler(initial = {}) {
       if (!found) return envelope(404, "WORKER_NOT_FOUND");
       return { body: { ...found, last_heartbeat_at: resolveTime(found.last_heartbeat_at), ...placementOf(data, found) } };
     }
+    if (path === "/api/v1/tenant/settings") return settingsAnswer(data);
     if (path === "/api/v1/worker-pools") return listResponse(url, data.pools);
     const poolMatch = /^\/api\/v1\/worker-pools\/([^/]+)$/.exec(path);
     if (poolMatch) {
@@ -471,4 +472,23 @@ export function usageHistory({ missing = () => false, ...values } = {}) {
         ...values,
       })),
   };
+}
+
+// The Settings page. `handler.data.settings` is the body or a whole `envelope` to send (null: an older API, which has no
+// such route; unset: `tenantSettings()`).
+
+/** The API's answer to `GET /api/v1/tenant/settings`. */
+export function tenantSettings(overrides = {}) {
+  return {
+    max_concurrent_jobs: 10,
+    artifact_retention: { days: 30, source: "tenant" },
+    traces: { allowed: false, max_days: 7 },
+    ...overrides,
+  };
+}
+
+function settingsAnswer(data) {
+  if (data.settings === null) return undefined;
+  const answer = data.settings ?? tenantSettings();
+  return "status" in answer ? answer : { body: answer };
 }

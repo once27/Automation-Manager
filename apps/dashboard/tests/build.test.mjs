@@ -16,7 +16,7 @@ const DIST_DIR = ".next-build-check";
 // throwaway file (which extends the real one) so the checked-in tsconfig.json is never rewritten, even if the
 // test run is killed. It is git-ignored.
 const BUILD_TSCONFIG = "tsconfig.build-check.json";
-const ROUTES = ["/", "/jobs", "/jobs/[id]", "/jobs/[id]/files/[artifact]", "/jobs/[id]/log/[artifact]", "/jobs/[id]/result", "/workers", "/workers/[id]", "/pools", "/workflows", "/workflows/[id]", "/login", "/auth/start", "/auth/callback", "/auth/logout", "/actions/workers/[id]"];
+const ROUTES = ["/", "/jobs", "/jobs/[id]", "/jobs/[id]/files/[artifact]", "/jobs/[id]/log/[artifact]", "/jobs/[id]/result", "/workers", "/workers/[id]", "/pools", "/workflows", "/workflows/[id]", "/settings", "/login", "/auth/start", "/auth/callback", "/auth/logout", "/actions/workers/[id]"];
 
 function files(directory) {
   const found = [];
@@ -81,7 +81,7 @@ async function assertLoginInProduction(css) {
     assertClassesBuilt((await browser.get("/login?problem=busy&notice=logged_out")).body, css, "/login");
     assert.equal((await browser.logIn("ada", { next: "/jobs" })).location, `${origin}/jobs`);
     const token = browser.jar.get("__Host-bf_session").value;
-    for (const page of ["/", "/jobs", `/jobs/${JOB_ID}`, "/workers", "/login"]) {
+    for (const page of ["/", "/jobs", `/jobs/${JOB_ID}`, "/workers", "/settings", "/login"]) {
       for (const headers of [{}, { RSC: "1" }]) {
         const { status, body } = await browser.get(page, { headers });
         assert.equal(status, 200, page);
@@ -169,7 +169,7 @@ test("a production build makes no API calls, bundles no key and renders every ro
     try {
       // A result that is shown, so that the classes of its page are checked too.
       defaultHandler.data.jobDetail = jobDetail({ status: "SUCCEEDED", result_access: "restricted", result: { count: 2 ** 60, rows: [1] } });
-      const pages = ["/", "/jobs", "/workers", `/jobs/${JOB_ID}`, `/jobs/${JOB_ID}/result`, `/workers/${WORKER_ID}`, "/pools", "/workflows", `/workflows/${WORKFLOW_ID}`];
+      const pages = ["/", "/jobs", "/workers", `/jobs/${JOB_ID}`, `/jobs/${JOB_ID}/result`, `/workers/${WORKER_ID}`, "/pools", "/workflows", `/workflows/${WORKFLOW_ID}`, "/settings"];
       const views = ["/jobs?workflow_id=33333333-3333-4333-8333-333333333333", `/jobs/${JOB_ID}?events=200`];
       for (const page of [...pages, ...views, "/no-such-page"]) {
         const { body } = await server.get(page);
