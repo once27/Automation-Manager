@@ -109,24 +109,35 @@ def log_retention_default() -> None:
     logger.info("traces are kept for at most %d day(s)", trace_retention_days())
 
 
+def kept_days(tenant_days: int | None) -> int | None:
+    """How long a new artifact is kept, or ``None`` for forever.
+
+    ``tenant_days`` is ``tenants.artifact_retention_days``.
+    """
+    days = default_retention_days() if tenant_days is None else tenant_days
+    return None if days == KEEP_FOREVER else days
+
+
+def trace_kept_days(tenant_days: int | None) -> int:
+    """How long a new trace is kept. It always expires: it is a store of logins.
+
+    A shorter period of the tenant, or the platform's, holds for it too.
+    """
+    days, limit = kept_days(tenant_days), trace_retention_days()
+    return limit if days is None else min(days, limit)
+
+
 def new_artifact_expiry(
     session: Session, tenant_id: UUID, kind: ArtifactKind | None = None
 ) -> ColumnElement[datetime] | None:
-    """When an artifact recorded in this transaction expires, by the database clock.
-
-    A trace always does: it is a store of logins. A shorter period of the tenant, or
-    the platform's, holds for it too.
-    """
-    days = session.scalar(
+    """When an artifact recorded in this transaction expires, by the database clock."""
+    tenant_days = session.scalar(
         select(Tenant.artifact_retention_days).where(Tenant.id == tenant_id)
     )
-    if days is None:
-        days = default_retention_days()
-    if days == KEEP_FOREVER:
-        days = None
     if kind is ArtifactKind.TRACE:
-        limit = trace_retention_days()
-        days = limit if days is None else min(days, limit)
+        days = trace_kept_days(tenant_days)
+    else:
+        days = kept_days(tenant_days)
     if days is None:
         return None
     return func.now() + timedelta(days=days)
