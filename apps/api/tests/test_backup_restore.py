@@ -598,6 +598,7 @@ def test_go_live_takes_over_revocations_and_retention_or_does_nothing(
     ]
     assert len(changed) == 2 == len(settings[1] - settings[0])
     everything = " ".join(settings[0] | settings[1])
+    assert " result_access=restricted " in everything
     assert "a@example.com" not in everything
 
 
@@ -677,6 +678,79 @@ def test_go_live_keeps_out_who_was_disabled_since_the_backup(
     ) == [None]
 
 
+# A version of the backup's workflow, or of another one, with the same ID wherever it is.
+_WORKFLOW = """INSERT INTO workflow_families (id, tenant_id, name)
+    SELECT md5('other')::uuid, id, 'other' FROM tenants"""
+_VERSION = """INSERT INTO workflows (id, tenant_id, workflow_family_id, name, version,
+        package_ref, entrypoint, checksum, result_access)
+    SELECT md5('{0}')::uuid, tenant_id, id, name, '{0}', 'p', 'e', 'c', {1}
+    FROM workflow_families WHERE name {2} 'other'"""
+
+
+def test_go_live_restricts_again_what_was_restricted_since_the_backup(
+    restoring: Restoring,
+) -> None:
+    old, new = f"{restoring.live}_before_restore", f"{restoring.live}_restored"
+    restoring.put_back("restored")
+    restoring.put_back("before_restore")
+    nobody, readers, restricted = "NULL", "'job_readers'", "'restricted'"
+    # What the old and the restored database say; None: it has no such version.
+    versions = (
+        ("closed", restricted, nobody, "<>", "restricted"),
+        ("closed again", restricted, readers, "<>", "restricted"),
+        ("opened", readers, restricted, "<>", "restricted"),
+        ("open", readers, nobody, "<>", None),
+        ("usual", nobody, readers, "<>", "job_readers"),
+        # Its workflow has restricted versions, and nobody can ask about this one.
+        ("unknown", None, readers, "<>", "restricted"),
+        ("elsewhere", nobody, nobody, "=", None),
+        ("unknown elsewhere", None, readers, "=", "job_readers"),
+        ("unknown and closed", None, restricted, "=", "restricted"),
+    )
+    for database, place in ((old, 1), (new, 2)):
+        restoring.execute(
+            database,
+            _WORKFLOW,
+            *(
+                _VERSION.format(version[0], version[place], version[3])
+                for version in versions
+                if version[place] is not None
+            ),
+        )
+    marks = "SELECT version || ' ' || coalesce(result_access, '-') FROM workflows"
+    before = {database: set(restoring.read(database, marks)) for database in (old, new)}
+
+    # Something undoes it: the check at the end sees it, and nothing has changed.
+    restoring.execute(
+        new,
+        "CREATE FUNCTION undo() RETURNS trigger LANGUAGE plpgsql "
+        "AS 'BEGIN RETURN NULL; END'",
+        "CREATE TRIGGER undo BEFORE UPDATE ON workflows "
+        "FOR EACH ROW EXECUTE FUNCTION undo()",
+    )
+    with pytest.raises(CheckFailed, match=r"the results of 3 workflow version\(s\)"):
+        restoring.go_live()
+    assert not restoring.exists(restoring.live)
+    assert set(restoring.read(new, marks)) == before[new]
+    restoring.execute(new, "DROP FUNCTION undo() CASCADE")
+
+    # The second run, after the first one failed.
+    restoring.go_live()
+    expected = {f"{name} {mark or '-'}" for name, _, _, _, mark in versions}
+    after = set(restoring.read(restoring.live, marks))
+    assert expected <= after
+    assert len(after) == len(versions) + 1  # and the backup's own, restricted in both
+    assert all(str(line).endswith(" restricted") for line in after - expected)
+    assert set(restoring.read(old, marks)) == before[old]  # the old one is only read
+
+    # Once more on what it made: nothing is left to do.
+    restoring.execute(
+        "postgres", f'ALTER DATABASE "{restoring.live}" RENAME TO "{new}"'
+    )
+    restoring.go_live()
+    assert set(restoring.read(restoring.live, marks)) == after
+
+
 def test_go_live_a_second_time_leaves_no_list_behind(restoring: Restoring) -> None:
     """The lists name people. Other tests may use the same container at the same time,
     so this looks for a person of its own."""
@@ -713,9 +787,13 @@ def test_go_live_after_a_release_without_login(restoring: Restoring) -> None:
         "DROP TABLE user_sessions, access_rules",
         "ALTER TABLE users DROP COLUMN oidc_issuer, DROP COLUMN oidc_subject, "
         "DROP COLUMN last_login_at",
+        "ALTER TABLE workflows DROP COLUMN result_access",
     )
     restoring.go_live()
     live = restoring.live
+    # That release restricts nothing: what the restored database says stays.
+    marks = restoring.read(live, "SELECT result_access FROM workflows")
+    assert marks == ["restricted"]
     assert restoring.read(live, "SELECT status FROM users") == ["disabled"]
     assert restoring.read(live, "SELECT id FROM access_rules") == []
     assert restoring.read(live, "SELECT id FROM user_sessions") == []

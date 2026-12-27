@@ -11,6 +11,7 @@ import { Time } from "../../components/time";
 import { Card } from "../../components/ui/card";
 import { UsageHistoryCard } from "../../components/usage-history";
 import { Ratio, Value } from "../../components/value";
+import { WorkerActions } from "../../components/worker-actions";
 import { WorkerOffers } from "../../components/worker-offers";
 import { apiGet, type ApiResult } from "../../lib/api";
 import { WORKER_JOBS_CAP, couldBeActiveJobs, isOff, isSilent } from "../../lib/fleet";
@@ -52,36 +53,28 @@ export default async function WorkerPage({ params }: PageProps<"/workers/[id]">)
   const { id } = await params;
   if (!isUuid(id)) notFound();
   const result = await getWorker(id);
-  if (!result.ok) {
-    if (result.problem.kind === "not_found") notFound();
-    return (
-      <>
-        <h1>Worker {id}</h1>
-        <ProblemPanel problem={result.problem} />
-      </>
-    );
-  }
-  const worker = result.data;
-  const [pool, activeJobs, history] = await Promise.all([
-    poolText(worker.pool_id),
-    getActiveJobs(id, worker.active_jobs),
-    apiGet(`/api/v1/workers/${id}/usage-history`, {}, parseUsageHistory),
-  ]);
+  if (!result.ok && result.problem.kind === "not_found") notFound();
   const now = currentTimeMs();
-  const beat = heartbeat(worker.last_heartbeat_at, now);
-  const silent = isSilent(worker.status, beat.stale, worker.active_jobs);
-  const expected = isOff(worker.status) || (worker.status === "DRAINING" && !silent);
-  // What the scheduler goes by; an older API gives only the number the worker was registered with.
-  const slots = worker.placement?.job_limit ?? worker.max_concurrency;
-  const kind = kindText(worker.platform, worker.environment);
+  // One tree for both cases, with the actions at the same place: otherwise React would forget an open question, or
+  // the answer to the last one, just when the worker cannot be read.
+  return (
+    <>
+      <WorkerHead id={id} worker={result.ok ? result.data : null} />
+      <WorkerActions id={id} worker={result.ok ? result.data : null} now={now} />
+      {result.ok ? <WorkerDetails id={id} worker={result.data} now={now} /> : <ProblemPanel problem={result.problem} />}
+    </>
+  );
+}
 
+function WorkerHead({ id, worker }: Readonly<{ id: string; worker: WorkerDetail | null }>) {
+  if (worker === null) return <h1>Worker {id}</h1>;
+  const kind = kindText(worker.platform, worker.environment);
   return (
     <>
       <p className="eyebrow crumbs">
         <Link href="/">Overview</Link> / <Link href="/workers">Workers</Link> / {shortId(id)}
       </p>
       <h1>{label(worker.name, worker.id)}</h1>
-      {/* The worker's actions go in this row, after the words. */}
       <div className="flex flex-wrap items-center gap-3">
         <StatusPill status={worker.status} kind="worker" testid="worker-status" />
         {kind === null ? null : (
@@ -90,87 +83,102 @@ export default async function WorkerPage({ params }: PageProps<"/workers/[id]">)
           </span>
         )}
       </div>
-
-      <div className="stack">
-        <div className="worker-now">
-          <CanTakeJob worker={worker} beat={beat} slots={slots} />
-          <Load worker={worker} beat={beat} />
-        </div>
-        <UsageHistoryCard result={history} slots={slots} />
-        <ActiveJobs result={activeJobs} now={now} />
-        <WorkerOffers worker={worker} />
-        <Card>
-          <h2 className="mb-3">About this worker</h2>
-          <dl className="facts">
-            <div>
-              <dt>ID</dt>
-              <dd className="mono">{worker.id}</dd>
-            </div>
-            <div>
-              <dt>Pool</dt>
-              <dd className="wrap-anywhere" data-testid="worker-pool">
-                {pool}
-              </dd>
-            </div>
-            <div>
-              <dt>Region</dt>
-              <dd className="wrap-anywhere" data-testid="worker-region">
-                {isMissing(worker.region) ? "none set" : worker.region}
-              </dd>
-            </div>
-            <div>
-              <dt>Size, from its settings file</dt>
-              <dd data-testid="worker-size">{sizeText(worker.resource_capacity) ?? "not reported"}</dd>
-            </div>
-            <div>
-              <dt>Job slots</dt>
-              <dd data-testid="worker-slots">
-                <Value value={slots} />
-                {slots !== worker.max_concurrency && worker.max_concurrency !== null
-                  ? ` (registered for ${worker.max_concurrency})`
-                  : ""}
-              </dd>
-            </div>
-            <div>
-              <dt>Platform / environment</dt>
-              <dd>
-                <Value value={worker.platform} /> / <Value value={worker.environment} />
-              </dd>
-            </div>
-            <div>
-              <dt>Worker version / protocol</dt>
-              <dd>{`${worker.worker_version ?? "unknown"} / ${worker.protocol_version ?? "unknown"}`}</dd>
-            </div>
-            <div>
-              <dt>Last heartbeat</dt>
-              <dd>
-                <span className="beat" data-state={beatState(beat, silent)}>
-                  <span data-testid="worker-heartbeat">{beat.text}</span>
-                </span>
-                {beat.valid ? ` (${worker.last_heartbeat_at})` : ""}
-                {beat.stale ? <strong className={expected && beat.valid ? "warn quietly" : "warn"}> stale</strong> : null}
-              </dd>
-            </div>
-            <div>
-              <dt>Lease expires</dt>
-              <dd>{worker.lease_expires_at ?? "none"}</dd>
-            </div>
-          </dl>
-        </Card>
-        <Card>
-          <details>
-            <summary className="font-semibold">Everything the worker reported, as sent</summary>
-            <pre className="mt-3" data-testid="worker-raw">
-              {json({
-                capabilities: worker.capabilities,
-                resource_capacity: worker.resource_capacity,
-                resource_usage: worker.resource_usage,
-              })}
-            </pre>
-          </details>
-        </Card>
-      </div>
     </>
+  );
+}
+
+async function WorkerDetails({ id, worker, now }: Readonly<{ id: string; worker: WorkerDetail; now: number }>) {
+  const [pool, activeJobs, history] = await Promise.all([
+    poolText(worker.pool_id),
+    getActiveJobs(id, worker.active_jobs),
+    apiGet(`/api/v1/workers/${id}/usage-history`, {}, parseUsageHistory),
+  ]);
+  const beat = heartbeat(worker.last_heartbeat_at, now);
+  const silent = isSilent(worker.status, beat.stale, worker.active_jobs);
+  const expected = isOff(worker.status) || (worker.status === "DRAINING" && !silent);
+  // What the scheduler goes by; an older API gives only the number the worker was registered with.
+  const slots = worker.placement?.job_limit ?? worker.max_concurrency;
+
+  return (
+    <div className="stack">
+      <div className="worker-now">
+        <CanTakeJob worker={worker} beat={beat} slots={slots} />
+        <Load worker={worker} beat={beat} />
+      </div>
+      <UsageHistoryCard result={history} slots={slots} />
+      <ActiveJobs result={activeJobs} now={now} />
+      <WorkerOffers worker={worker} />
+      <Card>
+        <h2 className="mb-3">About this worker</h2>
+        <dl className="facts">
+          <div>
+            <dt>ID</dt>
+            <dd className="mono">{worker.id}</dd>
+          </div>
+          <div>
+            <dt>Pool</dt>
+            <dd className="wrap-anywhere" data-testid="worker-pool">
+              {pool}
+            </dd>
+          </div>
+          <div>
+            <dt>Region</dt>
+            <dd className="wrap-anywhere" data-testid="worker-region">
+              {isMissing(worker.region) ? "none set" : worker.region}
+            </dd>
+          </div>
+          <div>
+            <dt>Size, from its settings file</dt>
+            <dd data-testid="worker-size">{sizeText(worker.resource_capacity) ?? "not reported"}</dd>
+          </div>
+          <div>
+            <dt>Job slots</dt>
+            <dd data-testid="worker-slots">
+              <Value value={slots} />
+              {slots !== worker.max_concurrency && worker.max_concurrency !== null
+                ? ` (registered for ${worker.max_concurrency})`
+                : ""}
+            </dd>
+          </div>
+          <div>
+            <dt>Platform / environment</dt>
+            <dd>
+              <Value value={worker.platform} /> / <Value value={worker.environment} />
+            </dd>
+          </div>
+          <div>
+            <dt>Worker version / protocol</dt>
+            <dd>{`${worker.worker_version ?? "unknown"} / ${worker.protocol_version ?? "unknown"}`}</dd>
+          </div>
+          <div>
+            <dt>Last heartbeat</dt>
+            <dd>
+              <span className="beat" data-state={beatState(beat, silent)}>
+                <span data-testid="worker-heartbeat">{beat.text}</span>
+              </span>
+              {beat.valid ? ` (${worker.last_heartbeat_at})` : ""}
+              {beat.stale ? <strong className={expected && beat.valid ? "warn quietly" : "warn"}> stale</strong> : null}
+            </dd>
+          </div>
+          <div>
+            <dt>Lease expires</dt>
+            <dd>{worker.lease_expires_at ?? "none"}</dd>
+          </div>
+        </dl>
+      </Card>
+      <Card>
+        <details>
+          <summary className="font-semibold">Everything the worker reported, as sent</summary>
+          <pre className="mt-3" data-testid="worker-raw">
+            {json({
+              capabilities: worker.capabilities,
+              resource_capacity: worker.resource_capacity,
+              resource_usage: worker.resource_usage,
+            })}
+          </pre>
+        </details>
+      </Card>
+    </div>
   );
 }
 

@@ -74,7 +74,13 @@ class Job(JobSummary):
     input: dict[str, Any]
     retry_policy: dict[str, Any]
     artifacts: dict[str, Any]
+    #: What the workflow handed back. None also if ``result_withheld``.
     result: dict[str, Any] | None
+    #: There is a result, and this API key may not see it (``result:read``).
+    result_withheld: bool = False
+    #: Who may see results of this workflow version: ``job_readers``, ``restricted``, or
+    #: None if nobody has said.
+    result_access: str | None = None
     #: The latest moment a run may still be going on; None for no limit.
     deadline_at: datetime | None = None
     #: Orders the tenant's own waiting jobs, highest first.
@@ -103,6 +109,8 @@ class JobAttempt(_Model):
     #: Only for a success reported after the run was declared lost. The job itself
     #: stays as it ended.
     result: dict[str, Any] | None = None
+    #: As in ``Job``.
+    result_withheld: bool = False
 
 
 class Artifact(_Model):
@@ -116,6 +124,8 @@ class Artifact(_Model):
     created_at: datetime
     #: When it stops being available. ``None`` if it is kept, or the API is older.
     retention_until: datetime | None = None
+    #: This API key would be refused a download link.
+    download_withheld: bool = False
 
 
 class ArtifactList(_Model):
@@ -146,6 +156,8 @@ class WorkflowVersion(_Model):
     config_schema: dict[str, Any]
     #: Whether the server may run this version's failed jobs again by itself.
     retry_safe: bool = False
+    #: Who may see the results of its jobs; see ``Job.result_access``.
+    result_access: str | None = None
     enabled: bool
     created_at: datetime
 

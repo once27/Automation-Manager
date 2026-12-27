@@ -1,8 +1,10 @@
 """Who may log in to which tenant, and as what (ADR-0017).
 
-A rule gives everybody in a group of the provider, or one person, a role in a tenant.
-Without a rule there is no access. A person is found again by the provider's address
-and their fixed ID there (``issuer`` and ``subject``), never by the email address.
+A rule gives everybody in a group of the provider, or one person, a role in a tenant,
+and if it says so the right to read traces, which no role has. Of several rules that fit,
+the highest role counts, and one that gives traces is enough. Without a rule there is no
+access. A person is found again by the provider's address and their fixed ID there
+(``issuer`` and ``subject``), never by the email address.
 
 Every function works in the caller's transaction, records its change there and never
 commits. ``log_in`` is the only way in. It holds the rules it used and the person until
@@ -18,7 +20,7 @@ take one session and nothing else.
 
 import re
 from collections.abc import Collection, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import Literal
 from uuid import UUID
@@ -57,6 +59,7 @@ class Access:
     slug: str
     name: str
     role: Role
+    read_traces: bool
     last_login_at: datetime | None  # before the login that found this
 
 
@@ -162,6 +165,7 @@ def _find_access(
         select(
             AccessRule.tenant_id,
             AccessRule.role,
+            AccessRule.read_traces,
             Tenant.slug,
             Tenant.name,
             User.last_login_at,
@@ -188,10 +192,15 @@ def _find_access(
         .with_for_update(read=True, key_share=True, of=AccessRule)
     ).all()
     found: dict[UUID, Access] = {}
-    for tenant_id, role, slug, name, last_login_at in rows:
-        better = found.get(tenant_id)
-        if better is None or _RANK.index(role) > _RANK.index(better.role):
-            found[tenant_id] = Access(tenant_id, slug, name, role, last_login_at)
+    for tenant_id, role, read_traces, slug, name, last_login_at in rows:
+        known = found.get(tenant_id) or Access(
+            tenant_id, slug, name, role, read_traces, last_login_at
+        )
+        found[tenant_id] = replace(
+            known,
+            role=max(known.role, role, key=_RANK.index),
+            read_traces=known.read_traces or read_traces,
+        )
     by_slug = sorted(found.values(), key=lambda access: access.slug)
     return sorted(
         by_slug,
@@ -214,8 +223,8 @@ def _admit(
 
     ``access`` comes from ``_find_access`` for the same person in the same transaction:
     this does not look at the rules again. The row of the person is made at the first
-    login, and gets the role of the rules at each. It is locked until the transaction
-    ends.
+    login, and gets the role and the trace right of the rules at each. It is locked
+    until the transaction ends.
     """
     created = session.scalar(
         insert(User)
@@ -224,6 +233,7 @@ def _admit(
             oidc_issuer=issuer,
             oidc_subject=subject,
             role=access.role,
+            read_traces=access.read_traces,
         )
         .on_conflict_do_nothing(constraint="uq_users_tenant_oidc_identity")
         .returning(User.id)
@@ -243,8 +253,9 @@ def _admit(
     if user.status != "active":
         return None
     actor = Actor("user", user_id=user.id, request_id=request_id)
-    old_role = user.role
+    old_role, old_traces = user.role, user.read_traces
     user.role = access.role
+    user.read_traces = access.read_traces
     user.email = email
     user.last_login_at = func.clock_timestamp()
     if created is not None:
@@ -255,8 +266,9 @@ def _admit(
             action=Action.USER_CREATED,
             target_id=user.id,
             role=access.role,
+            read_traces=access.read_traces,
         )
-    elif old_role != access.role:
+    if created is None and old_role != access.role:
         record(
             session,
             actor,
@@ -265,6 +277,15 @@ def _admit(
             target_id=user.id,
             old_role=old_role,
             new_role=access.role,
+        )
+    if created is None and old_traces != access.read_traces:
+        record(
+            session,
+            actor,
+            tenant_id=access.tenant_id,
+            action=Action.USER_TRACE_ACCESS_CHANGED,
+            target_id=user.id,
+            read_traces=access.read_traces,
         )
     record(
         session,
@@ -296,15 +317,23 @@ def add_rule(
     kind: RuleKind,
     value: str,
     role: Role,
+    read_traces: bool = False,
 ) -> tuple[AccessRule, bool]:
     """Add a rule; false when the tenant had exactly this one already.
 
     One group or person has one rule in a tenant, so what ``list_rules`` shows for it is
-    what counts. It takes effect at the next login.
+    what counts. It takes effect at the next login. A rule never changes: for another
+    role or trace right it is removed, which ends the sessions, and added again.
     """
     created = session.scalar(
         insert(AccessRule)
-        .values(tenant_id=tenant_id, kind=kind, value=value, role=role)
+        .values(
+            tenant_id=tenant_id,
+            kind=kind,
+            value=value,
+            role=role,
+            read_traces=read_traces,
+        )
         .on_conflict_do_nothing(constraint="uq_access_rules_tenant_kind_value")
         .returning(AccessRule.id)
     )
@@ -318,10 +347,11 @@ def add_rule(
     if rule is None:
         raise AccessError("the rule was removed just now; run the command again")
     if created is None:
-        if rule.role != role:
+        if (rule.role, rule.read_traces) != (role, read_traces):
+            traces = "with" if rule.read_traces else "without"
             raise AccessError(
-                f"rule {rule.id} already gives this {kind} the role {rule.role}; "
-                "remove that rule first"
+                f"rule {rule.id} already gives this {kind} the role {rule.role} "
+                f"{traces} traces; remove that rule first"
             )
         return rule, False
     record(
@@ -332,6 +362,7 @@ def add_rule(
         target_id=rule.id,
         kind=kind,
         role=role,
+        read_traces=read_traces,
     )
     return rule, True
 
@@ -351,7 +382,7 @@ def remove_rule(
     )
     if rule is None:
         raise AccessError("the access rule was not found in this tenant")
-    kind, role = rule.kind, rule.role
+    kind, role, read_traces = rule.kind, rule.role, rule.read_traces
     session.delete(rule)
     session.flush()
     ended = end_sessions(session, tenant_id=tenant_id)
@@ -363,6 +394,7 @@ def remove_rule(
         target_id=rule_id,
         kind=kind,
         role=role,
+        read_traces=read_traces,
     )
     return ended
 

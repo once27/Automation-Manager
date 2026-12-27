@@ -287,10 +287,24 @@ class JobDetailResponse(JobSummary):
     deadline_at: datetime | None
     priority: int
     result_payload: dict[str, Any] | None = Field(serialization_alias="result")
+    # There is a result, and this caller may not see it. ``result`` is then null.
+    result_withheld: bool
+    # Who may: null if nobody has said, else ``job_readers`` or ``restricted``.
+    result_access: str | None
 
     @field_serializer("deadline_at", when_used="json")
     def serialize_deadline(self, value: datetime | None) -> str | None:
         return None if value is None else _utc_string(value)
+
+
+class JobResultResponse(BaseModel):
+    """The four fields mean what they mean in ``JobDetailResponse``."""
+
+    job_id: UUID
+    status: JobState
+    result: dict[str, Any] | None
+    result_withheld: bool
+    result_access: str | None
 
 
 class JobEventResponse(BaseModel):
@@ -324,6 +338,8 @@ class JobAttemptResponse(BaseModel):
     outcome_unknown: bool
     # Only for a result reported after the run was declared lost.
     result_payload: dict[str, Any] | None = Field(serialization_alias="result")
+    # As in the job's detail.
+    result_withheld: bool
 
     @field_serializer("started_at", "finished_at", when_used="json")
     def serialize_timestamps(self, value: datetime | None) -> str | None:

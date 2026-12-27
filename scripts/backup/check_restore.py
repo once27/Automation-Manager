@@ -387,7 +387,11 @@ def seed(engine: Engine) -> Credentials:
             models.Tenant(id=tenant, name=words, slug="restore-check"),
             models.User(id=user, tenant_id=tenant, email="a@example.com", role="owner"),
             models.AccessRule(
-                tenant_id=tenant, kind="group", value=words, role="viewer"
+                tenant_id=tenant,
+                kind="group",
+                value=words,
+                role="viewer",
+                read_traces=True,
             ),
             models.UserSession(
                 tenant_id=tenant,
@@ -440,6 +444,7 @@ def seed(engine: Engine) -> Credentials:
                 package_ref="registry.example/flow:1.0.0",
                 entrypoint="run",
                 checksum="sha256:0",
+                result_access="restricted",
             ),
             models.Job(
                 id=job,

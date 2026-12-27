@@ -59,10 +59,11 @@ OPEN = {
     "GET /api/v1/jobs": "viewer",
     "GET /api/v1/jobs/stats": "viewer",
     "GET /api/v1/jobs/{job_id}": "viewer",
+    "GET /api/v1/jobs/{job_id}/result": "viewer",  # says so if it is restricted
     "GET /api/v1/jobs/{job_id}/events": "viewer",
     "GET /api/v1/jobs/{job_id}/attempts": "viewer",
     "GET /api/v1/jobs/{job_id}/artifacts": "viewer",
-    "GET /api/v1/artifacts/{artifact_id}/download-url": "viewer",  # not for a trace
+    "GET /api/v1/artifacts/{artifact_id}/download-url": "viewer",  # not a trace, nor what is restricted
     "POST /api/v1/jobs": "operator",
     "POST /api/v1/jobs/{job_id}/cancel": "operator",
     "POST /api/v1/jobs/{job_id}/retry": "operator",
@@ -187,7 +188,8 @@ def test_a_role_change_counts_at_the_next_request(world: World) -> None:
 
 @pytest.mark.parametrize("role", ROLES)
 def test_no_role_opens_a_trace(world: World, role: str) -> None:
-    """It holds what the job typed, and its cookies: ``trace:read`` is in no role."""
+    """It holds what the job typed, and its cookies: ``trace:read`` is in no role. An
+    access rule can give it: ``test_phase12_result_access.py``."""
     run = make_run(world.factory, world.tenant_id)
     run.record(world.factory, RecordingStore())
     person, _ = as_person(world, role)

@@ -9,7 +9,7 @@ import { AutoRefresh } from "./refresh";
 
 export const metadata: Metadata = {
   title: { default: "BrowserFleet", template: "%s | BrowserFleet" },
-  description: "BrowserFleet read-only operations dashboard.",
+  description: "BrowserFleet operations dashboard.",
 };
 
 // The root layout cannot throw on API data, so no global-error.tsx is needed: app/error.tsx (which renders inside

@@ -206,6 +206,7 @@ def test_a_log_is_recorded_and_its_tenant_can_download_it(
         "size_bytes": len(LOG),
         "checksum": _sha256(LOG),
         "retention_until": None,
+        "download_withheld": False,
     }
     url = api_client.get(
         f"/api/v1/artifacts/{item['id']}/download-url", headers=AUTH
