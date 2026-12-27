@@ -1,7 +1,7 @@
 // Cancelling a job and running it again, in words: what each does (the API's jobs/state_machine.py and
 // jobs/service.py) and when it can be asked for. Only types are imported, so tests can load this file directly.
 import type { Offer } from "./actions";
-import type { JobAttempt, JobEvent, JobSummary } from "./types";
+import type { JobAttempt, JobDetail, JobEvent, JobSummary } from "./types";
 
 export type JobAction = "cancel" | "retry";
 
@@ -56,6 +56,13 @@ const CANCEL_TOLD: Partial<Record<string, string[]>> = {
 
 const AGAIN = "It goes back into the queue and starts from the beginning, with one more run allowed. What is recorded so far is kept.";
 const CHECK_FIRST = "This run may already have done its work on the website. Check there first.";
+
+export const DEADLINE_PASSED = "This job cannot be retried: its deadline has passed. Submit a new job instead.";
+
+/** Whether the API would refuse every retry because of the deadline. Its own clock decides in the end. */
+export function deadlinePassed({ status, deadline_at: deadline }: Pick<JobDetail, "status" | "deadline_at">, now: number): boolean {
+  return (status === "FAILED" || status === "TIMED_OUT") && deadline !== null && Date.parse(deadline) <= now;
+}
 
 /** The one action that makes sense for this job now, with the question it asks first, or none. */
 export function jobOffers(

@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { after, before, beforeEach, describe, test } from "node:test";
 import { NOT_KNOWN, createSender, movedOn, readAnswer } from "../app/lib/actions.ts";
-import { jobConflict, jobDone, jobMovedOn, jobOffers, lastRunUnknown, parseJobChange } from "../app/lib/job-actions.ts";
+import { deadlinePassed, jobConflict, jobDone, jobMovedOn, jobOffers, lastRunUnknown, parseJobChange } from "../app/lib/job-actions.ts";
 import { JOB_STATES } from "../app/lib/types.ts";
 import { startDashboard } from "./support/dashboard.mjs";
 import { API_KEY, JOB_ID, MISSING_ID, attempt, event, jobDetail, makeHandler, startFakeApi } from "./support/fake-api.mjs";
@@ -18,6 +18,16 @@ const API_PATH = `/api/v1/jobs/${JOB_ID}`;
 const offered = (status, { version = 4, unknown = false } = {}) => jobOffers({ id: JOB_ID, status, version }, unknown);
 const cancel = { action: "cancel", version: 4, confirmed: false };
 const retry = { action: "retry", version: 4, confirmed: false };
+
+test("a job whose deadline has passed is known as one that cannot be retried", () => {
+  const now = Date.parse("2026-12-27T12:00:00Z");
+  const passed = (status, deadline_at) => deadlinePassed({ status, deadline_at }, now);
+  for (const status of ["FAILED", "TIMED_OUT"]) {
+    assert.equal(passed(status, "2026-12-27T11:59:59Z"), true, status);
+    for (const deadline of ["2026-12-27T12:00:01Z", null, "soon"]) assert.equal(passed(status, deadline), false, `${status} ${deadline}`);
+  }
+  assert.equal(passed("RUNNING", "2026-12-27T11:59:59Z"), false, "it can still be cancelled");
+});
 
 test("each state offers its own action, and an ended, unknown or versionless job none", () => {
   const expected = {
@@ -198,6 +208,15 @@ describe("the route, with login", TIMEOUT, () => {
     const lost = attempt({ status: "LOST", outcome_unknown: true });
     Object.assign(data(), { attempts: [lost], events: [event({ event_type: "job.started", attempt_id: lost.id })] });
     assert.match(firstQuestion(await page()), /although it is not known what the last run did/);
+  });
+
+  test("a retry that the deadline rules out is not offered, and the page says why", async () => {
+    seen({ status: "TIMED_OUT", deadline_at: "2020-01-01T00:00:00Z" });
+    const { body } = await browser.get(`/jobs/${JOB_ID}`);
+    assert.doesNotMatch(body, /data-action=/);
+    assert.match(testid(body, "too-late") ?? "", /deadline has passed/);
+    seen({ status: "TIMED_OUT", deadline_at: null });
+    assert.equal(testid((await browser.get(`/jobs/${JOB_ID}`)).body, "too-late"), undefined);
   });
 
   test("where the answer stands stays when the job cannot be read, and goes with a job that is not here", async () => {

@@ -842,7 +842,7 @@ test("a file that is kept from you has no picture and no button", async () => {
     const why = testid(body, "no-picture") ?? "";
     assert.match(why, /restricted like the result, because it shows the same page\. It needs the right “result:read”/);
     assert.doesNotMatch(why, /trace:read/);
-    assert.match(testid(body, "trace-refused") ?? "", /“trace:read”.*It also needs “result:read”/);
+    assert.match(testid(body, "trace-refused") ?? "", /needs two rights, and at least one is missing: “trace:read”.*“result:read”/);
     assert.equal((artifactTable(body).match(/no access/g) ?? []).length, 2);
     assert.equal(link(body, "Read the log"), `/jobs/${JOB_ID}/log/${LOG_ID}`, "the log is never restricted");
   }
@@ -860,7 +860,7 @@ test("why a file did not open is told only from fixed texts", async () => {
   assert.doesNotMatch(await told("?file=restricted"), /trace:read/);
   assert.doesNotMatch(await told("?file=no-right"), /result:read/);
   handler.data.jobDetail = jobDetail({ result_access: "restricted" });
-  assert.match(await told("?file=no-right"), /“trace:read”.*It also needs “result:read”/);
+  assert.match(await told("?file=no-right"), /needs two rights, and at least one is missing: “trace:read”.*“result:read”/);
   for (const query of ["", "?file=", "?file=toString", "?file=__proto__", "?file=Call%20555", "?file=gone&file=gone"]) {
     assert.equal(await told(query), undefined, query);
   }

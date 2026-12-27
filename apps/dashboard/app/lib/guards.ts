@@ -102,7 +102,12 @@ function resultAccess(value: unknown): ResultAccess | null {
 export function parseJobDetail(value: unknown): JobDetail | undefined {
   const job = parseJob(value);
   if (!job || !isRecord(value)) return undefined;
-  return { ...job, result_access: resultAccess(value.result_access), result_withheld: value.result_withheld === true };
+  return {
+    ...job,
+    result_access: resultAccess(value.result_access),
+    result_withheld: value.result_withheld === true,
+    deadline_at: text(value.deadline_at),
+  };
 }
 
 /**

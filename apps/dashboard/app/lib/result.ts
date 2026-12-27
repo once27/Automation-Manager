@@ -54,7 +54,7 @@ export function withoutValues(found: JobResult, login: boolean): Told | null {
     return login
       ? {
           told: "You cannot see this result.",
-          lead: "The job has one, but the results of this workflow version are restricted, and your access does not include them. Ask an administrator for the right “result:read”.",
+          lead: "The job has one, but the results of this workflow version are restricted, and your access does not include them. It needs the right “result:read”. Ask whoever runs BrowserFleet for you.",
         }
       : {
           told: "This result is restricted.",
@@ -67,7 +67,9 @@ export function withoutValues(found: JobResult, login: boolean): Told | null {
     if (ended !== null) {
       return {
         told: `This job has no result, because ${ended}.`,
-        lead: "If its worker reported a result after that, it is not shown here; the API gives it with the attempt.",
+        lead: `If its worker reported a result after that, it is not shown here; the API gives it with the attempt${
+          found.result_access === "restricted" ? ", to those with the right “result:read”" : ""
+        }.`,
       };
     }
     const now = listed(GOING_ON, found.status);
