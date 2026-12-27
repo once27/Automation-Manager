@@ -44,7 +44,7 @@ from browserfleet_api.liveness import record_alive, run_liveness
 from browserfleet_api.login.config import load_login_settings
 from browserfleet_api.login.provider import ProviderClient
 from browserfleet_api.login.router import router as login_router
-from browserfleet_api.login.sessions import LoginRuntime
+from browserfleet_api.login.sessions import LoginRuntime, delete_ended_sessions
 from browserfleet_api.request_id import RequestIdMiddleware, configure_request_logging
 from browserfleet_api.tracing import start_tracing, stop_tracing
 from browserfleet_api.workers.connections import WorkerConnectionRegistry
@@ -61,21 +61,25 @@ from browserfleet_api.workflows import router as workflows_router
 
 _WORKER_LEASE_SWEEP_INTERVAL_SECONDS = 15
 ARTIFACT_CLEAN_UP_INTERVAL_SECONDS = 300
+_SESSION_CLEAN_UP_INTERVAL_SECONDS = 300
 
 logger = logging.getLogger(__name__)
 
 
 async def run_lease_sweep(
-    sweep: Callable[[], object], *, interval_seconds: float
+    sweep: Callable[[], object],
+    *,
+    interval_seconds: float,
+    name: str = "worker lease sweep",
 ) -> None:
-    """Expire stale worker leases until cancelled."""
+    """Expire stale worker leases, or do another ``name``, until cancelled."""
     while True:
         await asyncio.sleep(interval_seconds)
         try:
             await asyncio.to_thread(sweep)
         except Exception:
             # A failed pass must not end expiry for the life of the process.
-            logger.exception("worker lease sweep failed; retrying next interval")
+            logger.exception("%s failed; retrying next interval", name)
 
 
 @asynccontextmanager
@@ -139,6 +143,18 @@ async def lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
             interval_seconds=_WORKER_LEASE_SWEEP_INTERVAL_SECONDS,
         )
     )
+    # Also when login is off: rows from a time when it was on.
+    session_task = asyncio.create_task(
+        run_lease_sweep(
+            partial(
+                delete_ended_sessions,
+                application.state.session_factory,
+                None if login_settings is None else login_settings.session_idle,
+            ),
+            interval_seconds=_SESSION_CLEAN_UP_INTERVAL_SECONDS,
+            name="clean-up of login sessions",
+        )
+    )
     usage_history_task = asyncio.create_task(
         run_usage_history(partial(run_round, application.state.session_factory))
     )
@@ -163,6 +179,9 @@ async def lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
         expiry_task.cancel()
         with suppress(asyncio.CancelledError):
             await expiry_task
+        session_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await session_task
         usage_history_task.cancel()
         with suppress(asyncio.CancelledError):
             await usage_history_task

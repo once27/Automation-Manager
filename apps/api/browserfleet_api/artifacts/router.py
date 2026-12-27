@@ -14,18 +14,14 @@ from browserfleet_api.artifacts.kinds import download_scope
 from browserfleet_api.artifacts.retention import not_expired
 from browserfleet_api.audit.actions import Action
 from browserfleet_api.audit.log import record
-from browserfleet_api.auth import (
-    APIKeyPrincipal,
-    insufficient_scope,
-    require_api_key,
-)
+from browserfleet_api.auth import Principal, insufficient_scope, require_access
 from browserfleet_api.db.models import Artifact, Job
 from browserfleet_api.errors import APIError
 
 _DOWNLOAD_LIFETIME = timedelta(minutes=5)
 
 router = APIRouter(prefix="/api/v1", tags=["artifacts"])
-ArtifactReader = Annotated[APIKeyPrincipal, Depends(require_api_key("job:read"))]
+ArtifactReader = Annotated[Principal, Depends(require_access("job:read"))]
 
 
 class ArtifactResponse(BaseModel):
@@ -116,7 +112,7 @@ def artifact_download_url(
         )
     needed = download_scope(artifact.artifact_type)
     if needed is not None and needed not in principal.scopes:
-        raise insufficient_scope()
+        raise insufficient_scope(principal)
     store = getattr(request.app.state, "artifact_store", None)
     if store is None:
         raise APIError(

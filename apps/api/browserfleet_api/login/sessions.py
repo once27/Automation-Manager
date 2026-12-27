@@ -2,25 +2,30 @@
 
 Only the SHA-256 of a token is stored. All times are compared on the database clock,
 which also wrote them. Making a session is ``login/access.py``; the functions here work
-in the caller's transaction and never commit.
+in the caller's transaction and never commit, except ``delete_ended_sessions``.
 """
 
 import hashlib
+import logging
 import re
 import secrets
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from uuid import UUID
 
-from sqlalchemy import delete, func, select, update
-from sqlalchemy.orm import Session, aliased
+from sqlalchemy import delete, func, or_, select, update
+from sqlalchemy.orm import Session, aliased, sessionmaker
 
 from browserfleet_api.db.models import Tenant, User, UserSession
 from browserfleet_api.login.provider import ProviderClient
 
+logger = logging.getLogger(__name__)
+
 _TOKEN = re.compile(r"bf_session_[A-Za-z0-9_-]{43}")
 # Bounds the writes of a busy session; ``last_seen_at`` is only this precise.
 SEEN_RESOLUTION = timedelta(minutes=1)
+# Sessions deleted in one transaction by ``delete_ended_sessions``.
+BATCH_SIZE = 500
 
 
 @dataclass(frozen=True, slots=True)
@@ -175,3 +180,37 @@ def end_session(session: Session, session_id: UUID) -> None:
         .where(UserSession.id == session_id)
         .execution_options(synchronize_session=False)
     )
+
+
+def delete_ended_sessions(
+    session_factory: sessionmaker[Session], idle: timedelta | None
+) -> int:
+    """Delete the sessions of all tenants that are over, or unused for ``idle``.
+
+    They open nothing already; without this the rows of people who never come back stay
+    for ever. ``idle`` is null when login is off: then only the end counts. Never waits
+    for a row that somebody holds: the next pass finds it. So it cannot be part of a
+    circle of waits, and several API processes may do it at once.
+    """
+    over = UserSession.expires_at <= func.now()
+    if idle is not None:
+        over = or_(over, UserSession.last_seen_at <= func.now() - idle)
+    deleted = 0
+    while True:
+        with session_factory.begin() as session:
+            # Checked again as each row is locked: one just used is left alone.
+            found = session.scalars(
+                select(UserSession.id)
+                .where(over)
+                .order_by(UserSession.id)
+                .limit(BATCH_SIZE)
+                .with_for_update(skip_locked=True)
+            ).all()
+            if found:
+                session.execute(delete(UserSession).where(UserSession.id.in_(found)))
+        deleted += len(found)
+        if len(found) < BATCH_SIZE:
+            break
+    if deleted:
+        logger.info("deleted %d login session(s) that had ended", deleted)
+    return deleted

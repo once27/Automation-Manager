@@ -2,6 +2,7 @@
 # pyright: reportPrivateUsage=false, reportUnusedImport=false
 """Phase 11 slice 13d: what a person's session is, what ends it, and in which order."""
 
+import asyncio
 import re
 from collections.abc import Callable
 from datetime import timedelta
@@ -9,16 +10,19 @@ from typing import Annotated, Any
 from uuid import uuid4
 
 import pytest
+from browserfleet_api import main
 from browserfleet_api.auth import Principal, require_access
 from browserfleet_api.db.models import Tenant, User, UserSession
 from browserfleet_api.errors import APIError, api_error_handler
 from browserfleet_api.login.access import Login
+from browserfleet_api.login.sessions import delete_ended_sessions
 from browserfleet_api.main import app
 from browserfleet_api.scopes import ROLE_SCOPES
 from database_support import migrated_engine  # noqa: F401  (fixture)
 from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
 from log_support import Lines, clean_logging, lines  # noqa: F401  (fixtures)
+from login_provider_support import settings_for
 from login_session_support import (
     IDLE,
     SESSION,
@@ -27,7 +31,7 @@ from login_session_support import (
     set_state,
     turn_login_on,
 )
-from sqlalchemy import delete, event, func, select, update
+from sqlalchemy import Engine, delete, event, func, select, update
 from test_phase11_access_rules import ANN, STAFF, _in_thread, enter, rule, sessions
 from test_phase11_audit import (
     SLUG,
@@ -285,6 +289,103 @@ def test_a_login_deletes_the_persons_sessions_that_are_over(world: World) -> Non
         world.cli("enable-user", "--user-id", str(bob))
 
 
+def test_ended_sessions_of_people_who_never_return_are_deleted(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("browserfleet_api.login.sessions.BATCH_SIZE", 2)
+    other = _add_tenant(world.factory, "other")[0]
+    for tenant in (world.tenant_id, other):
+        rule(world, "group", STAFF, "viewer", tenant)
+
+    def five() -> None:
+        for name in ("a", "b", "c", "d"):
+            assert person(world, STAFF, subject=name, tenant=SLUG)
+        assert person(world, STAFF, subject="a", tenant="other")
+
+    five()
+    assert delete_ended_sessions(world.factory, IDLE) == 0
+    age(world, last_seen_at=IDLE)
+    # Login is off: only the end counts, not the hour without a request.
+    assert delete_ended_sessions(world.factory, None) == 0
+    assert delete_ended_sessions(world.factory, IDLE) == 5
+    five()
+    age(world, expires_at=timedelta(0))
+    with world.factory() as holder:
+        # Somebody holds one: it is left for the next pass, without waiting.
+        holder.execute(select(UserSession.id).limit(1).with_for_update())
+        assert delete_ended_sessions(world.factory, None) == 4
+    assert delete_ended_sessions(world.factory, None) == 1
+    assert sessions(world) == []
+
+
+def test_a_session_used_during_a_clean_up_is_left_alone(world: World) -> None:
+    """Its row looks idle to the clean-up until the request has committed."""
+    rule(world, "group", STAFF, "viewer")
+    token = token_of(person(world, STAFF))
+    age(world, last_seen_at=IDLE)
+    with world.factory() as request:
+        request.execute(update(UserSession).values(last_seen_at=func.now()))
+        assert delete_ended_sessions(world.factory, IDLE) == 0
+        request.commit()
+    assert delete_ended_sessions(world.factory, IDLE) == 0
+    assert ask(world, token)[0] == 200
+
+
+@pytest.mark.parametrize("login", [True, False])
+def test_the_api_deletes_ended_sessions_while_it_runs(
+    world: World,
+    clean_logging: None,
+    monkeypatch: pytest.MonkeyPatch,
+    login: bool,
+) -> None:
+    """The real start of the API, with a broker that is down."""
+    monkeypatch.setenv("BROWSERFLEET_RABBITMQ_URL", "amqp://u:p@127.0.0.1:1/")
+    for name in ("BROWSERFLEET_ARTIFACT_ENDPOINT", "BROWSERFLEET_TRACES_ENDPOINT"):
+        monkeypatch.delenv(name, raising=False)
+    settings = settings_for("http://127.0.0.1:9") if login else None
+    monkeypatch.setattr(main, "load_login_settings", lambda: settings)
+    monkeypatch.setattr(main, "get_database_url", lambda: "unused")
+
+    def engine(_url: str) -> Engine:
+        return world.engine
+
+    monkeypatch.setattr(main, "create_engine", engine)
+    monkeypatch.setattr(main, "_SESSION_CLEAN_UP_INTERVAL_SECONDS", 0.05)
+    rule(world, "group", STAFF, "viewer")
+    for subject in ("fresh", "idle", "over"):
+        assert person(world, STAFF, subject=subject)
+
+    def whose() -> set[str | None]:
+        with world.factory() as session:
+            return set(
+                session.scalars(
+                    select(User.oidc_subject).join(
+                        UserSession, UserSession.user_id == User.id
+                    )
+                )
+            )
+
+    def change(subject: str, **values: Any) -> None:
+        with world.factory.begin() as session:
+            user = select(User.id).where(User.oidc_subject == subject).scalar_subquery()
+            session.execute(
+                update(UserSession).where(UserSession.user_id == user).values(values)
+            )
+
+    change("idle", last_seen_at=func.now() - IDLE)
+    change("over", expires_at=func.now())
+
+    async def run() -> None:
+        async with main.lifespan(FastAPI()):
+            async with asyncio.timeout(15):
+                while "over" in await asyncio.to_thread(whose):
+                    await asyncio.sleep(0.02)
+
+    asyncio.run(run())
+    # Without login nobody has said how long is idle, so only the end counts.
+    assert whose() == ({"fresh"} if login else {"fresh", "idle"})
+
+
 def test_two_logins_that_end_each_others_sessions_do_not_deadlock(world: World) -> None:
     """One statement for all tenants, by ID. Tenant by tenant, they wait in a circle."""
     one, two, home = (
@@ -387,20 +488,11 @@ def _url(route: str) -> tuple[str, str]:
     return method, re.sub(r"{[^}]*}", lambda _: str(uuid4()), path)
 
 
-def test_every_other_route_is_closed_to_people(world: World) -> None:
-    """Until slice 13d part 2 opens them one by one. An administrator is refused too,
-    with a clear answer and never a 500."""
+def test_an_ended_session_opens_no_route(world: World) -> None:
+    """Which role opens which route: ``test_phase11_people_routes.py``."""
     rule(world, "group", STAFF, "admin")
     token = token_of(person(world, STAFF))
-    before = len(world.rows())
-    wrong = {
-        route: answer
-        for route in CASES
-        if (answer := ask(world, token, *_url(route))) != (403, "API_KEY_REQUIRED")
-    }
-    assert wrong == {}
-    assert len(world.rows()) == before
-    ask(world, token, "DELETE")
+    assert ask(world, token, "DELETE") == (204, None)
     wrong = {
         route: answer
         for route in CASES

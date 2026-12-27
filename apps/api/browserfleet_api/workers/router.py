@@ -30,7 +30,13 @@ from browserfleet_api.api_keys.service import (
 from browserfleet_api.artifacts.storage import ArtifactStore
 from browserfleet_api.audit.actions import Action
 from browserfleet_api.audit.log import record
-from browserfleet_api.auth import APIKeyPrincipal, invalid_api_key, require_api_key
+from browserfleet_api.auth import (
+    APIKeyPrincipal,
+    Principal,
+    invalid_api_key,
+    require_access,
+    require_api_key,
+)
 from browserfleet_api.db.models import Worker
 from browserfleet_api.errors import APIError
 from browserfleet_api.jobs.service import GrantDecision
@@ -121,9 +127,10 @@ _ANSWER_TIMEOUT_SECONDS = 10.0
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1/workers", tags=["workers"])
-WorkerReader = Annotated[APIKeyPrincipal, Depends(require_api_key("worker:read"))]
-WorkerWriter = Annotated[APIKeyPrincipal, Depends(require_api_key("worker:write"))]
-# Separate from worker:write: a new worker can be sent the tenant's job inputs.
+WorkerReader = Annotated[Principal, Depends(require_access("worker:read"))]
+WorkerWriter = Annotated[Principal, Depends(require_access("worker:write"))]
+# Separate from worker:write: a new worker can be sent the tenant's job inputs. Keys
+# only: these routes hand out or end a secret, and there are no rules yet for people.
 WorkerProvisioner = Annotated[
     APIKeyPrincipal, Depends(require_api_key("worker:provision"))
 ]
@@ -950,7 +957,7 @@ def _active_count(
 
 
 async def _set_enabled(
-    *, request: Request, principal: APIKeyPrincipal, worker_id: UUID, enabled: bool
+    *, request: Request, principal: Principal, worker_id: UUID, enabled: bool
 ) -> None:
     try:
         await run_in_threadpool(

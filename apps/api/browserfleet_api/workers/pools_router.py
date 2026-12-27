@@ -20,7 +20,7 @@ from pydantic import (
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from browserfleet_api.auth import APIKeyPrincipal, require_api_key
+from browserfleet_api.auth import Principal, require_access
 from browserfleet_api.db.models import WorkerPool
 from browserfleet_api.errors import APIError
 from browserfleet_api.request_body import RequestBody
@@ -46,9 +46,9 @@ from browserfleet_api.workers.pools import (
 from browserfleet_api.workers.router import WorkerResponse, worker_response
 
 router = APIRouter(prefix="/api/v1", tags=["worker-pools"])
-PoolReader = Annotated[APIKeyPrincipal, Depends(require_api_key("worker:read"))]
+PoolReader = Annotated[Principal, Depends(require_access("worker:read"))]
 # Separate from worker:write: a pool decides which workers may take a job.
-PoolWriter = Annotated[APIKeyPrincipal, Depends(require_api_key("pool:write"))]
+PoolWriter = Annotated[Principal, Depends(require_access("pool:write"))]
 
 # The largest OFFSET that PostgreSQL accepts.
 _MAX_OFFSET = 2**63 - 1

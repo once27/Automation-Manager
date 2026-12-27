@@ -42,7 +42,13 @@ from browserfleet_api.api_keys.service import (
     revoke_key,
     rotate_key,
 )
-from browserfleet_api.auth import APIKeyPrincipal, invalid_api_key, require_api_key
+from browserfleet_api.auth import (
+    APIKeyPrincipal,
+    Principal,
+    invalid_api_key,
+    require_access,
+    require_api_key,
+)
 from browserfleet_api.db.models import ApiKey
 from browserfleet_api.errors import APIError
 from browserfleet_api.request_body import RequestBody
@@ -50,7 +56,8 @@ from browserfleet_api.scopes import ROLE_SCOPES, SCOPES, Role
 from browserfleet_api.workers.pools import check_name
 
 router = APIRouter(prefix="/api/v1/api-keys", tags=["api-keys"])
-KeyReader = Annotated[APIKeyPrincipal, Depends(require_api_key("key:read"))]
+KeyReader = Annotated[Principal, Depends(require_access("key:read"))]
+# Keys only: there are no rules yet for keys that a person makes (ADR-0017).
 KeyWriter = Annotated[APIKeyPrincipal, Depends(require_api_key("key:write"))]
 
 # The largest OFFSET that PostgreSQL accepts.

@@ -35,7 +35,7 @@ _MAX_NAME = 127  # of each half of ``user@host``; the column holds 255
 
 @dataclass(frozen=True, slots=True)
 class Actor:
-    """Who makes a change. Use ``APIKeyPrincipal.actor`` or ``cli_actor``."""
+    """Who makes a change. Use the principal's ``actor`` or ``cli_actor``."""
 
     type: Literal["api_key", "user", "cli", "system"]
     api_key_id: UUID | None = None
