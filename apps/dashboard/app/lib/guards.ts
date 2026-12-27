@@ -295,7 +295,8 @@ export function parsePerson(value: unknown): Person | undefined {
     const { slug, name: title } = record(other);
     if (typeof slug === "string" && slug && typeof title === "string" && title) others.push({ slug, name: title });
   }
-  return { name, tenant, role, others };
+  const scopes = Array.isArray(value.scopes) ? value.scopes.filter((scope) => typeof scope === "string") : [];
+  return { name, tenant, role, scopes, others };
 }
 
 /** Null when the answer itself is missing: an API too old to give one, or one this dashboard cannot read. */

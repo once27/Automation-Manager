@@ -182,6 +182,8 @@ export type Person = {
   name: string;
   tenant: string;
   role: string;
+  /** What the API lets this person do. It decides again at every request; here it only chooses what is offered. */
+  scopes: string[];
   others: Array<{ slug: string; name: string }>;
 };
 
