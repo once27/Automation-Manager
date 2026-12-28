@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from playwright.async_api import Browser, BrowserContext, Page, StorageState
+from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from browserfleet_worker import session_snapshot
 from browserfleet_worker.agent.artifact_uploader import StoredFile
@@ -78,7 +79,7 @@ class _RestoreFailed(Exception):
     """The run did not get the saved state of its session into the browser.
 
     ``unreadable`` says that the state itself cannot be opened or read, which blocks
-    the session until it is reset. Otherwise it was only not fetched.
+    the session until it is reset. Otherwise the run only did not get it this time.
 
     ``reason`` is a fixed code or an error's type name. Nothing else of the error is
     kept, also not as this one's context: it can quote the state.
@@ -241,10 +242,12 @@ async def _saved_state(
             associated=_bound_to(session, restore.version),
         )
     except session_snapshot.SessionSnapshotError as error:
-        reason = error.reason
+        # A key of the wrong length is the grant's fault, not the saved state's.
+        reason, unreadable = error.reason, error.reason != "bad_key"
     except Exception as error:  # noqa: BLE001
+        # Such as no memory: nothing says that the state is bad.
         reason = type(error).__name__
-    raise _RestoreFailed(reason)
+    raise _RestoreFailed(reason, unreadable=unreadable)
 
 
 def _failed(launching: asyncio.Task[Browser]) -> bool:
@@ -493,7 +496,7 @@ class ExecutionManager:
                 code, problem = (
                     (ERROR_SESSION_RESTORE_FAILED, "could not be restored")
                     if error.unreadable
-                    else (ERROR_SESSION_UNAVAILABLE, "could not be fetched")
+                    else (ERROR_SESSION_UNAVAILABLE, "was not available")
                 )
                 logger.warning(
                     "job %s: the session state %s: %s",
@@ -582,10 +585,27 @@ class ExecutionManager:
         except Exception as error:  # noqa: BLE001
             # Its text quotes what could not be set.
             reason = type(error).__name__
+            # A slow or full machine says nothing about the state.
+            of_the_machine = isinstance(error, MemoryError | PlaywrightTimeoutError)
         else:
             log_step("session.restored", "the saved state of the session was restored")
             return context
-        raise _RestoreFailed(reason)
+        # The state is to blame only if the browser can do the same without it.
+        unreadable = not of_the_machine and await self._makes_a_context(browser)
+        raise _RestoreFailed(reason, unreadable=unreadable)
+
+    async def _makes_a_context(self, browser: Browser) -> bool:
+        """Whether the browser still works. The context made to see it is closed at
+        once: no workflow runs in it."""
+        try:
+            if not browser.is_connected():
+                return False
+            context = await self._environment.create_context(browser)
+            await self._environment.close_context(context)
+        except Exception as error:  # noqa: BLE001
+            logger.warning("the browser made no context: %s", type(error).__name__)
+            return False
+        return True
 
     async def _capture_state(
         self,

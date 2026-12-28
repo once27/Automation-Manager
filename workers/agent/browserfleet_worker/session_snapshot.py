@@ -19,12 +19,12 @@ import json
 import os
 import zlib
 from collections.abc import Collection, Mapping
-from importlib.metadata import version as package_version
 from typing import Any, Literal, cast
 from uuid import UUID
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from playwright._repo_version import version as playwright_version
 from playwright.async_api import StorageState
 
 from browserfleet_worker.job_secrets import is_exact_origin
@@ -137,7 +137,7 @@ def seal_state(
     payload = {
         "format": _PAYLOAD_FORMAT,
         "browser": browser,
-        "playwright": package_version("playwright"),
+        "playwright": playwright_version,
         "state": filter_state(state, origins),
     }
     data: bytes | None = None

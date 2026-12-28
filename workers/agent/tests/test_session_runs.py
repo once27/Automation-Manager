@@ -35,8 +35,10 @@ from browserfleet_worker.protocol import (
 from browserfleet_worker.workflows.base import WorkflowExecutionError
 from browserfleet_worker.workflows.registry import WorkflowRegistry
 from playwright.async_api import Page, Route
+from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 from pydantic import SecretStr, ValidationError
 from test_execution import (
+    FakeBrowser,
     FakeBrowserContext,
     FakeEnvironment,
     FakePage,
@@ -152,12 +154,24 @@ class StateContext(FakeBrowserContext):
         return STATE if self.read is None else await self.read()
 
 
+class StateBrowser(FakeBrowser):
+    connected = True
+
+    def is_connected(self) -> bool:
+        return self.connected
+
+
 class StateEnvironment(FakeEnvironment):
     def __init__(self, *, refuses_state: bool = False) -> None:
         super().__init__()
         self.state_context = StateContext(self.page)
         self.context = self.state_context
-        self.refuses_state = refuses_state
+        self.browser = StateBrowser(self.context)
+        self.refuses_state: bool = refuses_state
+        self.state_error: type[Exception] = RuntimeError
+        self.refuses_all = False
+        # What a context without the state is: never the one a workflow is given.
+        self.probe = FakeBrowserContext(FakePage())
         self.options: list[dict[str, Any] | None] = []
 
     async def create_context(
@@ -165,7 +179,11 @@ class StateEnvironment(FakeEnvironment):
     ) -> Any:
         self.options.append(options)
         if self.refuses_state and options:
-            raise RuntimeError(f"Error setting storage state: {CANARY}")
+            raise self.state_error(f"Error setting storage state: {CANARY}")
+        if self.refuses_all:
+            raise RuntimeError("no context")
+        if self.refuses_state:
+            return self.probe
         return self.context
 
 
@@ -374,8 +392,50 @@ def test_a_snapshot_that_cannot_be_restored_fails_before_the_workflow(
     assert not result.workflow_started and workflow.runs == 0
     assert (result.session_sealed, result.session_not_saved) == (None, None)
     assert environment.state_context.reads == 0
-    # Never an empty context in place of the saved one.
-    assert None not in environment.options
+    # A context without the state only shows that the browser works, and is closed.
+    probed = how == "context"
+    assert (None in environment.options) == probed
+    assert environment.probe.closed == probed
+    assert environment.browser.closed
+    assert_private(result, job_log, caplog)
+
+
+@pytest.mark.parametrize(
+    "how", ["no_context_at_all", "browser_gone", "memory", "timeout", "memory_opening", "key"]
+)
+def test_a_restore_that_fails_for_another_reason_does_not_block_the_session(
+    how: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    environment = StateEnvironment(refuses_state=how != "key")
+    workflow = Keeping()
+    session = grant(restored=True)
+    if how == "no_context_at_all":
+        environment.refuses_all = True
+    elif how == "browser_gone":
+        environment.browser.connected = False
+    elif how == "memory":
+        environment.state_error = MemoryError
+    elif how == "timeout":
+        environment.state_error = PlaywrightTimeoutError
+    elif how == "memory_opening":
+        environment.refuses_state = False
+
+        def no_memory(*args: Any, **kwargs: Any) -> Any:
+            raise MemoryError(CANARY)
+
+        monkeypatch.setattr(snapshots, "open_state", no_memory)
+    else:
+        assert session.restore is not None
+        restore = session.restore.model_copy(update={"key": SecretStr("c2hvcnQ=")})
+        session = session.model_copy(update={"restore": restore})
+
+    result, job_log = run(
+        environment, workflow, session=session, load_state=loads(sealed_state())
+    )
+
+    assert result.error_code == "SESSION_UNAVAILABLE"
+    assert not result.workflow_started and workflow.runs == 0
     assert environment.browser.closed
     assert_private(result, job_log, caplog)
 
