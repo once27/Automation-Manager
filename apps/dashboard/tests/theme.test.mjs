@@ -193,13 +193,14 @@ test("the stylesheet imports only Tailwind, has no default palette and loads not
   }
 });
 
-test("only the eight known files are client components, and the two display ones take no props", () => {
+test("only the nine known files are client components, and the two display ones take no props", () => {
   const clients = sourceFiles(appRoot)
     .filter((file) => /^\s*["']use client["']/m.test(readFileSync(file, "utf8")))
     .map((file) => relative(appRoot, file).replaceAll("\\", "/"))
     .sort();
   assert.deepEqual(clients, [
     "components/actions.tsx",
+    "components/key-answers.tsx",
     "components/key-form.tsx",
     "components/main-nav.tsx",
     "components/pool-form.tsx",

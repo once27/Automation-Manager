@@ -136,7 +136,7 @@ function Wait-Until([int]$Seconds, [string]$What, [scriptblock]$Condition) {
     }
 }
 
-# Without a byte order mark, which check.py and the worker refuse in worker.json.
+# Without a byte order mark, which older workers refuse in worker.json.
 function Write-Utf8([string]$Path, [string]$Text) {
     [IO.File]::WriteAllText($Path, $Text, (New-Object Text.UTF8Encoding($false)))
 }

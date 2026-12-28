@@ -6,6 +6,7 @@ import asyncio
 import contextvars
 import hashlib
 import logging
+import ssl
 import time
 import urllib.request
 from collections import OrderedDict
@@ -564,6 +565,14 @@ class WorkerClient:
                 self._failures = 0
             except ConnectionRejectedError:
                 raise
+            except ssl.SSLCertVerificationError:
+                # Tried again all the same: the certificate can be replaced meanwhile.
+                logger.warning(
+                    "the certificate of the API, or of an https proxy, is not "
+                    "trusted or is for another name; for one of your own, "
+                    "SSL_CERT_FILE names the file to trust"
+                )
+                await self._back_off()
             except (
                 TimeoutError,
                 OSError,
@@ -578,7 +587,9 @@ class WorkerClient:
                 status_code = error.response.status_code
                 if status_code < 500 and status_code != 429:
                     source = (
-                        "the proxy" if isinstance(error, InvalidProxyStatus) else "server"
+                        "the proxy"
+                        if isinstance(error, InvalidProxyStatus)
+                        else "server"
                     )
                     raise ConnectionRejectedError(
                         f"{source} rejected the connection with HTTP {status_code}"
@@ -888,7 +899,9 @@ class WorkerClient:
                 self._artifacts.links(payload)
             case MessageType.JOB_CANCEL:
                 assert isinstance(payload, JobCancelPayload)
-                with log_context(job_id=payload.job_id, dispatch_id=payload.dispatch_id):
+                with log_context(
+                    job_id=payload.job_id, dispatch_id=payload.dispatch_id
+                ):
                     self._cancel_job(payload)
             case _:
                 raise ProtocolError(
@@ -1102,7 +1115,9 @@ class WorkerClient:
             return
         if not answer.granted:
             # The server has already dealt with the dispatch: nothing to report.
-            logger.warning("the server did not grant the run of job %s", dispatch.job_id)
+            logger.warning(
+                "the server did not grant the run of job %s", dispatch.job_id
+            )
             return
         # The desktop may have gone since: nothing has begun, so another worker, or
         # this one later, can still run it.

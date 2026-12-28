@@ -349,8 +349,9 @@ def _broken_config(tmp_path: Path, content: bytes | None) -> list[str]:
         (b"{", "config file is not valid JSON: "),
         ("{}".encode("utf-16"), "config file is not UTF-8 text: "),
         (b"{}", "invalid config file "),
+        (b"\xef\xbb\xbf{}", "invalid config file "),  # read past the BOM
     ],
-    ids=["missing", "broken", "utf-16", "empty"],
+    ids=["missing", "broken", "utf-16", "empty", "bom"],
 )
 def test_a_start_failure_keeps_its_reason(
     tmp_path: Path,

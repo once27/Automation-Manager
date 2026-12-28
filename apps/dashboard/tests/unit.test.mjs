@@ -29,7 +29,7 @@ import {
   statusWord,
   whole,
 } from "../app/lib/format.ts";
-import { sendsKeyInClear } from "../app/lib/api-address.ts";
+import { sendsKeyInClear, untrustedCertificate } from "../app/lib/api-address.ts";
 import { FILE_RULES, cappedStream, fileHeaders, fileKind, isFileProblem, isFromElsewhere } from "../app/lib/files.ts";
 import { LANE_CAP, finishedAfter, flightPath } from "../app/lib/flight-path.ts";
 import {
@@ -41,6 +41,7 @@ import {
   isOnline,
   isSilent,
   reasonCounts,
+  reasonLabel,
   slotView,
   workerWord,
 } from "../app/lib/fleet.ts";
@@ -1025,6 +1026,15 @@ test("a succeeded job is told as in the approved design", () => {
   assert.equal(story.reported, null);
 });
 
+test("every reason the scheduler gives for a waiting job has a label of its own", () => {
+  const source = readFileSync(new URL("../../api/browserfleet_api/scheduler/eligibility.py", import.meta.url), "utf8");
+  const codes = [...source.matchAll(/^([A-Z_]+) = "\1"/gm)].map((match) => match[1]);
+  assert(codes.includes("NO_FREE_CAPACITY") && codes.includes("TENANT_LIMIT_REACHED"), "the codes are found");
+  const labels = codes.map(reasonLabel);
+  assert.equal(labels.includes("Other reason"), false, labels.join(", "));
+  assert.equal(new Set(labels).size, codes.length);
+});
+
 test("every error code of the API has a sentence, and no sentence is for a code it does not have", () => {
   const source = readFileSync(new URL("../../api/browserfleet_api/jobs/categories.py", import.meta.url), "utf8");
   const codes = [...source.matchAll(/^    "([A-Z_]+)": ErrorCategory\./gm)].map((match) => match[1]);
@@ -1332,6 +1342,23 @@ test("sizes are written in binary units, and anything impossible as a placeholde
     "5.0 GiB",
   ]);
   for (const bad of [null, -1, Number.NaN, Number.POSITIVE_INFINITY]) assert.equal(formatBytes(bad), PLACEHOLDER);
+});
+
+test("a certificate that is not trusted is told apart from an API that is not there", () => {
+  const failed = (code) => new TypeError("fetch failed", { cause: Object.assign(new Error("x"), { code }) });
+  for (const code of [
+    "DEPTH_ZERO_SELF_SIGNED_CERT",
+    "SELF_SIGNED_CERT_IN_CHAIN",
+    "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+    "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+    "CERT_HAS_EXPIRED",
+    "ERR_TLS_CERT_ALTNAME_INVALID",
+  ]) {
+    assert.equal(untrustedCertificate(failed(code)), true, code);
+  }
+  for (const other of [failed("ECONNREFUSED"), failed(undefined), new TypeError("fetch failed"), null, "CERT_HAS_EXPIRED"]) {
+    assert.equal(untrustedCertificate(other), false);
+  }
 });
 
 test("plain http is only for this machine, however its address is written", () => {
