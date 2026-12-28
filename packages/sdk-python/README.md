@@ -1,7 +1,7 @@
 # BrowserFleet Python SDK
 
 A typed client for the BrowserFleet control-plane API: submit jobs, wait for
-them, read their history and download their artifacts.
+them, read their history, download their artifacts and manage persistent sessions.
 
 Python 3.12 or newer. The package is not published to a package index, so
 install it from a checkout of the repository:
@@ -198,6 +198,68 @@ A lost worker can come back and report. Its job stays as it ended, but the attem
 (`client.jobs.attempts(job_id)`) then shows what happened, with the workflow's
 `result` if it succeeded.
 
+## Persistent sessions
+
+A session is a saved login: the cookies, `localStorage` and IndexedDB of named
+websites, kept encrypted between jobs. No answer of the API holds them. The
+server needs a session key file and artifact storage; without them creating a
+session or a job with one raises `ServerError` with the code `SESSIONS_DISABLED`.
+
+```python
+session = client.sessions.create(
+    "portal",
+    workflows=["portal_export"],  # registered workflows that may use the login
+    origins=["https://portal.example.com"],  # whose cookies and storage are kept
+)
+accepted = client.jobs.create(
+    "portal_export",
+    "1.0.0",
+    input={"url": "https://portal.example.com/reports"},
+    execution={"session": {"mode": "persistent", "session_id": str(session.id)}},
+)
+```
+
+The first run starts without a saved state; only a successful run replaces it.
+Which workflow can keep a session is approved in the worker's code, and
+`demo_extraction` cannot.
+[`examples/run_with_session.py`](examples/run_with_session.py) is a whole program.
+
+| Call | Scope |
+|---|---|
+| `sessions.list()`, `sessions.get(id)`, `sessions.history(id)` | `session:read` |
+| `sessions.create(...)`, `sessions.reset(id)`, `sessions.revoke(id)` | `session:write` |
+| `jobs.create` or `jobs.retry` of a job with a session | `session:use` and `job:write` |
+
+API keys made before these scopes existed have none of them. Make a new key with
+`create-api-key` in the admin CLI.
+
+- **A session cannot be changed.** For other workflows or websites, make a new
+  one. A name stays taken after its session has ended.
+- **One run at a time has a session.** Other jobs wait, with
+  `job.scheduling_reason` `SESSION_IN_USE`.
+- `session.status` is `available`, `in_use`, `needs_reset`, `revoked` or
+  `expired` (`SessionStatus`). `needs_reset` means that a run could not open the
+  saved state: call `sessions.reset(id)`, and the next run starts without one.
+- `reset` throws the saved state away. `revoke` ends the session for good and
+  asks a running job to stop. **Neither logs out at the website.**
+- A job with a session records no trace, and its result and screenshots need
+  `result:read` whatever its workflow version says.
+
+A job with a session is refused with these codes:
+
+| Code | Error | Why |
+|---|---|---|
+| `SESSIONS_DISABLED` | `ServerError` | sessions are not set up on the server |
+| `SESSION_ID_REQUIRED` | `UnprocessableError` | `persistent` without a `session_id` |
+| `UNKNOWN_SESSION` | `UnprocessableError` | your tenant has no such session |
+| `SESSION_UNAVAILABLE` | `ConflictError` | revoked, expired or waiting for a reset |
+| `SESSION_WORKFLOW_NOT_ALLOWED` | `UnprocessableError` | the session does not list the workflow |
+| `SESSION_BROWSER_MISMATCH` | `UnprocessableError` | the session is for another browser |
+
+`sessions.create` is repeated only if the request never left, and `sessions.reset`
+only then or after a 429: if its error says `outcome_unknown`, read the session
+first. `sessions.revoke` is repeated like a read.
+
 ## Errors
 
 All errors the SDK raises for a call derive from `BrowserFleetError`.
@@ -229,9 +291,9 @@ to 30 seconds:
 
 | Call | Repeated after |
 |---|---|
-| reads, `jobs.create`, `jobs.cancel` | a connection failure or timeout, 429, 500, 502, 503, 504 |
-| `jobs.retry` | only when nothing can have happened: not connected, or 429 |
-| `workflows.create`, `workflows.add_version` | only a failure to connect |
+| reads, `jobs.create`, `jobs.cancel`, `sessions.revoke` | a connection failure or timeout, 429, 500, 502, 503, 504 |
+| `jobs.retry`, `sessions.reset` | only when nothing can have happened: not connected, or 429 |
+| `workflows.create`, `workflows.add_version`, `sessions.create` | only a failure to connect |
 | the download from storage | never; call `download` again for a new link |
 
 ## Artifacts
@@ -261,5 +323,5 @@ cannot reach that address cannot download.
 
 ## Not covered
 
-Registering, draining or disabling workers, disabling workflows, video, uploads,
-sessions and an async client.
+Registering, draining or disabling workers, disabling workflows, video, uploads
+and an async client.

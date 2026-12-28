@@ -46,7 +46,10 @@ _RETRY_AFTER_MAX_SECONDS = 30.0
 
 
 class SessionSettings(TypedDict, total=False):
+    #: ``ephemeral`` (the default) or ``persistent``.
     mode: str
+    #: The session of a ``persistent`` job, as text: ``str(session.id)``.
+    session_id: str
 
 
 class Execution(TypedDict, total=False):
@@ -150,6 +153,11 @@ class Jobs:
 
         ``priority`` orders your tenant's own waiting jobs, highest first: -100 to
         100, 0 if not given. It never puts a job ahead of another tenant's.
+
+        To run with a saved login, give ``execution`` the key ``session`` with
+        ``{"mode": "persistent", "session_id": str(session.id)}``. The key then
+        also needs ``session:use``, to submit and to ``retry``. See
+        ``client.sessions``.
         """
         key = _idempotency_key(idempotency_key)
         body: dict[str, Any] = {

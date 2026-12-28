@@ -27,6 +27,7 @@ from browserfleet.jobs import (
 )
 from browserfleet.models import (
     Artifact,
+    BrowserSession,
     DownloadLink,
     Job,
     JobAccepted,
@@ -36,10 +37,13 @@ from browserfleet.models import (
     JobStatus,
     JobSummary,
     Page,
+    SessionLease,
+    SessionStatus,
     Workflow,
     WorkflowDetail,
     WorkflowVersion,
 )
+from browserfleet.sessions import Sessions
 from browserfleet.workflows import Workflows
 
 __all__ = [
@@ -51,6 +55,7 @@ __all__ = [
     "AuthenticationError",
     "BrowserFleet",
     "BrowserFleetError",
+    "BrowserSession",
     "ConflictError",
     "DownloadLink",
     "Execution",
@@ -70,7 +75,10 @@ __all__ = [
     "ResponseError",
     "RetryPolicy",
     "ServerError",
+    "SessionLease",
     "SessionSettings",
+    "SessionStatus",
+    "Sessions",
     "TransportError",
     "UnprocessableError",
     "WaitTimeoutError",
