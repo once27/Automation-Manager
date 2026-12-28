@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
 import Link from "next/link";
-import { Actions } from "../../components/actions";
+import { KeyActions, KeyAnswers } from "../../components/key-answers";
 import { KeyForm } from "../../components/key-form";
 import { KEYS_NEED_LOGIN } from "../../components/keys-card";
 import { ProblemPanel } from "../../components/problem";
@@ -62,7 +62,9 @@ export default async function KeysPage() {
               <p data-testid="look-only">{`Only administrators make and revoke keys. Your role is ${person.role}.`}</p>
             ) : null}
           </Card>
-          {keys === null ? null : keys.ok ? <KeyList keys={keys.data} held={person === null ? null : held} /> : <ProblemPanel problem={keys.problem} />}
+          <KeyAnswers>
+            {keys === null ? null : keys.ok ? <KeyList keys={keys.data} held={person === null ? null : held} /> : <ProblemPanel problem={keys.problem} />}
+          </KeyAnswers>
         </div>
       ) : null}
     </>
@@ -123,9 +125,14 @@ function OneKey({ row, held, now }: Readonly<{ row: ApiKeyRow; held: string[] | 
           It can do more than your role, or that could not be read. It is for the command line: revoke-api-key ends it.
         </span>
       ) : null}
-      {/* Also without a button, so that the answer to the last click stays, as long as the key is among those shown.
-          Null while the person is not known: that does not mean that the key has changed. */}
-      <Actions offers={held === null ? null : revoking !== null && revoking !== "command line" ? [revoking.offer] : []} />
+      {/* Also without a button, so that an open question stays. The answer is shown above the list: a revoked key can
+          fall behind those shown. Null while the person is not known: that does not mean that the key has changed. */}
+      <KeyActions
+        id={row.id}
+        name={label(row.name, row.id)}
+        prefix={row.key_prefix}
+        offers={held === null ? null : revoking !== null && revoking !== "command line" ? [revoking.offer] : []}
+      />
     </li>
   );
 }

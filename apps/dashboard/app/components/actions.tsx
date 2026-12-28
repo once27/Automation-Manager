@@ -10,13 +10,19 @@ import { Button } from "./ui/button";
  * here, so that does not touch it. `offers` is null while the page cannot find out what is so now: then there are no
  * buttons, and what is open stays. The question stays as it was when it was opened, because what it says is what the
  * person agrees to, and it says when the page shows something else by now.
+ * `onAnswer`: for a place that can go away while the page stays. The answer is then given to it and not shown here; null
+ * takes back the last one.
  */
-export function Actions({ offers }: Readonly<{ offers: Offer[] | null }>) {
+export function Actions({
+  offers,
+  onAnswer,
+}: Readonly<{ offers: Offer[] | null; onAnswer?: (answer: Answer | null) => void }>) {
   const router = useRouter();
   const [open, setOpen] = useState<Offer | null>(null);
   const [ticked, setTicked] = useState(false);
   const [sending, setSending] = useState(false);
   const [answer, setAnswer] = useState<Answer | null>(null);
+  const tell = onAnswer ?? setAnswer;
   const [send] = useState(() => createSender((path, init) => fetch(path, init)));
   const root = useRef<HTMLDivElement>(null);
   const panel = useRef<HTMLDivElement>(null);
@@ -34,7 +40,7 @@ export function Actions({ offers }: Readonly<{ offers: Offer[] | null }>) {
 
   function ask(offer: Offer) {
     if (sending) return;
-    setAnswer(null);
+    tell(null);
     setTicked(false);
     setOpen(offer);
   }
@@ -58,7 +64,7 @@ export function Actions({ offers }: Readonly<{ offers: Offer[] | null }>) {
       setOpen(open.followUp);
     } else {
       setOpen(null);
-      setAnswer(got);
+      tell(got);
     }
     router.refresh();
   }
