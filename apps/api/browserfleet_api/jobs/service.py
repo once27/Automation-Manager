@@ -57,8 +57,10 @@ from browserfleet_api.jobs.state_machine import (
     timeout_transition,
 )
 from browserfleet_api.liveness import an_api_has_been_alive
+from browserfleet_api.sessions.leases import settle_completed_run
 from browserfleet_api.structured_logs import current_log_context
 from browserfleet_api.tracing import is_traced, record_span
+from browserfleet_api.workers.protocol import SessionStateReport
 from browserfleet_api.workers.provisioning import credential_works
 from browserfleet_api.workflow_locks import lock_family_shared
 
@@ -606,11 +608,15 @@ def record_job_completed(
     result: dict[str, Any],
     duration_ms: int,
     browser_launch_ms: int | None = None,
+    session_state: SessionStateReport | None = None,
 ) -> Job:
     """Transition a running job to succeeded and record structured results.
 
     A cancel request that came first does not undo the work: the result is kept
     (ADR-0009). It must still come from a run that was granted.
+
+    ``session_state`` counts only for a job with a session, and not in a report of a
+    run that was declared lost, whose lease has ended (ADR-0020).
     """
     _require_transaction(session)
     job = _lock_job(session, tenant_id, job_id)
@@ -652,6 +658,14 @@ def record_job_completed(
     attempt.execution_id = execution_id
     attempt.metrics = _run_metrics(browser_launch_ms, duration_ms=duration_ms)
     _trace_attempt_end(session, attempt)
+    if job.session_id is not None:
+        settle_completed_run(
+            session,
+            tenant_id=tenant_id,
+            job_id=job_id,
+            attempt_id=attempt.id,
+            report=session_state,
+        )
 
     _apply_transition(
         session,

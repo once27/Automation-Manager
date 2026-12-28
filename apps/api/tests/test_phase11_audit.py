@@ -666,11 +666,22 @@ def test_every_administrative_action_writes_one_row(
         assert row.actor_api_key_id is None and row.request_id is None
 
 
+# Nothing writes these yet. The session slices give each a case and empty this.
+NOT_WRITTEN_YET = {
+    Action.SESSION_CREATED,
+    Action.SESSION_RESET,
+    Action.SESSION_REVOKED,
+    Action.SESSION_EXPIRED,
+    Action.SESSION_USED,
+    Action.SESSION_STATE_SAVED,
+}
+
+
 def test_every_action_has_a_case() -> None:
     # A new tenant has two rows, so it has a test of its own, below. Old jobs are deleted
     # by the scheduler: ``test_phase9_log_expiry.py``.
     cases = {*HTTP_CASES, *CLI_CASES, *LOGIN_ACTIONS}
-    cases |= {Action.TENANT_CREATED, Action.JOB_DELETED}
+    cases |= {Action.TENANT_CREATED, Action.JOB_DELETED, *NOT_WRITTEN_YET}
     assert set(Action) == cases == set(SPECS)
 
 

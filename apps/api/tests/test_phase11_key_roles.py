@@ -47,7 +47,13 @@ DECIDED = {
     "audit:read": ADMIN,
     "key:read": ADMIN,
     "key:write": ADMIN,
+    # Saved logins (owner, 2026-12-28, ADR-0020).
+    "session:read": ALL,
+    "session:use": CHANGERS,
+    "session:write": ADMIN,
 }
+# No route asks for these yet. The session API gives them probes and empties this.
+NO_ROUTE_YET = {"session:read", "session:use", "session:write"}
 # One request for each scope. With the scope it gets past the check, and then fails or
 # succeeds without changing anything.
 PROBES = {
@@ -121,7 +127,7 @@ def test_a_role_from_the_cli_can_do_exactly_its_part(
     assert stored(world, key.id).scopes == list(ROLE_SCOPES[role])
     # The log says what was given out, not the name of the list.
     assert world.rows()[-1].metadata_json["scopes"] == list(ROLE_SCOPES[role])
-    assert set(PROBES) == set(SCOPES)
+    assert set(PROBES) == set(SCOPES) - NO_ROUTE_YET
     trace, restricted = _trace(world), _restricted(world)
     for scope, (method, path, status) in PROBES.items():
         allowed = role in DECIDED[scope]

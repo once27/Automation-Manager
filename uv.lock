@@ -246,6 +246,7 @@ dependencies = [
     { name = "aio-pika" },
     { name = "alembic" },
     { name = "authlib" },
+    { name = "cryptography" },
     { name = "fastapi" },
     { name = "httpx2" },
     { name = "joserfc" },
@@ -264,6 +265,7 @@ requires-dist = [
     { name = "aio-pika", specifier = "==10.2.6" },
     { name = "alembic", specifier = "==1.17.2" },
     { name = "authlib", specifier = "==1.9.11" },
+    { name = "cryptography", specifier = "==51.0.1" },
     { name = "fastapi", specifier = "==0.136.1" },
     { name = "httpx2", specifier = "==2.16.2" },
     { name = "joserfc", specifier = "==1.8.0" },
@@ -297,6 +299,7 @@ name = "browserfleet-worker"
 version = "0.1.0"
 source = { virtual = "workers/agent" }
 dependencies = [
+    { name = "cryptography" },
     { name = "playwright" },
     { name = "psutil" },
     { name = "pydantic" },
@@ -305,6 +308,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
+    { name = "cryptography", specifier = "==51.0.1" },
     { name = "playwright", specifier = "==1.65.1" },
     { name = "psutil", specifier = "==7.2.2" },
     { name = "pydantic", specifier = "==2.14.3" },

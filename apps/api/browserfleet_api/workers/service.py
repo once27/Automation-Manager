@@ -762,6 +762,7 @@ def record_worker_job_completed(
             result=payload.result,
             duration_ms=payload.duration_ms,
             browser_launch_ms=payload.browser_launch_ms,
+            session_state=payload.session_state,
         )
         return True
     return False

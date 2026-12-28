@@ -72,6 +72,12 @@ class Action(StrEnum):
     USER_SIGNED_IN = "user.signed_in"
     USER_DISABLED = "user.disabled"
     USER_ENABLED = "user.enabled"
+    SESSION_CREATED = "session.created"
+    SESSION_RESET = "session.reset"
+    SESSION_REVOKED = "session.revoked"
+    SESSION_EXPIRED = "session.expired"
+    SESSION_USED = "session.used"
+    SESSION_STATE_SAVED = "session.state_saved"
 
 
 class TargetType(StrEnum):
@@ -84,6 +90,7 @@ class TargetType(StrEnum):
     ARTIFACT = "artifact"
     ACCESS_RULE = "access_rule"
     USER = "user"
+    SESSION = "session"
 
 
 class AuditDetailError(TypeError):
@@ -304,6 +311,23 @@ SPECS: Mapping[Action, ActionSpec] = {
     Action.USER_SIGNED_IN: ActionSpec(TargetType.USER, {}),
     Action.USER_DISABLED: ActionSpec(TargetType.USER, {}),
     Action.USER_ENABLED: ActionSpec(TargetType.USER, {}),
+    # A persistent browser session (ADR-0020). Not its name or websites: that is text
+    # that somebody typed.
+    Action.SESSION_CREATED: ActionSpec(
+        TargetType.SESSION,
+        {"expires_at": _time, "idle_timeout_seconds": _number},
+    ),
+    # The generation it has now.
+    Action.SESSION_RESET: ActionSpec(TargetType.SESSION, {"generation": _number}),
+    Action.SESSION_REVOKED: ActionSpec(TargetType.SESSION, {"generation": _number}),
+    Action.SESSION_EXPIRED: ActionSpec(TargetType.SESSION, {}),
+    # At the grant: the run that was given the saved login.
+    Action.SESSION_USED: ActionSpec(
+        TargetType.SESSION, {"job_id": _id, "worker_id": _id}
+    ),
+    Action.SESSION_STATE_SAVED: ActionSpec(
+        TargetType.SESSION, {"job_id": _id, "version": _number}
+    ),
 }
 
 

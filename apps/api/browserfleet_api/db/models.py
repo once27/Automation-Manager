@@ -14,6 +14,7 @@ from sqlalchemy import (
     ForeignKeyConstraint,
     Index,
     Integer,
+    LargeBinary,
     PrimaryKeyConstraint,
     SmallInteger,
     String,
@@ -423,6 +424,12 @@ class Job(UUIDPrimaryKey, CreatedUpdatedAt, Base):
             ondelete="RESTRICT",
             name="fk_jobs_tenant_created_by",
         ),
+        ForeignKeyConstraint(
+            ["tenant_id", "session_id"],
+            ["browser_sessions.tenant_id", "browser_sessions.id"],
+            ondelete="RESTRICT",
+            name="fk_jobs_tenant_session",
+        ),
         CheckConstraint(
             "priority BETWEEN -32768 AND 32767", name="ck_jobs_priority_range"
         ),
@@ -480,6 +487,8 @@ class Job(UUIDPrimaryKey, CreatedUpdatedAt, Base):
     scheduling_reason: Mapped[str | None] = mapped_column(String(40))
     version: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default="1")
     created_by: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True))
+    # The persistent browser session the job runs with (ADR-0020); null for none.
+    session_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True))
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
@@ -500,6 +509,12 @@ Index(
 )
 Index(
     "ix_jobs_assigned_worker_status", Job.tenant_id, Job.assigned_worker_id, Job.status
+)
+Index(
+    "ix_jobs_tenant_session",
+    Job.tenant_id,
+    Job.session_id,
+    postgresql_where=Job.session_id.is_not(None),
 )
 Index("ix_jobs_tenant_created", Job.tenant_id, Job.created_at)
 # What the scheduler reads across all tenants.
@@ -662,6 +677,21 @@ class BrowserSession(UUIDPrimaryKey, CreatedUpdatedAt, Base):
             ["workers.tenant_id", "workers.id"],
             ondelete="RESTRICT",
         ),
+        ForeignKeyConstraint(
+            ["tenant_id", "created_by"],
+            ["users.tenant_id", "users.id"],
+            ondelete="RESTRICT",
+            name="fk_browser_sessions_tenant_created_by",
+        ),
+        UniqueConstraint("tenant_id", "name", name="uq_browser_sessions_tenant_name"),
+        CheckConstraint(
+            "status IN ('available', 'revoked', 'expired')",
+            name="ck_browser_sessions_status",
+        ),
+        CheckConstraint("generation > 0", name="ck_browser_sessions_generation"),
+        CheckConstraint(
+            "idle_timeout_seconds > 0", name="ck_browser_sessions_idle_timeout"
+        ),
     )
 
     tenant_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
@@ -676,7 +706,34 @@ class BrowserSession(UUIDPrimaryKey, CreatedUpdatedAt, Base):
         String(30), nullable=False, server_default="available"
     )
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # The end of its maximum lifetime.
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    idle_timeout_seconds: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("604800")
+    )
+    # Raised by a reset and a revocation; a state is bound to the one it was made in.
+    generation: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("1")
+    )
+    # Workflow families and website origins that may use the state. Empty: nothing may.
+    allowed_workflows: Mapped[list[str]] = mapped_column(
+        StringArray, nullable=False, default=list, server_default=text("'{}'::text[]")
+    )
+    allowed_origins: Mapped[list[str]] = mapped_column(
+        StringArray, nullable=False, default=list, server_default=text("'{}'::text[]")
+    )
+    # Empty: any region.
+    allowed_regions: Mapped[list[str]] = mapped_column(
+        StringArray, nullable=False, default=list, server_default=text("'{}'::text[]")
+    )
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Set when a run could not restore the state; a reset clears it.
+    restore_failed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Jobs that had to wait because it was in use, for the metrics.
+    lease_conflicts: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, server_default=text("0")
+    )
+    created_by: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True))
 
 
 class SessionLease(UUIDPrimaryKey, CreatedAt, Base):
@@ -701,6 +758,16 @@ class SessionLease(UUIDPrimaryKey, CreatedAt, Base):
             "status IN ('active', 'released', 'expired')",
             name="ck_session_leases_status",
         ),
+        CheckConstraint(
+            "outcome IN ('saved', 'unchanged', 'run_failed', 'not_sent', 'refused', "
+            "'superseded', 'lost')",
+            name="ck_session_leases_outcome",
+        ),
+        CheckConstraint(
+            "not_saved_reason IN ('shutdown', 'capture_failed', 'too_large', "
+            "'upload_failed', 'timeout')",
+            name="ck_session_leases_not_saved_reason",
+        ),
     )
 
     tenant_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
@@ -712,8 +779,16 @@ class SessionLease(UUIDPrimaryKey, CreatedAt, Base):
         DateTime(timezone=True), nullable=False
     )
     released_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # No foreign key to the attempt; the job's one covers it.
+    attempt_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True))
+    # The state version the run started with, and the one it saved.
+    base_version: Mapped[int | None] = mapped_column(Integer)
+    saved_version: Mapped[int | None] = mapped_column(Integer)
+    outcome: Mapped[str | None] = mapped_column(String(30))
+    not_saved_reason: Mapped[str | None] = mapped_column(String(30))
 
 
+Index("ix_session_leases_tenant_job", SessionLease.tenant_id, SessionLease.job_id)
 Index(
     "uq_session_leases_one_active_per_session",
     SessionLease.tenant_id,
@@ -726,6 +801,76 @@ Index(
     SessionLease.tenant_id,
     SessionLease.status,
     SessionLease.expires_at,
+)
+
+
+class SessionSnapshot(UUIDPrimaryKey, CreatedAt, Base):
+    """One sealed state of a session in object storage (ADR-0020).
+
+    No foreign key to jobs or attempts, so that deleting old jobs is not held up.
+    """
+
+    __tablename__ = "session_snapshots"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "id", name="uq_session_snapshots_tenant_id_id"),
+        UniqueConstraint(
+            "tenant_id",
+            "session_id",
+            "generation",
+            "version",
+            "attempt_id",
+            name="uq_session_snapshots_attempt_version",
+        ),
+        UniqueConstraint("object_key", name="uq_session_snapshots_object_key"),
+        ForeignKeyConstraint(["tenant_id"], ["tenants.id"], ondelete="RESTRICT"),
+        ForeignKeyConstraint(
+            ["tenant_id", "session_id"],
+            ["browser_sessions.tenant_id", "browser_sessions.id"],
+            ondelete="RESTRICT",
+            name="fk_session_snapshots_tenant_session",
+        ),
+        CheckConstraint(
+            "status IN ('pending', 'declared', 'current', 'discarded')",
+            name="ck_session_snapshots_status",
+        ),
+        CheckConstraint("generation > 0", name="ck_session_snapshots_generation"),
+        CheckConstraint("version > 0", name="ck_session_snapshots_version"),
+        CheckConstraint("size_bytes >= 0", name="ck_session_snapshots_size_bytes"),
+    )
+
+    tenant_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    session_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    generation: Mapped[int] = mapped_column(Integer, nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(30), nullable=False, server_default="pending"
+    )
+    object_key: Mapped[str] = mapped_column(Text, nullable=False)
+    bucket: Mapped[str | None] = mapped_column(Text)
+    # Of the sealed bytes, as the worker reported them; null until then.
+    size_bytes: Mapped[int | None] = mapped_column(BigInteger)
+    checksum: Mapped[str | None] = mapped_column(String(128))
+    # The data key, wrapped by the master key ``key_id``. Null once destroyed.
+    key_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    wrapped_key: Mapped[bytes | None] = mapped_column(LargeBinary)
+    format: Mapped[str] = mapped_column(
+        String(40), nullable=False, server_default="BFS1"
+    )
+    attempt_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+
+
+Index(
+    "uq_session_snapshots_one_current",
+    SessionSnapshot.tenant_id,
+    SessionSnapshot.session_id,
+    unique=True,
+    postgresql_where=SessionSnapshot.status == "current",
+)
+# For the clean-up.
+Index(
+    "ix_session_snapshots_status_created",
+    SessionSnapshot.status,
+    SessionSnapshot.created_at,
 )
 
 

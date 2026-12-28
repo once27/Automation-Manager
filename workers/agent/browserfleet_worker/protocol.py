@@ -4,10 +4,18 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Any, Literal
+from typing import Annotated, Any, Literal, Self
 from uuid import UUID, uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SecretStr,
+    field_serializer,
+    field_validator,
+    model_validator,
+)
 
 from browserfleet_worker.config import WorkerCapabilities, WorkerResources
 
@@ -22,6 +30,14 @@ FEATURE_ARTIFACT_CHECKSUM = "artifact.checksum"  # declares the checksum of an u
 FEATURE_JOB_ARTIFACTS = "job.artifacts"  # uploads files after a job's result
 # Takes the IDs of a run in its dispatch, and says how long its steps took if asked.
 FEATURE_JOB_CONTEXT = "job.context"
+# Restores and saves the state of a persistent session: takes ``session`` in the grant
+# and reports ``session_state``. Declared only by a worker configured for sessions,
+# and only together with ``FEATURE_JOB_CONTEXT``.
+FEATURE_SESSION_STATE = "session.state"
+# ``error_code`` of a ``job.failed`` whose workflow never started: the saved state could
+# not be restored, or the session cannot be used.
+ERROR_SESSION_RESTORE_FAILED = "SESSION_RESTORE_FAILED"
+ERROR_SESSION_UNAVAILABLE = "SESSION_UNAVAILABLE"
 
 
 class ProtocolError(ValueError):
@@ -246,6 +262,93 @@ class JobDispatchPayload(BaseModel):
             raise ValueError("lease_expires_at must include a UTC offset")
         return _to_utc(value)
 
+class SessionRestore(BaseModel):
+    """Where the saved state is, and the key that opens it."""
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    url: str = Field(min_length=1, max_length=4096, repr=False)
+    key: SecretStr
+    version: int = Field(ge=1)
+
+    @field_serializer("key", when_used="json")
+    def send_key(self, value: SecretStr) -> str:
+        # The one place the key is written out: the message to the worker.
+        return value.get_secret_value()
+
+
+class SessionSave(SessionRestore):
+    """Where to upload the new state, the key to seal it with and its version."""
+
+
+class SessionBinding(BaseModel):
+    """With ``session_id`` and a version, what a sealed state is bound to."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    tenant_id: UUID
+    generation: int = Field(ge=1)
+
+
+class SessionGrant(BaseModel):
+    """The session of a granted persistent run (ADR-0020).
+
+    Only websites in ``origins`` are restored and saved. ``restore`` is null when there
+    is no state yet.
+    """
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    session_id: UUID
+    associated: SessionBinding
+    browser: str = Field(min_length=1, max_length=30)
+    origins: list[Annotated[str, Field(min_length=1, max_length=300)]] = Field(
+        min_length=1, max_length=20
+    )
+    restore: SessionRestore | None = None
+    save: SessionSave
+
+
+# Why a successful run did not save its state.
+SessionNotSavedReason = Literal[
+    "shutdown", "capture_failed", "too_large", "upload_failed", "timeout"
+]
+
+
+class SessionStateReport(BaseModel):
+    """What became of the state of a persistent run that succeeded.
+
+    ``version``, ``size_bytes`` and ``checksum`` (of the sealed bytes) name the upload;
+    ``reason`` says why there is none.
+    """
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    saved: bool
+    version: int | None = Field(
+        default=None, ge=1, exclude_if=lambda value: value is None
+    )
+    size_bytes: int | None = Field(
+        default=None, ge=0, exclude_if=lambda value: value is None
+    )
+    checksum: str | None = Field(
+        default=None,
+        pattern=r"^sha256:[0-9a-f]{64}$",
+        exclude_if=lambda value: value is None,
+    )
+    reason: SessionNotSavedReason | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+    @model_validator(mode="after")
+    def require_one_outcome(self) -> Self:
+        named = (self.version, self.size_bytes, self.checksum)
+        if self.saved and (None in named or self.reason is not None):
+            raise ValueError("a saved state is named by version, size and checksum")
+        if not self.saved and (self.reason is None or named != (None, None, None)):
+            raise ValueError("a state that was not saved has a reason and nothing else")
+        return self
+
 
 class JobLeaseRenewPayload(BaseModel):
     """The server's answer to ``job.accepted``: run the job, or do not."""
@@ -257,6 +360,11 @@ class JobLeaseRenewPayload(BaseModel):
     lease_id: UUID
     granted: bool
     lease_expires_at: datetime | None = None
+    # The session of a persistent run. Only in a grant, only to a worker that declared
+    # ``FEATURE_SESSION_STATE``; left out otherwise, since an older worker refuses it.
+    session: SessionGrant | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @field_validator("lease_expires_at")
     @classmethod
@@ -266,6 +374,12 @@ class JobLeaseRenewPayload(BaseModel):
         if value.tzinfo is None or value.utcoffset() is None:
             raise ValueError("lease_expires_at must include a UTC offset")
         return _to_utc(value)
+
+    @model_validator(mode="after")
+    def require_grant_for_session(self) -> Self:
+        if self.session is not None and not self.granted:
+            raise ValueError("only a granted run is given a session")
+        return self
 
 
 class JobReportAckPayload(BaseModel):
@@ -392,6 +506,10 @@ class JobCompletedPayload(BaseModel):
     # Only for a server that sent ``attempt_id``: an older one refuses the name.
     browser_launch_ms: int | None = Field(
         default=None, ge=0, exclude_if=lambda value: value is None
+    )
+    # Only for a run whose grant had ``session``.
+    session_state: SessionStateReport | None = Field(
+        default=None, exclude_if=lambda value: value is None
     )
 
     @field_validator("started_at", "finished_at")
