@@ -25,7 +25,7 @@ from browserfleet_api.db.models import (
 )
 from browserfleet_api.sessions import cleanup, leases, service
 from browserfleet_api.sessions import cli as session_cli
-from browserfleet_api.sessions.crypto import associated_data
+from browserfleet_api.sessions.crypto import associated_data, new_data_key
 from browserfleet_api.sessions.keys import KeyringFile, SessionKeyError
 from browserfleet_worker.job_secrets import is_exact_origin
 from database_support import migrated_engine  # noqa: F401  (fixture)
@@ -444,7 +444,20 @@ def test_the_history_lists_the_runs_newest_first(world: World) -> None:
 
 def test_startup_refuses_a_key_file_that_lacks_a_stored_key(world: World) -> None:
     add_current_state(world, make_session(world))
-    main.check_session_keys(world.factory, KeyringFile("k1", {"k1": bytes(32)}))
+    keys = KeyringFile("k1", {"k1": bytes(32)})
+    # A real wrapped key: the check opens one.
+    with world.factory.begin() as session:
+        snapshot = session.scalars(select(SessionSnapshot)).one()
+        snapshot.key_id, snapshot.wrapped_key = keys.wrap(
+            new_data_key(),
+            associated_data(
+                tenant_id=snapshot.tenant_id,
+                session_id=snapshot.session_id,
+                generation=snapshot.generation,
+                version=snapshot.version,
+            ),
+        )
+    main.check_session_keys(world.factory, keys)
     with pytest.raises(SessionKeyError, match="k1"):
         main.check_session_keys(world.factory, KeyringFile("k2", {"k2": bytes(32)}))
 
