@@ -84,6 +84,8 @@ const REASONS: Record<string, string> = {
   WORKFLOW_NOT_ADVERTISED: "Workflow not advertised",
   WORKFLOW_CHECKSUM_MISMATCH: "Workflow code not confirmed",
   NO_FREE_CAPACITY: "No free capacity",
+  POOL_LIMIT_REACHED: "Pool job limit reached",
+  TENANT_LIMIT_REACHED: "Tenant job limit reached",
   REQUIREMENTS_UNSUPPORTED: "Requirements unsupported",
   WORKFLOW_DISABLED: "Workflow disabled",
 };

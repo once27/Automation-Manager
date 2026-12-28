@@ -10,6 +10,8 @@ import {
   KEY_LOST,
   LONGEST_DAYS,
   NEW_KEY,
+  REVOKED,
+  aboutKey,
   givable,
   keyChoices,
   keyRevoking,
@@ -19,6 +21,7 @@ import {
   readKey,
   scopeWords,
   secretOf,
+  withAnswer,
 } from "../app/lib/key-form.ts";
 import { startDashboard } from "./support/dashboard.mjs";
 import { API_KEY, KEY_ID, MISSING_ID, apiKey, makeHandler, many, startFakeApi } from "./support/fake-api.mjs";
@@ -100,6 +103,28 @@ test("a key that can do more than the person has no button, and one that ended h
 test("working keys come first, and the newest first", () => {
   const keys = [["old", "active"], ["gone", "revoked"], ["new", "active"], ["late", "expired"]].map(([id, status]) => ({ id, status }));
   assert.deepEqual(orderKeys(keys).map(({ id }) => id), ["new", "old", "late", "gone"]);
+});
+
+test("an answer names its key, and every key keeps its own", () => {
+  const done = aboutKey("nightly", "bf_abc", { outcome: "done", message: REVOKED });
+  assert.deepEqual(done, { outcome: "done", message: "About the key “nightly”, which starts with bf_abc: Done: the key is revoked." });
+  assert.match(aboutKey("nightly", null, NOT_KNOWN).message, /^About the key “nightly”: It is not known.*list-api-keys shows its state\.$/);
+  const ended = { outcome: "ended", message: "m", login: "/login" };
+  assert.equal(aboutKey("n", null, ended).login, "/login", "the way back in stays");
+
+  // Two keys can be revoked at once: the second answer must not take the place of the first.
+  const both = withAnswer(withAnswer([], "a", done), "b", NOT_KNOWN);
+  assert.deepEqual(both, [{ id: "b", answer: NOT_KNOWN }, { id: "a", answer: done }]);
+  assert.deepEqual(withAnswer(both, "a", NOT_KNOWN).map(({ id }) => id), ["a", "b"], "one for each key");
+  assert.deepEqual(withAnswer(both, "b", null), [{ id: "a", answer: done }], "asking again takes back only its own");
+});
+
+test("the answer to a revoke is handed to the place above the list, and kept in memory only", () => {
+  const read = (name) => readFileSync(new URL(`../app/${name}`, import.meta.url), "utf8");
+  const answers = read("components/key-answers.tsx");
+  assert.match(answers, /<Actions offers=\{offers\} onAnswer=/);
+  assert.doesNotMatch(answers, /localStorage|sessionStorage|document\.cookie|history\.|searchParams|console\.|router\./);
+  assert.doesNotMatch(read("settings/keys/page.tsx"), /<Actions\b/, "a row that holds its answer loses it when it goes");
 });
 
 test("two clicks make one key", async () => {
@@ -347,6 +372,28 @@ describe("the page and the routes, with login", TIMEOUT, () => {
     assert.equal(testid(body, "key-name"), "key-1000");
     assert.equal(testids(body, "key-name").length, 200);
     assert.match(testid(body, "keys-cut"), /^The first 200 are shown/);
+  });
+
+  test("a revoked key can leave the list, and the place of its answer stays", async () => {
+    // That the browser then keeps the answer in it is React's part, as with the forms.
+    const place = async () => {
+      const { body } = await browser.get("/settings/keys");
+      assert.equal(testids(body, "key-answers").length, 1);
+      const row = body.indexOf('data-testid="key-name"');
+      assert(row === -1 || body.indexOf('data-testid="key-answers"') < row, "above the list");
+      return testids(body, "key-name");
+    };
+    data().keys = many(201, ({ id, index }) => apiKey({ id, name: `key-${index}` }));
+    const { id } = data().keys[200];
+    assert.equal((await place())[0], "key-200");
+    assert.equal(JSON.parse((await send(revoke, { path: `/actions/keys/${id}` })).body).outcome, "done");
+    const names = await place();
+    assert.deepEqual([names.length, names.includes("key-200")], [200, false], "its row is gone");
+
+    api.state.fail.data = () => ({ status: 500, body: {} });
+    assert.deepEqual(await place(), [], "the list cannot be read");
+    api.state.fail = { session: () => ({ status: 500, body: {} }) };
+    await place();
   });
 });
 

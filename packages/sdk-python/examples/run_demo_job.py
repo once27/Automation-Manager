@@ -79,7 +79,10 @@ def run(client: BrowserFleet, arguments: argparse.Namespace) -> int:
         for attempt in client.jobs.attempts(job.id).items:
             print(f"  {attempt.error_code}: {attempt.error_message}")
         return 1
-    print(f"Result: {job.result}")
+    if job.result_withheld:
+        print("Result: not shown, because this API key lacks the scope result:read")
+    else:
+        print(f"Result: {job.result}")
     if arguments.screenshot:
         save_screenshot(client, job, arguments.screenshot)
     return 0

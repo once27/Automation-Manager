@@ -1,5 +1,5 @@
 import "server-only";
-import { sendsKeyInClear } from "./api-address";
+import { sendsKeyInClear, untrustedCertificate } from "./api-address";
 import { loginMode } from "./hosts";
 
 // How the dashboard's server talks to the API. It knows no key: the caller says what to send.
@@ -120,7 +120,15 @@ export async function callApi(path: string, call: Call): Promise<ApiResult<ApiAn
       redirect: call.redirect,
       signal: AbortSignal.timeout(call.timeoutMs ?? TIMEOUT_MS),
     });
-  } catch {
+  } catch (error) {
+    if (untrustedCertificate(error)) {
+      return fail({
+        kind: "unreachable",
+        message:
+          `The API at ${origin} answered, but its certificate is not trusted, has ended or is for another name. ` +
+          "For a certificate of your own, start the dashboard with NODE_EXTRA_CA_CERTS set to its file.",
+      });
+    }
     return fail({ kind: "unreachable", message: `Cannot reach the API at ${origin}. Check that it is running.` });
   }
   let body: unknown;

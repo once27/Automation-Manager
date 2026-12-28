@@ -131,6 +131,21 @@ export function parseRevoke(value: unknown): true | undefined {
     : undefined;
 }
 
+/** The answer with the key it is about, because it is shown away from the key. */
+export function aboutKey(name: string, prefix: string | null, answer: Answer): Answer {
+  const starts = prefix === null ? "" : `, which starts with ${prefix}`;
+  const look = answer.outcome === "unknown" ? " If the key is not in the list below, the command list-api-keys shows its state." : "";
+  return { ...answer, message: `About the key “${name}”${starts}: ${answer.message}${look}` };
+}
+
+export type KeyAnswer = { id: string; answer: Answer };
+
+/** The answers with the one of this key replaced, or taken away for null. The newest is first. */
+export function withAnswer(answers: readonly KeyAnswer[], id: string, answer: Answer | null): KeyAnswer[] {
+  const others = answers.filter((one) => one.id !== id);
+  return answer === null ? others : [{ id, answer }, ...others];
+}
+
 /** The API's own word for a key's state, in ours. A state that is not known here stays as it is. */
 export function keyState(status: string | null): string | null {
   const words: Record<string, string> = { active: "works", expired: "ended", revoked: "revoked" };
