@@ -40,6 +40,18 @@ export function timeSpan(seconds: number | null): string | null {
 }
 
 /** What the state means for jobs, and what can be done about it. */
+export function hasEnded(status: string | null): boolean {
+  return status === "revoked" || status === "expired";
+}
+
+/** The end that comes first: unused too long, or the end of its lifetime. */
+export function nextEnd(row: BrowserSessionRow): { at: string | null; why: string } {
+  const idle = row.idle_expires_at;
+  return idle !== null && row.expires_at !== null && Date.parse(idle) < Date.parse(row.expires_at)
+    ? { at: idle, why: "if not used before then" }
+    : { at: row.expires_at, why: "at the latest" };
+}
+
 export function stateExplained(row: BrowserSessionRow): string {
   switch (row.status) {
     case "available":

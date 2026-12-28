@@ -129,6 +129,18 @@ describe("the pages and the route, with login", TIMEOUT, () => {
     assert.deepEqual(testids(body, "session-state"), ["Ready", "Needs reset"]);
   });
 
+  test("the list gives the end that comes first, and none for a session that has ended", async () => {
+    data().sessions = [
+      browserSession({ idle_expires_at: "2027-01-04T10:00:00Z", expires_at: "2027-01-27T10:00:00Z" }),
+      browserSession({ id: MISSING_ID, name: "old", status: "revoked" }),
+    ];
+    const { body } = await browser.get("/sessions");
+    const [live, ended] = testids(body, "session-ends");
+    assert.match(live, /2027-01-04/);
+    assert.match(visibleText(body), /if not used before then/);
+    assert.equal(ended, "Has ended");
+  });
+
   test("with no session the page says how one is made and how to tell that sessions are off", async () => {
     data().sessions = [];
     const { body } = await browser.get("/sessions");
@@ -150,7 +162,7 @@ describe("the pages and the route, with login", TIMEOUT, () => {
   test("a session that needs a reset while a job has it has not ended", async () => {
     data().sessions = [browserSession({ status: "needs_reset", current_job_id: "dddddddd-dddd-4ddd-8ddd-dddddddddddd", idle_expires_at: null })];
     const { body } = await browser.get(PAGE);
-    assert.equal(testid(body, "session-idle"), "not while a job has it");
+    assert.equal(testid(body, "session-idle"), "no date while a job has it");
   });
 
   test("an operator and a viewer get one line instead of buttons", async () => {

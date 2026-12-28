@@ -6,7 +6,7 @@ import { Time } from "../components/time";
 import { Badge } from "../components/ui/badge";
 import { Value } from "../components/value";
 import { apiGet } from "../lib/api";
-import { API_TOO_OLD, NONE_YET, WHAT_IT_IS, sessionState } from "../lib/browser-sessions";
+import { API_TOO_OLD, NONE_YET, WHAT_IT_IS, hasEnded, nextEnd, sessionState } from "../lib/browser-sessions";
 import { countLabel, currentTimeMs, formatUtc, isUuid, label } from "../lib/format";
 import { parseBrowserSessionPage } from "../lib/guards";
 
@@ -36,7 +36,7 @@ export default async function SessionsPage() {
         ) : items.length === 0 ? (
           <p data-testid="no-sessions">{NONE_YET}</p>
         ) : (
-          <DataTable caption="Browser sessions" columns={["Name", "State", "Websites", "Workflows", "Last used", "Ends at the latest"]}>
+          <DataTable caption="Browser sessions" columns={["Name", "State", "Websites", "Workflows", "Last used", "Ends"]}>
             {items.map((row) => {
               const state = sessionState(row.status);
               return (
@@ -69,8 +69,15 @@ export default async function SessionsPage() {
                     </div>
                   </td>
                   <td>{row.last_used_at === null ? "Never" : <Time value={row.last_used_at} now={now} />}</td>
-                  <td>
-                    <Value value={formatUtc(row.expires_at)} />
+                  <td data-testid="session-ends">
+                    {hasEnded(row.status) ? (
+                      "Has ended"
+                    ) : (
+                      <>
+                        <Value value={formatUtc(nextEnd(row).at)} />
+                        <span className="sub">{nextEnd(row).why}</span>
+                      </>
+                    )}
                   </td>
                 </tr>
               );
