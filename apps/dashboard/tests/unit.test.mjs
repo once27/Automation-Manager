@@ -994,6 +994,17 @@ const leadOf = (story) => story.lead.map((piece) => (typeof piece === "string" ?
 const stepsOf = (story) => story.steps.map(({ mark, text, note, seconds }) => [mark, text, note ?? null, seconds]);
 const NOT_FOUND = "demo workflow failed: Page.goto: net::ERR_NAME_NOT_RESOLVED";
 
+test("a run that was not given its session is not told as a session that needs a reset", () => {
+  const byWorker = tellStory(run("job.failed", { status: "FAILED", code: "SESSION_UNAVAILABLE", message: "words" }));
+  assert.equal(byWorker.told, "The run could not be given its browser session.");
+  assert.match(byWorker.advice.join(" "), /if it shows Ready, submit the job again/);
+  assert.doesNotMatch(byWorker.advice.join(" "), /reset/i);
+  assert.equal(byWorker.reported.by, "worker");
+  // The server ends a job after handing its run back too often.
+  const byServer = tellStory(run("job.failed", { status: "FAILED", code: "SESSION_UNAVAILABLE", message: "words", attempt: { status: "REJECTED" } }));
+  assert.equal(byServer.reported.by, "server");
+});
+
 test("a failed job is told as in the approved design", () => {
   const story = tellStory(run("job.failed", { status: "FAILED", code: "WORKFLOW_ERROR", message: NOT_FOUND }));
   assert.equal(story.tone, "bad");

@@ -32,6 +32,7 @@ from browserfleet_api.jobs.dispatch_message import declares_feature
 from browserfleet_api.jobs.leases import renew_running_leases
 from browserfleet_api.jobs.service import (
     LOST_STATUS,
+    SESSION_NOT_GIVEN,
     GrantDecision,
     database_clock,
     record_job_accepted,
@@ -637,6 +638,25 @@ def record_worker_job_rejected(
             dispatch_id=payload.dispatch_id,
             lease_id=payload.lease_id,
             reason=payload.reason,
+        )
+
+
+def record_worker_session_not_given(
+    session_factory: sessionmaker[Session],
+    principal: WorkerPrincipal,
+    payload: JobAcceptedPayload,
+) -> bool:
+    """Put back a granted run that the server cannot give its session."""
+    with session_factory.begin() as session:
+        return record_job_rejected(
+            session,
+            tenant_id=principal.tenant_id,
+            worker_id=principal.worker_id,
+            job_id=payload.job_id,
+            dispatch_id=payload.dispatch_id,
+            lease_id=payload.lease_id,
+            reason=SESSION_NOT_GIVEN,
+            session_not_given=True,
         )
 
 

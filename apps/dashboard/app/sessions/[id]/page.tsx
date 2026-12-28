@@ -150,7 +150,7 @@ function Facts({ row }: Readonly<{ row: BrowserSessionRow }>) {
           <dt>Ends if not used by</dt>
           <dd data-testid="session-idle">
             {row.idle_expires_at === null ? (
-              row.status === "in_use" ? "not while a job has it" : "it has ended"
+              row.current_job_id !== null && row.status !== "revoked" && row.status !== "expired" ? "not while a job has it" : "it has ended"
             ) : (
               <>
                 <Value value={formatUtc(row.idle_expires_at)} />

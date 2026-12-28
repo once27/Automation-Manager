@@ -1,6 +1,7 @@
 """Persistent sessions: request shapes, retries, and jobs that name one."""
 
 import runpy
+from argparse import Namespace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -245,3 +246,29 @@ def test_the_example_reuses_the_session_of_a_taken_name() -> None:
 
     assert str(found.id) == SESSION
     assert dict(script.requests[2].url.params) == {"limit": "100", "offset": "1"}
+
+
+def test_the_example_waits_for_the_new_state_before_it_names_the_version(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    example = runpy.run_path(str(EXAMPLE))
+    held = _session(status="in_use", current_job_id=str(JOB_ID))
+    script = Script(
+        ok(_session(), 201),
+        ok(accepted(), 202),
+        ok(job("SUCCEEDED", session_id=SESSION)),
+        ok(held),
+        ok(_session(state_version=1)),
+    )
+    arguments = Namespace(
+        session="portal",
+        workflow="portal_export",
+        version="1.0.0",
+        url=ORIGIN,
+        origin=ORIGIN,
+        timeout=5,
+    )
+
+    assert example["run"](make_client(script), arguments) == 0
+
+    assert capsys.readouterr().out.splitlines()[-1] == "Saved state version: 1"

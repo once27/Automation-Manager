@@ -74,7 +74,7 @@ export const ERROR_SENTENCES: Record<string, string> = {
   WORKFLOW_NOT_APPROVED: "The worker does not have this version of the workflow.",
   SESSION_MODE_UNSUPPORTED: "It asks for a saved browser session, which this worker cannot do.",
   SESSION_RESTORE_FAILED: "The saved browser session could not be opened, so the workflow did not get its login.",
-  SESSION_UNAVAILABLE: "Its browser session cannot be used any more: it was revoked, it expired or it needs a reset.",
+  SESSION_UNAVAILABLE: "The run could not be given its browser session.",
   RESULT_TOO_LARGE: "The workflow finished, but its result was too large.",
   RESULT_NOT_SERIALIZABLE: "The workflow finished, but its result could not be saved.",
   CANCELLED_BEFORE_START: "It was cancelled before its workflow started.",
@@ -109,7 +109,7 @@ const ADVICE: Record<string, string[]> = {
   JOB_NOT_DISPATCHABLE: ["Check the job’s settings and the size of its input."],
   WORKFLOW_NOT_APPROVED: ["Update the worker, or submit the job with a version that the worker has."],
   SESSION_RESTORE_FAILED: ["Reset the session on the Sessions page, then submit the job again."],
-  SESSION_UNAVAILABLE: ["Look at the session on the Sessions page: reset it, or make a new one."],
+  SESSION_UNAVAILABLE: ["Look at the session on the Sessions page: if it shows Ready, submit the job again."],
   RESULT_TOO_LARGE: ["Let the workflow return less."],
 };
 
@@ -415,7 +415,9 @@ export function tellStory({ status, maxAttempts, attempts, allAttempts, events, 
   const source = failed || status === "RETRY_PENDING" ? attempt : over ? undefined : known.findLast((item) => !blank(item.error_code));
   let reported: Story["reported"] = null;
   if (source && !blank(source.error_code)) {
-    const by = WRITTEN_BY_SERVER.includes(source.error_code!) ? "server" : "worker";
+    // A handed-back run with this code was ended by the server: it could not give the run its session.
+    const byServer = WRITTEN_BY_SERVER.includes(source.error_code!) || (source.status === "REJECTED" && source.error_code === "SESSION_UNAVAILABLE");
+    const by = byServer ? "server" : "worker";
     reported = { by, code: source.error_code!, message: blank(source.error_message) ? null : source.error_message };
     if (!over) say(`An earlier attempt did not work: ${sentence(source.error_code!, source.error_message).told}`);
     else if (status === "RETRY_PENDING") say(sentence(code ?? source.error_code!, source.error_message).told);

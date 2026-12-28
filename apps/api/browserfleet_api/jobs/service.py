@@ -187,6 +187,9 @@ def dispatch_queued_job(
 
 
 NOT_DISPATCHABLE_CODE = "JOB_NOT_DISPATCHABLE"
+# The reason on an attempt the server itself put back: it had granted the run and
+# then could not give it its session.
+SESSION_NOT_GIVEN = "The server could not give the run its browser session."
 
 
 def fail_undispatchable(session: Session, *, job: Job) -> None:
@@ -550,12 +553,15 @@ def record_job_rejected(
     dispatch_id: UUID,
     lease_id: UUID,
     reason: str,
+    session_not_given: bool = False,
 ) -> bool:
     """Return a declined job to the queue; False for a stale or repeated rejection.
 
     Also what a worker says when the grant never reached it: the attempt is then
     ``RUNNING`` but was never started. A job with a cancel request is cancelled
-    instead, since it never ran. A refusal never counts against the job.
+    instead, since it never ran. A refusal never counts against the job, except
+    that with ``session_not_given`` (the server's own refusal of a grant) the job
+    fails after ``MAX_DISPATCH_FAILURES`` of those in a row.
     """
     _require_transaction(session)
     job = _lock_job(session, tenant_id, job_id)
@@ -610,7 +616,42 @@ def record_job_rejected(
         source="worker",
         counts_against_job=False,
     )
+    if session_not_given:
+        _fail_if_session_never_given(session, job, attempt, now=now)
     return True
+
+
+def _fail_if_session_never_given(
+    session: Session, job: Job, attempt: JobAttempt, *, now: datetime
+) -> None:
+    """Fail the requeued job once its session could not be given too often in a row.
+
+    Each grant resets ``dispatch_failures``, so the attempts are counted. The
+    session is not flagged: its state may well be good.
+    """
+    latest = session.execute(
+        select(JobAttempt.status, JobAttempt.error_code, JobAttempt.error_message)
+        .where(JobAttempt.tenant_id == job.tenant_id, JobAttempt.job_id == job.id)
+        .order_by(JobAttempt.attempt_number.desc())
+        .limit(MAX_DISPATCH_FAILURES)
+    ).all()
+    refusal = ("REJECTED", "DISPATCH_REJECTED", SESSION_NOT_GIVEN)
+    if len(latest) < MAX_DISPATCH_FAILURES or any(
+        tuple(row) != refusal for row in latest
+    ):
+        return
+    # Another code than the ones counted, so a retry by hand starts from nothing.
+    attempt.error_code = ERROR_SESSION_UNAVAILABLE
+    _apply_transition(
+        session,
+        job,
+        transition=exhaust_transition(job.status),
+        expected_version=job.version,
+        values={"finished_at": now, "available_at": None},
+        attempt_id=attempt.id,
+        source="api",
+        event_extra={"error_code": ERROR_SESSION_UNAVAILABLE},
+    )
 
 
 def record_job_progress(

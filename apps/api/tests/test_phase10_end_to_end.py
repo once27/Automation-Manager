@@ -14,6 +14,7 @@ the worker wrote or answer, and in the stored state.
 # pyright: reportUnusedImport=false, reportPrivateUsage=false
 
 import base64
+import gzip
 import hashlib
 import importlib.util
 import json
@@ -23,6 +24,7 @@ import secrets
 import subprocess
 import sys
 import threading
+import zlib
 from collections.abc import Generator, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -343,6 +345,11 @@ def _assert_the_cookie_is_nowhere(
     for state in states:
         assert state.startswith(b"BFS1")
         assert token.encode() not in state
+        # The state is gzipped before it is sealed, so the cookie is not to be
+        # seen either way. Only encryption keeps the rest from being unpacked.
+        for start in (len(b"BFS1"), len(b"BFS1") + 12):  # without and with nonce
+            with pytest.raises((gzip.BadGzipFile, zlib.error, EOFError)):
+                gzip.decompress(state[start:])
 
 
 def _api_output(

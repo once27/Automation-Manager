@@ -70,7 +70,9 @@ test("only the two changes are taken from a browser", () => {
 test("lengths of time and the waiting reason are words", () => {
   assert.deepEqual([604800, 86400, 7200, 90].map(timeSpan), ["7 days", "1 day", "2 hours", "90 seconds"]);
   assert.equal(timeSpan(null), null);
-  assert.match(reasonLabel("SESSION_IN_USE"), /browser session/);
+  // Also the wait after a lost run, when no job has the session.
+  assert.equal(reasonLabel("SESSION_IN_USE"), "Waiting for its browser session to be free");
+  assert.match(runOutcome(sessionRun({ outcome: "superseded" })), /reset or revoked.*or its lifetime ended/);
 });
 
 test("only the named fields are taken from an answer", () => {
@@ -143,6 +145,12 @@ describe("the pages and the route, with login", TIMEOUT, () => {
     assert.match(body, /data-action="reset"/);
     assert.match(body, /data-action="revoke"/);
     assert.equal(testid(body, "look-only"), undefined);
+  });
+
+  test("a session that needs a reset while a job has it has not ended", async () => {
+    data().sessions = [browserSession({ status: "needs_reset", current_job_id: "dddddddd-dddd-4ddd-8ddd-dddddddddddd", idle_expires_at: null })];
+    const { body } = await browser.get(PAGE);
+    assert.equal(testid(body, "session-idle"), "not while a job has it");
   });
 
   test("an operator and a viewer get one line instead of buttons", async () => {

@@ -17,6 +17,7 @@ needs a session key file and artifact storage.
 import argparse
 import os
 import sys
+import time
 
 from browserfleet import (
     BrowserFleet,
@@ -27,6 +28,7 @@ from browserfleet import (
 )
 
 _PAGE = 100
+_SAVE_WAIT = 60  # seconds for the new state to be stored
 
 
 def open_session(
@@ -74,9 +76,17 @@ def run(client: BrowserFleet, arguments: argparse.Namespace) -> int:
         for attempt in client.jobs.attempts(job.id).items:
             print(f"  {attempt.error_code}: {attempt.error_message}")
         return 1
-    # The new state is checked and stored shortly after the job has succeeded.
-    version = client.sessions.get(session.id).state_version
-    print(f"Saved state version: {version}")
+    # The new state is checked and stored shortly after the job has succeeded,
+    # and the session names the job until then.
+    deadline = time.monotonic() + _SAVE_WAIT
+    saved = client.sessions.get(session.id)
+    while saved.current_job_id == job.id:
+        if time.monotonic() >= deadline:
+            print("The new state is still being saved; look at the session later.")
+            return 0
+        time.sleep(1)
+        saved = client.sessions.get(session.id)
+    print(f"Saved state version: {saved.state_version}")
     return 0
 
 

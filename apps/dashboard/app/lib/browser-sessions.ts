@@ -79,7 +79,7 @@ const OUTCOMES: Record<string, string> = {
   run_failed: "The run did not succeed, so nothing from it was saved.",
   not_sent: "The run succeeded, but its state was not saved.",
   refused: "What the run uploaded could not be accepted, so it was not saved.",
-  superseded: "The session was reset or revoked during the run, so what it saved was thrown away.",
+  superseded: "The session was reset or revoked during the run, or its lifetime ended, so what it saved was thrown away.",
   lost: "Its worker stopped answering, so nothing from it was saved.",
 };
 

@@ -4,10 +4,13 @@ The application runs under uvicorn with no reachable broker: none of these calls
 needs one. This is what notices a server change that would break the SDK.
 """
 
+import base64
 import hashlib
 import io
+import json
 import logging
 import os
+import secrets
 import threading
 import time
 from collections.abc import Iterator
@@ -59,6 +62,7 @@ OTHER_KEY = "bf_test_sdk_other_key_000001"
 _NO_BROKER = "amqp://nobody:nobody@127.0.0.1:1/"
 _INPUT = {"url": "https://example.com/"}
 _BUCKET = "browserfleet-test"
+_SESSION_SCOPES = ["session:read", "session:write"]
 
 
 @dataclass
@@ -88,7 +92,7 @@ def _add_keys(engine: Engine) -> None:
                     name=key,
                     key_prefix=key[:16],
                     secret_hash=hashlib.sha256(key.encode()).hexdigest(),
-                    scopes=granted,
+                    scopes=granted + (_SESSION_SCOPES if key == WRITER_KEY else []),
                 )
             )
         session.commit()
@@ -103,7 +107,14 @@ def server(
     monkeypatch.setenv("BROWSERFLEET_DATABASE_URL", database_url)
     monkeypatch.setenv(URL_ENV, _NO_BROKER)
     monkeypatch.delenv("BROWSERFLEET_ARTIFACT_ENDPOINT", raising=False)
-    if getattr(request, "param", None) == "storage":
+    monkeypatch.delenv("BROWSERFLEET_SESSION_KEY_FILE", raising=False)
+    if getattr(request, "param", None) == "sessions":
+        # Sessions are on only with a key file and artifact storage.
+        key_file: Path = request.getfixturevalue("tmp_path") / "session-keys.json"
+        key = base64.b64encode(secrets.token_bytes(32)).decode()
+        key_file.write_text(json.dumps({"active": "k1", "keys": {"k1": key}}))
+        monkeypatch.setenv("BROWSERFLEET_SESSION_KEY_FILE", str(key_file))
+    if getattr(request, "param", None) in ("storage", "sessions"):
         endpoint = os.environ.get("BROWSERFLEET_TEST_ARTIFACT_ENDPOINT")
         if not endpoint:
             pytest.skip("set BROWSERFLEET_TEST_ARTIFACT_ENDPOINT to run the MinIO test")
@@ -548,3 +559,28 @@ def test_list_and_download_an_artifact_from_real_storage(
     )
     assert "download-url" in ours  # the client's requests were captured
     assert signature not in ours
+
+
+@pytest.mark.parametrize("server", ["sessions"], indirect=True)
+def test_the_session_methods_against_the_real_api(server: Server) -> None:
+    _register_workflow(server)
+    with server.client() as client:
+        made = client.sessions.create(
+            "portal",
+            workflows=["demo_extraction"],
+            origins=["https://portal.example.com"],
+        )
+        found = client.sessions.get(made.id)
+        listed = client.sessions.list(limit=5)
+        runs = client.sessions.history(made.id, limit=5)
+        reset = client.sessions.reset(made.id)
+        revoked = client.sessions.revoke(made.id)
+        with server.client(OTHER_KEY) as other, pytest.raises(PermissionDeniedError):
+            other.sessions.get(made.id)
+
+    assert found == made
+    assert (made.status, made.state_version) == ("available", None)
+    assert [item.id for item in listed.items] == [made.id]
+    assert (runs.items, runs.limit) == ([], 5)
+    assert reset.status == "available"
+    assert revoked.status == "revoked" and revoked.revoked_at is not None
