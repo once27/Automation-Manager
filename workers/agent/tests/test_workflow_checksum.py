@@ -35,6 +35,9 @@ RELEASED = {
     ("side_effect_demo", "1.0.0"): (
         "sha256:9841510c933ecfdce79c8d8a158fa16182de96bcf0ac3dd9d54ba39fe24424b7"
     ),
+    ("session_demo", "1.0.0"): (
+        "sha256:17a4bdb0ee378a1ef456695f4b84c1de4e331718e33fc227cb24b05ef2d37de1"
+    ),
     ("side_effect_demo", "1.1.0"): (
         "sha256:9841510c933ecfdce79c8d8a158fa16182de96bcf0ac3dd9d54ba39fe24424b7"
     ),
