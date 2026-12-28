@@ -42,6 +42,13 @@ from browserfleet_api.errors import APIError
 from browserfleet_api.jobs.service import GrantDecision
 from browserfleet_api.request_body import RequestBody
 from browserfleet_api.scheduler.capacity import active_counts, count_active
+from browserfleet_api.sessions.keys import KeyProvider
+from browserfleet_api.sessions.snapshots import (
+    NO_SESSION,
+    GrantMaterial,
+    check_upload,
+    session_grant,
+)
 from browserfleet_api.structured_logs import (
     bind_log_context,
     current_log_context,
@@ -59,6 +66,7 @@ from browserfleet_api.workers.protocol import (
     FEATURE_JOB_CANCEL,
     FEATURE_JOB_LEASE,
     FEATURE_REPORT_ACK,
+    FEATURE_SESSION_STATE,
     DrainingPayload,
     HeartbeatPayload,
     JobAcceptedPayload,
@@ -111,6 +119,12 @@ from browserfleet_api.workers.usage_history import (
     BUCKET_SECONDS,
     WINDOW_SECONDS,
     read_usage_history,
+)
+
+# At DEBUG the WebSocket library writes every frame it sends, and a grant holds the
+# keys of a session's state. ``--log-level debug`` must not print them.
+logging.getLogger("uvicorn.error").addFilter(
+    lambda entry: entry.levelno > logging.DEBUG
 )
 
 # A healthy worker heartbeats well inside its lease, so a socket that stays
@@ -307,6 +321,43 @@ def _check_screenshot(
     )
 
 
+def _after_completed(
+    checks: ScreenshotChecks,
+    session_factory: sessionmaker[Session],
+    principal: WorkerPrincipal,
+    store: ArtifactStore | None,
+    session_keys: KeyProvider | None,
+    payload: JobCompletedPayload,
+    *,
+    declares_checksums: bool,
+) -> None:
+    """What follows an applied success, beside the socket."""
+    _check_screenshot(
+        checks,
+        session_factory,
+        principal,
+        store,
+        payload,
+        declares_checksums=declares_checksums,
+    )
+    state = payload.session_state
+    if store is None or session_keys is None or state is None or not state.saved:
+        return
+    # What fails or is not reached here, the session clean-up does.
+    tenant_id, job_id = principal.tenant_id, payload.job_id
+    checks.start(
+        lambda stopping: check_upload(
+            session_factory,
+            store,
+            session_keys,
+            tenant_id=tenant_id,
+            job_id=job_id,
+            stopping=stopping,
+        ),
+        job_id=job_id,
+    )
+
+
 def _job_artifacts(application: Any) -> JobArtifacts:
     artifacts = getattr(application.state, "job_artifacts", None)
     if artifacts is None:
@@ -361,7 +412,11 @@ async def _send_lease_answer(
     worker_id: UUID,
     payload: JobAcceptedPayload,
     decision: GrantDecision,
+    material: GrantMaterial = NO_SESSION,
 ) -> None:
+    """``material`` is what a granted persistent run is given. It holds keys: the
+    message is never logged or stored."""
+    granted = decision.granted and material.run
     await _send_text(
         websocket,
         _to_json(
@@ -372,8 +427,9 @@ async def _send_lease_answer(
                     job_id=payload.job_id,
                     dispatch_id=payload.dispatch_id,
                     lease_id=payload.lease_id,
-                    granted=decision.granted,
-                    lease_expires_at=decision.lease_expires_at,
+                    granted=granted,
+                    lease_expires_at=decision.lease_expires_at if granted else None,
+                    session=material.grant if granted else None,
                 ),
                 correlation_id=payload.job_id,
             )
@@ -645,8 +701,21 @@ async def connect_worker(websocket: WebSocket) -> None:
                 if decision.changed:
                     heartbeat_due += time.monotonic() - applying
                 if FEATURE_JOB_LEASE in features:
+                    material = NO_SESSION
+                    if decision.granted and FEATURE_SESSION_STATE in features:
+                        material = await run_in_threadpool(
+                            session_grant,
+                            session_factory,
+                            artifact_store,
+                            getattr(websocket.app.state, "session_keys", None),
+                            tenant_id=principal.tenant_id,
+                            worker_id=principal.worker_id,
+                            job_id=payload.job_id,
+                            dispatch_id=payload.dispatch_id,
+                            lease_id=payload.lease_id,
+                        )
                     await _send_lease_answer(
-                        websocket, principal.worker_id, payload, decision
+                        websocket, principal.worker_id, payload, decision, material
                     )
             elif envelope.message_type == "job.rejected" and isinstance(
                 payload, JobRejectedPayload
@@ -692,11 +761,12 @@ async def connect_worker(websocket: WebSocket) -> None:
                     principal,
                     payload,
                     then=partial(
-                        _check_screenshot,
+                        _after_completed,
                         screenshots,
                         session_factory,
                         principal,
                         artifact_store,
+                        getattr(websocket.app.state, "session_keys", None),
                         payload,
                         declares_checksums=FEATURE_ARTIFACT_CHECKSUM in features,
                     ),

@@ -20,6 +20,7 @@ from browserfleet_api.artifacts.storage import StoredObject, load_artifact_store
 from browserfleet_api.db.models import (
     ApiKey,
     Artifact,
+    BrowserSession,
     Job,
     JobAttempt,
     JobEvent,
@@ -721,14 +722,27 @@ def test_dispatch_carries_the_submitted_session_mode(
     api_client: TestClient, seed: Seed, migrated_engine: Engine
 ) -> None:
     with Session(migrated_engine) as session:
-        session.get_one(Job, seed.job_id).execution_config = {
-            "session": {"mode": "persistent"}
-        }
+        job = session.get_one(Job, seed.job_id)
+        browser_session = BrowserSession(
+            tenant_id=job.tenant_id,
+            name="login",
+            browser="chromium",
+            session_mode="persistent",
+            allowed_workflows=["demo_extraction"],
+        )
+        session.add(browser_session)
+        session.flush()
+        job.session_id = browser_session.id
+        job.execution_config = {"session": {"mode": "persistent"}}
         session.commit()
     with api_client.websocket_connect(
         "/api/v1/workers/connect", headers=WORKER_AUTH
     ) as websocket:
-        _register(websocket, seed.worker_id)
+        _register(
+            websocket,
+            seed.worker_id,
+            features=[*FEATURES, "session.state", "job.context"],
+        )
         dispatch = _dispatch(api_client, websocket, seed.job_id)
 
     assert dispatch["execution"]["session_mode"] == "persistent"

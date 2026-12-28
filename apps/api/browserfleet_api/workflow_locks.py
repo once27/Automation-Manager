@@ -21,10 +21,13 @@ holds the pool's lock exclusive while it counts the jobs on the pool's workers a
 adds one. Nothing else takes it: editing a pool or moving a worker does not.
 
 Lock order, for every path: family advisory lock, then job row, then workflow row,
-then tenant advisory lock, then pool advisory lock, then worker row. The family is found with an unlocked
-read first. The worker comes last so that nobody waits while holding a row that the
-worker's heartbeats need. One exception: granting an accepted dispatch takes the job
-and then the workflow rows without the family lock, and never asks for it later.
+then session row (only for a job with a persistent browser session, ADR-0020), then
+tenant advisory lock, then pool advisory lock, then worker row. The family is found
+with an unlocked read first. The worker comes last so that nobody waits while holding a
+row that the worker's heartbeats need. One exception: granting an accepted dispatch
+takes the job and then the workflow rows without the family lock, and never asks for it
+later. Revoking or resetting a session holds only the session row, and commits before
+it touches any job.
 """
 
 from uuid import UUID

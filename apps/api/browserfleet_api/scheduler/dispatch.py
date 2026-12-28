@@ -10,6 +10,11 @@ the other order). Everything read before the locks is only
 a filter: the job, the tenant's count, the pool and the worker are read again under
 their locks.
 
+A job with a persistent browser session (ADR-0020) also locks the session row, after
+the workflow and before the tenant, and takes its one lease with the attempt. Jobs of a
+session in use are left out of the scan, and jobs of a session that no run may be given
+are failed.
+
 Placing a job writes the attempt, the lease, the job event and the outbox row in
 one transaction, through ``dispatch_queued_job``. Nothing is published here: the
 publisher sends the outbox row after the commit (ADR-0006).
@@ -17,6 +22,7 @@ publisher sends the outbox row after the commit (ADR-0006).
 
 import logging
 import time
+from collections import Counter
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from enum import Enum
@@ -25,11 +31,23 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import psycopg.errors
-from sqlalchemy import Row, Select, func, or_, select, text, true, tuple_, update
+from sqlalchemy import (
+    Row,
+    Select,
+    and_,
+    func,
+    or_,
+    select,
+    text,
+    true,
+    tuple_,
+    update,
+)
 from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 
 from browserfleet_api.db.models import (
+    BrowserSession,
     Job,
     JobAttempt,
     OutboxEvent,
@@ -48,7 +66,9 @@ from browserfleet_api.jobs.service import (
     database_clock,
     dispatch_queued_job,
     fail_undispatchable,
+    fail_unusable_session,
     require_workflow_enabled,
+    session_refusal,
 )
 from browserfleet_api.jobs.state_machine import WorkflowDisabledError
 from browserfleet_api.scheduler.capacity import (
@@ -62,6 +82,7 @@ from browserfleet_api.scheduler.eligibility import (
     NO_FREE_CAPACITY,
     POOL_LIMIT_REACHED,
     REQUIREMENTS_UNSUPPORTED,
+    SESSION_IN_USE,
     TENANT_LIMIT_REACHED,
     WORKFLOW_DISABLED,
     JobNeeds,
@@ -70,6 +91,12 @@ from browserfleet_api.scheduler.eligibility import (
     match_workers,
     pool_labels_of,
     view_of,
+)
+from browserfleet_api.sessions.leases import (
+    active_lease,
+    active_lease_exists,
+    lock_session,
+    take_lease,
 )
 from browserfleet_api.structured_logs import log_context
 from browserfleet_api.tracing import record_span
@@ -113,6 +140,7 @@ class Outcome(Enum):
     TENANT_LOCKED = "tenant locked"  # held too long by another scheduler
     POOL_FULL = "pool full"
     POOL_LOCKED = "pool locked"  # held too long by another scheduler
+    SESSION_BUSY = "session busy"  # another run took it since the scan
     WORKFLOW_DISABLED = "workflow disabled"
     FAILED = "failed"  # the job could never be sent and was failed
 
@@ -132,6 +160,9 @@ class Candidate:
     tenant_active: int
     workflow_id: UUID
     checksum: str  # as registered
+    session_id: UUID | None = None
+    session_pool_id: UUID | None = None
+    session_regions: list[str] | None = None
 
 
 @dataclass(slots=True)
@@ -286,6 +317,9 @@ def _candidate_query(cut: int) -> Select[Any]:
             Job.scheduling_reason,
             Job.priority,
             Job.created_at,
+            Job.session_id,
+            BrowserSession.worker_pool_id.label("session_pool_id"),
+            BrowserSession.allowed_regions.label("session_regions"),
         )
         .join(
             Workflow,
@@ -296,6 +330,11 @@ def _candidate_query(cut: int) -> Select[Any]:
             (WorkflowFamily.tenant_id == Workflow.tenant_id)
             & (WorkflowFamily.id == Workflow.workflow_family_id),
         )
+        .outerjoin(
+            BrowserSession,
+            (BrowserSession.tenant_id == Job.tenant_id)
+            & (BrowserSession.id == Job.session_id),
+        )
         .where(
             Job.tenant_id == Tenant.id,
             Job.status == "QUEUED",
@@ -303,6 +342,10 @@ def _candidate_query(cut: int) -> Select[Any]:
             or_(Job.deadline_at.is_(None), Job.deadline_at > func.now()),
             Workflow.enabled.is_(True),
             WorkflowFamily.enabled.is_(True),
+            or_(
+                Job.session_id.is_(None),
+                ~active_lease_exists(Job.tenant_id, Job.session_id),
+            ),
         )
         .order_by(Job.priority.desc(), Job.created_at, Job.id)
         .limit(cut)
@@ -328,6 +371,9 @@ def _candidate_query(cut: int) -> Select[Any]:
             func.coalesce(active.c.active, 0).label("running"),
             queue.c.workflow_id,
             queue.c.checksum,
+            queue.c.session_id,
+            queue.c.session_pool_id,
+            queue.c.session_regions,
             queue.c.place,
             queue.c.created_at,
         )
@@ -346,6 +392,9 @@ def _needs_of(candidate: Candidate) -> JobNeeds | str:
     if requirements is None:
         return REQUIREMENTS_UNSUPPORTED
     spec = execution_spec(candidate.execution_config, candidate.timeout_seconds)
+    # Stored before a session had to be named: there is no state to give it.
+    if spec.session_mode == "persistent" and candidate.session_id is None:
+        return REQUIREMENTS_UNSUPPORTED
     return JobNeeds(
         tenant_id=candidate.tenant_id,
         workflow=(candidate.workflow_name, candidate.workflow_version),
@@ -356,6 +405,8 @@ def _needs_of(candidate: Candidate) -> JobNeeds | str:
         checksum=(
             candidate.checksum if checksum_mode() is ChecksumMode.ENFORCE else None
         ),
+        session_pool_id=candidate.session_pool_id,
+        session_regions=frozenset(candidate.session_regions or ()),
     )
 
 
@@ -569,6 +620,19 @@ def _place_locked(
     if isinstance(claimed, Outcome):
         return claimed
     needs = _with_current_checksum(session, candidate, needs)
+    # Before the tenant, the pool and the worker (ADR-0008, ADR-0020).
+    browser_session = None
+    if candidate.session_id is not None:
+        browser_session = lock_session(
+            session, candidate.tenant_id, candidate.session_id
+        )
+        if browser_session is None:
+            return Outcome.SKIPPED
+        if session_refusal(session, browser_session, database_clock(session)):
+            fail_unusable_session(session, job=claimed)
+            return Outcome.FAILED
+        if active_lease(session, candidate.tenant_id, candidate.session_id):
+            return Outcome.SESSION_BUSY
     # Before the worker: waiting here with its row held would stop its heartbeats.
     if _tenant_is_full(session, candidate.tenant_id):
         return Outcome.TENANT_FULL
@@ -614,6 +678,7 @@ def _place_locked(
         return Outcome.WORKER_FULL if full else Outcome.WORKER_UNFIT
 
     worker.last_assigned_at = now
+    expires = now + lease_length()
     _, attempt = dispatch_queued_job(
         session,
         tenant_id=candidate.tenant_id,
@@ -621,8 +686,17 @@ def _place_locked(
         worker_id=worker_id,
         dispatch_id=uuid4(),
         lease_id=uuid4(),
-        lease_expires_at=now + lease_length(),
+        lease_expires_at=expires,
     )
+    if browser_session is not None and not take_lease(
+        session,
+        browser_session=browser_session,
+        job_id=candidate.job_id,
+        worker_id=worker_id,
+        attempt_id=attempt.id,
+        expires_at=expires,
+    ):
+        raise RuntimeError("a locked session was taken")  # nothing is committed
     run_after_commit(
         session,
         partial(
@@ -651,6 +725,8 @@ def write_reasons(
     A job someone else holds (a cancel, a claim) is skipped, not waited for, so this
     cannot delay a client. Written only where the reason differs from what is stored.
     Jobs are named by ``(tenant_id, job_id)`` and every statement filters on both.
+    A job that begins to wait for its session is counted on the session, in the same
+    transaction, for the metrics.
     """
     by_reason: dict[str | None, list[JobKey]] = {}
     for key, reason in reasons.items():
@@ -668,13 +744,43 @@ def write_reasons(
                     )
                     .with_for_update(skip_locked=True)
                 )
-                session.execute(
+                written = (
                     update(Job)
                     .where(tuple_(Job.tenant_id, Job.id).in_(locked))
                     # Named, so that the column's onupdate does not touch it.
                     .values(scheduling_reason=reason, updated_at=Job.updated_at)
                     .execution_options(synchronize_session=False)
                 )
+                if reason != SESSION_IN_USE:
+                    session.execute(written)
+                    continue
+                waiting = session.execute(
+                    written.returning(Job.tenant_id, Job.session_id)
+                ).all()
+                _count_conflicts(session, [(row[0], row[1]) for row in waiting])
+
+
+def _count_conflicts(
+    session: Session, waiting: list[tuple[UUID, UUID | None]]
+) -> None:
+    """One for each job that began to wait; the sessions in a fixed order."""
+    counts = Counter(waiting)
+    for tenant_id, session_id in sorted(counts, key=str):
+        if session_id is None:
+            continue
+        session.execute(
+            update(BrowserSession)
+            .where(
+                BrowserSession.tenant_id == tenant_id,
+                BrowserSession.id == session_id,
+            )
+            .values(
+                lease_conflicts=BrowserSession.lease_conflicts
+                + counts[(tenant_id, session_id)],
+                updated_at=BrowserSession.updated_at,
+            )
+            .execution_options(synchronize_session=False)
+        )
 
 
 def _mark_disabled_workflows(session_factory: sessionmaker[Session]) -> None:
@@ -709,6 +815,122 @@ def _mark_disabled_workflows(session_factory: sessionmaker[Session]) -> None:
         ]
     if keys:
         write_reasons(session_factory, {key: WORKFLOW_DISABLED for key in keys})
+
+
+def _mark_sessions_in_use(session_factory: sessionmaker[Session]) -> None:
+    """Show ``SESSION_IN_USE`` on queued jobs whose session another run has.
+
+    Those are not scanned for placement, so they do not use up their tenant's part.
+    """
+    with session_factory() as session:
+        keys = [
+            (row[0], row[1])
+            for row in session.execute(
+                select(Job.tenant_id, Job.id)
+                .join(
+                    Workflow,
+                    (Workflow.tenant_id == Job.tenant_id)
+                    & (Workflow.id == Job.workflow_id),
+                )
+                .join(
+                    WorkflowFamily,
+                    (WorkflowFamily.tenant_id == Workflow.tenant_id)
+                    & (WorkflowFamily.id == Workflow.workflow_family_id),
+                )
+                .join(Tenant, Tenant.id == Job.tenant_id)
+                .where(
+                    Tenant.status == "active",
+                    Job.status == "QUEUED",
+                    Job.session_id.is_not(None),
+                    Job.scheduling_reason.is_distinct_from(SESSION_IN_USE),
+                    or_(Job.available_at.is_(None), Job.available_at <= func.now()),
+                    or_(Job.deadline_at.is_(None), Job.deadline_at > func.now()),
+                    Workflow.enabled.is_(True),
+                    WorkflowFamily.enabled.is_(True),
+                    active_lease_exists(Job.tenant_id, Job.session_id),
+                )
+                .limit(CANDIDATE_LIMIT)
+            )
+        ]
+    if keys:
+        write_reasons(session_factory, {key: SESSION_IN_USE for key in keys})
+
+
+def _find_unusable_session_jobs(session: Session) -> list[JobKey]:
+    """Queued jobs whose session looks unusable. Reads only; the lock decides."""
+    idle = func.coalesce(BrowserSession.last_used_at, BrowserSession.created_at)
+    timeout = func.make_interval(
+        0, 0, 0, 0, 0, 0, BrowserSession.idle_timeout_seconds
+    )
+    rows = session.execute(
+        select(Job.tenant_id, Job.id)
+        .join(
+            BrowserSession,
+            (BrowserSession.tenant_id == Job.tenant_id)
+            & (BrowserSession.id == Job.session_id),
+        )
+        .join(Tenant, Tenant.id == Job.tenant_id)
+        .where(
+            Tenant.status == "active",
+            Job.status == "QUEUED",
+            or_(
+                BrowserSession.status != "available",
+                BrowserSession.expires_at <= func.now(),
+                BrowserSession.restore_failed_at.is_not(None),
+                # A session in use is not idle.
+                and_(
+                    func.now() - idle >= timeout,
+                    ~active_lease_exists(Job.tenant_id, Job.session_id),
+                ),
+            ),
+        )
+        .limit(PLACE_LIMIT)
+    )
+    return [(row[0], row[1]) for row in rows]
+
+
+def fail_unusable_session_job(
+    session_factory: sessionmaker[Session], key: JobKey
+) -> bool:
+    """Fail one queued job if, under the locks, its session is still unusable."""
+    tenant_id, job_id = key
+    try:
+        with session_factory.begin() as session:
+            session.execute(text(f"SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'"))
+            job = session.scalar(
+                select(Job)
+                .where(
+                    Job.tenant_id == tenant_id,
+                    Job.id == job_id,
+                    Job.status == "QUEUED",
+                )
+                .with_for_update(skip_locked=True)
+            )
+            if job is None or job.session_id is None:
+                return False
+            browser_session = lock_session(session, tenant_id, job.session_id)
+            if browser_session is None or not session_refusal(
+                session, browser_session, database_clock(session)
+            ):
+                return False
+            fail_unusable_session(session, job=job)
+            return True
+    except OperationalError as error:
+        if _is_lock_timeout(error):
+            return False
+        raise
+
+
+def _fail_unusable_sessions(session_factory: sessionmaker[Session]) -> None:
+    """End the queued jobs that no run can ever be given their session for."""
+    with session_factory() as session:
+        keys = _find_unusable_session_jobs(session)
+    for key in keys:
+        with log_context(tenant_id=key[0], job_id=key[1]):
+            try:
+                fail_unusable_session_job(session_factory, key)
+            except Exception:
+                logger.exception("could not fail job %s", key[1])
 
 
 def _log_checksum(
@@ -759,6 +981,8 @@ def run_dispatch_pass(
 ) -> int:
     """Place as many queued jobs as the workers can take. Returns how many."""
     state = state if state is not None else DispatchState()
+    # Whether or not dispatches go out: these jobs can never be placed.
+    _fail_unusable_sessions(session_factory)
     with session_factory() as session:
         age = _oldest_unsent_dispatch_seconds(session)
         if age is not None and age > PAUSE_AFTER_SECONDS:
@@ -787,9 +1011,13 @@ def run_dispatch_pass(
     reasons: dict[JobKey, str | None] = {}
     waiting: list[Candidate] = []
     placed = errors = 0
+    # Sessions this pass has seen taken: each is given once.
+    taken: set[UUID] = set()
     for candidate in candidates:
         if placed >= PLACE_LIMIT:
             break
+        if candidate.session_id in taken:
+            continue  # ``_mark_sessions_in_use`` says why
         with log_context(tenant_id=candidate.tenant_id, job_id=candidate.job_id):
             try:
                 outcome, reason, used = _handle(
@@ -808,6 +1036,11 @@ def run_dispatch_pass(
                 if errors >= MAX_CONSECUTIVE_ERRORS:
                     raise
                 continue
+        if candidate.session_id is not None and outcome in (
+            Outcome.PLACED,
+            Outcome.SESSION_BUSY,
+        ):
+            taken.add(candidate.session_id)
         if outcome is Outcome.PLACED and used is not None:
             placed += 1
             tenants[candidate.tenant_id].active += 1
@@ -835,6 +1068,7 @@ def run_dispatch_pass(
     if reasons:
         write_reasons(session_factory, reasons)
     _mark_disabled_workflows(session_factory)
+    _mark_sessions_in_use(session_factory)
     _fail_unsendable(session_factory, state, waiting)
     return placed
 
@@ -995,7 +1229,7 @@ def _handle(
         if outcome is Outcome.POOL_LOCKED and worker.pool is not None:
             worker.pool.locked = True
             continue  # a worker of another pool, or of none
-        if outcome in (Outcome.SKIPPED, Outcome.FAILED):
+        if outcome in (Outcome.SKIPPED, Outcome.FAILED, Outcome.SESSION_BUSY):
             return outcome, None, None
         # The worker or its pool was full or unfit once locked, and the views say so:
         # the next one.

@@ -253,6 +253,10 @@ def test_job_completed_settles_the_session(factory: Factory) -> None:
             },
             None,
         ),
+        ({"restore_failed_at": timedelta()}, "restore_failed"),
+        # What is over is said to be over, whatever else is wrong with it.
+        ({"restore_failed_at": timedelta(), "status": "revoked"}, "revoked"),
+        ({"restore_failed_at": timedelta(), "expires_at": timedelta()}, "expired"),
     ],
 )
 def test_when_a_session_may_no_longer_be_used(

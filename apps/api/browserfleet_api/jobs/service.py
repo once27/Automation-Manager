@@ -13,10 +13,12 @@ from sqlalchemy.orm.util import identity_key
 from sqlalchemy.sql.elements import ColumnElement
 
 from browserfleet_api.db.models import (
+    BrowserSession,
     Job,
     JobAttempt,
     JobEvent,
     OutboxEvent,
+    SessionSnapshot,
     Tenant,
     Worker,
     Workflow,
@@ -33,6 +35,7 @@ from browserfleet_api.jobs.retry import retry_delay
 from browserfleet_api.jobs.state_machine import (
     DeadlinePassedError,
     InvalidJobTransitionError,
+    JobDomainError,
     JobNotFoundError,
     JobState,
     JobVersionConflictError,
@@ -57,10 +60,24 @@ from browserfleet_api.jobs.state_machine import (
     timeout_transition,
 )
 from browserfleet_api.liveness import an_api_has_been_alive
-from browserfleet_api.sessions.leases import settle_completed_run
+from browserfleet_api.sessions.leases import (
+    LeaseOutcome,
+    SessionRefusal,
+    active_lease,
+    end_lease,
+    lease_of_attempt,
+    lock_session,
+    mark_restore_failed,
+    settle_completed_run,
+    unusable_reason,
+)
 from browserfleet_api.structured_logs import current_log_context
 from browserfleet_api.tracing import is_traced, record_span
-from browserfleet_api.workers.protocol import SessionStateReport
+from browserfleet_api.workers.protocol import (
+    ERROR_SESSION_RESTORE_FAILED,
+    ERROR_SESSION_UNAVAILABLE,
+    SessionStateReport,
+)
 from browserfleet_api.workers.provisioning import credential_works
 from browserfleet_api.workflow_locks import lock_family_shared
 
@@ -189,6 +206,91 @@ def fail_undispatchable(session: Session, *, job: Job) -> None:
         source="scheduler",
         event_extra={"error_code": NOT_DISPATCHABLE_CODE},
     )
+
+
+class SessionUnavailableError(JobDomainError):
+    """The job's session is revoked, expired or waits for a reset."""
+
+    code = ERROR_SESSION_UNAVAILABLE
+
+
+def fail_unusable_session(session: Session, *, job: Job) -> None:
+    """Fail a queued job whose session no run may be given.
+
+    The caller holds the job row. It has no attempt, so the event carries the code.
+    """
+    _require_transaction(session)
+    _apply_transition(
+        session,
+        job,
+        transition=exhaust_transition(job.status),
+        expected_version=job.version,
+        values={"finished_at": database_now(session), "available_at": None},
+        source="scheduler",
+        event_extra={"error_code": ERROR_SESSION_UNAVAILABLE},
+    )
+
+
+def session_refusal(
+    session: Session, browser_session: BrowserSession, now: datetime
+) -> SessionRefusal | None:
+    """Why no new run may be given the session, or None.
+
+    As ``unusable_reason``, but a session with a run under way is not idle: a job that
+    waits for it must not be turned away because the run began long ago.
+    """
+    reason = unusable_reason(browser_session, now)
+    if reason != "expired" or browser_session.status != "available":
+        return reason
+    ends = browser_session.expires_at
+    if ends is not None and now >= ends:
+        return reason
+    if active_lease(session, browser_session.tenant_id, browser_session.id) is None:
+        return reason
+    return None if browser_session.restore_failed_at is None else "restore_failed"
+
+
+def _attempt_may_use(
+    session: Session, browser_session: BrowserSession, attempt: JobAttempt, now: datetime
+) -> bool:
+    """Whether the dispatched attempt may still be given the session's state.
+
+    Asked with the session row held. Idle time does not count against its holder.
+    """
+    lease = lease_of_attempt(session, attempt.tenant_id, attempt.job_id, attempt.id)
+    ends = browser_session.expires_at
+    return (
+        lease is not None
+        and lease.status == "active"
+        and lease.session_id == browser_session.id
+        and browser_session.status == "available"
+        and browser_session.restore_failed_at is None
+        and (ends is None or now < ends)
+    )
+
+
+def _flag_failed_restore(session: Session, job: Job, attempt: JobAttempt) -> None:
+    """Flag the session of a granted run that could not open or read the state.
+
+    Not after a reset: the state that could not be read is then already gone.
+    """
+    if job.session_id is None:
+        return
+    browser_session = lock_session(session, job.tenant_id, job.session_id)
+    if browser_session is None:
+        return
+    before_reset = session.scalar(
+        select(SessionSnapshot.id)
+        .where(
+            SessionSnapshot.tenant_id == job.tenant_id,
+            SessionSnapshot.session_id == browser_session.id,
+            SessionSnapshot.attempt_id == attempt.id,
+            SessionSnapshot.generation != browser_session.generation,
+        )
+        .limit(1)
+    )
+    if before_reset is None:
+        mark_restore_failed(session, job.tenant_id, browser_session.id)
 
 
 def require_workflow_enabled(
@@ -320,11 +422,13 @@ def record_job_accepted(
     Granted only when the dispatch is still the job's current one, its lease has
     not run out, the job's deadline has not passed, its tenant is active, the worker
     is not disabled, the credential its connection was opened with still works, and
-    the workflow is enabled. A grant makes the job ``RUNNING`` and renews the lease.
+    the workflow is enabled. A job with a session also needs the attempt's lease of it,
+    and a session that is not revoked, past its lifetime or waiting for a reset
+    (ADR-0020). A grant makes the job ``RUNNING`` and renews the lease.
     A repeat of a granted accept gets the same answer, whatever ended since. A refusal
     changes nothing, except that a job with a cancel request, which provably never
     ran, is cancelled.
-    Lock order is job, then attempt, then workflow, as everywhere else.
+    Lock order is job, attempt, workflow, then session, as everywhere else.
     """
     _require_transaction(session)
     job = _lock_job(session, tenant_id, job_id)
@@ -365,6 +469,12 @@ def record_job_accepted(
         _require_workflow_enabled(session, tenant_id=tenant_id, job=job, shared=True)
     except WorkflowDisabledError:
         return _refused("the workflow is disabled")
+    # Held until the commit, so that a reset or a revocation comes before or after.
+    browser_session = (
+        None
+        if job.session_id is None
+        else lock_session(session, tenant_id, job.session_id)
+    )
     # After the last wait for a lock, so that a change committed meanwhile is seen,
     # and without locks of their own: whoever disables the worker or ends the
     # credential holds the worker row, which comes after the job (ADR-0008).
@@ -383,6 +493,11 @@ def record_job_accepted(
         return _refused("the lease has run out")
     if job.deadline_at is not None and job.deadline_at <= now:
         return _refused("the job's deadline has passed")
+    if job.session_id is not None and (
+        browser_session is None
+        or not _attempt_may_use(session, browser_session, attempt, now)
+    ):
+        return _refused("the session cannot be used")
     expires = now + lease_length()
     attempt.status = "RUNNING"
     attempt.execution_id = execution_id
@@ -657,7 +772,7 @@ def record_job_completed(
     attempt.finished_at = finished_at
     attempt.execution_id = execution_id
     attempt.metrics = _run_metrics(browser_launch_ms, duration_ms=duration_ms)
-    _trace_attempt_end(session, attempt)
+    _attempt_ended(session, attempt)
     if job.session_id is not None:
         settle_completed_run(
             session,
@@ -731,6 +846,8 @@ def record_job_failed(
     if lost is not None:
         lost.started_at = lost.started_at or started_at
         lost.metrics = _run_metrics(browser_launch_ms)
+        if error_code == ERROR_SESSION_RESTORE_FAILED:
+            _flag_failed_restore(session, job, lost)
         _record_late_report(
             session,
             lost,
@@ -760,6 +877,9 @@ def record_job_failed(
             session, job, attempt, now=database_now(session), source="worker"
         )
         return job
+    # Only a granted run was given a state to restore.
+    if error_code == ERROR_SESSION_RESTORE_FAILED and attempt.status == "RUNNING":
+        _flag_failed_restore(session, job, attempt)
     # A run that was never granted did nothing, whatever cut it short.
     attempt.outcome_unknown = attempt.status == "RUNNING" and _interrupted_unknown(
         error_code, workflow_started
@@ -771,7 +891,7 @@ def record_job_failed(
     attempt.error_code = error_code
     attempt.error_message = error_message
     attempt.metrics = _run_metrics(browser_launch_ms)
-    _trace_attempt_end(session, attempt)
+    _attempt_ended(session, attempt)
 
     delay = _automatic_retry_delay(session, job, error_code)
     if delay is not None:
@@ -865,7 +985,7 @@ def record_job_cancelled(
     else:
         attempt.error_code = "CANCELLED_BEFORE_START"
         attempt.error_message = "Cancellation was requested before the workflow started."
-    _trace_attempt_end(session, attempt)
+    _attempt_ended(session, attempt)
 
     _apply_transition(
         session,
@@ -966,7 +1086,7 @@ def expire_dispatch(
     attempt.finished_at = now
     attempt.error_code = "DISPATCH_EXPIRED"
     attempt.error_message = "The dispatch was no longer current."
-    _trace_attempt_end(session, attempt)
+    _attempt_ended(session, attempt)
     return True
 
 
@@ -1050,7 +1170,7 @@ def record_run_lost(
     )
     attempt.outcome_unknown = True
     session.flush()
-    _trace_attempt_end(session, attempt)
+    _attempt_ended(session, attempt)
     if not current:
         logger.warning(
             "closing attempt %s of job %s, which is not current", attempt.id, job_id
@@ -1346,7 +1466,7 @@ def expire_deadline(session: Session, *, tenant_id: UUID, job_id: UUID) -> bool:
         attempt.error_code = DEADLINE_PASSED_CODE
         attempt.error_message = "The job's deadline passed before the run started."
         session.flush()
-        _trace_attempt_end(session, attempt)
+        _attempt_ended(session, attempt)
     _apply_transition(
         session,
         job,
@@ -1466,7 +1586,7 @@ def _requeue(
                 "dispatch_failures": failures,
             },
         )
-    _trace_attempt_end(session, attempt)
+    _attempt_ended(session, attempt)
 
 
 def _consecutive_requeues(session: Session, job: Job) -> int:
@@ -1499,7 +1619,7 @@ def _cancel_unstarted(
     attempt.error_code = "CANCELLED_BEFORE_START"
     attempt.error_message = "Cancellation was requested before the job started."
     session.flush()
-    _trace_attempt_end(session, attempt)
+    _attempt_ended(session, attempt)
     _apply_transition(
         session,
         job,
@@ -1595,6 +1715,7 @@ def retry_failed_job(
     _require_version(job, expected_version)
     transition = manual_retry_transition(job.status)
     _require_workflow_enabled(session, tenant_id=tenant_id, job=job, shared=True)
+    _require_usable_session(session, job)
     # The requeued job would be ended again at once, confirmed or not.
     left = seconds_until_deadline(session, job)
     if left is not None and left <= 0:
@@ -1620,6 +1741,26 @@ def retry_failed_job(
         },
     )
     return job
+
+
+def _require_usable_session(session: Session, job: Job) -> None:
+    """For a retry. Read without a lock: the scheduler and the grant ask again."""
+    if job.session_id is None:
+        return
+    browser_session = session.scalar(
+        select(BrowserSession)
+        .where(
+            BrowserSession.tenant_id == job.tenant_id,
+            BrowserSession.id == job.session_id,
+        )
+        .execution_options(populate_existing=True)
+    )
+    if (
+        browser_session is None
+        or session_refusal(session, browser_session, database_clock(session))
+        is not None
+    ):
+        raise SessionUnavailableError("The job's session cannot be used.")
 
 
 def _last_run_outcome_unknown(session: Session, job: Job) -> bool:
@@ -1790,13 +1931,30 @@ def _run_ids(session: Session, attempt_id: object) -> dict[str, object]:
     }
 
 
-def _trace_attempt_end(session: Session, attempt: JobAttempt) -> None:
-    """The span of a run, from its placement to now, once this has committed.
+def _attempt_ended(session: Session, attempt: JobAttempt) -> None:
+    """What every end of an attempt brings with it: its session lease and its span.
 
-    Called once wherever an attempt ends, after its last field is set. Not for a late
-    report: the lost run has its span. The end is on the database clock, as the start
-    is; the attempt's own ``finished_at`` can be on the worker's.
+    Called once wherever an attempt ends, after its status is set, and before any
+    tenant, pool or worker row is locked (``end_lease`` locks the session row). Not for
+    a late report: the lost run has been through here. A success is left to
+    ``settle_completed_run``, which may hold the lease until the upload is checked.
+
+    The span runs from the placement to now, once this has committed. Its end is on the
+    database clock, as the start is; the attempt's own ``finished_at`` can be on the
+    worker's.
     """
+    if attempt.status != "SUCCEEDED":
+        end_lease(
+            session,
+            tenant_id=attempt.tenant_id,
+            job_id=attempt.job_id,
+            attempt_id=attempt.id,
+            outcome=(
+                LeaseOutcome.LOST
+                if attempt.status == LOST_STATUS
+                else LeaseOutcome.RUN_FAILED
+            ),
+        )
     if not is_traced(attempt.job_id):
         return
     run_after_commit(

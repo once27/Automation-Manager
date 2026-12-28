@@ -18,7 +18,11 @@ from uuid import UUID
 from browserfleet_api.db.models import Worker
 from browserfleet_api.jobs.requirements import Requirements
 from browserfleet_api.scheduler.capacity import capacity_limit
-from browserfleet_api.workers.protocol import FEATURE_JOB_LEASE
+from browserfleet_api.workers.protocol import (
+    FEATURE_JOB_CONTEXT,
+    FEATURE_JOB_LEASE,
+    FEATURE_SESSION_STATE,
+)
 from browserfleet_api.workers.usage import read_usage
 from browserfleet_api.workflow_checksums import reported_checksums
 
@@ -34,6 +38,8 @@ WORKFLOW_DISABLED = "WORKFLOW_DISABLED"
 POOL_LIMIT_REACHED = "POOL_LIMIT_REACHED"
 # A worker could take the job, but its tenant already runs as many as it may.
 TENANT_LIMIT_REACHED = "TENANT_LIMIT_REACHED"
+# Another run has the job's persistent session (ADR-0020).
+SESSION_IN_USE = "SESSION_IN_USE"
 
 _SCHEDULABLE_STATUSES = ("ONLINE", "BUSY")
 _NEVER = datetime.min.replace(tzinfo=None)
@@ -42,6 +48,8 @@ _NEVER = datetime.min.replace(tzinfo=None)
 # no data yet (ADR-0008).
 _SLOTS_WEIGHT, _MEMORY_WEIGHT, _CPU_WEIGHT = 0.4375, 0.3125, 0.25
 _UNKNOWN_USAGE = 0.5  # a worker without a reading counts as half loaded
+# Both, or a worker is given no persistent run.
+_SESSION_FEATURES = frozenset({FEATURE_SESSION_STATE, FEATURE_JOB_CONTEXT})
 
 
 @dataclass(slots=True, eq=False)
@@ -91,6 +99,8 @@ class WorkerView:
     checksums: Mapping[tuple[str, str], str] = field(
         default_factory=dict[tuple[str, str], str]
     )
+    # Declares all that restoring and saving a session needs.
+    sessions: bool = False
 
     @property
     def free(self) -> int:
@@ -107,6 +117,9 @@ class JobNeeds:
     requirements: Requirements
     # The registered one, if only a worker that reports the same may take the job.
     checksum: str | None = None
+    # Of a persistent session: its pool, if it has one, and its regions (none: any).
+    session_pool_id: UUID | None = None
+    session_regions: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -194,6 +207,7 @@ def view_of(
         memory_headroom=_headroom(usage, "memory"),
         cpu_headroom=_headroom(usage, "cpu"),
         checksums=reported_checksums(capabilities),
+        sessions=_SESSION_FEATURES <= _strings(capabilities.get("features")),
     )
 
 
@@ -204,6 +218,14 @@ def _compatible(worker: WorkerView, needs: JobNeeds) -> bool:
         or needs.mode not in worker.modes
         or needs.session_mode not in worker.session_modes
     ):
+        return False
+    if needs.session_mode == "persistent" and not worker.sessions:
+        return False
+    if needs.session_pool_id is not None and (
+        worker.pool is None or worker.pool.id != needs.session_pool_id
+    ):
+        return False
+    if needs.session_regions and worker.region not in needs.session_regions:
         return False
     if required.platforms is not None and worker.platform not in required.platforms:
         return False

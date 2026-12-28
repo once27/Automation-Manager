@@ -115,10 +115,16 @@ def artifact_kinds(session: Session, job: Job) -> tuple[ArtifactKind, ...]:
     can upload at all, and whether storage is on, is for the callers.
 
     Every job has a log. A trace needs both the operator, who allows it for the tenant,
-    and the job, whose policy asks for one unless it says ``never``.
+    and the job, whose policy asks for one unless it says ``never``. A job with a
+    persistent session has none: a trace would hand out the session's cookies
+    (ADR-0020).
     """
-    if job.artifact_policy.get("trace") != "never" and session.scalar(
-        select(Tenant.capture_traces).where(Tenant.id == job.tenant_id)
+    if (
+        job.session_id is None
+        and job.artifact_policy.get("trace") != "never"
+        and session.scalar(
+            select(Tenant.capture_traces).where(Tenant.id == job.tenant_id)
+        )
     ):
         return (ArtifactKind.LOG, ArtifactKind.TRACE)
     return (ArtifactKind.LOG,)

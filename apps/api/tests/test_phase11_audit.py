@@ -30,6 +30,7 @@ from browserfleet_api.db.models import (
     ApiKey,
     Artifact,
     AuditLog,
+    BrowserSession,
     Job,
     OutboxEvent,
     Tenant,
@@ -41,6 +42,7 @@ from browserfleet_api.db.models import (
 )
 from browserfleet_api.db.session import create_session_factory
 from browserfleet_api.main import app
+from browserfleet_api.sessions.keys import KeyringFile
 from browserfleet_api.workers import pools_cli
 from browserfleet_api.workers.provisioning import add_credential
 from database_support import (  # noqa: F401  (fixtures)
@@ -162,6 +164,8 @@ def _world(engine: Engine, monkeypatch: pytest.MonkeyPatch) -> World:
     factory = create_session_factory(engine)
     monkeypatch.setattr(app.state, "session_factory", factory, raising=False)
     monkeypatch.setattr(app.state, "artifact_store", RecordingStore(), raising=False)
+    keys = KeyringFile("k1", {"k1": bytes(32)})
+    monkeypatch.setattr(app.state, "session_keys", keys, raising=False)
     tenant_id, key, key_id = _add_tenant(factory, SLUG, *cli._AVAILABLE_SCOPES)
     # Not entered: the lifespan needs a broker.
     client = TestClient(app, raise_server_exceptions=False)
@@ -382,7 +386,44 @@ def _http_revoke_credential(world: World) -> tuple[UUID, dict[str, Any]]:
     return worker_id, {"credential_id": credential_id}
 
 
+def _http_create_session(world: World) -> tuple[UUID, dict[str, Any]]:
+    world.workflow()
+    body = {
+        "name": f"{MARK} login",
+        "workflows": [f"{MARK} flow"],
+        "origins": [f"https://{MARK}.example.com"],
+    }
+    made = world.http("POST", "/sessions", 201, json=body).json()
+    details = {"expires_at": made["expires_at"], "idle_timeout_seconds": 604800}
+    return UUID(made["id"]), details
+
+
+def _session_change(verb: str) -> Case:
+    """For a session made behind the API's back, so that this is the only row."""
+
+    def case(world: World) -> tuple[UUID, dict[str, Any]]:
+        with world.factory.begin() as session:
+            browser_session = BrowserSession(
+                tenant_id=world.tenant_id,
+                name=f"{MARK} login",
+                browser="chromium",
+                session_mode="persistent",
+                allowed_workflows=[f"{MARK} flow"],
+                allowed_origins=[f"https://{MARK}.example.com"],
+            )
+            session.add(browser_session)
+            session.flush()
+            session_id = browser_session.id
+        world.http("POST", f"/sessions/{session_id}/{verb}", 200)
+        return session_id, {"generation": 2}
+
+    return case
+
+
 HTTP_CASES: dict[Action, Case] = {
+    Action.SESSION_CREATED: _http_create_session,
+    Action.SESSION_RESET: _session_change("reset"),
+    Action.SESSION_REVOKED: _session_change("revoke"),
     Action.WORKER_CREDENTIAL_ROTATED: _http_rotate_credential,
     Action.WORKER_CREDENTIAL_REVOKED: _http_revoke_credential,
     Action.API_KEY_CREATED: _http_create_key,
@@ -666,11 +707,9 @@ def test_every_administrative_action_writes_one_row(
         assert row.actor_api_key_id is None and row.request_id is None
 
 
-# Nothing writes these yet. The session slices give each a case and empty this.
-NOT_WRITTEN_YET = {
-    Action.SESSION_CREATED,
-    Action.SESSION_RESET,
-    Action.SESSION_REVOKED,
+# No request or command writes these: ``test_phase10_snapshots.py``, and for the expiry
+# ``test_phase10_session_api.py``.
+SESSION_SYSTEM_ACTIONS = {
     Action.SESSION_EXPIRED,
     Action.SESSION_USED,
     Action.SESSION_STATE_SAVED,
@@ -681,7 +720,7 @@ def test_every_action_has_a_case() -> None:
     # A new tenant has two rows, so it has a test of its own, below. Old jobs are deleted
     # by the scheduler: ``test_phase9_log_expiry.py``.
     cases = {*HTTP_CASES, *CLI_CASES, *LOGIN_ACTIONS}
-    cases |= {Action.TENANT_CREATED, Action.JOB_DELETED, *NOT_WRITTEN_YET}
+    cases |= {Action.TENANT_CREATED, Action.JOB_DELETED, *SESSION_SYSTEM_ACTIONS}
     assert set(Action) == cases == set(SPECS)
 
 

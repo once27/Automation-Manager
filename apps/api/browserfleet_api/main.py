@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
+from sqlalchemy.orm import Session, sessionmaker
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from browserfleet_api.api_keys.router import router as api_keys_router
@@ -46,6 +47,14 @@ from browserfleet_api.login.provider import ProviderClient
 from browserfleet_api.login.router import router as login_router
 from browserfleet_api.login.sessions import LoginRuntime, delete_ended_sessions
 from browserfleet_api.request_id import RequestIdMiddleware, configure_request_logging
+from browserfleet_api.sessions.cleanup import SessionCleanUpThread
+from browserfleet_api.sessions.keys import (
+    KeyProvider,
+    SessionKeyError,
+    load_key_provider,
+    unknown_key_ids,
+)
+from browserfleet_api.sessions.router import router as sessions_router
 from browserfleet_api.tenant_settings_router import router as tenant_settings_router
 from browserfleet_api.tracing import start_tracing, stop_tracing
 from browserfleet_api.workers.connections import WorkerConnectionRegistry
@@ -83,6 +92,20 @@ async def run_lease_sweep(
             logger.exception("%s failed; retrying next interval", name)
 
 
+def check_session_keys(
+    session_factory: sessionmaker[Session], provider: KeyProvider
+) -> None:
+    """Refuse to start without a key that stored data keys were wrapped with."""
+    with session_factory() as session:
+        missing = unknown_key_ids(session, provider)
+    if missing:
+        # Key IDs are names, not secrets.
+        raise SessionKeyError(
+            "the session key file lacks keys that stored sessions need: "
+            + ", ".join(missing)
+        )
+
+
 @asynccontextmanager
 async def lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
     """Own the database engine for the API process lifetime.
@@ -101,10 +124,16 @@ async def lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
     broker_settings = load_broker_settings()
     # Half a login configuration too. The provider is asked at the first login only.
     login_settings = load_login_settings()
+    # A key file that is named and cannot be used; without one, sessions are off.
+    session_keys = load_key_provider()
     engine = create_engine(get_database_url())
     try:
         start_tracing("api")
         await asyncio.to_thread(verify_schema_is_current, engine)
+        if session_keys is not None:
+            await asyncio.to_thread(
+                check_session_keys, create_session_factory(engine), session_keys
+            )
     except BaseException:
         stop_tracing()
         engine.dispose()
@@ -121,6 +150,9 @@ async def lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
     )
     application.state.worker_connections = WorkerConnectionRegistry()
     application.state.artifact_store = load_artifact_store()
+    application.state.session_keys = session_keys
+    if session_keys is not None and application.state.artifact_store is None:
+        logger.warning("persistent sessions are off: artifact storage is not set up")
     application.state.screenshot_checks = ScreenshotChecks()
     application.state.job_artifacts = JobArtifacts()
     delivery = DeliveryRuntime(
@@ -168,11 +200,22 @@ async def lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
             interval_seconds=ARTIFACT_CLEAN_UP_INTERVAL_SECONDS,
         )
         artifact_clean_up.start()
+    # Without keys too: it still expires sessions and deletes what was discarded.
+    session_clean_up: SessionCleanUpThread | None = None
+    if application.state.artifact_store is not None:
+        session_clean_up = SessionCleanUpThread(
+            application.state.session_factory,
+            application.state.artifact_store,
+            session_keys,
+        )
+        session_clean_up.start()
     try:
         yield
     finally:
         if artifact_clean_up is not None:
             artifact_clean_up.stop()
+        if session_clean_up is not None:
+            session_clean_up.stop()
         await delivery.stop()
         liveness_task.cancel()
         with suppress(asyncio.CancelledError):
@@ -217,6 +260,7 @@ app.include_router(worker_pools_router)
 app.include_router(tenant_settings_router)
 app.include_router(audit_router)
 app.include_router(api_keys_router)
+app.include_router(sessions_router)
 app.include_router(login_router)
 
 

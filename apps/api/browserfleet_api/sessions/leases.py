@@ -28,7 +28,7 @@ from browserfleet_api.workers.protocol import SessionStateReport
 # How long a lease is held after ``job.completed`` for the upload to be checked.
 SAVE_HOLD = timedelta(minutes=5)
 
-SessionRefusal = Literal["revoked", "expired"]
+SessionRefusal = Literal["revoked", "expired", "restore_failed"]
 
 
 class LeaseOutcome(StrEnum):
@@ -64,6 +64,10 @@ def unusable_reason(
 ) -> SessionRefusal | None:
     """Why no new run may use the session, or None.
 
+    ``restore_failed``: a run could not open or read the saved state, so no other is
+    given it until the session is reset. It is said last: a session that is also over
+    is revoked or expired.
+
     Both ends of its life count: the maximum lifetime, and the idle time since it was
     last used (since it was made, if never). A session in use is not idle: do not
     apply this to the run that holds the lease.
@@ -79,6 +83,8 @@ def unusable_reason(
         or now - last >= idle
     ):
         return "expired"
+    if browser_session.restore_failed_at is not None:
+        return "restore_failed"
     return None
 
 

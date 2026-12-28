@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Literal
 from uuid import UUID
@@ -68,6 +69,26 @@ class WorkerResources(BaseModel):
 
     cpu_cores: int = Field(ge=1, le=4096)
     memory_mb: int = Field(ge=128, le=16_777_216)
+
+
+def _require_safe_for_sessions(
+    capabilities: WorkerCapabilities, environment: object
+) -> None:
+    """A session is a login: only Chromium restores it, and never beside a renderer
+    that runs without the sandbox. A Windows native worker always has the sandbox."""
+    if capabilities.browsers != ["chromium"]:
+        raise PydanticCustomError(
+            "persistent_is_chromium_only",
+            'session_modes "persistent" needs browsers to be "chromium" only',
+        )
+    if (
+        environment != "windows_native"
+        and os.environ.get("BROWSERFLEET_CHROMIUM_SANDBOX") != "1"
+    ):
+        raise PydanticCustomError(
+            "persistent_needs_chromium_sandbox",
+            'session_modes "persistent" needs BROWSERFLEET_CHROMIUM_SANDBOX=1',
+        )
 
 
 class WorkerConfig(BaseModel):
@@ -145,6 +166,8 @@ class WorkerConfig(BaseModel):
                     "windows_native_is_chromium_only",
                     'a "windows_native" worker runs "chromium" only',
                 )
+        if "persistent" in value.session_modes:
+            _require_safe_for_sessions(value, environment)
         return value
 
     @model_validator(mode="after")

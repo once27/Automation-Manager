@@ -86,6 +86,12 @@ OPEN = {
     # Under the rules of ADR-0014 for people: test_phase11_people_keys.py.
     "POST /api/v1/api-keys": "admin",
     "POST /api/v1/api-keys/{api_key_id}/revoke": "admin",
+    "GET /api/v1/sessions": "viewer",
+    "GET /api/v1/sessions/{session_id}": "viewer",
+    "GET /api/v1/sessions/{session_id}/history": "viewer",
+    "POST /api/v1/sessions": "admin",
+    "POST /api/v1/sessions/{session_id}/revoke": "admin",
+    "POST /api/v1/sessions/{session_id}/reset": "admin",
 }
 # Each makes or ends a secret, and has no rules for people (ADR-0017).
 KEYS_ONLY = {

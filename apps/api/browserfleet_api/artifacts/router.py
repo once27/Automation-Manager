@@ -17,6 +17,7 @@ from browserfleet_api.audit.log import record
 from browserfleet_api.auth import Principal, insufficient_scope, require_access
 from browserfleet_api.db.models import Artifact, Job, Workflow
 from browserfleet_api.errors import APIError
+from browserfleet_api.result_access import result_access_of_job
 
 _DOWNLOAD_LIFETIME = timedelta(minutes=5)
 
@@ -59,9 +60,14 @@ def _session(request: Request) -> Generator[Session, None, None]:
 
 
 def _result_access() -> Select[tuple[str | None]]:
-    """For the job named in ``where``: who may see the results of its version."""
-    return select(Workflow.result_access).join(
-        Job, (Job.tenant_id == Workflow.tenant_id) & (Job.workflow_id == Workflow.id)
+    """For the job named in ``where``: who may see its results."""
+    return (
+        select(result_access_of_job())
+        .select_from(Workflow)
+        .join(
+            Job,
+            (Job.tenant_id == Workflow.tenant_id) & (Job.workflow_id == Workflow.id),
+        )
     )
 
 

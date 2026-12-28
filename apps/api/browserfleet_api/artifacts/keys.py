@@ -11,6 +11,10 @@ from browserfleet_api.artifacts.kinds import ArtifactKind
 UPLOAD_PREFIX = "uploads/"
 _SCREENSHOT = "screenshot"
 
+# The sealed states of persistent sessions (ADR-0020); their clean-up is its own
+# (``sessions/cleanup.py``).
+SESSION_UPLOAD_PREFIX = UPLOAD_PREFIX + "sessions/"
+
 _UPLOAD_KEY = re.compile(
     r"uploads/tenants/([0-9a-f-]{36})/jobs/([0-9a-f-]{36})"
     r"/attempts/([0-9a-f-]{36})/([0-9a-f-]{36})"
@@ -54,6 +58,26 @@ def artifact_object_key(
 
 def upload_key(object_key: str) -> str:
     return UPLOAD_PREFIX + object_key
+
+
+def session_object_key(*, tenant_id: UUID, session_id: UUID, snapshot_id: UUID) -> str:
+    """Where one version of a session's sealed state is kept."""
+    return f"sessions/{tenant_id}/{session_id}/{snapshot_id}"
+
+
+def parse_session_upload_key(key: str) -> tuple[UUID, UUID, UUID] | None:
+    """``(tenant_id, session_id, snapshot_id)``, or ``None`` if not made here."""
+    parts = key.removeprefix(SESSION_UPLOAD_PREFIX).split("/")
+    if not key.startswith(SESSION_UPLOAD_PREFIX) or len(parts) != 3:
+        return None
+    try:
+        tenant_id, session_id, snapshot_id = (UUID(part) for part in parts)
+    except ValueError:
+        return None
+    made = session_object_key(
+        tenant_id=tenant_id, session_id=session_id, snapshot_id=snapshot_id
+    )
+    return (tenant_id, session_id, snapshot_id) if upload_key(made) == key else None
 
 
 def parse_upload_key(key: str) -> UploadIdentity | None:

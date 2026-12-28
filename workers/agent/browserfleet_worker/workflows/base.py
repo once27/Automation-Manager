@@ -64,7 +64,13 @@ def failure_reason(error: BaseException) -> str:
 
 
 class Workflow(Protocol):
-    """Protocol for approved, statically-loaded Playwright workflows."""
+    """Protocol for approved, statically-loaded Playwright workflows.
+
+    A workflow runs with a persistent session only if its class says
+    ``keeps_session = True``. The browser state is saved when such a run returns, so
+    it **must raise if the website shows that it is logged out**: a result would
+    replace the good saved state with a logged-out one.
+    """
 
     async def run(self, page: Page, input_payload: dict[str, Any]) -> dict[str, Any]:
         """Execute the workflow on an active browser page and return structured data."""

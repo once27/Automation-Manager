@@ -11,6 +11,7 @@ import urllib.request
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Coroutine
 from contextlib import suppress
+from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
 from typing import Any, Literal, Protocol
@@ -27,6 +28,7 @@ from websockets.exceptions import (
 )
 from websockets.uri import get_proxy, parse_proxy, parse_uri
 
+from browserfleet_worker import session_snapshot
 from browserfleet_worker.agent.artifact_uploader import (
     KIND_LOG,
     ArtifactFile,
@@ -57,6 +59,7 @@ from browserfleet_worker.protocol import (
     FEATURE_JOB_CONTEXT,
     FEATURE_JOB_LEASE,
     FEATURE_REPORT_ACK,
+    FEATURE_SESSION_STATE,
     HeartbeatPayload,
     JobAcceptedPayload,
     JobArtifactsPayload,
@@ -77,6 +80,9 @@ from browserfleet_worker.protocol import (
     ProtocolError,
     RegisteredPayload,
     RegistrationPayload,
+    SessionGrant,
+    SessionNotSavedReason,
+    SessionStateReport,
     WorkerConfigPayload,
     WorkerDrainingPayload,
     WorkerStatus,
@@ -122,6 +128,39 @@ _INVALID_MESSAGE = "server protocol message was invalid"
 # How long a job waits for the server to say it may run, before it gives up and
 # hands the job back. Longer than a healthy answer takes, shorter than a lease.
 _GRANT_WAIT_SECONDS = 10.0
+# A session's saved state: one network step, the tries to fetch it, and the upload.
+_STATE_TIMEOUT_SECONDS = 30
+_STATE_DOWNLOAD_TRIES = 3
+_STATE_RETRY_SECONDS = 1.0
+_STATE_UPLOAD_SECONDS = 30.0
+# How often a worker that keeps sessions pings the API, and how long it waits for the
+# answer. Tighter than the default (20 and 20), so that a cut connection is noticed
+# in time to stop its session jobs.
+_SESSION_PING_SECONDS = 10
+_DEFAULT_PING_SECONDS = 20
+_MIN_CUT_OFF_SECONDS = 5.0
+_CUT_OFF_MESSAGE = (
+    "the worker lost its connection to the API and stopped the run, so that its "
+    "session is not used twice"
+)
+
+
+def _keeps_sessions(config: WorkerConfig) -> bool:
+    return "persistent" in config.capabilities.session_modes
+
+
+def _cut_off_after(lease_seconds: int, heartbeat_seconds: int) -> float:
+    """How long after its connection is found lost a session job may go on.
+
+    The server frees the session of a run once the run's lease ran out, at the
+    earliest a lease less one heartbeat interval after the connection was cut. Finding
+    the cut can take two ping times of that. With the server's usual 60 and 15 seconds
+    this is 25. A worker does not know of a job lease that is set shorter than that.
+    """
+    return max(
+        _MIN_CUT_OFF_SECONDS,
+        lease_seconds - heartbeat_seconds - 2 * _SESSION_PING_SECONDS,
+    )
 
 
 class WorkerTransport(Protocol):
@@ -234,8 +273,11 @@ async def connect_websocket(config: WorkerConfig) -> WorkerTransport:
     from websockets.asyncio.client import connect
 
     _check_proxy_setting(config.endpoint)
+    ping = _SESSION_PING_SECONDS if _keeps_sessions(config) else _DEFAULT_PING_SECONDS
     connection = await connect(
         config.endpoint,
+        ping_interval=ping,
+        ping_timeout=ping,
         additional_headers={
             "Authorization": f"Worker {config.credential.get_secret_value()}"
         },
@@ -261,6 +303,50 @@ def _put(url: str, data: bytes) -> None:
 
 def _put_in_background(url: str, data: bytes) -> asyncio.Future[None]:
     return in_background(partial(_put, url, data))
+
+
+def _get_state(url: str) -> bytes:
+    """The sealed state behind a signed link. Over the limit it is refused, not cut."""
+    limit = session_snapshot.MAX_SEALED_BYTES
+    with urllib.request.urlopen(url, timeout=_STATE_TIMEOUT_SECONDS) as response:
+        data: bytes = response.read(limit + 1)
+        length = response.headers.get("Content-Length")
+    if len(data) > limit:
+        raise session_snapshot.SessionSnapshotError("too_large")
+    # A connection that ends early is not an error to a read with a size.
+    if length is not None and len(data) != int(length):
+        raise ConnectionError("the download was cut short")
+    return data
+
+
+def _put_state(url: str, data: bytes) -> None:
+    request = urllib.request.Request(
+        url,
+        data=data,
+        method="PUT",
+        headers={"Content-Type": "application/octet-stream"},
+    )
+    with urllib.request.urlopen(request, timeout=_STATE_TIMEOUT_SECONDS):
+        pass
+
+
+async def _load_state(url: str) -> bytes:
+    """Fetch a saved state. No error of this is ever logged with its text: the link
+    is in some of them."""
+    if not url.startswith(("http://", "https://")):
+        raise ValueError("the link to the saved state is not http(s)")
+    tries = 0
+    while True:
+        tries += 1
+        try:
+            return await in_background(partial(_get_state, url))
+        except session_snapshot.SessionSnapshotError:
+            raise  # too large, however often it is fetched
+        except Exception as error:
+            if tries >= _STATE_DOWNLOAD_TRIES:
+                raise
+            logger.warning("could not fetch the session state: %s", type(error).__name__)
+        await asyncio.sleep(_STATE_RETRY_SECONDS)
 
 
 def _log_ids(dispatch: JobDispatchPayload) -> dict[str, object]:
@@ -312,6 +398,11 @@ class WorkerClient:
         self._slots = min(config.capabilities.max_concurrency, _MAX_ACTIVE_LEASES)
         if self._slots < config.capabilities.max_concurrency:
             logger.warning("running at most %d jobs at once", _MAX_ACTIVE_LEASES)
+        # Runs with a session, by lease: set to stop one, on a shutdown or a cut-off.
+        self._session_runs: dict[UUID, asyncio.Event] = {}
+        self._cut_off_timer: asyncio.TimerHandle | None = None
+        self._cut_off = False  # not connected for so long that session jobs ended
+        self._lease_duration_seconds = 60
         # Jobs belong to the client, not to a connection: losing one leaves them
         # running, and they report on whichever is current when they finish.
         self._jobs: set[asyncio.Task[None]] = set()
@@ -369,6 +460,8 @@ class WorkerClient:
         self._stop_requested = True
         self._shutdown_at = self._shutdown_at or time.monotonic()
         self._shutdown.set()
+        for stop in self._session_runs.values():
+            stop.set()
         self._wake.set()
 
     def renew_registration(
@@ -410,6 +503,7 @@ class WorkerClient:
                 )
         finally:
             await self._cancel_jobs()
+            self._stop_cut_off_timer()
             self._artifacts.close()
             if self._unsent:
                 logger.warning(
@@ -544,15 +638,46 @@ class WorkerClient:
             self._failures = 0
             await self._serve_connection(transport)
         finally:
+            if self._transport is not None:  # it was registered
+                self._connection_lost()
             self._transport = None
             with suppress(OSError, ConnectionError):
                 await transport.close()
+
+    def _connection_lost(self) -> None:
+        """Start the time after which a worker that stays cut off ends its session
+        jobs. A further failure to connect does not start it again."""
+        if self._cut_off_timer is None and not self._cut_off:
+            self._cut_off_timer = asyncio.get_running_loop().call_later(
+                _cut_off_after(
+                    self._lease_duration_seconds, self._heartbeat_interval_seconds
+                ),
+                self._end_session_runs,
+            )
+
+    def _stop_cut_off_timer(self) -> None:
+        if self._cut_off_timer is not None:
+            self._cut_off_timer.cancel()
+            self._cut_off_timer = None
+
+    def _end_session_runs(self) -> None:
+        self._cut_off_timer = None
+        self._cut_off = True
+        if self._session_runs:
+            logger.warning(
+                "the API has not been reached for too long; ending %d session job(s)",
+                len(self._session_runs),
+            )
+        for stop in self._session_runs.values():
+            stop.set()
 
     async def _connect(self) -> WorkerTransport:
         return await self._connector(self._config)
 
     async def _send_registration(self, transport: WorkerTransport) -> None:
         self._renewing = False  # with the modes read here
+        # Only a worker whose operator chose it is given logins.
+        sessions = [FEATURE_SESSION_STATE] if _keeps_sessions(self._config) else []
         payload = RegistrationPayload(
             worker_name=self._config.worker_name,
             hostname=self._config.hostname,
@@ -574,6 +699,7 @@ class WorkerClient:
                 FEATURE_ARTIFACT_CHECKSUM,
                 FEATURE_JOB_ARTIFACTS,
                 FEATURE_JOB_CONTEXT,
+                *sessions,
             ],
             workflows=[
                 WorkflowRef(name=name, version=version)
@@ -593,6 +719,8 @@ class WorkerClient:
                 "server registered a different worker identity"
             )
         self._apply_server_config(payload)
+        self._stop_cut_off_timer()  # reached again
+        self._cut_off = False
         # The server re-sends worker.drain if a drain is still in force. A
         # server shutdown is not re-sent, and still holds.
         self._draining = self._stop_requested
@@ -802,6 +930,10 @@ class WorkerClient:
             reason = "worker is changing what it offers"
         elif refusal := self._headed_refusal(dispatch):
             reason = refusal
+        elif dispatch.execution.session_mode == "persistent" and not _keeps_sessions(
+            self._config
+        ):
+            reason = "worker does not offer persistent sessions"
         else:
             self._unsettled.add(dispatch.lease_id)
             self._active_leases[dispatch.lease_id] = dispatch.job_id
@@ -893,6 +1025,7 @@ class WorkerClient:
             await self._report_task_error(dispatch, execution_id)
         finally:
             self._executions.pop(dispatch.lease_id, None)
+            self._session_runs.pop(dispatch.lease_id, None)
 
     async def _report_task_error(
         self, dispatch: JobDispatchPayload, execution_id: UUID
@@ -979,6 +1112,13 @@ class WorkerClient:
             return
 
         self._executions[dispatch.lease_id] = execution_id
+        # What stops the run. One with a session has its own, set for a cut-off too.
+        stop = self._shutdown
+        if dispatch.execution.session_mode == "persistent":
+            stop = asyncio.Event()
+            if self._shutdown.is_set() or self._cut_off:
+                stop.set()
+            self._session_runs[dispatch.lease_id] = stop
         if dispatch.trace_id is not None:
             start_steps()
         log_step("run.granted", "the server let the run begin")
@@ -1014,12 +1154,34 @@ class WorkerClient:
                 )
             )
 
-        result = await self._execution_manager.execute_job(
-            dispatch, report, self._shutdown, cancel, self._captures
-        )
+        session = answer.session
+        if session is None:
+            result = await self._execution_manager.execute_job(
+                dispatch, report, stop, cancel, self._captures
+            )
+        else:
+            restore = session.restore
+            result = await self._execution_manager.execute_job(
+                dispatch,
+                report,
+                stop,
+                cancel,
+                self._captures,
+                session=session,
+                load_state=(
+                    None if restore is None else partial(_load_state, restore.url)
+                ),
+            )
+        if (
+            result.error_code == "WORKER_SHUTDOWN"
+            and stop.is_set()
+            and not self._shutdown.is_set()
+        ):
+            result = replace(result, error_message=_CUT_OFF_MESSAGE)
         try:
+            state = await self._save_state(session, result, stop)
             message_id, report_text, error_code = await self._encode_outcome(
-                dispatch, execution_id, result
+                dispatch, execution_id, result, state
             )
         except BaseException:
             if result.trace is not None:
@@ -1050,6 +1212,56 @@ class WorkerClient:
         await self._deliver(
             message_id, report_text, first=self._encode_steps(dispatch, execution_id)
         )
+
+    async def _save_state(
+        self,
+        session: SessionGrant | None,
+        result: ExecutionResult,
+        stop: asyncio.Event,
+    ) -> SessionStateReport | None:
+        """Upload the new state of a run that succeeded, before it is reported.
+
+        Never raises for an upload that fails: the run keeps its result, and the
+        server keeps the last good state. None for a run that has nothing to say.
+        """
+        if session is None or not result.success or result.cancelled:
+            return None
+        sealed = result.session_sealed
+        if sealed is None:
+            # Execution has said why in the log already.
+            if result.session_not_saved is None:
+                return None
+            return SessionStateReport(saved=False, reason=result.session_not_saved)
+        reason: SessionNotSavedReason
+        if stop.is_set():
+            reason = "shutdown"  # no time for it, or the session is no longer ours
+        elif not session.save.url.startswith(("http://", "https://")):
+            logger.warning("ignoring a session upload URL that is not http(s)")
+            reason = "upload_failed"
+        else:
+            uploading = begin_step("upload")
+            sending = in_background(partial(_put_state, session.save.url, sealed))
+            if not await finishes_in_time(sending, stop, 0, _STATE_UPLOAD_SECONDS):
+                reason = "shutdown" if stop.is_set() else "timeout"
+            elif error := sending.exception():
+                # Only its type: the URL carries a signature.
+                logger.warning(
+                    "the session state upload failed: %s", type(error).__name__
+                )
+                reason = "upload_failed"
+            else:
+                uploading.done()
+                log_step("session.uploaded", "the session state was uploaded")
+                return SessionStateReport(
+                    saved=True,
+                    version=session.save.version,
+                    size_bytes=len(sealed),
+                    checksum=session_snapshot.checksum(sealed),
+                )
+            uploading.done(ok=False)
+        logger.warning("the session state was not saved: %s", reason)
+        log_step("session.not_saved", f"the session was not saved: {reason}")
+        return SessionStateReport(saved=False, reason=reason)
 
     def _encode_steps(
         self, dispatch: JobDispatchPayload, execution_id: UUID
@@ -1172,6 +1384,7 @@ class WorkerClient:
         dispatch: JobDispatchPayload,
         execution_id: UUID,
         result: ExecutionResult,
+        session_state: SessionStateReport | None = None,
     ) -> tuple[UUID, str, str | None]:
         """The report as ``_encode_with_id`` gives it, and the error code it carries."""
         # A server that names the attempt knows the field; another refuses it.
@@ -1216,6 +1429,7 @@ class WorkerClient:
                     artifact_ids=artifact_ids,
                     artifact_checksums=checksums,
                     browser_launch_ms=launch_ms,
+                    session_state=session_state,
                 )
                 while True:
                     try:
@@ -1305,6 +1519,7 @@ class WorkerClient:
 
     def _apply_server_config(self, payload: RegisteredPayload) -> None:
         self._heartbeat_interval_seconds = payload.heartbeat_interval_seconds
+        self._lease_duration_seconds = payload.lease_duration_seconds
 
     async def _send_heartbeat(self, transport: WorkerTransport) -> None:
         free = max(0, self._slots - len(self._active_leases))
