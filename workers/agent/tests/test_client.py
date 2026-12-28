@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import ssl
 from collections import deque
 from pathlib import Path
 from uuid import UUID
@@ -167,6 +169,42 @@ def test_connection_failure_reconnects_with_jittered_backoff() -> None:
 
     assert delays == [1]
     assert first.closed is True
+    assert second.closed is True
+
+
+def test_an_untrusted_certificate_is_named_and_tried_again(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    config = WorkerConfig.model_validate(config_payload())
+    second = FakeTransport(
+        [
+            registered(config.worker_id),
+            server_message(
+                config.worker_id, MessageType.WORKER_SHUTDOWN, ServerControlPayload()
+            ),
+        ]
+    )
+    answers: deque[WorkerTransport | Exception] = deque(
+        [ssl.SSLCertVerificationError(1, "certificate verify failed"), second]
+    )
+
+    async def connector(_: WorkerConfig) -> WorkerTransport:
+        answer = answers.popleft()
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    async def sleep(delay: float) -> None:
+        if delay >= 60:  # the heartbeat interval in these messages
+            await asyncio.Event().wait()
+
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(WorkerClient(config, connector=connector, sleep=sleep).run())
+
+    assert (
+        "the certificate of the API, or of an https proxy, is not trusted"
+        in caplog.text
+    )
     assert second.closed is True
 
 

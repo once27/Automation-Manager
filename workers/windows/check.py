@@ -298,11 +298,7 @@ def check_config(path: Path) -> bool:
             print(f"FAILED: worker.json: {field} ({kind})", flush=True)
         return False
     except ValueError:
-        print(
-            "FAILED: worker.json: not a readable JSON file in UTF-8 without a "
-            "byte order mark",
-            flush=True,
-        )
+        print("FAILED: worker.json: not a readable JSON file in UTF-8", flush=True)
         return False
     # Any other loads here, and would run without the Windows adapter's startup
     # check and its sandbox that is always on.

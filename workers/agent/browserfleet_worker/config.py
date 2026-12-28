@@ -161,7 +161,8 @@ def load_config(path: Path) -> WorkerConfig:
     """
 
     try:
-        raw = path.read_text(encoding="utf-8")
+        # Windows PowerShell 5.1 writes "utf8" with a byte order mark.
+        raw = path.read_text(encoding="utf-8-sig")
         payload = json.loads(raw)
     except OSError as error:
         raise ValueError(f"unable to read config file: {path}") from error

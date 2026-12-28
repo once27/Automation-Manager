@@ -416,6 +416,7 @@ def test_another_log_driver_keeps_its_own_limits(
         (None, "no file"),
         ("{", "not valid JSON"),
         ("[]", "environment"),
+        ("\ufeff[]", "environment"),  # read past a byte order mark
         (json.dumps({"credential": CREDENTIAL}), "environment"),
         (
             json.dumps({"credential": CREDENTIAL, "environment": "windows_native"}),

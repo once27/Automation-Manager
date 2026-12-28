@@ -52,7 +52,8 @@ def read_worker(path: Path) -> Worker:
     if not path.is_file():  # Docker would make a folder of that name
         raise Refused(f"there is no file {path}")
     try:
-        found: Any = json.loads(path.read_text(encoding="utf-8"))
+        # As the worker reads it: with or without a byte order mark.
+        found: Any = json.loads(path.read_text(encoding="utf-8-sig"))
     except OSError as error:
         raise Refused(f"cannot read {path}: {error.strerror}") from None
     except ValueError:
