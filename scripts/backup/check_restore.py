@@ -481,6 +481,17 @@ def seed(engine: Engine) -> Credentials:
                 browser="chromium",
                 session_mode="ephemeral",
             ),
+            models.SessionSnapshot(
+                tenant_id=tenant,
+                session_id=session_id,
+                generation=1,
+                version=1,
+                status="current",
+                object_key=f"sessions/{tenant}/{session_id}/state",
+                key_id="k1",
+                wrapped_key=bytes(range(256)),
+                attempt_id=attempt,
+            ),
             models.SessionLease(
                 tenant_id=tenant,
                 session_id=session_id,

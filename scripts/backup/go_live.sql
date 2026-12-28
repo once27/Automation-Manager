@@ -10,12 +10,15 @@
 -- API's clean-up deletes the objects for good, and who may log in: a disabled person
 -- stays disabled, an access rule that was removed is removed, and every session ends. A
 -- workflow version whose results were restricted is restricted again; a mark is only ever
--- added. It then checks that, and as its last step renames <live>_restored to <live>.
+-- added. A persistent session that was revoked, expired or reset since the backup stays
+-- so, and the data keys of its saved states are destroyed. It then checks that, and as
+-- its last step renames <live>_restored to <live>.
 -- Until then no service finds its database.
 --
 -- Without the old database, add -v old_is_lost=yes: every secret is revoked, every access
--- rule removed and every screenshot kept until an operator decides again. Which results
--- were restricted since the backup cannot be known: restrict them before an API starts.
+-- rule removed and every screenshot kept until an operator decides again, and every
+-- persistent session is revoked, for good: make new ones. Which results were restricted
+-- since the backup cannot be known: restrict them before an API starts.
 --
 -- It stops at the first error with an exit code other than 0, and can be run again.
 \set ON_ERROR_STOP on
@@ -34,6 +37,19 @@ UPDATE tenants SET artifact_retention_days = 0; -- 0: forever
 -- Nobody knows any more who was disabled or which rule was removed since the backup.
 DELETE FROM user_sessions;
 DELETE FROM access_rules;
+-- Nor which persistent session was revoked. A lease held for an upload would never end
+-- once its snapshot is discarded; those of unfinished runs are ended by the scheduler.
+UPDATE session_leases AS held
+SET status = 'released', outcome = 'superseded', released_at = now()
+WHERE held.status = 'active' AND EXISTS (
+    SELECT FROM session_snapshots AS upload
+    WHERE upload.tenant_id = held.tenant_id AND upload.session_id = held.session_id
+      AND upload.attempt_id = held.attempt_id AND upload.status = 'declared');
+UPDATE session_snapshots SET status = 'discarded', wrapped_key = NULL;
+UPDATE browser_sessions
+SET status = 'revoked', revoked_at = now(), generation = generation + 1,
+    storage_ref = NULL, storage_version = NULL
+WHERE status <> 'revoked';
 COMMIT;
 
 \else
@@ -68,6 +84,14 @@ SELECT EXISTS (SELECT FROM pg_attribute WHERE attrelid = 'workflows'::regclass
 \else
 \copy (SELECT id, false, workflow_family_id FROM workflows) TO 'workflows'
 \endif
+-- A release before persistent sessions has no generation, and nothing was ever reset.
+SELECT EXISTS (SELECT FROM pg_attribute WHERE attrelid = 'browser_sessions'::regclass
+    AND attname = 'generation' AND NOT attisdropped) AS has_sessions \gset
+\if :has_sessions
+\copy (SELECT id, status, revoked_at, generation FROM browser_sessions) TO 'browser_sessions'
+\else
+\copy (SELECT id, status, NULL, 1 FROM browser_sessions) TO 'browser_sessions'
+\endif
 
 \c :restored
 CREATE TEMP TABLE old_api_keys (id uuid PRIMARY KEY, revoked_at timestamptz, expires_at timestamptz);
@@ -78,6 +102,8 @@ CREATE TEMP TABLE old_barred_people (id uuid PRIMARY KEY, tenant_id uuid, create
     oidc_issuer text, oidc_subject text, role text, status text);
 CREATE TEMP TABLE old_access_rules (id uuid PRIMARY KEY);
 CREATE TEMP TABLE old_workflows (id uuid PRIMARY KEY, restricted boolean, workflow_family_id uuid);
+CREATE TEMP TABLE old_browser_sessions (id uuid PRIMARY KEY, status text,
+    revoked_at timestamptz, generation integer);
 \copy old_api_keys FROM 'api_keys'
 \copy old_worker_credentials FROM 'worker_credentials'
 \copy old_tenants FROM 'tenants'
@@ -85,6 +111,7 @@ CREATE TEMP TABLE old_workflows (id uuid PRIMARY KEY, restricted boolean, workfl
 \copy old_barred_people FROM 'barred_people'
 \copy old_access_rules FROM 'access_rules'
 \copy old_workflows FROM 'workflows'
+\copy old_browser_sessions FROM 'browser_sessions'
 \cd /tmp
 \set removed `rm -r :lists`
 
@@ -145,6 +172,41 @@ WHERE new.result_access IS DISTINCT FROM 'restricted'
        OR old.id IS NULL AND new.workflow_family_id IN
           (SELECT workflow_family_id FROM old_workflows WHERE restricted));
 UPDATE workflows SET result_access = 'restricted' WHERE id IN (SELECT id FROM to_restrict);
+-- A persistent session is a saved login. One that the old database revoked, expired or
+-- reset comes back with its data keys, and so does its state. A revocation and a reset
+-- raise the generation, and what was saved under an earlier one is thrown away.
+UPDATE browser_sessions AS new
+SET generation = old.generation, storage_ref = NULL, storage_version = NULL,
+    restore_failed_at = NULL
+FROM old_browser_sessions AS old
+WHERE old.id = new.id AND old.generation > new.generation;
+UPDATE browser_sessions AS new
+SET status = 'revoked', revoked_at = old.revoked_at
+FROM old_browser_sessions AS old
+WHERE old.id = new.id AND old.status = 'revoked' AND new.status <> 'revoked';
+UPDATE browser_sessions AS new SET status = 'expired'
+FROM old_browser_sessions AS old
+WHERE old.id = new.id AND old.status = 'expired' AND new.status = 'available';
+-- As for a secret: a session the old database does not know is one that it refuses.
+UPDATE browser_sessions
+SET status = 'revoked', revoked_at = now(), generation = generation + 1,
+    storage_ref = NULL, storage_version = NULL
+WHERE status <> 'revoked' AND id NOT IN (SELECT id FROM old_browser_sessions);
+CREATE TEMP VIEW unusable_states AS
+SELECT state.id, state.tenant_id, state.session_id, state.attempt_id, state.status
+FROM session_snapshots AS state
+JOIN browser_sessions AS kept
+  ON kept.tenant_id = state.tenant_id AND kept.id = state.session_id
+WHERE kept.status <> 'available' OR kept.generation <> state.generation;
+-- Before the states are discarded: a lease held for one of these uploads would never end.
+UPDATE session_leases AS held
+SET status = 'released', outcome = 'superseded', released_at = now()
+WHERE held.status = 'active' AND EXISTS (
+    SELECT FROM unusable_states AS upload
+    WHERE upload.tenant_id = held.tenant_id AND upload.session_id = held.session_id
+      AND upload.attempt_id = held.attempt_id AND upload.status = 'declared');
+UPDATE session_snapshots SET status = 'discarded', wrapped_key = NULL
+WHERE id IN (SELECT id FROM unusable_states);
 
 -- Whatever way the values got here, or did not. Keep this check when the statements
 -- above are replaced by commands.
@@ -157,6 +219,7 @@ DECLARE
     rules bigint;
     people bigint;
     open_results bigint;
+    open_sessions bigint;
 BEGIN
     -- Tenants are never deleted, so another or an empty database is noticed here.
     SELECT count(*) INTO strangers FROM tenants
@@ -206,6 +269,22 @@ BEGIN
         RAISE EXCEPTION 'not put into service: the results of % workflow version(s) would be open that the old database restricts',
             open_results;
     END IF;
+    SELECT (SELECT count(*) FROM browser_sessions AS new
+            LEFT JOIN old_browser_sessions AS old USING (id)
+            WHERE old.id IS NULL AND new.status <> 'revoked'
+               OR old.status = 'revoked' AND new.status <> 'revoked'
+               OR old.status = 'expired' AND new.status = 'available'
+               OR old.generation > new.generation)
+         + (SELECT count(*) FROM session_snapshots AS state
+            JOIN browser_sessions AS kept
+              ON kept.tenant_id = state.tenant_id AND kept.id = state.session_id
+            WHERE state.wrapped_key IS NOT NULL
+              AND (kept.status <> 'available' OR kept.generation <> state.generation))
+    INTO open_sessions;
+    IF open_sessions > 0 THEN
+        RAISE EXCEPTION 'not put into service: % persistent session(s) or saved state(s) would be usable that the old database ended or reset',
+            open_sessions;
+    END IF;
 END
 $check$;
 COMMIT;
@@ -215,7 +294,8 @@ SELECT (SELECT count(*) FROM old_api_keys WHERE revoked_at IS NOT NULL) AS keys_
        (SELECT count(*) FROM artifacts JOIN old_artifacts USING (id)) AS artifacts_in_both,
        (SELECT count(*) FROM old_barred_people) AS people_disabled_in_old,
        (SELECT count(*) FROM access_rules) AS access_rules_kept,
-       (SELECT count(*) FROM workflows WHERE result_access = 'restricted') AS versions_restricted;
+       (SELECT count(*) FROM workflows WHERE result_access = 'restricted') AS versions_restricted,
+       (SELECT count(*) FROM old_browser_sessions WHERE status <> 'available') AS sessions_ended_in_old;
 
 \endif
 

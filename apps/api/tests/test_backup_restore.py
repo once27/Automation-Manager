@@ -751,6 +751,81 @@ def test_go_live_restricts_again_what_was_restricted_since_the_backup(
     assert set(restoring.read(restoring.live, marks)) == after
 
 
+# A session with a saved state, under the same ID wherever it is.
+_BROWSER_SESSION = """INSERT INTO browser_sessions (id, tenant_id, name, browser,
+        session_mode, storage_ref, storage_version)
+    SELECT md5('{0}')::uuid, id, '{0}', 'chromium', 'persistent', '{0}', '1'
+    FROM tenants"""
+_STATE = """INSERT INTO session_snapshots (id, tenant_id, session_id, generation,
+        version, status, object_key, key_id, wrapped_key, attempt_id)
+    SELECT gen_random_uuid(), id, md5('{0}')::uuid, 1, {1}, '{2}', '{0} {1}', 'k1',
+        decode('00', 'hex'), md5('{0} run')::uuid FROM tenants"""
+_HELD = """INSERT INTO session_leases (id, tenant_id, session_id, job_id, worker_id,
+        attempt_id, status, expires_at)
+    SELECT gen_random_uuid(), j.tenant_id, md5('{0}')::uuid, j.id, w.id,
+        md5('{0} run')::uuid, 'active', now() FROM jobs j, workers w"""
+_SESSIONS = """SELECT concat_ws(' ', name, status, generation,
+        coalesce(storage_ref, '-'), (SELECT count(wrapped_key) FROM session_snapshots s
+        WHERE s.session_id = b.id)) FROM browser_sessions b ORDER BY name"""
+
+
+def test_go_live_ends_again_the_sessions_that_were_ended_since_the_backup(
+    restoring: Restoring,
+) -> None:
+    old, new = f"{restoring.live}_before_restore", f"{restoring.live}_restored"
+    restoring.put_back("restored")
+    restoring.put_back("before_restore")
+    both = ("expired since", "reset since", "revoked since", "untouched")
+    for database, names in ((old, both), (new, (*both, "unknown"))):
+        restoring.execute(
+            database,
+            *(_BROWSER_SESSION.format(name) for name in names),
+            *(_STATE.format(name, 1, "current") for name in names),
+        )
+    # A run had succeeded at the backup, and its upload waited to be checked.
+    restoring.execute(
+        new, _STATE.format("reset since", 2, "declared"), _HELD.format("reset since")
+    )
+    restoring.execute(
+        old,
+        "UPDATE browser_sessions SET status = 'expired' WHERE name = 'expired since'",
+        "UPDATE browser_sessions SET generation = 2 WHERE name = 'reset since'",
+        "UPDATE browser_sessions SET status = 'revoked', generation = 2, "
+        "revoked_at = now() WHERE name = 'revoked since'",
+    )
+
+    # Something undoes it: the check at the end sees it, and nothing has changed.
+    restoring.execute(
+        new,
+        "CREATE FUNCTION undo() RETURNS trigger LANGUAGE plpgsql "
+        "AS 'BEGIN RETURN NULL; END'",
+        "CREATE TRIGGER undo BEFORE UPDATE ON browser_sessions "
+        "FOR EACH ROW EXECUTE FUNCTION undo()",
+    )
+    with pytest.raises(CheckFailed, match=r"not put into service: 4 persistent"):
+        restoring.go_live()
+    assert not restoring.exists(restoring.live)
+    restoring.execute(new, "DROP FUNCTION undo() CASCADE")
+
+    printed = restoring.go_live()
+
+    live = restoring.live
+    assert "sessions_ended_in_old" in printed
+    # "session" is the seeded one, which both have as it was.
+    assert restoring.read(live, _SESSIONS) == [
+        "expired since expired 1 expired since 0",
+        "reset since available 2 - 0",
+        "revoked since revoked 2 - 0",
+        "session available 1 - 1",
+        "unknown revoked 2 - 0",
+        "untouched available 1 untouched 1",
+    ]
+    assert restoring.read(
+        live,
+        "SELECT status || ' ' || outcome FROM session_leases WHERE outcome IS NOT NULL",
+    ) == ["released superseded"]
+
+
 def test_go_live_a_second_time_leaves_no_list_behind(restoring: Restoring) -> None:
     """The lists name people. Other tests may use the same container at the same time,
     so this looks for a person of its own."""
@@ -788,6 +863,8 @@ def test_go_live_after_a_release_without_login(restoring: Restoring) -> None:
         "ALTER TABLE users DROP COLUMN oidc_issuer, DROP COLUMN oidc_subject, "
         "DROP COLUMN last_login_at",
         "ALTER TABLE workflows DROP COLUMN result_access",
+        # Nor persistent sessions.
+        "ALTER TABLE browser_sessions DROP COLUMN generation",
     )
     restoring.go_live()
     live = restoring.live
@@ -797,6 +874,7 @@ def test_go_live_after_a_release_without_login(restoring: Restoring) -> None:
     assert restoring.read(live, "SELECT status FROM users") == ["disabled"]
     assert restoring.read(live, "SELECT id FROM access_rules") == []
     assert restoring.read(live, "SELECT id FROM user_sessions") == []
+    assert restoring.read(live, "SELECT status FROM browser_sessions") == ["available"]
 
 
 def test_go_live_without_the_old_database_accepts_nobody_and_deletes_nothing(
@@ -812,6 +890,11 @@ def test_go_live_without_the_old_database_accepts_nobody_and_deletes_nothing(
     ) == []  # fmt: skip
     assert restoring.read(live, "SELECT retention_until FROM artifacts") == [None]
     assert restoring.read(live, "SELECT artifact_retention_days FROM tenants") == [0]
+    # Nor which session was revoked.
+    assert restoring.read(live, "SELECT status FROM browser_sessions") == ["revoked"]
+    assert restoring.read(
+        live, "SELECT id FROM session_snapshots WHERE wrapped_key IS NOT NULL"
+    ) == []  # fmt: skip
     # Nobody knows which of the backup's rules still held.
     assert restoring.read(live, "SELECT id FROM access_rules") == []
     assert restoring.read(live, "SELECT id FROM user_sessions") == []
