@@ -145,7 +145,7 @@ test("each part of the bar of finished jobs has a fill or an edge of at least 3:
 // sits on the plain page colour, where the pairs checked above apply.
 test("the breadcrumbs are backed by the plain page colour", () => {
   assert.equal(declarations(block(css, ".crumbs")).background, "var(--bg)");
-  for (const page of ["jobs/[id]/page.tsx", "workers/[id]/page.tsx", "pools/[id]/page.tsx", "settings/keys/page.tsx"]) {
+  for (const page of ["jobs/[id]/page.tsx", "workers/[id]/page.tsx", "pools/[id]/page.tsx", "sessions/[id]/page.tsx", "settings/keys/page.tsx"]) {
     assert.match(readFileSync(join(appRoot, page), "utf8"), /<p className="eyebrow crumbs">\s*<Link/, page);
   }
 });

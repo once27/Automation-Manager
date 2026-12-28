@@ -72,7 +72,9 @@ export const ERROR_SENTENCES: Record<string, string> = {
   JOB_NOT_DISPATCHABLE:
     "Its settings are not supported or its input is too large, so it could not be sent to any worker.",
   WORKFLOW_NOT_APPROVED: "The worker does not have this version of the workflow.",
-  SESSION_MODE_UNSUPPORTED: "It asks for a saved browser session, which workers cannot do yet.",
+  SESSION_MODE_UNSUPPORTED: "It asks for a saved browser session, which this worker cannot do.",
+  SESSION_RESTORE_FAILED: "The saved browser session could not be opened, so the workflow did not get its login.",
+  SESSION_UNAVAILABLE: "Its browser session cannot be used any more: it was revoked, it expired or it needs a reset.",
   RESULT_TOO_LARGE: "The workflow finished, but its result was too large.",
   RESULT_NOT_SERIALIZABLE: "The workflow finished, but its result could not be saved.",
   CANCELLED_BEFORE_START: "It was cancelled before its workflow started.",
@@ -106,6 +108,8 @@ const ADVICE: Record<string, string[]> = {
   DISPATCH_EXHAUSTED: ["Check the workers that can run it: they are sent the job but do not accept it."],
   JOB_NOT_DISPATCHABLE: ["Check the job’s settings and the size of its input."],
   WORKFLOW_NOT_APPROVED: ["Update the worker, or submit the job with a version that the worker has."],
+  SESSION_RESTORE_FAILED: ["Reset the session on the Sessions page, then submit the job again."],
+  SESSION_UNAVAILABLE: ["Look at the session on the Sessions page: reset it, or make a new one."],
   RESULT_TOO_LARGE: ["Let the workflow return less."],
 };
 

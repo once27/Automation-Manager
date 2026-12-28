@@ -140,6 +140,48 @@ export function poolEtag({ name, description, labels, max_concurrency }) {
 
 export const KEY_ID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 
+export const SESSION_ID = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+
+/** One persistent browser session as the API answers it. */
+export function browserSession(overrides = {}) {
+  return {
+    id: SESSION_ID,
+    name: "portal-login",
+    browser: "chromium",
+    status: "available",
+    workflows: ["example.page_title"],
+    origins: ["https://portal.example.com"],
+    worker_pool: null,
+    regions: [],
+    idle_timeout_seconds: 604800,
+    created_at: "2026-12-20T09:00:00Z",
+    expires_at: "2027-01-19T09:00:00Z",
+    idle_expires_at: "2027-01-05T09:00:00Z",
+    last_used_at: "2026-12-29T09:00:00Z",
+    revoked_at: null,
+    restore_failed_at: null,
+    state_version: 3,
+    current_job_id: null,
+    ...overrides,
+  };
+}
+
+/** One run of a session, as the history has it. */
+export function sessionRun(overrides = {}) {
+  return {
+    job_id: JOB_ID,
+    worker_id: WORKER_ID,
+    status: "released",
+    created_at: "2026-12-29T09:00:00Z",
+    released_at: "2026-12-29T09:01:00Z",
+    outcome: "saved",
+    not_saved_reason: null,
+    base_version: 2,
+    saved_version: 3,
+    ...overrides,
+  };
+}
+
 /** One API key as the list has it. */
 export function apiKey(overrides = {}) {
   return {
@@ -338,7 +380,7 @@ function statsOf(jobs) {
 
 /**
  * Routes backed by a mutable dataset: `handler.data.jobs`, `.workers`, `.attempts`, `.events`, `.artifacts`,
- * `.jobDetail`, `.workflows`, `.versions` (of every workflow), `.pools`, `.keys`. Like the real API it honours `limit` and `offset` (not on artifacts, which are not paged),
+ * `.jobDetail`, `.workflows`, `.versions` (of every workflow), `.pools`, `.keys`, `.sessions`, `.runs` (of every session). Like the real API it honours `limit` and `offset` (not on artifacts, which are not paged),
  * filters jobs by `status`, by `workflow_id` (the family id) and by `active_worker_id`, and answers 422 for an invalid value of any. Timestamps written with `secondsAgo(n)` are resolved per request.
  *
  * `.activeJobs` maps a job id to the id of the worker holding it now. It is separate from the jobs because the
@@ -378,6 +420,8 @@ export function makeHandler(initial = {}) {
     versions: [workflowVersion()],
     pools: [pool()],
     keys: [apiKey()],
+    sessions: [browserSession()],
+    runs: [sessionRun()],
     ...initial,
   };
   function handler(url) {
@@ -404,6 +448,13 @@ export function makeHandler(initial = {}) {
       return found ? { body: found, headers: { ETag: poolEtag(found) } } : envelope(404, "WORKER_POOL_NOT_FOUND");
     }
     if (path === "/api/v1/api-keys") return listResponse(url, data.keys);
+    if (path === "/api/v1/sessions") return listResponse(url, data.sessions);
+    const sessionMatch = /^\/api\/v1\/sessions\/([^/]+)(\/history)?$/.exec(path);
+    if (sessionMatch) {
+      const found = data.sessions.find((item) => item.id === sessionMatch[1]);
+      if (!found) return envelope(404, "SESSION_NOT_FOUND");
+      return sessionMatch[2] ? listResponse(url, data.runs) : { body: found };
+    }
     if (path === "/api/v1/workflows") return listResponse(url, data.workflows);
     const workflowMatch = /^\/api\/v1\/workflows\/([^/]+)$/.exec(path);
     if (workflowMatch) {

@@ -10,11 +10,11 @@ import { PATH_HEADER, cookieNames, isSessionToken, localPath, loginPath } from "
 
 export type { ApiResult, Problem };
 
-/** Only the Workflows pages need workflow:read; a key without it still works everywhere else. */
+/** Only the Workflows pages need workflow:read, and the Sessions pages session:read; a key without it still works everywhere else. */
 function forbiddenMessage(path: string): string {
-  return path.startsWith("/api/v1/workflows")
-    ? "This page needs the workflow:read scope, which the dashboard key does not have."
-    : "The dashboard key needs the job:read and worker:read scopes.";
+  if (path.startsWith("/api/v1/workflows")) return "This page needs the workflow:read scope, which the dashboard key does not have.";
+  if (path.startsWith("/api/v1/sessions")) return "This page needs the session:read scope, which the dashboard key does not have.";
+  return "The dashboard key needs the job:read and worker:read scopes.";
 }
 
 type Credential = { bearer: string; person: boolean };

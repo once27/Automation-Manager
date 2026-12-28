@@ -10,6 +10,7 @@
 
 import type {
   ApiKeyRow,
+  BrowserSessionRow,
   EndedJobs,
   JobArtifact,
   JobAttempt,
@@ -22,6 +23,7 @@ import type {
   Page,
   Person,
   ResultAccess,
+  SessionRun,
   Worker,
   WorkerPool,
   WorkflowDetail,
@@ -233,6 +235,47 @@ export const parseKey = entity<ApiKeyRow>((raw, id) => ({
   ends_unknown: raw.expires_at !== null && !isTimestamp(raw.expires_at),
 }));
 export const parseKeyPage = page(parseKey);
+
+function texts(value: unknown): string[] | null {
+  return Array.isArray(value) && value.every((item) => typeof item === "string") ? value : null;
+}
+
+export const parseBrowserSession = entity<BrowserSessionRow>((raw, id) => ({
+  id,
+  name: text(raw.name),
+  status: text(raw.status),
+  workflows: texts(raw.workflows),
+  origins: texts(raw.origins),
+  worker_pool: text(raw.worker_pool),
+  regions: texts(raw.regions),
+  idle_timeout_seconds: num(raw.idle_timeout_seconds),
+  created_at: text(raw.created_at),
+  expires_at: text(raw.expires_at),
+  idle_expires_at: text(raw.idle_expires_at),
+  last_used_at: text(raw.last_used_at),
+  revoked_at: text(raw.revoked_at),
+  restore_failed_at: text(raw.restore_failed_at),
+  state_version: num(raw.state_version),
+  current_job_id: text(raw.current_job_id),
+}));
+export const parseBrowserSessionPage = page(parseBrowserSession);
+
+/** A run of a session has no id of its own: its job names it. */
+function parseSessionRun(value: unknown): SessionRun | undefined {
+  if (!isRecord(value) || typeof value.job_id !== "string") return undefined;
+  return {
+    job_id: value.job_id,
+    worker_id: text(value.worker_id),
+    status: text(value.status),
+    created_at: text(value.created_at),
+    released_at: text(value.released_at),
+    outcome: text(value.outcome),
+    not_saved_reason: text(value.not_saved_reason),
+    base_version: num(value.base_version),
+    saved_version: num(value.saved_version),
+  };
+}
+export const parseSessionRunPage = page(parseSessionRun);
 
 /** Every state, checked against `JobState` by the compiler (this file cannot import the list at runtime). */
 const STATES: Record<JobState, true> = {
