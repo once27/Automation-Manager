@@ -269,28 +269,42 @@ def _attempt_may_use(
     )
 
 
-def _flag_failed_restore(session: Session, job: Job, attempt: JobAttempt) -> None:
+def _flag_failed_restore(
+    session: Session, job: Job, attempt: JobAttempt, *, lost: bool = False
+) -> None:
     """Flag the session of a granted run that could not open or read the state.
 
-    Not after a reset: the state that could not be read is then already gone.
+    Not after a reset: the state that could not be read is then already gone. A run
+    that was ``lost`` reports late, when another may have saved a state since: it
+    flags only if the state it was given is still the session's, which cannot be
+    told once its upload row has been cleaned away.
     """
     if job.session_id is None:
         return
     browser_session = lock_session(session, job.tenant_id, job.session_id)
     if browser_session is None:
         return
-    before_reset = session.scalar(
-        select(SessionSnapshot.id)
+    generation = session.scalar(
+        select(SessionSnapshot.generation)
         .where(
             SessionSnapshot.tenant_id == job.tenant_id,
             SessionSnapshot.session_id == browser_session.id,
             SessionSnapshot.attempt_id == attempt.id,
-            SessionSnapshot.generation != browser_session.generation,
         )
         .limit(1)
     )
-    if before_reset is None:
-        mark_restore_failed(session, job.tenant_id, browser_session.id)
+    if generation is not None and generation != browser_session.generation:
+        return
+    if lost:
+        lease = lease_of_attempt(session, job.tenant_id, job.id, attempt.id)
+        version = browser_session.storage_version
+        if (
+            generation is None
+            or lease is None
+            or lease.base_version != (None if version is None else int(version))
+        ):
+            return
+    mark_restore_failed(session, job.tenant_id, browser_session.id)
 
 
 def require_workflow_enabled(
@@ -847,7 +861,7 @@ def record_job_failed(
         lost.started_at = lost.started_at or started_at
         lost.metrics = _run_metrics(browser_launch_ms)
         if error_code == ERROR_SESSION_RESTORE_FAILED:
-            _flag_failed_restore(session, job, lost)
+            _flag_failed_restore(session, job, lost, lost=True)
         _record_late_report(
             session,
             lost,

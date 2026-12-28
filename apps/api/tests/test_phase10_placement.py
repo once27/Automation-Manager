@@ -21,6 +21,7 @@ from browserfleet_api.db.models import (
     JobAttempt,
     JobEvent,
     SessionLease,
+    SessionSnapshot,
     Tenant,
     Worker,
     WorkerPool,
@@ -566,7 +567,7 @@ def test_a_job_is_submitted_with_its_session(
     [
         ("no-scope", 403, "INSUFFICIENT_SCOPE"),
         ("off", 503, "SESSIONS_DISABLED"),
-        ("no-id", 422, "SESSION_REQUIRED"),
+        ("no-id", 422, "SESSION_ID_REQUIRED"),
         ("unknown", 422, "UNKNOWN_SESSION"),
         ("another-tenant", 422, "UNKNOWN_SESSION"),
         ("revoked", 409, "SESSION_UNAVAILABLE"),
@@ -647,3 +648,102 @@ def test_the_result_of_a_session_job_needs_result_read(
 
     assert (plain["result"], plain["result_withheld"]) == (None, True)
     assert (allowed["result"], allowed["result_withheld"]) == ({"a": 1}, False)
+
+
+# ------------------------------------------------------------- after a lost run
+
+
+def _lose(
+    factory: Factory, monkeypatch: pytest.MonkeyPatch, seed: Seed, job_id: UUID
+) -> UUID:
+    """End the granted run of the job as lost; its execution ID."""
+    granted, execution_id = _grant(factory, seed, job_id)
+    assert granted
+    attempt_id = _attempt(factory, job_id).id
+    monkeypatch.setattr(service, "an_api_has_been_alive", lambda _: True)  # pyright: ignore[reportUnknownArgumentType, reportUnknownLambdaType]
+    with factory.begin() as session:
+        session.get_one(JobAttempt, attempt_id).lease_expires_at = datetime.now(
+            UTC
+        ) - timedelta(seconds=1)
+    with factory.begin() as session:
+        assert service.record_run_lost(
+            session, tenant_id=seed.tenant_id, job_id=job_id, attempt_id=attempt_id
+        )
+    return execution_id
+
+
+def test_a_session_is_held_back_after_a_lost_run(
+    factory: Factory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its worker may be cut off and still be acting with the login."""
+    seed = _seed(factory)
+    first, second = _job(factory, seed), _job(factory, seed)
+    # Read while the session is free, so that only the check under the lock can
+    # stop it.
+    candidate, needs = _placement(factory, second)
+    assign(factory, first)
+    _lose(factory, monkeypatch, seed, first)
+
+    assert (
+        attempt_placement(factory, candidate, needs, seed.worker_id)
+        is Outcome.SESSION_BUSY
+    )
+    assert run_dispatch_pass(factory) == 0
+    waiting = _get_job(factory, second)
+    assert (waiting.status, waiting.scheduling_reason) == ("QUEUED", SESSION_IN_USE)
+
+    with factory.begin() as session:
+        session.execute(
+            text(
+                "UPDATE session_leases "
+                "SET released_at = released_at - interval '61 seconds'"
+            )
+        )
+    assert assign(factory, second) is Outcome.PLACED
+
+
+@pytest.mark.parametrize("since", ["nothing", "saved", "reset", "row-gone"])
+def test_a_late_report_flags_only_the_state_its_run_was_given(
+    factory: Factory, monkeypatch: pytest.MonkeyPatch, since: str
+) -> None:
+    seed = _seed(factory, storage_version="1")
+    job_id = _job(factory, seed)
+    assign(factory, job_id)
+    attempt_id = _attempt(factory, job_id).id
+    if since != "row-gone":
+        with factory.begin() as session:
+            session.add(
+                SessionSnapshot(
+                    tenant_id=seed.tenant_id,
+                    session_id=seed.session_id,
+                    generation=1,
+                    version=2,
+                    object_key=f"sessions/{uuid4()}",
+                    key_id="k1",
+                    wrapped_key=b"x",
+                    attempt_id=attempt_id,
+                )
+            )
+    ids = _ids(factory, seed, job_id)
+    execution_id = _lose(factory, monkeypatch, seed, job_id)
+    if since == "saved":
+        _change_session(factory, seed.session_id, storage_version="2")
+    elif since == "reset":
+        # And saved again: versions start again, the generation does not.
+        _change_session(factory, seed.session_id, generation=2)
+
+    with factory.begin() as session:
+        service.record_job_failed(
+            session,
+            **ids,
+            execution_id=execution_id,
+            started_at=None,
+            finished_at=datetime.now(UTC),
+            error_code="SESSION_RESTORE_FAILED",
+            error_message="failed",
+            workflow_started=False,
+        )
+
+    assert _attempt(factory, job_id).status == "FAILED"
+    flagged = _session_row(factory, seed.session_id).restore_failed_at is not None
+    assert flagged == (since == "nothing")

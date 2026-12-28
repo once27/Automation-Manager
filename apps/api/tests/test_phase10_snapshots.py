@@ -26,9 +26,10 @@ from browserfleet_api.db.models import (
     SessionSnapshot,
 )
 from browserfleet_api.jobs.service import GrantDecision
+from browserfleet_api.main import check_session_keys
 from browserfleet_api.sessions import cleanup, leases
 from browserfleet_api.sessions.crypto import associated_data, open_sealed, seal
-from browserfleet_api.sessions.keys import KeyringFile
+from browserfleet_api.sessions.keys import KeyringFile, SessionKeyError
 from browserfleet_api.sessions.snapshots import (
     GrantMaterial,
     check_upload,
@@ -391,3 +392,79 @@ def test_the_grant_is_written_to_the_message_and_to_no_log(
     assert refused["granted"] is False and "session" not in refused
     assert refused["lease_expires_at"] is None
     assert key not in caplog.text and key not in repr(material)
+
+
+def test_a_data_key_that_does_not_open_refuses_the_run_and_flags_nothing(
+    started: Started, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A key file made again under the same ID is the server's fault."""
+    _saved_once(started)
+    check_session_keys(started.factory, KEYS)
+    later = _next_run(started)
+    other = KeyringFile("k1", {"k1": bytes(32)})
+
+    given = session_grant(
+        later.factory,
+        later.store,
+        other,
+        tenant_id=later.run.tenant_id,
+        worker_id=later.run.worker_id,
+        job_id=later.run.job_id,
+        dispatch_id=later.run.dispatch_id,
+        lease_id=later.run.lease_id,
+    )
+
+    assert not given.run and given.grant is None
+    assert "cannot be opened" in caplog.text
+    assert later.session().restore_failed_at is None
+    assert [item.status for item in later.snapshots()] == ["current"]
+    with pytest.raises(SessionKeyError, match="k1"):
+        check_session_keys(later.factory, other)
+
+
+def test_one_item_that_fails_does_not_stop_the_clean_up(
+    started: Started, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _saved_once(started)
+    other = _start(started.factory, started.store)
+    _saved_once(other)
+    with started.factory.begin() as session:
+        session.execute(
+            update(BrowserSession).values(expires_at=datetime.now(UTC))
+        )
+    real = cleanup.record
+
+    def record(*args: Any, **values: Any) -> None:
+        if values["target_id"] == started.session_id:
+            raise RuntimeError("unexpected")
+        real(*args, **values)
+
+    monkeypatch.setattr(cleanup, "record", record)
+    started.clean_up()
+
+    assert started.session().status == "available"
+    assert other.session().status == "expired"
+
+    # And the same when an object is deleted.
+    monkeypatch.setattr(cleanup, "record", real)
+    started.clean_up()
+    with started.factory.begin() as session:
+        session.execute(
+            update(SessionSnapshot).values(
+                created_at=datetime.now(UTC) - timedelta(hours=3)
+            )
+        )
+    stuck = next(
+        item for item in started.snapshots() if item.session_id == started.session_id
+    )
+    delete = started.store.delete
+
+    def delete_one(key: str) -> None:
+        if key == stuck.object_key:
+            raise RuntimeError("unexpected")
+        delete(key)
+
+    monkeypatch.setattr(started.store, "delete", delete_one)
+    started.clean_up()
+
+    assert [item.id for item in started.snapshots()] == [stuck.id]

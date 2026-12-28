@@ -623,7 +623,7 @@ def _session_of_submission(
     if session_id is None:
         raise APIError(
             status_code=422,
-            code="SESSION_REQUIRED",
+            code="SESSION_ID_REQUIRED",
             message="execution.session.session_id is required for a persistent session.",
         )
     found = session.scalar(

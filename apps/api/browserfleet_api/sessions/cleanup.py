@@ -11,7 +11,8 @@ lock while it talks to storage.
 
 import logging
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from itertools import batched
 from uuid import UUID
@@ -57,6 +58,21 @@ DISCARDED_KEPT_FOR = timedelta(hours=2)
 UNKNOWN_UPLOAD_KEPT_FOR = timedelta(hours=24)
 
 _PAGE = 100
+# What says that storage cannot be used at all: it ends the deleting.
+_STORAGE_GONE = (BucketMissingError, StorageUnavailableError)
+
+
+@contextmanager
+def _one(
+    what: str, item: object, *, ends_pass: tuple[type[Exception], ...] = ()
+) -> Generator[None]:
+    """One item's work: what fails there must not keep the others from theirs."""
+    try:
+        yield
+    except ends_pass:
+        raise
+    except Exception:
+        logger.exception("session clean-up could not %s %s; going on", what, item)
 
 
 class SessionCleanUp:
@@ -124,14 +140,15 @@ class SessionCleanUp:
         for tenant_id, job_id in waiting:
             if self._stopping():
                 return
-            check_upload(
-                self._session_factory,
-                self._store,
-                self._keys,
-                tenant_id=tenant_id,
-                job_id=job_id,
-                stopping=self._stopping,
-            )
+            with _one("check the upload of job", job_id):
+                check_upload(
+                    self._session_factory,
+                    self._store,
+                    self._keys,
+                    tenant_id=tenant_id,
+                    job_id=job_id,
+                    stopping=self._stopping,
+                )
 
     def _refuse_overdue(self) -> None:
         with self._session_factory() as session:
@@ -142,7 +159,10 @@ class SessionCleanUp:
         for tenant_id, job_id, attempt_id, session_id in overdue:
             if attempt_id is None or self._stopping():
                 continue
-            with self._session_factory.begin() as session:
+            with (
+                _one("end the overdue save of session", session_id),
+                self._session_factory.begin() as session,
+            ):
                 ended = end_lease(
                     session,
                     tenant_id=tenant_id,
@@ -150,13 +170,13 @@ class SessionCleanUp:
                     attempt_id=attempt_id,
                     outcome=LeaseOutcome.REFUSED,
                 )
-            if ended:
-                logger.warning(
-                    "the upload of session %s by job %s was not accepted in time; "
-                    "its last state stays",
-                    session_id,
-                    job_id,
-                )
+                if ended:
+                    logger.warning(
+                        "the upload of session %s by job %s was not accepted in "
+                        "time; its last state stays",
+                        session_id,
+                        job_id,
+                    )
 
     def _expire_sessions(self) -> None:
         idle_ends = func.coalesce(
@@ -182,7 +202,10 @@ class SessionCleanUp:
         for tenant_id, session_id in due:
             if self._stopping():
                 return
-            with self._session_factory.begin() as session:
+            with (
+                _one("expire session", session_id),
+                self._session_factory.begin() as session,
+            ):
                 browser_session = lock_session(session, tenant_id, session_id)
                 now = session.scalars(select(func.clock_timestamp())).one()
                 # Again: it may have been taken or revoked meanwhile.
@@ -244,7 +267,10 @@ class SessionCleanUp:
         for tenant_id, session_id in found:
             if self._stopping():
                 return
-            with self._session_factory.begin() as session:
+            with (
+                _one("destroy the unusable keys of session", session_id),
+                self._session_factory.begin() as session,
+            ):
                 lock_session(session, tenant_id, session_id)
                 # Read again under the lock, which every change of a snapshot takes.
                 for snapshot in session.scalars(
@@ -288,17 +314,18 @@ class SessionCleanUp:
             for tenant_id, snapshot_id, object_key, _ in page:
                 if self._stopping():
                     return
-                # The objects first: the row is what says where they are.
-                if not self._delete_objects(object_key):
-                    continue
-                with self._session_factory.begin() as session:
-                    session.execute(
-                        delete(SessionSnapshot).where(
-                            SessionSnapshot.tenant_id == tenant_id,
-                            SessionSnapshot.id == snapshot_id,
-                            SessionSnapshot.status == "discarded",
+                with _one("delete snapshot", snapshot_id, ends_pass=_STORAGE_GONE):
+                    # The objects first: the row is what says where they are.
+                    if not self._delete_objects(object_key):
+                        continue
+                    with self._session_factory.begin() as session:
+                        session.execute(
+                            delete(SessionSnapshot).where(
+                                SessionSnapshot.tenant_id == tenant_id,
+                                SessionSnapshot.id == snapshot_id,
+                                SessionSnapshot.status == "discarded",
+                            )
                         )
-                    )
             if len(page) < _PAGE:
                 return
             cursor = (page[-1][3], page[-1][1])
@@ -346,21 +373,23 @@ class SessionCleanUp:
             if self._stopping():
                 return
             found = status.get((tenant_id, snapshot_id))
-            if found == "current":
-                self._delete_object(upload.key)
-            elif (
-                found is None
-                # Another installation, or worktree, may share the bucket.
-                and (tenant_id, session_id) in ours
-                and datetime.now(UTC) - upload.last_modified > UNKNOWN_UPLOAD_KEPT_FOR
-            ):
-                self._delete_objects(
-                    session_object_key(
-                        tenant_id=tenant_id,
-                        session_id=session_id,
-                        snapshot_id=snapshot_id,
+            with _one("delete an upload of session", session_id, ends_pass=_STORAGE_GONE):
+                if found == "current":
+                    self._delete_object(upload.key)
+                elif (
+                    found is None
+                    # Another installation, or worktree, may share the bucket.
+                    and (tenant_id, session_id) in ours
+                    and datetime.now(UTC) - upload.last_modified
+                    > UNKNOWN_UPLOAD_KEPT_FOR
+                ):
+                    self._delete_objects(
+                        session_object_key(
+                            tenant_id=tenant_id,
+                            session_id=session_id,
+                            snapshot_id=snapshot_id,
+                        )
                     )
-                )
 
     def _delete_objects(self, object_key: str) -> bool:
         """The kept copy, then the upload, which is what lets a later pass find it."""

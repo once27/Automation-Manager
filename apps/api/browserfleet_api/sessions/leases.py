@@ -16,7 +16,7 @@ from enum import StrEnum
 from typing import Literal
 from uuid import UUID
 
-from sqlalchemy import and_, exists, func, select
+from sqlalchemy import and_, exists, func, or_, select
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import InstrumentedAttribute
 from sqlalchemy.sql.elements import ColumnElement
@@ -27,6 +27,9 @@ from browserfleet_api.workers.protocol import SessionStateReport
 
 # How long a lease is held after ``job.completed`` for the upload to be checked.
 SAVE_HOLD = timedelta(minutes=5)
+# How long a session is held back after a lost run. Its worker may be cut off and not
+# yet have ended the browser that acts with the login.
+LOSS_HOLD = timedelta(seconds=60)
 
 SessionRefusal = Literal["revoked", "expired", "restore_failed"]
 
@@ -105,6 +108,33 @@ def active_lease_exists(
     )
 
 
+def session_taken(
+    tenant_id: InstrumentedAttribute[UUID] | UUID,
+    session_id: InstrumentedAttribute[UUID | None] | UUID,
+) -> ColumnElement[bool]:
+    """Whether no run may begin with the session yet: one has it, or one that was
+    lost less than ``LOSS_HOLD`` ago had it."""
+    return exists().where(
+        and_(
+            SessionLease.tenant_id == tenant_id,
+            SessionLease.session_id == session_id,
+            or_(
+                SessionLease.status == "active",
+                and_(
+                    SessionLease.status == "expired",
+                    SessionLease.outcome == LeaseOutcome.LOST.value,
+                    SessionLease.released_at > func.clock_timestamp() - LOSS_HOLD,
+                ),
+            ),
+        )
+    )
+
+
+def is_session_taken(session: Session, tenant_id: UUID, session_id: UUID) -> bool:
+    """``session_taken``, asked of one session with its row held."""
+    return bool(session.scalar(select(session_taken(tenant_id, session_id))))
+
+
 def active_lease(
     session: Session, tenant_id: UUID, session_id: UUID
 ) -> SessionLease | None:
@@ -142,12 +172,12 @@ def take_lease(
     attempt_id: UUID,
     expires_at: datetime,
 ) -> SessionLease | None:
-    """The lease of a new attempt, or None while the session is in use.
+    """The lease of a new attempt, or None while the session is taken.
 
     ``browser_session`` must come from ``lock_session`` in this transaction. Whether
     it may be used at all is the caller's question (``unusable_reason``).
     """
-    if active_lease(session, browser_session.tenant_id, browser_session.id):
+    if is_session_taken(session, browser_session.tenant_id, browser_session.id):
         return None
     version = browser_session.storage_version
     lease = SessionLease(

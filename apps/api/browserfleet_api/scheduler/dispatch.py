@@ -93,9 +93,10 @@ from browserfleet_api.scheduler.eligibility import (
     view_of,
 )
 from browserfleet_api.sessions.leases import (
-    active_lease,
     active_lease_exists,
+    is_session_taken,
     lock_session,
+    session_taken,
     take_lease,
 )
 from browserfleet_api.structured_logs import log_context
@@ -344,7 +345,7 @@ def _candidate_query(cut: int) -> Select[Any]:
             WorkflowFamily.enabled.is_(True),
             or_(
                 Job.session_id.is_(None),
-                ~active_lease_exists(Job.tenant_id, Job.session_id),
+                ~session_taken(Job.tenant_id, Job.session_id),
             ),
         )
         .order_by(Job.priority.desc(), Job.created_at, Job.id)
@@ -631,7 +632,7 @@ def _place_locked(
         if session_refusal(session, browser_session, database_clock(session)):
             fail_unusable_session(session, job=claimed)
             return Outcome.FAILED
-        if active_lease(session, candidate.tenant_id, candidate.session_id):
+        if is_session_taken(session, candidate.tenant_id, candidate.session_id):
             return Outcome.SESSION_BUSY
     # Before the worker: waiting here with its row held would stop its heartbeats.
     if _tenant_is_full(session, candidate.tenant_id):
@@ -818,7 +819,8 @@ def _mark_disabled_workflows(session_factory: sessionmaker[Session]) -> None:
 
 
 def _mark_sessions_in_use(session_factory: sessionmaker[Session]) -> None:
-    """Show ``SESSION_IN_USE`` on queued jobs whose session another run has.
+    """Show ``SESSION_IN_USE`` on queued jobs whose session is taken: another run has
+    it, or a lost one had it moments ago.
 
     Those are not scanned for placement, so they do not use up their tenant's part.
     """
@@ -847,7 +849,7 @@ def _mark_sessions_in_use(session_factory: sessionmaker[Session]) -> None:
                     or_(Job.deadline_at.is_(None), Job.deadline_at > func.now()),
                     Workflow.enabled.is_(True),
                     WorkflowFamily.enabled.is_(True),
-                    active_lease_exists(Job.tenant_id, Job.session_id),
+                    session_taken(Job.tenant_id, Job.session_id),
                 )
                 .limit(CANDIDATE_LIMIT)
             )

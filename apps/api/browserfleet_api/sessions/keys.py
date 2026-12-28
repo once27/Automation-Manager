@@ -27,6 +27,7 @@ from browserfleet_api.sessions.crypto import (
     NONCE_BYTES,
     TAG_BYTES,
     SealError,
+    associated_data,
     cipher,
 )
 
@@ -166,3 +167,35 @@ def unknown_key_ids(session: Session, provider: KeyProvider) -> list[str]:
         .distinct()
     )
     return sorted(key_id for key_id in stored if not provider.has(key_id))
+
+
+def unopenable_key_ids(session: Session, provider: KeyProvider) -> list[str]:
+    """Key IDs that ``provider`` has and that do not open what was wrapped with them.
+
+    A key file that was made again under the same ID is one. One stored data key is
+    tried for each ID, the oldest. For the same check as ``unknown_key_ids``.
+    """
+    samples = session.scalars(
+        select(SessionSnapshot)
+        .where(SessionSnapshot.wrapped_key.is_not(None))
+        .distinct(SessionSnapshot.key_id)
+        .order_by(SessionSnapshot.key_id, SessionSnapshot.created_at)
+    )
+    wrong: list[str] = []
+    for snapshot in samples:
+        if snapshot.wrapped_key is None or not provider.has(snapshot.key_id):
+            continue
+        try:
+            provider.unwrap(
+                snapshot.key_id,
+                snapshot.wrapped_key,
+                associated_data(
+                    tenant_id=snapshot.tenant_id,
+                    session_id=snapshot.session_id,
+                    generation=snapshot.generation,
+                    version=snapshot.version,
+                ),
+            )
+        except SealError:
+            wrong.append(snapshot.key_id)
+    return wrong

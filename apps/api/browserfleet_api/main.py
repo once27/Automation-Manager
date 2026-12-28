@@ -53,6 +53,7 @@ from browserfleet_api.sessions.keys import (
     SessionKeyError,
     load_key_provider,
     unknown_key_ids,
+    unopenable_key_ids,
 )
 from browserfleet_api.sessions.router import router as sessions_router
 from browserfleet_api.tenant_settings_router import router as tenant_settings_router
@@ -95,14 +96,20 @@ async def run_lease_sweep(
 def check_session_keys(
     session_factory: sessionmaker[Session], provider: KeyProvider
 ) -> None:
-    """Refuse to start without a key that stored data keys were wrapped with."""
+    """Refuse to start without the keys that stored data keys were wrapped with."""
     with session_factory() as session:
         missing = unknown_key_ids(session, provider)
+        wrong = unopenable_key_ids(session, provider)
     if missing:
         # Key IDs are names, not secrets.
         raise SessionKeyError(
             "the session key file lacks keys that stored sessions need: "
             + ", ".join(missing)
+        )
+    if wrong:
+        raise SessionKeyError(
+            "the session key file has other keys than stored sessions were saved "
+            "with, under the IDs: " + ", ".join(wrong)
         )
 
 

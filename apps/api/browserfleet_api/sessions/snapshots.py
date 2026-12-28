@@ -80,9 +80,11 @@ _SEALED_RULES = KindRules(
 class GrantMaterial:
     """What the answer to ``job.accepted`` adds for a persistent run.
 
-    ``run`` false: the run must not begin. ``grant`` is None for a job without a
-    session, and for a state that cannot be opened: the worker then fails the run with
-    ``SESSION_RESTORE_FAILED``, which flags the session for a reset.
+    ``run`` false: the run must not begin, and its attempt is to be ended as never
+    started. A state whose data key does not open is one such case: most likely the
+    key file is the wrong one, which is this server's fault, so the session is not
+    flagged and its state stays. ``grant`` is None then, and for a job without a
+    session.
     """
 
     run: bool = True
@@ -171,8 +173,12 @@ def session_grant(
     except SessionKeyError:
         return refused("a master key is not in this process's key file")
     except SealError:
-        logger.error("the data key of session %s cannot be opened", session_id)
-        return NO_SESSION
+        logger.error(
+            "the data key of session %s cannot be opened: is the key file the one "
+            "it was saved with?",
+            session_id,
+        )
+        return _REFUSED
     if prepared is None:
         return refused("it was revoked, has expired or is no longer this run's")
 

@@ -137,6 +137,8 @@ WORKER_IDLE_TIMEOUT_SECONDS: float = WORKER_LEASE_DURATION_SECONDS
 WORKER_HEARTBEAT_LIMIT_SECONDS: float = WORKER_LEASE_DURATION_SECONDS
 # For an answer that is not sent by the socket's own handler.
 _ANSWER_TIMEOUT_SECONDS = 10.0
+# Stored on the attempt of a granted run that could not be given its session.
+SESSION_NOT_GIVEN = "The server could not give the run its browser session."
 
 logger = logging.getLogger(__name__)
 
@@ -713,6 +715,20 @@ async def connect_worker(websocket: WebSocket) -> None:
                             job_id=payload.job_id,
                             dispatch_id=payload.dispatch_id,
                             lease_id=payload.lease_id,
+                        )
+                    if not material.run:
+                        # The grant made the run RUNNING: put it back, or it would
+                        # end as a run that was lost.
+                        heartbeat_due += await _apply_report(
+                            record_worker_job_rejected,
+                            session_factory,
+                            principal,
+                            JobRejectedPayload(
+                                job_id=payload.job_id,
+                                dispatch_id=payload.dispatch_id,
+                                lease_id=payload.lease_id,
+                                reason=SESSION_NOT_GIVEN,
+                            ),
                         )
                     await _send_lease_answer(
                         websocket, principal.worker_id, payload, decision, material
