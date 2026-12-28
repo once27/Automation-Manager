@@ -155,6 +155,20 @@ def test_a_changed_or_foreign_blob_is_refused() -> None:
         ),
         ("too_large", gzip.compress(bytes(snapshots.MAX_STATE_BYTES + 1))),
     ],
+    # Named by hand: gzip puts the time into the bytes, and every xdist worker
+    # has to collect the same names.
+    ids=[
+        "not-gzip",
+        "not-json",
+        "not-utf8",
+        "not-an-object",
+        "too-deep",
+        "cut-short",
+        "trailing-bytes",
+        "unknown-format",
+        "empty-state",
+        "too-large",
+    ],
 )
 def test_bad_content_is_refused_without_quoting_it(
     reason: str, plaintext: bytes
