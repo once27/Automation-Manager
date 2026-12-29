@@ -239,7 +239,7 @@ function Assert-SafeFolders {
             (Join-Path $InstallRoot 'python'))) {
         Assert-NoLink $path
     }
-    foreach ($name in @('', 'config', 'logs', 'temp', 'check-temp')) {
+    foreach ($name in @('', 'config', 'logs', 'temp', 'check-temp', 'secrets')) {
         $folder = if ($name) { Join-Path $DataRoot $name } else { $DataRoot }
         Assert-NoLink $folder
         if (Test-Path -LiteralPath $folder) {
@@ -282,7 +282,7 @@ function Initialize-DataFolders {
         [void][IO.Directory]::CreateDirectory($DataRoot, $security)
     }
     Invoke-Native 'icacls.exe' @($DataRoot, '/inheritance:r', '/grant:r', '*S-1-5-32-544:(OI)(CI)F', '*S-1-5-18:(OI)(CI)F', '/q')
-    foreach ($name in @('config', 'logs', 'temp')) {
+    foreach ($name in @('config', 'logs', 'temp', 'secrets')) {
         $folder = Join-Path $DataRoot $name
         if (-not (Test-Path -LiteralPath $folder)) {
             New-Item -ItemType Directory $folder | Out-Null
@@ -292,7 +292,7 @@ function Initialize-DataFolders {
     Assert-SafeFolders
     # The check service's too: a killed installer can leave its entry.
     $allowed = @($ServiceSids) + (Get-ServiceSid $ServiceName) + (Get-ServiceSid $CheckName)
-    foreach ($name in @('', 'config', 'logs', 'temp')) {
+    foreach ($name in @('', 'config', 'logs', 'temp', 'secrets')) {
         $folder = if ($name) { Join-Path $DataRoot $name } else { $DataRoot }
         Reset-FolderAccess $folder $allowed
     }
@@ -308,6 +308,23 @@ function Protect-File([string]$Path) {
 function Protect-ConfigFile {
     $config = Join-Path $DataRoot 'config\worker.json'
     if (Test-Path -LiteralPath $config) { Protect-File $config }
+}
+
+# The secrets that jobs name and only this machine holds (job_secrets.py). The worker
+# reads them, and only administrators write them.
+function Get-SecretsFolder { return Join-Path $DataRoot 'secrets' }
+
+# The worker reads secrets.json when it starts, so there is one, with no secrets. A file
+# that was moved in keeps its old permissions, so each one gets the folder's.
+function Initialize-SecretsFolder {
+    $folder = Get-SecretsFolder
+    if (-not (Test-Path -LiteralPath $folder)) { return }
+    $rules = Join-Path $folder 'secrets.json'
+    Assert-NoLink $rules
+    if (-not (Test-Path -LiteralPath $rules)) { Write-Utf8 $rules '{"version": 1, "secrets": {}}' }
+    foreach ($file in @(Get-ChildItem -LiteralPath $folder -File -Force)) {
+        if (-not (Test-Link $file.FullName)) { Protect-File $file.FullName }
+    }
 }
 
 # Not icacls /remove: it refuses the SID of a service that is not registered.
@@ -877,6 +894,7 @@ function Get-ProxyEnvironment([hashtable]$Setting, [switch]$BrowserOnly) {
 
 function Get-WorkerEnvironment([hashtable]$Setting) {
     $environment = $ExtraEnvironment.Clone()
+    $environment['BROWSERFLEET_SECRETS_DIR'] = Get-SecretsFolder
     foreach ($pair in (Get-ProxyEnvironment $Setting).GetEnumerator()) { $environment[$pair.Key] = $pair.Value }
     return $environment
 }
@@ -1172,6 +1190,7 @@ function Grant-WorkerAccess {
     Grant-Folder (Join-Path $DataRoot 'config') $sid 'RX'
     Grant-Folder (Join-Path $DataRoot 'logs') $sid 'M'
     Grant-Folder (Join-Path $DataRoot 'temp') $sid 'M'
+    Grant-Folder (Get-SecretsFolder) $sid 'RX'
 }
 
 # ---- profiles of the virtual accounts
@@ -1346,6 +1365,11 @@ function Test-BlockCheck([string]$Id) {
     return (Read-Shared (Join-Path (Get-ReleasePath $Id) 'workers\windows\check.py')).Contains('"--all"')
 }
 
+# Whether a release's check.py can look at the secrets folder.
+function Test-SecretsCheck([string]$Id) {
+    return (Read-Shared (Join-Path (Get-ReleasePath $Id) 'workers\windows\check.py')).Contains('"--secrets"')
+}
+
 # Whether check.py --all printed that all passed, last, and no failure anywhere. Output
 # that was cut off did not pass.
 function Test-CheckOutput([string]$Said) {
@@ -1436,6 +1460,11 @@ function Test-Release([string]$Id, [hashtable]$Setting) {
         if (Test-Path -LiteralPath $config) {
             Invoke-Native (Get-ReleasePython $Id) @('-I', '-S', '-B', '-X', 'utf8',
                 (Join-Path (Get-ReleasePath $Id) 'workers\windows\check.py'), '--config', $config)
+        }
+        $secrets = Get-SecretsFolder
+        if ((Test-Path -LiteralPath (Join-Path $secrets 'secrets.json')) -and (Test-SecretsCheck $Id)) {
+            Invoke-Native (Get-ReleasePython $Id) @('-I', '-S', '-B', '-X', 'utf8',
+                (Join-Path (Get-ReleasePath $Id) 'workers\windows\check.py'), '--secrets', $secrets)
         }
         Invoke-CheckService $Id $Setting
     } catch {
@@ -1693,6 +1722,7 @@ function Install-Worker([hashtable]$Asked) {
     Initialize-DataFolders
     New-Item -ItemType Directory -Force $InstallRoot | Out-Null
     Protect-ConfigFile
+    Initialize-SecretsFolder
     # Before the long build.
     $settings = Get-ProxyPlan $Asked
     Assert-NoOtherProxy $settings.Now
@@ -1710,6 +1740,7 @@ function Test-Worker {
     Assert-FirewallUsable
     Initialize-DataFolders
     Protect-ConfigFile
+    Initialize-SecretsFolder
     # With what the worker has, which is not the stored one after a run that was cut off.
     $applied = Get-AppliedProxy
     Assert-NoOtherProxy $applied -WarnOnly
@@ -1733,6 +1764,7 @@ function Restore-Worker {
     Assert-That (Test-BlockCheck $previous) "release $previous is from before the check of the firewall rules, so it cannot be shown to keep job pages off cloud metadata services. Nothing was changed. Install a newer release instead."
     Initialize-DataFolders
     Protect-ConfigFile
+    Initialize-SecretsFolder
     $settings = Get-ProxyPlan
     Assert-NoOtherProxy $settings.Now
     Show-ProxyUse $settings.Now "stored in $(Get-ProxyFile)"
@@ -1754,7 +1786,7 @@ function Uninstall-Worker {
         Add-ProfileLeftovers $name
         Remove-EventSource $name
         $sid = Get-ServiceSid $name
-        foreach ($folder in @('', 'config', 'logs')) {
+        foreach ($folder in @('', 'config', 'logs', 'secrets')) {
             $path = Join-Path $DataRoot $folder
             if (Test-Path -LiteralPath $path) { Remove-Access $path $sid }
         }
@@ -1765,7 +1797,7 @@ function Uninstall-Worker {
     # Last, and found by name: also after a run that removed the folders and not these.
     Invoke-Cleanup @({ Remove-OrphanFirewallRules })
     $proxyKept = if (Test-Path -LiteralPath (Get-ProxyFile)) { ", the proxy setting in $(Get-ProxyFile), which the next install uses" }
-    Write-Host "removed. Kept: $DataRoot\config (it holds the credential) and $DataRoot\logs$proxyKept"
+    Write-Host "removed. Kept: $DataRoot\config (it holds the credential), $(Get-SecretsFolder) (the secrets of jobs) and $DataRoot\logs$proxyKept"
 }
 
 # Returns the exit code. $Options holds the proxy options, as they were given.

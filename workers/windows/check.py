@@ -2,6 +2,7 @@
 
 check.py                   open Chromium headless, and read that it is sandboxed
 check.py --config <path>   the worker must accept this worker.json
+check.py --secrets <path>  the worker must accept this secrets folder
 check.py --blocked         Chromium must be refused the link-local addresses, by
                            the firewall rules of install.ps1. With no route to one
                            of the two, the refusal of the other proves the rules
@@ -14,7 +15,7 @@ check.py --all --headed    the same, and for a headed worker: that this account 
 
 install_headed.ps1 runs the last one as the worker's user, in that user's session.
 install.ps1 runs --all under a temporary service account, as the worker will run,
-and --config as administrator. Each prints "ok:" or "FAILED:" lines and exits 0 or 1.
+and --config and --secrets as administrator. Each prints "ok:" or "FAILED:" lines and exits 0 or 1.
 It runs with the interpreter's -I -S, as launch.py does, and takes its imports from the
 release it is in.
 """
@@ -312,6 +313,22 @@ def check_config(path: Path) -> bool:
     return True
 
 
+def check_secrets(path: Path) -> bool:
+    """The rules, as the worker reads them. Not whether its account can read the
+    files: this runs as administrator."""
+    from browserfleet_worker.job_secrets import SecretFolder, SecretFolderError
+
+    try:
+        folder = SecretFolder(path)
+    except SecretFolderError as error:
+        print(f"FAILED: {error}", flush=True)
+        return False
+    for warning in folder.warnings():
+        print(f"WARNING: {warning}", flush=True)
+    print(f"ok: the secrets folder loads ({len(folder.names)} secrets)", flush=True)
+    return True
+
+
 def run_with_adapter(
     check: Callable[[BrowserEnvironment], Coroutine[Any, Any, bool]], what: str
 ) -> int:
@@ -361,10 +378,12 @@ def main(arguments: list[str]) -> int:
         return _check_all(headed=True, any_account=len(arguments) == 3)
     if len(arguments) == 2 and arguments[0] == "--config":
         return 0 if check_config(Path(arguments[1])) else 1
+    if len(arguments) == 2 and arguments[0] == "--secrets":
+        return 0 if check_secrets(Path(arguments[1])) else 1
     # Anything else must not pass for a check that was asked for and not made.
     print(
         "FAILED: usage: check.py [--blocked | --all [--headed [--any-account]] | "
-        "--config <path>]",
+        "--config <path> | --secrets <path>]",
         flush=True,
     )
     return 1

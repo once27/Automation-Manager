@@ -362,6 +362,33 @@ $definition = New-Definition 'C:\\py.exe' $SourceRoot $DataRoot @{}
     ]
 
 
+def test_the_worker_is_given_a_secrets_folder_with_rules(tmp_path: Path) -> None:
+    said = _run(
+        tmp_path,
+        """
+function Protect-File($Path) { "protected=$(Split-Path -Leaf $Path)" }
+$folder = Get-SecretsFolder
+Initialize-SecretsFolder  # nothing without the folder
+"made=$(Test-Path $folder)"
+New-Item -ItemType Directory -Force $folder | Out-Null
+Write-Utf8 (Join-Path $folder 'portal') 'made-up-value'
+Initialize-SecretsFolder
+"rules=$([IO.File]::ReadAllText((Join-Path $folder 'secrets.json')))"
+Write-Utf8 (Join-Path $folder 'secrets.json') 'of the operator'
+Initialize-SecretsFolder
+"kept=$([IO.File]::ReadAllText((Join-Path $folder 'secrets.json')))"
+"given=$((Get-WorkerEnvironment (New-ProxySetting))['BROWSERFLEET_SECRETS_DIR'])"
+""",
+    )
+
+    lines = said.split("\n")
+    assert "made=False" in said
+    assert 'rules={"version": 1, "secrets": {}}' in lines
+    assert "kept=of the operator" in lines
+    assert "protected=portal" in lines and "protected=secrets.json" in lines
+    assert f"given={tmp_path / 'data' / 'secrets'}" in lines
+
+
 def test_registration_settings_come_from_the_definition(tmp_path: Path) -> None:
     commands = _json(
         tmp_path,
@@ -551,7 +578,9 @@ Remove-Tree $tree
     assert found == {"kept": True, "tree": False}
 
 
-@pytest.mark.parametrize("planted", ["config", "logs", "temp", "check-temp", ""])
+@pytest.mark.parametrize(
+    "planted", ["config", "logs", "temp", "check-temp", "secrets", ""]
+)
 def test_a_junction_where_a_folder_belongs_is_refused(
     tmp_path: Path, planted: str
 ) -> None:

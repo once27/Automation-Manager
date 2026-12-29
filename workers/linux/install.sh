@@ -29,6 +29,8 @@ export DEBIAN_FRONTEND=noninteractive
 UV_VERSION=0.13.7
 PREFIX=/opt/browserfleet
 CONFIG=/etc/browserfleet/worker.json
+# The unit names it too.
+SECRETS=/etc/browserfleet/secrets
 SERVICE=browserfleet-worker.service
 UNIT=/etc/systemd/system/$SERVICE
 # The operator's own copy of private-networks.conf, if there is one. Only ever read.
@@ -131,6 +133,27 @@ if browsers != ["chromium"]:
         + " must be [\"chromium\"]: only Chromium is installed"
     )
 ' "$CONFIG"
+}
+
+# The folder of the secrets that jobs name (job_secrets.py): root changes it, the
+# service reads it through its group. Inside the unit /etc is read-only, and the worker
+# leaves the modes on a read-only mount out of its own checks, so they are set here.
+# The setgid bit gives a new file the group. A link or a mount is the operator's.
+prepare_secrets() {
+    # Without the group there is nothing to give it to: only a test gets here so.
+    getent group "$SERVICE_USER" >/dev/null 2>&1 || return 0
+    if [ -L "$SECRETS" ] || mountpoint -q "$SECRETS"; then
+        echo "note: $SECRETS is a link or a mount: its owners and modes are left as they are"
+        return 0
+    fi
+    mkdir -p "$SECRETS"
+    chmod a+x "${SECRETS%/*}"
+    [ -e "$SECRETS/secrets.json" ] || [ -L "$SECRETS/secrets.json" ] ||
+        printf '{"version": 1, "secrets": {}}\n' >"$SECRETS/secrets.json"
+    chown "root:$SERVICE_USER" "$SECRETS"
+    chmod 2750 "$SECRETS"
+    find "$SECRETS" -maxdepth 1 -type f \
+        -exec chown "root:$SERVICE_USER" {} + -exec chmod 640 {} +
 }
 
 # Run check.py from a release in a one-off unit: the service file's hardening, with
@@ -301,7 +324,7 @@ verify_release() {
             "$release/workers/linux/check.py" --config "$CONFIG" ||
             fail "this release cannot start with $CONFIG. $UNCHANGED"
     fi
-    run_check "$release" || fail "the browser check failed. If it says" \
+    run_check "$release" || fail "the browser or secrets folder check failed. If it says" \
         "\"Chromium sandboxing failed\", the AppArmor profile $PROFILE is not in" \
         "effect: sudo apparmor_parser -r $PROFILE. $UNCHANGED"
     check_blocked "$release" || fail "systemd does not keep this service off the" \
@@ -483,6 +506,7 @@ do_install() {
         useradd --system --user-group --no-create-home --home-dir /nonexistent \
             --shell /usr/sbin/nologin "$SERVICE_USER"
     fi
+    prepare_secrets
 
     local staging="$PREFIX/releases/.staging" path version release
     install -d -m 755 "$PREFIX" "$PREFIX/releases"
@@ -532,6 +556,7 @@ do_install() {
 do_check() {
     [ -e "$PREFIX/current" ] || fail "nothing is installed"
     check_config
+    prepare_secrets
     verify_release "$(readlink -f "$PREFIX/current")"
 }
 
@@ -542,6 +567,7 @@ do_rollback() {
     previous="$(readlink "$PREFIX/previous")"
     release="$PREFIX/$previous"
     [ -e "$release/.complete" ] || fail "$release is incomplete"
+    prepare_secrets
     verify_release "$release"
     switch_to "$previous" false
     echo "rolled back to $previous"
@@ -558,10 +584,14 @@ do_uninstall() {
         rm -f "$PROFILE"
     fi
     rm -rf "$PREFIX"
+    # Or a later group with the same number could read the secrets.
+    if [ -d "$SECRETS" ] && [ ! -L "$SECRETS" ] && ! mountpoint -q "$SECRETS"; then
+        chgrp -R root "$SECRETS"
+    fi
     if id -u "$SERVICE_USER" >/dev/null 2>&1; then
         userdel "$SERVICE_USER"
     fi
-    echo "removed. Kept: /etc/browserfleet (it holds the credential) and any drop-ins" \
+    echo "removed. Kept: /etc/browserfleet (it holds the credential and the secrets) and any drop-ins" \
         "in $UNIT.d (and in ${UNIT%/*}/$MOUNT.d)"
 }
 

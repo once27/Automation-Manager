@@ -221,6 +221,19 @@ def _check_config(folder: Path, content: str) -> subprocess.CompletedProcess[str
     return _run("--config", str(path), cwd=folder)
 
 
+def test_check_loads_a_secrets_folder_and_refuses_broken_rules(tmp_path: Path) -> None:
+    rules = tmp_path / "secrets.json"
+    rules.write_text('{"version": 1, "secrets": {}}', encoding="utf-8")
+    result = _run("--secrets", str(tmp_path), cwd=tmp_path)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "ok: the secrets folder loads (0 secrets)" in result.stdout
+
+    rules.write_text("made-up-value", encoding="utf-8")
+    result = _run("--secrets", str(tmp_path), cwd=tmp_path)
+    assert result.returncode == 1
+    assert "FAILED: " in result.stdout and "made-up-value" not in result.stdout
+
+
 def test_check_loads_a_windows_native_config(tmp_path: Path) -> None:
     result = _check_config(tmp_path, json.dumps(_worker_json()))
 

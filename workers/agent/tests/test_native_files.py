@@ -941,3 +941,44 @@ def test_the_installer_ships_the_mount_unit_and_uninstall_removes_it() -> None:
     uninstall = _function("do_uninstall")
     assert 'systemctl stop "$MOUNT"' in uninstall
     assert '"${UNIT%/*}/$MOUNT"' in uninstall
+
+
+def test_unit_and_installer_name_the_same_secrets_folder() -> None:
+    folder = "/etc/browserfleet/secrets"
+
+    assert f"BROWSERFLEET_SECRETS_DIR={folder}" in _settings()["Environment"]
+    assert f"\nSECRETS={folder}\n" in _read("install.sh")
+
+
+def test_release_check_loads_the_secrets_folder(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    check = _check_module()
+    environment = {"BROWSERFLEET_SECRETS_DIR": str(tmp_path)}
+    (tmp_path / "secrets.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "secrets": {
+                    "portal": {
+                        "file": "portal",
+                        "workflows": ["demo_extraction"],
+                        "origins": ["https://example.com"],
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert check.check_secrets({}) is True
+    assert capsys.readouterr().out == ""
+    # A value that is missing fails its jobs, not the worker.
+    assert check.check_secrets(environment) is True
+    output = capsys.readouterr().out
+    assert "WARNING: secret portal: this account cannot read it" in output
+    assert "ok: the secrets folder loads (1 secrets)" in output
+    (tmp_path / "secrets.json").write_text(SECRET, encoding="utf-8")
+    assert check.check_secrets(environment) is False
+    output = capsys.readouterr().out
+    assert output.startswith("FAILED: ") and SECRET not in output

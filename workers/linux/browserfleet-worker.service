@@ -35,6 +35,9 @@ Environment=BROWSERFLEET_CHROMIUM_SANDBOX=1
 Environment=PLAYWRIGHT_BROWSERS_PATH=/opt/browserfleet/browsers
 # The user has no home folder. This one is private to the service and not kept.
 Environment=HOME=/tmp
+# The secrets that jobs name and only this machine holds. install.sh makes the folder:
+# root's, read by the service through its group, and read-only to it (ProtectSystem).
+Environment=BROWSERFLEET_SECRETS_DIR=/etc/browserfleet/secrets
 
 # A stop reaches the worker alone, which then reports its jobs. It exits within 8 s.
 KillMode=mixed

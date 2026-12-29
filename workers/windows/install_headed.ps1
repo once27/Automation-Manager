@@ -347,7 +347,7 @@ function Read-Shared([string]$Path) {
 
 # Who has access to the data folder itself, or to one that the user may write in. $Rights
 # is the user's: 'RX' to list the folder and nothing in it, 'M' to change what is in it,
-# or nothing. Only the folder "config", where the user writes nothing, is left to icacls.
+# or nothing. Only "config" and "secrets", where the user writes nothing, are left to icacls.
 function Set-UserAccess([string]$Folder, [string]$Rights) {
     Add-DataFileOperations
     $user = @{ RX = "(A;;0x1200a9;;;$HeadedSid)"; M = "(A;OICI;0x1301bf;;;$HeadedSid)" }[$Rights]
@@ -361,7 +361,9 @@ function Set-UserAccess([string]$Folder, [string]$Rights) {
     }
 }
 
-function Test-ConfigFolder([string]$Folder) { return $Folder -eq (Join-Path $DataRoot 'config') }
+function Test-ConfigFolder([string]$Folder) {
+    return $Folder -eq (Join-Path $DataRoot 'config') -or $Folder -eq (Join-Path $DataRoot 'secrets')
+}
 
 $GrantOtherFolder = ${function:Grant-Folder}
 function Grant-Folder([string]$Folder, [string]$Sid, [string]$Rights) {
@@ -391,7 +393,7 @@ function Initialize-DataFolders {
     $allowed = @($ServiceSids) + $HeadedSid
     $closed = New-Object Security.AccessControl.DirectorySecurity
     $closed.SetSecurityDescriptorSddlForm('O:BAG:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)')
-    foreach ($name in @('', 'config', 'logs', 'temp')) {
+    foreach ($name in @('', 'config', 'logs', 'temp', 'secrets')) {
         $folder = if ($name) { Join-Path $DataRoot $name } else { $DataRoot }
         if (-not (Test-Path -LiteralPath $folder)) { [void][IO.Directory]::CreateDirectory($folder, $closed) }
         Assert-SafeFolders
@@ -684,12 +686,21 @@ function Get-WorkerArguments([hashtable]$State) {
     return Get-SessionArguments $State.Release (Get-WorkerEnvironment $State.Proxy)
 }
 
-# Whether the task starts just this.
+# As Get-WorkerArguments gave it before the secrets folder: a task that an earlier
+# installer made has this, until an install, update or rollback writes it again.
+function Get-ArgumentsBeforeSecrets([hashtable]$State) {
+    $environment = Get-WorkerEnvironment $State.Proxy
+    $environment.Remove('BROWSERFLEET_SECRETS_DIR')
+    return Get-SessionArguments $State.Release $environment
+}
+
+# Whether the task starts just this, with or without the secrets folder.
 function Test-StateRegistered([hashtable]$State) {
     $task = Get-WorkerTask $ServiceName
     if (-not $task) { return $false }
     $action = @($task.Actions)[0]
-    return $action.Execute -eq (Get-SessionProgram $State.Release) -and $action.Arguments -ceq (Get-WorkerArguments $State)
+    return $action.Execute -eq (Get-SessionProgram $State.Release) -and
+        ($action.Arguments -ceq (Get-WorkerArguments $State) -or $action.Arguments -ceq (Get-ArgumentsBeforeSecrets $State))
 }
 
 # In the user's own session and with the rights that it has there, never elevated.
@@ -941,6 +952,7 @@ function Install-Worker([hashtable]$Asked) {
     Initialize-DataFolders
     New-Item -ItemType Directory -Force $InstallRoot | Out-Null
     Protect-ConfigFile
+    Initialize-SecretsFolder
     $setting = $Asked
     $from = 'given with -Proxy'
     if (-not $setting) {
@@ -970,11 +982,15 @@ function Test-Worker {
     Assert-FirewallUsable
     Initialize-DataFolders
     Protect-ConfigFile
+    Initialize-SecretsFolder
     $id = $record.State.Release
     Show-ProxyUse $record.State.Proxy 'recorded'
     Test-Release $id $record.State.Proxy
     Assert-That (Test-StateRegistered $record.State) "release $id passes its check, but the scheduled task $ServiceName does not start it as recorded: a run was cut off, or the task was edited or removed. Run $InstallerName again"
     if (-not $record.Settled -and (Test-StateProven $record.State)) { Write-Record $record.State -Settled }
+    if (@((Get-WorkerTask $ServiceName).Actions)[0].Arguments -ceq (Get-ArgumentsBeforeSecrets $record.State)) {
+        Write-Host "note: the scheduled task does not give the worker the secrets folder yet. Run $InstallerName (with no options) to add it."
+    }
     Write-Host "ok: release $id passes its check"
 }
 
@@ -986,6 +1002,7 @@ function Restore-Worker {
     Assert-FirewallUsable
     Initialize-DataFolders
     Protect-ConfigFile
+    Initialize-SecretsFolder
     # The proxy stays, unless it has not been seen to work.
     $good = Get-GoodState $record
     $setting = if ($good) { $good.Proxy } else { $record.State.Proxy }
@@ -1005,7 +1022,7 @@ function Uninstall-Worker {
     Remove-Task $ServiceName
     Stop-SessionWorker  # one that a sign-in started meanwhile
     if ($record) { Save-ProxyFile $record.State.Proxy }
-    foreach ($name in @('', 'config', 'logs')) {
+    foreach ($name in @('', 'config', 'logs', 'secrets')) {
         $folder = if ($name) { Join-Path $DataRoot $name } else { $DataRoot }
         if (Test-Path -LiteralPath $folder) { Reset-FolderAccess $folder $ServiceSids }
     }
@@ -1019,7 +1036,7 @@ function Uninstall-Worker {
     # Last, and found by name: also after a run that removed the folders and not these.
     Invoke-Cleanup @({ Remove-OrphanFirewallRules })
     $proxyKept = if (Test-Path -LiteralPath (Get-ProxyFile)) { ", the proxy setting in $(Get-ProxyFile), which the next install uses" }
-    Write-Host "removed. Kept: $DataRoot\config (it holds the credential) and $DataRoot\logs$proxyKept"
+    Write-Host "removed. Kept: $DataRoot\config (it holds the credential), $(Get-SecretsFolder) (the secrets of jobs) and $DataRoot\logs$proxyKept"
 }
 
 if ($HeadedRunsNow) {
