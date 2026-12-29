@@ -58,6 +58,7 @@ from browserfleet_api.sessions.keys import (
 from browserfleet_api.sessions.router import router as sessions_router
 from browserfleet_api.tenant_settings_router import router as tenant_settings_router
 from browserfleet_api.tracing import start_tracing, stop_tracing
+from browserfleet_api.websocket_limit import limit_websocket_messages
 from browserfleet_api.workers.connections import WorkerConnectionRegistry
 from browserfleet_api.workers.credentials_router import (
     router as worker_credentials_router,
@@ -76,6 +77,9 @@ ARTIFACT_CLEAN_UP_INTERVAL_SECONDS = 300
 _SESSION_CLEAN_UP_INTERVAL_SECONDS = 300
 
 logger = logging.getLogger(__name__)
+
+# On import, so before uvicorn accepts its first connection, however it was started.
+limit_websocket_messages()
 
 
 async def run_lease_sweep(
