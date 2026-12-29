@@ -1,0 +1,16 @@
+# The build context of dashboard.Dockerfile is an allow-list, so that secrets and local
+# files never reach it.
+**
+!package.json
+!pnpm-lock.yaml
+!pnpm-workspace.yaml
+!apps/dashboard/**
+!deploy/docker/dashboard-entry.cjs
+**/node_modules
+**/.next*
+**/.env*
+**/*.md
+**/*.tsbuildinfo
+apps/dashboard/tests
+apps/dashboard/next-env.d.ts
+apps/dashboard/tsconfig.test.json

@@ -189,3 +189,72 @@ def percentile(values: Sequence[float], fraction: float) -> float | None:
         return None
     ordered = sorted(values)
     return ordered[max(1, math.ceil(len(ordered) * fraction)) - 1]
+
+
+# Checks of a fault run (faults.py): the broker stopped, or the API killed, under load.
+
+# A dispatch that expired or was refused did nothing and may be placed again.
+_HARMLESS = ("SUCCEEDED", "EXPIRED", "REJECTED")
+
+
+def check_no_run_lost(attempts: Sequence[AttemptRow]) -> Check:
+    """A restart of the broker or the API ends no run: the workers are still there."""
+    problems = [
+        f"attempt {a.attempt_id} of job {a.job_id} ended {a.status}"
+        for a in attempts
+        if a.status not in _HARMLESS
+    ]
+    other = Counter(a.status for a in attempts if a.status != "SUCCEEDED")
+    note = f"; other attempts: {dict(other)}" if other else ""
+    return _check(
+        "no run was lost or failed", problems, f"{len(attempts)} attempts{note}"
+    )
+
+
+def check_fault_hit(
+    spans: Sequence[tuple[datetime | None, datetime | None]], *, down: datetime
+) -> Check:
+    """Each span is a job's start and completion. A fault that found no job running,
+    or none still waiting, proves nothing about recovery."""
+    running = sum(
+        1
+        for start, end in spans
+        if start is not None and start <= down and (end is None or end > down)
+    )
+    waiting = sum(1 for start, _ in spans if start is None or start > down)
+    problems: list[str] = []
+    if not running:
+        problems.append("no job was running when the fault began")
+    if not waiting:
+        problems.append("no job was still waiting when the fault began")
+    return _check(
+        "the fault interrupted work",
+        problems,
+        f"{running} jobs running and {waiting} waiting when it began",
+    )
+
+
+def check_reconnected(seconds_by_worker: Mapping[str, float | None]) -> Check:
+    """Seconds from the API being back to each worker's first report, None if none."""
+    problems = [
+        f"worker {name} did not report again"
+        for name, seconds in seconds_by_worker.items()
+        if seconds is None
+    ]
+    if not seconds_by_worker:
+        problems.append("no worker was watched")
+    good = ", ".join(f"{n} after {s or 0:.1f} s" for n, s in seconds_by_worker.items())
+    return _check("every worker reconnected", problems, good)
+
+
+def check_containers(states: Mapping[str, str]) -> Check:
+    """States as ``docker inspect`` prints ``{{.State.Running}} {{.State.OOMKilled}}``.
+    A worker that died by itself (low memory) makes the run's numbers unusable."""
+    problems = [
+        f"container {name} is not running (running, out of memory: {state})"
+        for name, state in states.items()
+        if state != "true false"
+    ]
+    return _check(
+        "every worker container kept running", problems, f"{len(states)} containers"
+    )

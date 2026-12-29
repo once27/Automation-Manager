@@ -240,7 +240,7 @@ wheels = [
 
 [[package]]
 name = "browserfleet-api"
-version = "0.1.0"
+version = "0.9.0"
 source = { virtual = "apps/api" }
 dependencies = [
     { name = "aio-pika" },
@@ -257,6 +257,7 @@ dependencies = [
     { name = "psycopg", extra = ["binary"] },
     { name = "sqlalchemy" },
     { name = "uvicorn" },
+    { name = "websockets" },
     { name = "yarl" },
 ]
 
@@ -276,12 +277,13 @@ requires-dist = [
     { name = "psycopg", extras = ["binary"], specifier = "==3.2.12" },
     { name = "sqlalchemy", specifier = "==2.0.44" },
     { name = "uvicorn", specifier = "==0.46.0" },
+    { name = "websockets", specifier = "==15.0.1" },
     { name = "yarl", specifier = "==1.25.1" },
 ]
 
 [[package]]
 name = "browserfleet-sdk"
-version = "0.1.0"
+version = "0.9.0"
 source = { editable = "packages/sdk-python" }
 dependencies = [
     { name = "httpx2" },
@@ -296,7 +298,7 @@ requires-dist = [
 
 [[package]]
 name = "browserfleet-worker"
-version = "0.1.0"
+version = "0.9.0"
 source = { virtual = "workers/agent" }
 dependencies = [
     { name = "cryptography" },
@@ -317,7 +319,7 @@ requires-dist = [
 
 [[package]]
 name = "browserfleet-workspace"
-version = "0.1.0"
+version = "0.9.0"
 source = { virtual = "." }
 dependencies = [
     { name = "websockets" },

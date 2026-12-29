@@ -3,3 +3,5 @@
 # systemd, AppArmor and bash read these on Linux.
 workers/linux/* text eol=lf
 workers/docker/*.service text eol=lf
+# The server stack: its scripts, settings and configuration are used on Linux.
+deploy/** text eol=lf

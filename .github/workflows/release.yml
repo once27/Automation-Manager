@@ -1,0 +1,482 @@
+name: Release
+
+# Pushing a tag vX.Y.Z runs every CI job on that commit, builds each image once,
+# smoke-tests and scans it, and then waits for approval (the environment
+# `release`). Approval pushes the images to GHCR and makes a DRAFT GitHub release,
+# which a person publishes.
+#
+# Started by hand it is a dry run: it checks and builds the same, and publishes
+# nothing.
+#
+# Nothing is published while the repository has no LICENSE file, or while the
+# environment `release` has no required reviewer (GitHub makes a missing
+# environment on first use, with no protection).
+#
+# Actions are pinned by commit and tools by version and hash, as in security.yml.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Two runs of one tag must not push at the same time.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+# With pipefail, so that a failure on the left of a pipe fails the step.
+defaults:
+  run:
+    shell: bash
+
+env:
+  GRYPE_VERSION: "0.122.1"
+  GRYPE_SHA256: "f1ba7e2917ee1395618de20a98da0aa7c0fb1788927797651047c50502a37538"
+  # One manifest for each image, also where Docker would add attestations of its own.
+  BUILDX_NO_DEFAULT_ATTESTATIONS: "1"
+
+jobs:
+  check:
+    name: Version and release notes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check that a tag is on main
+        if: github.ref_type == 'tag'
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "$GITHUB_REF_NAME is on a commit that is not on main"
+            exit 1
+          fi
+
+      - name: Check the version and the changelog
+        id: release
+        env:
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: |
+          args=(--notes "$RUNNER_TEMP/notes.md")
+          if [ -n "$TAG" ]; then args+=(--tag "$TAG"); fi
+          python3 scripts/ci/release_notes.py "${args[@]}" >> "$GITHUB_OUTPUT"
+          cat "$RUNNER_TEMP/notes.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: notes
+          path: ${{ runner.temp }}/notes.md
+          retention-days: 30
+          if-no-files-found: error
+
+  # Fails before anyone is asked to approve. A job of its own, so that CI and the
+  # builds still run and show what else a release would meet.
+  gate:
+    name: May this repository publish
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Require a licence
+        run: |
+          if ! test -f LICENSE; then
+            echo "::error::There is no LICENSE file, so nothing is published."
+            exit 1
+          fi
+
+      - name: Require a reviewer for the release environment
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          reviewers=$(gh api "repos/$GITHUB_REPOSITORY/environments/release" \
+            --jq '[.protection_rules[] | select(.type == "required_reviewers")] | length') || reviewers=0
+          if [ "$reviewers" != "1" ]; then
+            echo "::error::The environment 'release' has no required reviewer, so nothing is published."
+            exit 1
+          fi
+
+  ci:
+    name: CI
+    needs: check
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
+  # Built here once. These files are what is smoke-tested, scanned and pushed.
+  worker-images:
+    name: Worker and viewer images
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the images
+        run: |
+          build() {
+            docker build \
+              --build-arg VERSION="$VERSION" \
+              --build-arg REVISION="$GITHUB_SHA" \
+              --build-arg SOURCE="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+              "$@"
+          }
+          build -f workers/docker/Dockerfile -t browserfleet-worker .
+          build -t browserfleet-viewer workers/docker/viewer
+          for image in browserfleet-worker browserfleet-viewer; do
+            test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}}' "$image")" = "$VERSION"
+            test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")" = "$GITHUB_SHA"
+          done
+
+      # The same checks as the worker-image job of ci.yml, on the images to be pushed.
+      - name: Smoke-test the images
+        run: |
+          python3 workers/docker/check_checksums.py browserfleet-worker
+          for mode in "" headed; do
+            docker run --rm -i --cpus 2 --memory 2g --pids-limit 512 \
+              --security-opt seccomp=workers/docker/seccomp_profile.json \
+              --entrypoint /app/.venv/bin/python browserfleet-worker - $mode \
+              < workers/docker/smoke.py
+          done
+          python3 workers/docker/check_init.py browserfleet-worker
+          python3 workers/docker/viewer/check_viewer.py browserfleet-worker browserfleet-viewer
+
+      - name: Save the images
+        run: |
+          mkdir "$RUNNER_TEMP/out"
+          for name in worker viewer; do
+            docker save "browserfleet-$name" | zstd -T0 -q -o "$RUNNER_TEMP/out/$name.tar.zst"
+          done
+
+      # The release's own file, not an install script or a third-party action.
+      - name: Install Grype
+        run: |
+          curl -fsSL --proto '=https' --retry 3 -o "$RUNNER_TEMP/grype.tar.gz" \
+            "https://github.com/anchore/grype/releases/download/v${GRYPE_VERSION}/grype_${GRYPE_VERSION}_linux_amd64.tar.gz"
+          echo "$GRYPE_SHA256  $RUNNER_TEMP/grype.tar.gz" | sha256sum --check --strict
+          mkdir "$RUNNER_TEMP/grype"
+          tar -xzf "$RUNNER_TEMP/grype.tar.gz" -C "$RUNNER_TEMP/grype" grype
+
+      # Report only: findings never fail the release. A scan that did not run does.
+      - name: List and scan the packages of the images
+        env:
+          GRYPE_CHECK_FOR_APP_UPDATE: "false"
+        run: |
+          df -h / "$RUNNER_TEMP"
+          for name in worker viewer; do
+            report="$RUNNER_TEMP/out/browserfleet-$name"
+            "$RUNNER_TEMP/grype/grype" "docker:browserfleet-$name" \
+              -o "table=$report.scan.txt" \
+              -o "json=$report.scan.json" \
+              -o "cyclonedx-json=$report.sbom.cdx.json"
+          done
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-worker
+          path: ${{ runner.temp }}/out/worker.tar.zst
+          compression-level: 0
+          retention-days: 30
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-viewer
+          path: ${{ runner.temp }}/out/viewer.tar.zst
+          compression-level: 0
+          retention-days: 30
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: reports-worker
+          path: |
+            ${{ runner.temp }}/out/*.scan.*
+            ${{ runner.temp }}/out/*.sbom.cdx.json
+          retention-days: 30
+          if-no-files-found: error
+
+  server-images:
+    name: Server and dashboard images
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the images
+        run: |
+          build() {
+            docker build \
+              --build-arg VERSION="$VERSION" \
+              --build-arg REVISION="$GITHUB_SHA" \
+              --build-arg SOURCE="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+              "$@"
+          }
+          build -f deploy/docker/server.Dockerfile -t browserfleet-server .
+          build -f deploy/docker/dashboard.Dockerfile -t browserfleet-dashboard .
+          for image in browserfleet-server browserfleet-dashboard; do
+            test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}}' "$image")" = "$VERSION"
+            test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")" = "$GITHUB_SHA"
+          done
+
+      # Saved before the smoke test, which must leave these two images as they are.
+      - name: Save the images
+        run: |
+          mkdir "$RUNNER_TEMP/out"
+          for name in server dashboard; do
+            docker save "browserfleet-$name" | zstd -T0 -q -o "$RUNNER_TEMP/out/$name.tar.zst"
+          done
+
+      # The stack's demo job needs a worker.
+      - name: Build the worker image for the smoke test
+        run: docker build -f workers/docker/Dockerfile -t browserfleet-worker .
+
+      - name: Smoke-test the stack with these images
+        run: |
+          ids() { docker image inspect --format '{{.Id}}' browserfleet-server browserfleet-dashboard; }
+          before=$(ids)
+          bash scripts/ci/deploy_smoke.sh
+          if [ "$(ids)" != "$before" ]; then
+            echo "::error::The smoke test rebuilt an image, so it did not test what would be pushed."
+            exit 1
+          fi
+
+      - name: Install Grype
+        run: |
+          curl -fsSL --proto '=https' --retry 3 -o "$RUNNER_TEMP/grype.tar.gz" \
+            "https://github.com/anchore/grype/releases/download/v${GRYPE_VERSION}/grype_${GRYPE_VERSION}_linux_amd64.tar.gz"
+          echo "$GRYPE_SHA256  $RUNNER_TEMP/grype.tar.gz" | sha256sum --check --strict
+          mkdir "$RUNNER_TEMP/grype"
+          tar -xzf "$RUNNER_TEMP/grype.tar.gz" -C "$RUNNER_TEMP/grype" grype
+
+      - name: List and scan the packages of the images
+        env:
+          GRYPE_CHECK_FOR_APP_UPDATE: "false"
+        run: |
+          df -h / "$RUNNER_TEMP"
+          for name in server dashboard; do
+            report="$RUNNER_TEMP/out/browserfleet-$name"
+            "$RUNNER_TEMP/grype/grype" "docker:browserfleet-$name" \
+              -o "table=$report.scan.txt" \
+              -o "json=$report.scan.json" \
+              -o "cyclonedx-json=$report.sbom.cdx.json"
+          done
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-server
+          path: ${{ runner.temp }}/out/server.tar.zst
+          compression-level: 0
+          retention-days: 30
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-dashboard
+          path: ${{ runner.temp }}/out/dashboard.tar.zst
+          compression-level: 0
+          retention-days: 30
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: reports-server
+          path: |
+            ${{ runner.temp }}/out/*.scan.*
+            ${{ runner.temp }}/out/*.sbom.cdx.json
+          retention-days: 30
+          if-no-files-found: error
+
+  sdk:
+    name: Python SDK wheel
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.13.7"
+          enable-cache: false
+
+      - name: Build the wheel, and install and import it on its own
+        run: |
+          uv build --package browserfleet-sdk --wheel --out-dir "$RUNNER_TEMP/sdk"
+          uv venv --python 3.12 "$RUNNER_TEMP/sdk-venv"
+          uv pip install --python "$RUNNER_TEMP/sdk-venv" "$RUNNER_TEMP"/sdk/*.whl
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/sdk-venv/bin/python" -I -c "import browserfleet"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sdk
+          path: ${{ runner.temp }}/sdk/*.whl
+          retention-days: 30
+          if-no-files-found: error
+
+  # One job for each image, all waiting on one approval. A version that is already
+  # in the registry is never overwritten: "Re-run failed jobs" skips the image if it
+  # is the same one and fails if it is not.
+  publish:
+    name: Publish browserfleet-${{ matrix.image }}
+    needs: [check, gate, ci, worker-images, server-images, sdk]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    environment: release
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [worker, viewer, server, dashboard]
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Require a licence
+        run: |
+          if ! test -f LICENSE; then
+            echo "::error::There is no LICENSE file, so nothing is published."
+            exit 1
+          fi
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image-${{ matrix.image }}
+          path: ${{ runner.temp }}/in
+
+      - name: Push the image
+        id: push
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NAME: ${{ matrix.image }}
+        run: |
+          repository="${GITHUB_REPOSITORY_OWNER,,}/browserfleet-$NAME"
+          image="ghcr.io/$repository"
+          archive="$RUNNER_TEMP/in/$NAME.tar.zst"
+          # The digest of the image's configuration, the same before and after a push.
+          config=$(zstd -dc "$archive" | tar -xOf - manifest.json | jq -r '.[0].Config' \
+            | sed -e 's|.*/||' -e 's|\.json$||')
+          zstd -dc "$archive" | docker load
+
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          token=$(curl -fsS -u "$GITHUB_ACTOR:$GH_TOKEN" \
+            "https://ghcr.io/token?service=ghcr.io&scope=repository:$repository:pull" | jq -r .token)
+          # Prints the HTTP status; the answer is left in two files.
+          manifest() {
+            curl -sS -o "$RUNNER_TEMP/manifest.json" -D "$RUNNER_TEMP/headers.txt" -w '%{http_code}' \
+              -H "Authorization: Bearer $token" \
+              -H "Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json" \
+              "https://ghcr.io/v2/$repository/manifests/$VERSION"
+          }
+          status=$(manifest)
+          case "$status" in
+            404)
+              docker tag "browserfleet-$NAME" "$image:$VERSION"
+              docker push "$image:$VERSION"
+              status=$(manifest)
+              test "$status" = 200
+              ;;
+            200)
+              if [ "$(jq -r '.config.digest // ""' "$RUNNER_TEMP/manifest.json")" != "sha256:$config" ]; then
+                echo "::error::$image:$VERSION exists and is another image. Release a higher version."
+                exit 1
+              fi
+              echo "$image:$VERSION is already this image; not pushed again."
+              ;;
+            *)
+              # Not knowing whether the version exists must not overwrite it.
+              echo "::error::The registry answered $status for $image:$VERSION."
+              cat "$RUNNER_TEMP/manifest.json"
+              exit 1
+              ;;
+          esac
+          digest=$(tr -d '\r' < "$RUNNER_TEMP/headers.txt" \
+            | awk 'tolower($1) == "docker-content-digest:" { print $2 }')
+          test -n "$digest"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "- \`$image:$VERSION@$digest\`" > "$RUNNER_TEMP/$NAME.digest.md"
+
+      # Build provenance, checked with `gh attestation verify oci://<image> --repo <this one>`.
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ steps.push.outputs.image }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+          # Only organisations have them, and it needs one more permission.
+          create-storage-record: false
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digest-${{ matrix.image }}
+          path: ${{ runner.temp }}/${{ matrix.image }}.digest.md
+          retention-days: 30
+          if-no-files-found: error
+
+  draft-release:
+    name: Draft GitHub release
+    needs: [check, publish]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: ${{ runner.temp }}/in
+          pattern: "{notes,sdk,reports-*,digest-*}"
+          merge-multiple: true
+
+      - name: Make or complete the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd "$RUNNER_TEMP/in"
+          { cat notes.md; printf '\n## Images\n\n'; cat ./*.digest.md; } > "$RUNNER_TEMP/body.md"
+          assets=(./*.whl ./*.sbom.cdx.json ./*.scan.json ./*.scan.txt)
+          if draft=$(gh release view "$TAG" --json isDraft --jq .isDraft); then
+            if [ "$draft" != "true" ]; then
+              echo "::error::The release $TAG is already published."
+              exit 1
+            fi
+            gh release upload "$TAG" "${assets[@]}" --clobber
+            gh release edit "$TAG" --notes-file "$RUNNER_TEMP/body.md"
+          else
+            gh release create "$TAG" "${assets[@]}" --draft --verify-tag \
+              --title "$TAG" --notes-file "$RUNNER_TEMP/body.md"
+          fi

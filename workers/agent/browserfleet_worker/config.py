@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 from pathlib import Path
 from typing import Literal
@@ -19,6 +20,8 @@ from pydantic import (
     model_validator,
 )
 from pydantic_core import PydanticCustomError
+
+logger = logging.getLogger(__name__)
 
 
 class ConfigError(ValueError):
@@ -103,7 +106,8 @@ class WorkerConfig(BaseModel):
     hostname: str | None = Field(default=None, min_length=1, max_length=255)
     platform: Literal["linux", "windows"]
     environment: Literal["docker", "linux_headed", "windows_native"]
-    worker_version: str = Field(min_length=1, max_length=30)
+    # Ignored: the worker reports its code's version. Older files still have it.
+    worker_version: str | None = None
     protocol_version: Literal["v1"] = "v1"
     capabilities: WorkerCapabilities
     resources: WorkerResources
@@ -115,7 +119,7 @@ class WorkerConfig(BaseModel):
             raise PydanticCustomError("endpoint_needs_wss", "endpoint must use wss://")
         return value.rstrip("/")
 
-    @field_validator("worker_name", "hostname", "worker_version")
+    @field_validator("worker_name", "hostname")
     @classmethod
     def strip_required_text(cls, value: str | None) -> str | None:
         if value is None:
@@ -194,7 +198,7 @@ def load_config(path: Path) -> WorkerConfig:
     except json.JSONDecodeError as error:
         raise ValueError(f"config file is not valid JSON: {path}") from error
     try:
-        return WorkerConfig.model_validate(payload)
+        config = WorkerConfig.model_validate(payload)
     except ValidationError as error:
         problems = [
             (
@@ -206,3 +210,10 @@ def load_config(path: Path) -> WorkerConfig:
             )
         ]
         raise ConfigError(path, problems) from None
+    if config.worker_version is not None:
+        logger.warning(
+            "worker_version in %s is ignored, the worker reports its own version: "
+            "remove the key",
+            path,
+        )
+    return config

@@ -12,6 +12,7 @@ from fastapi.exceptions import RequestValidationError
 from sqlalchemy.orm import Session, sessionmaker
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from browserfleet_api import __version__
 from browserfleet_api.api_keys.router import router as api_keys_router
 from browserfleet_api.artifacts.retention import (
     CleanUpThread,
@@ -274,7 +275,7 @@ async def lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
 
 app = FastAPI(
     title="BrowserFleet API",
-    version="0.1.0",
+    version=__version__,
     lifespan=lifespan,
     exception_handlers={
         APIError: api_error_handler,

@@ -1,6 +1,12 @@
+import { join } from "node:path";
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
+  // Only the container image's build (deploy/docker/dashboard.Dockerfile) sets this: a server that runs without
+  // the rest of node_modules. The files are traced from the workspace root, where pnpm keeps the packages.
+  ...(process.env.DASHBOARD_STANDALONE === "1"
+    ? { output: "standalone" as const, outputFileTracingRoot: join(__dirname, "../..") }
+    : {}),
   // `next dev` prints every address with its query, and this one holds the provider's code. A production server
   // prints none.
   logging: { incomingRequests: { ignore: [/^\/auth\/callback/] } },

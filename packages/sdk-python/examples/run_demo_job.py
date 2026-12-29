@@ -24,6 +24,11 @@ from browserfleet import (
 # The one pair the shipped worker approves. A job naming another is never run.
 WORKFLOW = "demo_extraction"
 VERSION = "1.0.0"
+# The checksum of that code, as this prints it:
+#   uv run --directory workers/agent python -m browserfleet_worker.workflows.checksum
+# An API with BROWSERFLEET_WORKFLOW_CHECKSUMS=enforce accepts nothing else. A workflow
+# registered earlier keeps its old value: see the CLI's set-workflow-checksum.
+CHECKSUM = "sha256:98b823a35df9ca62f07accbdf457e9354e8ae2c5034bb738d6a76b9f493701d8"
 
 
 def register_workflow(client: BrowserFleet) -> None:
@@ -34,7 +39,7 @@ def register_workflow(client: BrowserFleet) -> None:
             VERSION,
             package_ref=f"builtin/{WORKFLOW}",
             entrypoint="run",
-            checksum=f"sha256:{WORKFLOW}",
+            checksum=CHECKSUM,
         )
     except ConflictError as error:
         if error.code != "WORKFLOW_NAME_CONFLICT":

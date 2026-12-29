@@ -1,0 +1,15 @@
+# The build context of server.Dockerfile is an allow-list, so that secrets and local
+# files never reach it.
+**
+!pyproject.toml
+!uv.lock
+!apps/api/pyproject.toml
+!apps/api/alembic.ini
+!apps/api/browserfleet_api/**
+!apps/api/migrations/**
+# uv needs every workspace member's manifest to check the lockfile.
+!workers/agent/pyproject.toml
+!packages/sdk-python/pyproject.toml
+**/__pycache__
+**/*.py[cod]
+**/.env*

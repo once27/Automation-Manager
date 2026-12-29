@@ -1,0 +1,19 @@
+# Prometheus of the server stack (compose profile "metrics"). The exporter has its own
+# certificate, made by setup.sh for the name "metrics".
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - /etc/prometheus/browserfleet-rules.yml
+
+scrape_configs:
+  # The alert rules expect this name.
+  - job_name: browserfleet
+    scheme: https
+    authorization:
+      credentials_file: /etc/prometheus/metrics-token
+    tls_config:
+      ca_file: /etc/prometheus/metrics-cert.pem
+    static_configs:
+      - targets: ["metrics:9464"]

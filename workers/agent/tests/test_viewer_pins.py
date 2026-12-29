@@ -58,7 +58,8 @@ def _run(
     dockerfile: Path = _DOCKERFILE,
 ) -> int:
     def run(command: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
-        assert command[:2] == ["docker", "run"] and "ubuntu:24.04" in command
+        assert command[:2] == ["docker", "run"]
+        assert any(word.split("@")[0] == "ubuntu:24.04" for word in command)
         return subprocess.CompletedProcess(command, status, answer, "E: no network\n")
 
     monkeypatch.setattr(check_pins.subprocess, "run", run)

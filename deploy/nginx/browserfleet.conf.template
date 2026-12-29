@@ -1,0 +1,103 @@
+# The only thing of this stack that people and workers reach. It ends TLS; behind it
+# traffic is plain on private Docker networks of this one host. The nginx image replaces
+# the ${BROWSERFLEET_...} names at start (compose.yaml).
+#
+# Signed links and login codes are in query strings, so no line written here may hold
+# one: the access log has the path only, and the error log, whose messages quote the
+# whole request, keeps only what stops nginx itself (crit and worse). A failed upstream
+# shows as status 502 or 504 in the access log.
+log_format browserfleet '$remote_addr [$time_iso8601] "$request_method $uri" '
+                        '$status $body_bytes_sent $request_time $upstream_status';
+error_log /var/log/nginx/error.log crit;
+
+server_tokens off;
+ssl_protocols TLSv1.2 TLSv1.3;
+ssl_certificate     /etc/nginx/tls/server.crt;
+ssl_certificate_key /etc/nginx/tls/server.key;
+ssl_session_cache shared:tls:10m;
+
+# Docker's DNS. With the upstream in a variable, the address is looked up again, so that
+# a recreated container is found and one that is down does not stop nginx.
+resolver 127.0.0.11 valid=10s ipv6=off;
+
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      '';
+}
+
+# No rate limit is on (ADR-0021 leaves the numbers to the operator: batch submissions can
+# be large). An example for the API: uncomment here and in its server block.
+# limit_req_zone $binary_remote_addr zone=api:10m rate=20r/s;
+
+# Dashboard.
+server {
+    listen ${BROWSERFLEET_DASHBOARD_PORT} ssl;
+    server_name ${BROWSERFLEET_HOST};
+    access_log /var/log/nginx/access.log browserfleet;
+
+    location / {
+        set $upstream http://dashboard:3000;
+        proxy_pass $upstream;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header Connection "";
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto https;
+    }
+}
+
+# API, and the workers' WebSocket.
+server {
+    listen ${BROWSERFLEET_API_PORT} ssl;
+    server_name ${BROWSERFLEET_HOST};
+    access_log /var/log/nginx/access.log browserfleet;
+    # The most the API can be set to (BROWSERFLEET_MAX_REQUEST_BODY_BYTES).
+    client_max_body_size 8m;
+
+    # The API's own description of itself answers without a key.
+    location ~ ^/(docs|redoc|openapi\.json) {
+        return 404;
+    }
+
+    location / {
+        # limit_req zone=api burst=100 nodelay;
+        set $upstream http://api:8000;
+        proxy_pass $upstream;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto https;
+        # The API pings an open WebSocket more often than this.
+        proxy_read_timeout 120s;
+        proxy_send_timeout 120s;
+    }
+}
+
+# Artifact storage, for signed links. The Host header is part of the signature, so it is
+# passed on as it came and no path is added.
+server {
+    listen ${BROWSERFLEET_STORAGE_PORT} ssl;
+    server_name ${BROWSERFLEET_HOST};
+    access_log /var/log/nginx/access.log browserfleet;
+    # An artifact is at most 10 MiB, a saved session a little more.
+    client_max_body_size 16m;
+
+    # The storage server's own administration, health and metrics. No bucket can have
+    # this name.
+    location /minio/ {
+        return 404;
+    }
+
+    location / {
+        set $upstream http://minio:9000;
+        proxy_pass $upstream;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header Connection "";
+        # Nothing of an artifact is written to the proxy's own disk.
+        proxy_request_buffering off;
+        proxy_max_temp_file_size 0;
+    }
+}

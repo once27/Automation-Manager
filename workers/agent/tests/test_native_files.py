@@ -263,7 +263,9 @@ def test_installer_stops_at_the_first_failure_and_uses_the_images_uv() -> None:
         for line in script.splitlines()
         if line.startswith("UV_VERSION=")
     ]
-    assert f"ghcr.io/astral-sh/uv:{version} " in dockerfile
+    assert re.search(
+        rf"ghcr\.io/astral-sh/uv:{re.escape(version)}(@sha256:[0-9a-f]{{64}})? ", dockerfile
+    )
 
 
 def test_installer_copies_what_the_image_build_is_given() -> None:

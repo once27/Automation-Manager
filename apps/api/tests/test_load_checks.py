@@ -1,6 +1,7 @@
 """Pass logic of the load test (scripts/load/checks.py and report.py), on rows built
 by hand. No Locust, no gevent, no database."""
 
+import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -9,14 +10,30 @@ import pytest
 from checks import (
     AttemptRow,
     JobRow,
+    check_containers,
     check_exactly_once,
+    check_fault_hit,
     check_latency,
     check_limits,
     check_no_errors,
+    check_no_run_lost,
+    check_reconnected,
     max_overlap,
     percentile,
 )
-from report import JobTimes, evaluate, read_locust, render, timing_summary, utilization
+from report import (
+    JobTimes,
+    cpu_model,
+    evaluate,
+    hardware,
+    read_locust,
+    recovery,
+    render,
+    software,
+    timing_summary,
+    utilization,
+    write_report,
+)
 
 T0 = datetime(2026, 1, 1, tzinfo=UTC)
 NOW = T0 + timedelta(hours=1)
@@ -255,3 +272,126 @@ def test_limits_say_when_a_limit_was_never_used() -> None:
         now=NOW,
     )
     assert result.passed and "NEVER USED" in result.detail
+
+
+def test_timing_summary_reports_dispatch_p99_and_max() -> None:
+    times = [JobTimes(uuid4(), at(0), at(1), at(1 + n), None) for n in range(1, 101)]
+    summary = timing_summary(times)
+    assert summary["dispatch_latency_p99_s"] == 99
+    assert summary["dispatch_latency_max_s"] == 100
+    empty = timing_summary([])
+    assert empty["dispatch_latency_p99_s"] is None
+    assert empty["dispatch_latency_max_s"] is None
+
+
+def test_hardware_names_the_processor_and_the_memory() -> None:
+    text = hardware()
+    assert cpu_model() in text
+    assert "logical CPUs" in text and "GiB RAM" in text
+
+
+def test_software_names_the_commit_docker_and_image(tmp_path: Path) -> None:
+    answers = {
+        ("git", "rev-parse"): "abc123",
+        ("git", "status"): " M scripts/load/run.py",
+        ("docker", "version"): "28.0.1",
+        ("docker", "info"): f"12 {8 * 2**30}",
+        ("docker", "image"): "sha256:feed",
+    }
+
+    def output(*command: str, cwd: Path | None = None) -> str | None:
+        return answers[command[0], command[1]]
+
+    found = software(tmp_path, image="worker:1", output=output)
+    assert found["git commit"] == "abc123 plus uncommitted changes"
+    assert found["docker"] == "engine 28.0.1, 12 CPUs, 8.0 GiB"
+    assert found["worker image"] == "worker:1 (sha256:feed)"
+
+
+def test_software_without_containers_or_tools_says_so(tmp_path: Path) -> None:
+    def nothing(*command: str, cwd: Path | None = None) -> str | None:
+        assert command[0] != "docker"
+        return None
+
+    assert software(tmp_path, output=nothing) == {"git commit": "unknown"}
+
+
+def test_recovery_counts_from_the_moment_the_service_was_back() -> None:
+    before = JobTimes(uuid4(), at(0), at(1), at(2), at(3))
+    across = JobTimes(uuid4(), at(0), at(4), at(5), at(25))
+    after = JobTimes(uuid4(), at(0), at(21), at(22), at(30))
+    found = recovery([before, across, after], at(20))
+    assert found["first_new_start_s"] == 2
+    assert found["backlog_cleared_s"] == 10
+    assert found["jobs_unfinished_when_back"] == 2
+
+
+def test_recovery_has_no_cleared_time_while_a_job_never_completed() -> None:
+    stuck = JobTimes(uuid4(), at(0), None, None, None)
+    done = JobTimes(uuid4(), at(0), at(21), at(22), at(30))
+    found = recovery([stuck, done], at(20))
+    assert found["backlog_cleared_s"] is None
+
+
+def test_a_saved_report_has_the_header_the_numbers_and_the_checks(
+    tmp_path: Path,
+) -> None:
+    checks = [check_no_errors(requests=1, failures=0), check_latency(501.0)]
+    text_file, json_file = write_report(
+        tmp_path / "out" / "s1.run-2",
+        header={"hardware": "some machine"},
+        checks=checks,
+        timings={"submitted_per_s": 2.5},
+        locust=None,
+        busy={},
+    )
+    assert text_file.name == "s1.run-2.txt" and json_file.name == "s1.run-2.json"
+    text = text_file.read_text(encoding="utf-8")
+    assert "hardware: some machine" in text and "FAIL  API p95" in text
+    assert "== API" not in text
+    data = json.loads(json_file.read_text(encoding="utf-8"))
+    assert data["header"] == {"hardware": "some machine"}
+    assert data["timings"] == {"submitted_per_s": 2.5}
+    assert data["api"] is None and data["passed"] is False
+
+
+def test_a_fault_run_allows_dispatches_that_did_nothing() -> None:
+    rows = [
+        attempt(uuid4(), 0, 1),
+        attempt(uuid4(), 0, 1, status="EXPIRED"),
+        attempt(uuid4(), 0, 1, status="REJECTED"),
+    ]
+    result = check_no_run_lost(rows)
+    assert result.passed and "EXPIRED" in result.detail
+
+
+@pytest.mark.parametrize("status", ["LOST", "FAILED", "DISPATCHED", "RUNNING"])
+def test_a_fault_run_fails_on_a_lost_failed_or_open_attempt(status: str) -> None:
+    result = check_no_run_lost([attempt(uuid4(), 0, 1, status=status)])
+    assert not result.passed and status in result.detail
+
+
+def test_a_fault_must_find_work_running_and_waiting() -> None:
+    running = (at(1), at(20))
+    waiting = (at(30), at(31))
+    done = (at(1), at(2))
+    assert check_fault_hit([running, waiting], down=at(10)).passed
+    assert check_fault_hit([running, (None, None)], down=at(10)).passed
+    only_done = check_fault_hit([done, waiting], down=at(10))
+    assert not only_done.passed and "running" in only_done.detail
+    nothing_left = check_fault_hit([running, done], down=at(10))
+    assert not nothing_left.passed and "waiting" in nothing_left.detail
+
+
+def test_every_worker_must_report_again() -> None:
+    assert check_reconnected({"w1": 1.5, "w2": 0.0}).passed
+    missing = check_reconnected({"w1": 1.5, "w2": None})
+    assert not missing.passed and "w2" in missing.detail
+    assert not check_reconnected({}).passed
+
+
+def test_a_container_that_died_spoils_the_run() -> None:
+    assert check_containers({"a": "true false"}).passed
+    assert not check_containers({"a": "false false"}).passed
+    assert not check_containers({"a": "true true"}).passed
+    assert not check_containers({"a": "missing"}).passed

@@ -11,6 +11,9 @@ named by ``BF_LOAD_CONFIG``::
      "submitted_log": "/path/submitted.jsonl"}
 
 Every request counts in Locust's statistics (submit, read one job, list jobs).
+
+With ``"clients_per_tenant": n`` it is a submission burst: each tenant has n users who
+only submit, without pacing or reading, until the tenant's jobs are all sent.
 """
 
 import json
@@ -29,12 +32,17 @@ CONFIG: dict[str, Any] = json.loads(
 )
 TERMINAL = {"SUCCEEDED", "FAILED", "CANCELLED", "TIMED_OUT"}
 _finished: set[str] = set()
+BURST_CLIENTS = int(CONFIG.get("clients_per_tenant") or 0)
+# Jobs of a burst not yet taken by one of the tenant's users. No lock: gevent switches
+# only at input and output.
+_burst_left = {t["name"]: int(t["jobs"]) for t in CONFIG["tenants"]}
+_burst_done: set[int] = set()
 
 
 class TenantUser(HttpUser):
     abstract = True
     wait_time = constant(0)
-    fixed_count = 1
+    fixed_count = max(1, BURST_CLIENTS)
     tenant: dict[str, Any]
 
     def on_start(self) -> None:
@@ -80,8 +88,24 @@ class TenantUser(HttpUser):
             return
         self.pending.append(job_id)
 
+    def _burst(self) -> None:
+        if _burst_left[self.tenant["name"]] > 0:
+            _burst_left[self.tenant["name"]] -= 1
+            self._submit()
+            return
+        _burst_done.add(id(self))
+        if (
+            len(_burst_done) == len(CONFIG["tenants"]) * BURST_CLIENTS
+            and self.environment.runner
+        ):
+            gevent.spawn(self.environment.runner.quit)
+        gevent.sleep(1)
+
     @task
     def work(self) -> None:
+        if BURST_CLIENTS:
+            self._burst()
+            return
         now = time.monotonic()
         if self.remaining and now >= self.next_submit:
             self._submit()

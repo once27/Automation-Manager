@@ -9,12 +9,12 @@
 # then: raise the versions here, build, and run check_viewer.py.
 
 # noVNC's web files only. Installing the package would pull in Node.js.
-FROM ubuntu:24.04 AS novnc
+FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS novnc
 RUN apt-get update && cd /tmp \
     && apt-get download novnc=1:1.3.0-2 \
     && dpkg-deb -x novnc_*.deb /novnc
 
-FROM ubuntu:24.04
+FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
 RUN apt-get update && apt-get install -y --no-install-recommends \
     python3 \
     tigervnc-scraping-server=1.13.1+dfsg-2build2 \
@@ -36,3 +36,12 @@ USER viewer
 ENV HOME=/run/viewer PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 EXPOSE 6080
 ENTRYPOINT ["/usr/bin/python3", "/app/viewer.py"]
+
+# Which release and commit the image was built from. A release passes the three
+# build arguments; any other build says "dev". Last, so that they rebuild no layer.
+ARG VERSION=dev
+ARG REVISION=dev
+ARG SOURCE=dev
+LABEL org.opencontainers.image.version="$VERSION" \
+      org.opencontainers.image.revision="$REVISION" \
+      org.opencontainers.image.source="$SOURCE"

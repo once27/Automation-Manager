@@ -26,59 +26,65 @@ changed_paths = _load()
 
 
 @pytest.mark.parametrize(
-    ("files", "workers", "dashboard"),
+    ("files", "workers", "dashboard", "deploy"),
     [
-        (["README.md", "docs/a.md"], False, False),
-        (["apps/api/browserfleet_api/jobs/service.py"], False, False),
-        (["apps/api/browserfleet_api/jobs/categories.py"], False, True),
-        (
-            ["apps/api/tests/test_phase2_api.py", "apps/api/migrations/versions/x.py"],
-            False,
-            False,
-        ),
-        (["apps/api/browserfleet_api/workers/protocol.py"], True, False),
-        (["apps/api/browserfleet_api/workers/service.py"], False, False),
-        (["workers/agent/browserfleet_worker/client.py"], True, False),
-        (["workers/docker/Dockerfile"], True, False),
-        (["workers/linux/check_native.sh"], True, False),
-        (["uv.lock"], True, False),
-        (["pyproject.toml"], True, False),
-        (["apps/api/pyproject.toml"], True, False),
-        (["packages/sdk-python/pyproject.toml"], True, False),
-        (["apps/dashboard/app/page.tsx"], False, True),
-        (["package.json"], False, True),
-        (["pnpm-lock.yaml"], False, True),
-        (["pnpm-workspace.yaml"], False, True),
-        ([".github/workflows/ci.yml"], True, True),
-        (["scripts/ci/changed_paths.py"], True, True),
-        (["scripts/load/run.py"], False, False),
-        (["scripts/phase4_demo.py"], True, False),
-        (["scripts/phase6_demo.py"], True, False),
-        (["scripts/phase7_demo.py"], True, False),
-        ([".python-version"], True, False),
-        ([".dockerignore"], True, False),
-        ([".gitattributes"], True, True),
-        ([".node-version"], False, True),
-        (["workers/windows/smoke.py"], True, False),
-        (["workers/agent/tests/test_windows_native.py"], True, False),
-        (["README.md", "workers/agent/x.py", "apps/dashboard/y.ts"], True, True),
+        (["README.md", "docs/a.md"], False, False, False),
+        (["apps/api/browserfleet_api/jobs/service.py"], False, False, True),
+        (["apps/api/browserfleet_api/jobs/categories.py"], False, True, True),
+        (["apps/api/tests/test_phase2_api.py"], False, False, False),
+        (["apps/api/migrations/versions/x.py"], False, False, True),
+        (["apps/api/alembic.ini"], False, False, True),
+        (["apps/api/browserfleet_api/workers/protocol.py"], True, False, True),
+        (["workers/agent/browserfleet_worker/client.py"], True, False, False),
+        (["workers/docker/Dockerfile"], True, False, False),
+        (["workers/docker/network.py"], True, False, True),
+        (["workers/docker/run.py"], True, False, True),
+        (["workers/linux/check_native.sh"], True, False, False),
+        (["uv.lock"], True, False, True),
+        (["pyproject.toml"], True, False, True),
+        (["apps/api/pyproject.toml"], True, False, True),
+        (["packages/sdk-python/pyproject.toml"], True, False, True),
+        (["deploy/compose.yaml"], False, False, True),
+        (["deploy/docker/server.Dockerfile"], False, False, True),
+        (["infra/prometheus-rules.yml"], False, False, True),
+        (["apps/dashboard/app/page.tsx"], False, True, True),
+        (["apps/dashboard/tests/theme.test.mjs"], False, True, False),
+        (["package.json"], False, True, True),
+        (["pnpm-lock.yaml"], False, True, True),
+        (["pnpm-workspace.yaml"], False, True, True),
+        ([".github/workflows/ci.yml"], True, True, True),
+        (["scripts/ci/changed_paths.py"], True, True, True),
+        (["scripts/load/run.py"], False, False, False),
+        (["scripts/phase4_demo.py"], True, False, False),
+        (["scripts/phase6_demo.py"], True, False, False),
+        (["scripts/phase7_demo.py"], True, False, False),
+        ([".python-version"], True, False, False),
+        ([".dockerignore"], True, False, False),
+        ([".gitattributes"], True, True, True),
+        ([".node-version"], False, True, False),
+        (["workers/windows/smoke.py"], True, False, False),
+        (["workers/agent/tests/test_windows_native.py"], True, False, False),
+        (["README.md", "workers/agent/x.py", "apps/dashboard/y.ts"], True, True, True),
         # Names that only look like the paths.
-        (["docs/workers/notes.md", "myworkers/x.py", "xuv.lock"], False, False),
-        (["workers/dir with space/a b.py"], True, False),
+        (["docs/workers/notes.md", "myworkers/x.py", "xuv.lock"], False, False, False),
+        (["docs/deploy/notes.md", "mydeploy/x.sh"], False, False, False),
+        (["workers/dir with space/a b.py"], True, False, False),
     ],
 )
 def test_paths_choose_the_jobs(
-    files: list[str], workers: bool, dashboard: bool
+    files: list[str], workers: bool, dashboard: bool, deploy: bool
 ) -> None:
-    assert changed_paths.decide(files) == {"workers": workers, "dashboard": dashboard}
+    assert changed_paths.decide(files) == {
+        "workers": workers,
+        "dashboard": dashboard,
+        "deploy": deploy,
+    }
 
 
 def test_no_file_names_or_a_push_run_everything() -> None:
-    assert changed_paths.decide([]) == {"workers": True, "dashboard": True}
-    assert changed_paths.decide(["README.md"], everything=True) == {
-        "workers": True,
-        "dashboard": True,
-    }
+    everything = {"workers": True, "dashboard": True, "deploy": True}
+    assert changed_paths.decide([]) == everything
+    assert changed_paths.decide(["README.md"], everything=True) == everything
 
 
 def _run(stdin: str, *args: str) -> list[str]:
@@ -96,10 +102,15 @@ def test_the_script_reads_nul_separated_names_and_prints_output_lines() -> None:
     assert _run("README.md\0apps/dashboard/x.ts\0") == [
         "workers=false",
         "dashboard=true",
+        "deploy=true",
     ]
     # `git diff --name-only -z` does not quote odd names, so a tab is no escape.
     assert _run("workers/a\tb.py\0")[0] == "workers=true"
-    assert _run("README.md\0", "--all") == ["workers=true", "dashboard=true"]
+    assert _run("README.md\0", "--all") == [
+        "workers=true",
+        "dashboard=true",
+        "deploy=true",
+    ]
 
 
 def test_the_diff_lists_both_names_of_a_moved_file(tmp_path: Path) -> None:
@@ -150,6 +161,7 @@ def _job(name: str) -> str:
         ("windows-firewall", "workers"),
         ("windows-native-worker", "workers"),
         ("dashboard", "dashboard"),
+        ("server-deploy", "deploy"),
     ],
 )
 def test_optional_jobs_wait_for_the_decision(job: str, output: str) -> None:

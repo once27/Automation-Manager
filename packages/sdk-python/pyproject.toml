@@ -1,6 +1,6 @@
 [project]
 name = "browserfleet-sdk"
-version = "0.1.0"
+version = "0.9.0"
 description = "Python client for the BrowserFleet control-plane API."
 readme = "README.md"
 requires-python = ">=3.12"
