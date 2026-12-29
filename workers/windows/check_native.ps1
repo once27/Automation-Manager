@@ -447,6 +447,11 @@ function Get-AccessRules([string]$Path) {
     (Get-Acl -LiteralPath $Path).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
 }
 
+function Assert-SecretAccess([string]$value, [string]$sid) {
+    $others = @(Get-AccessRules $value | Where-Object { @('S-1-5-32-544', 'S-1-5-18', $sid) -notcontains $_.IdentityReference.Value })
+    Assert-That ($others.Count -eq 0) 'a secret is open to another account'
+    Assert-That (@(Get-AccessRules $value | Where-Object { $_.IdentityReference.Value -eq $sid }).Count -gt 0) 'the worker cannot read a secret'
+}
 function Assert-Access {
     $sid = Get-ServiceSid $ServiceName
     $write = [Security.AccessControl.FileSystemRights]'WriteData, AppendData, Delete, ChangePermissions, TakeOwnership'
@@ -564,9 +569,7 @@ function Invoke-Checks([string]$Work, [hashtable]$Api) {
     $from = @(Get-FakeApiEvents $Api.Events).Count
     Step-Installer 'Install'
     Wait-FakeApiEvent $Api $from 'registered *' 60
-    $others = @(Get-AccessRules $value | Where-Object { @('S-1-5-32-544', 'S-1-5-18', $sid) -notcontains $_.IdentityReference.Value })
-    Assert-That ($others.Count -eq 0) 'a secret is open to another account'
-    Assert-That (@(Get-AccessRules $value | Where-Object { $_.IdentityReference.Value -eq $sid }).Count -gt 0) 'the worker cannot read a secret'
+    Assert-SecretAccess $value $sid
     Assert-That ([IO.File]::ReadAllText((Get-DefinitionPath)).Contains('BROWSERFLEET_SECRETS_DIR')) 'the worker was not given the secrets folder'
     $first = Get-CurrentRelease
     Assert-Worker $first $PythonVersion
