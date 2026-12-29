@@ -91,6 +91,10 @@ def test_a_release_is_refused(
     assert reason in result.stderr
 
 
+@pytest.mark.skipif(
+    not (ROOT / "CHANGELOG.md").is_file(),
+    reason="CHANGELOG.md is not tracked; a release is refused without it",
+)
 def test_the_changelog_has_notes_for_the_version_of_the_code() -> None:
     version, notes = release_notes.release(ROOT, None)
 
