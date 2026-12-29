@@ -3,9 +3,17 @@
 import asyncio
 from uuid import uuid4
 
-from browserfleet_worker.client import connect_websocket
+from browserfleet_worker import __version__
+from browserfleet_worker.client import WorkerClient, WorkerTransport, connect_websocket
 from browserfleet_worker.config import WorkerCapabilities, WorkerConfig, WorkerResources
+from browserfleet_worker.protocol import (
+    MessageType,
+    ServerControlPayload,
+    decode_message,
+)
 from pydantic import SecretStr
+from test_client import FakeTransport, registered, server_message
+from test_config import config_payload
 from websockets.asyncio.server import ServerConnection, serve
 
 CREDENTIAL = "bfw_test_connector_credential_0001"
@@ -44,3 +52,25 @@ def test_connector_authenticates_with_the_worker_scheme() -> None:
     asyncio.run(run())
 
     assert received == [f"Worker {CREDENTIAL}"]
+
+
+def test_registration_reports_the_code_version_not_the_typed_one() -> None:
+    typed = {**config_payload(), "worker_version": "typed-by-an-operator"}
+    config = WorkerConfig.model_validate(typed)
+    transport = FakeTransport(
+        [
+            registered(config.worker_id),
+            server_message(
+                config.worker_id, MessageType.WORKER_SHUTDOWN, ServerControlPayload()
+            ),
+        ]
+    )
+
+    async def connector(_: WorkerConfig) -> WorkerTransport:
+        return transport
+
+    asyncio.run(WorkerClient(config, connector=connector).run())
+
+    registration = decode_message(transport.sent[0])
+    assert registration.message_type is MessageType.WORKER_REGISTER
+    assert registration.payload["worker_version"] == __version__

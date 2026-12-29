@@ -46,6 +46,25 @@ def test_load_config_validates_json(tmp_path: Path) -> None:
         load_config(config_path)
 
 
+@pytest.mark.parametrize("typed", [None, "typed-by-an-operator"])
+def test_typed_worker_version_loads_and_is_ignored_with_one_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, typed: str | None
+) -> None:
+    payload = config_payload()
+    del payload["worker_version"]
+    if typed is not None:  # a worker.json from before the worker knew its version
+        payload["worker_version"] = typed
+    path = tmp_path / "worker.json"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+    load_config(path)
+
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == (0 if typed is None else 1)
+    assert all("worker_version" in text for text in warnings)
+    assert "typed-by-an-operator" not in caplog.text
+
+
 def test_docker_worker_cannot_claim_headed() -> None:
     """Only a ``linux_headed`` worker has a display for headed jobs."""
     payload = config_payload()

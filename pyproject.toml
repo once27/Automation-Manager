@@ -1,6 +1,6 @@
 [project]
 name = "browserfleet-workspace"
-version = "0.1.0"
+version = "0.9.0"
 description = "BrowserFleet Python workspace and shared development tooling."
 requires-python = ">=3.12"
 dependencies = [

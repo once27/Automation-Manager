@@ -20,6 +20,7 @@ from browserfleet_api.workers.service import (
     disconnect_worker,
     register_worker,
 )
+from browserfleet_worker import __version__
 from browserfleet_worker.config import WorkerConfig
 from browserfleet_worker.protocol import (
     MessageType,
@@ -90,7 +91,7 @@ def test_windows_worker_registers_and_is_listed_as_windows(
             worker_name=config.worker_name,
             platform=config.platform,
             environment=config.environment,
-            worker_version=config.worker_version,
+            worker_version=__version__,
             capabilities=config.capabilities,
             resources=config.resources,
         ),

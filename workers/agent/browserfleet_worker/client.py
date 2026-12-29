@@ -29,7 +29,7 @@ from websockets.exceptions import (
 )
 from websockets.uri import get_proxy, parse_proxy, parse_uri
 
-from browserfleet_worker import session_snapshot
+from browserfleet_worker import __version__, session_snapshot
 from browserfleet_worker.agent.artifact_uploader import (
     KIND_LOG,
     ArtifactFile,
@@ -733,7 +733,7 @@ class WorkerClient:
             hostname=self._config.hostname,
             platform=self._config.platform,
             environment=self._config.environment,
-            worker_version=self._config.worker_version,
+            worker_version=__version__,
             # A copy is not validated again: the server takes a worker with no mode,
             # and places nothing there.
             capabilities=RegistrationCapabilities.model_construct(**capabilities),
