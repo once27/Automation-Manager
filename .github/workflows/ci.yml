@@ -5,7 +5,12 @@ on:
     branches: [main]
   push:
     branches: [main]
+  # For a release workflow, which runs every job on the tagged commit: `changes`
+  # runs them all for any event but a pull request.
+  workflow_call:
 
+# Actions are pinned by commit, as in security.yml: a release runs this file too.
+# To update one, change the commit and the version in its comment together.
 permissions:
   contents: read
 
@@ -16,13 +21,15 @@ jobs:
   changes:
     name: Which jobs this change needs
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       workers: ${{ steps.paths.outputs.workers }}
       dashboard: ${{ steps.paths.outputs.dashboard }}
+      deploy: ${{ steps.paths.outputs.deploy }}
     steps:
       # The merge commit of the pull request: its first parent is the base branch,
       # so the diff is what merging would change.
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
 
@@ -45,6 +52,7 @@ jobs:
   python:
     name: Python quality and browser runtime
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     services:
       # Same image as compose.yaml. Each test process migrates one temporary schema
       # in this database, and the tests empty it between tests.
@@ -78,22 +86,22 @@ jobs:
           --health-retries 12
           --health-start-period 20s
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-python@v7.1.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
-      - uses: astral-sh/setup-uv@v10.3.3
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           version: "0.13.7"
           enable-cache: true
 
-      - uses: pnpm/action-setup@v6.1.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: "10.29.3"
 
-      - uses: actions/setup-node@v7.1.0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "22"
 
@@ -108,7 +116,16 @@ jobs:
 
       # Tests import the SDK from source, so packaging is checked on its own.
       - name: Build the Python SDK
-        run: uv build --package browserfleet-sdk
+        run: uv build --package browserfleet-sdk --out-dir "$RUNNER_TEMP/sdk"
+
+      # As a user gets it: a fresh environment with only the wheel and what it
+      # declares, outside the source tree (-I keeps the current folder off the path).
+      - name: Install the SDK wheel in a clean environment and import it
+        run: |
+          uv venv --python 3.12 "$RUNNER_TEMP/sdk-venv"
+          uv pip install --python "$RUNNER_TEMP/sdk-venv" "$RUNNER_TEMP"/sdk/*.whl
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/sdk-venv/bin/python" -I -c "import browserfleet"
 
       - name: Install pinned Chromium
         run: uv run --package browserfleet-worker playwright install --with-deps chromium
@@ -166,13 +183,14 @@ jobs:
     needs: changes
     if: needs.changes.outputs.workers == 'true'
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     # Hosts differ in how they restrict the sandbox, so each is checked.
     strategy:
       fail-fast: false
       matrix:
         runner: [ubuntu-22.04, ubuntu-24.04, ubuntu-latest]
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Build the worker image
         run: docker build -f workers/docker/Dockerfile -t browserfleet-worker .
@@ -244,9 +262,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: astral-sh/setup-uv@v10.3.3
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           version: "0.13.7"
           enable-cache: false
@@ -264,13 +282,13 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-python@v7.1.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
-      - uses: astral-sh/setup-uv@v10.3.3
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           version: "0.13.7"
           enable-cache: true
@@ -304,9 +322,9 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: astral-sh/setup-uv@v10.3.3
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           version: "0.13.7"
           enable-cache: true
@@ -326,13 +344,13 @@ jobs:
     # Each release the script installs downloads its own Python packages and browser.
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-python@v7.1.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
-      - uses: astral-sh/setup-uv@v10.3.3
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           version: "0.13.7"
           enable-cache: true
@@ -361,14 +379,15 @@ jobs:
     needs: changes
     if: needs.changes.outputs.dashboard == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: pnpm/action-setup@v6.1.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: "10.29.3"
 
-      - uses: actions/setup-node@v7.1.0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "22"
           cache: pnpm
@@ -388,6 +407,28 @@ jobs:
       - name: Build dashboard
         run: pnpm run build:web
 
+  # The server stack (deploy/), built and started from nothing: one demo job through
+  # the TLS proxy, then stop and start again.
+  server-deploy:
+    name: Server stack with its images
+    needs: changes
+    if: needs.changes.outputs.deploy == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the server, dashboard and worker images
+        run: |
+          docker build -f deploy/docker/server.Dockerfile -t browserfleet-server .
+          docker build -f deploy/docker/dashboard.Dockerfile -t browserfleet-dashboard .
+          docker build -f workers/docker/Dockerfile -t browserfleet-worker .
+
+      - name: Start the stack, run a job through it and stop it
+        run: bash scripts/ci/deploy_smoke.sh
+
   # One result for the whole run. A job skipped by `changes` is fine; a failed or
   # cancelled one is not. Branch protection should require this job, not the others,
   # which a skipped run would leave waiting forever.
@@ -403,8 +444,10 @@ jobs:
       - windows-firewall
       - windows-native-worker
       - dashboard
+      - server-deploy
     if: always()
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Check the results of the jobs
         env:

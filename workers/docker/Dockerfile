@@ -3,9 +3,11 @@
 # Run it with --security-opt seccomp=workers/docker/seccomp_profile.json:
 # Docker's default profile stops Chromium creating its sandbox.
 # The tag must match the Playwright version pinned in workers/agent/pyproject.toml.
-FROM mcr.microsoft.com/playwright/python:v1.65.1-noble
+# The digest is what is pulled, so change it with the tag, and to get the base
+# image's security fixes: Docker ignores a tag that has a digest.
+FROM mcr.microsoft.com/playwright/python:v1.65.1-noble@sha256:0ab41a37431309d72b7a26f40ef1fdb464a62740196b2143965a2f59dc090409
 
-COPY --from=ghcr.io/astral-sh/uv:0.13.7 /uv /usr/local/bin/uv
+COPY --from=ghcr.io/astral-sh/uv:0.13.7@sha256:96f40d3904aad8d0bd010539001d36c8e2188b981e1334471a90c4a1d93bb490 /uv /usr/local/bin/uv
 
 WORKDIR /app
 ENV UV_PROJECT_ENVIRONMENT=/app/.venv UV_PYTHON_DOWNLOADS=never
@@ -38,3 +40,12 @@ WORKDIR /app/workers/agent
 # go on reaping, without a warning. --entrypoint replaces the init too.
 ENTRYPOINT ["/usr/bin/tini", "-s", "--", "/app/.venv/bin/python", "-m", "browserfleet_worker"]
 CMD ["--config", "/run/browserfleet/worker.json"]
+
+# Which release and commit the image was built from. A release passes the three
+# build arguments; any other build says "dev". Last, so that they rebuild no layer.
+ARG VERSION=dev
+ARG REVISION=dev
+ARG SOURCE=dev
+LABEL org.opencontainers.image.version="$VERSION" \
+      org.opencontainers.image.revision="$REVISION" \
+      org.opencontainers.image.source="$SOURCE"
