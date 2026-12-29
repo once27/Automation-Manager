@@ -216,7 +216,10 @@ class FakeApi:
                 workflow=WorkflowRef(name=workflow, version="1.0.0"),
                 input={"url": url},
                 execution=ExecutionSpec(
-                    mode="headed" if name == "headed" else "headless"
+                    mode="headed" if name == "headed" else "headless",
+                    # Under the check's own 90 s, so that a page that stalls still
+                    # ends and says how.
+                    timeout_seconds=45,
                 ),
                 artifact_policy=ArtifactPolicySpec(screenshots="never"),
             ).model_dump(mode="json")
