@@ -1,7 +1,8 @@
 -- What an operator can switch off or limit, one line each. Run it in the old and in the
 -- restored database (psql -At -f settings.sql) and compare: a restore undoes changes
 -- made after the backup. Retention and revoked secrets are not here: see go_live.sql,
--- which also takes over disabled people and removed access rules.
+-- which also takes over disabled people, removed access rules and persistent sessions
+-- that were revoked, expired or reset.
 \set ON_ERROR_STOP on
 SELECT concat_ws(' ', 'tenant', id, slug, 'status=' || status,
                  'capture_traces=' || capture_traces,

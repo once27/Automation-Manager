@@ -175,11 +175,11 @@ class Maker:
             )
             return _add_artifact(session, self.tenant_id, job_id, attempt_id)
 
-    def lease(self, job_id: UUID) -> None:
+    def lease(self, job_id: UUID, status: str = "active") -> None:
         with self.factory.begin() as session:
             browser = BrowserSession(
                 tenant_id=self.tenant_id,
-                name="kept",
+                name=f"kept-{uuid4().hex}",
                 browser="chromium",
                 session_mode="persistent",
             )
@@ -191,7 +191,7 @@ class Maker:
                     session_id=browser.id,
                     job_id=job_id,
                     worker_id=self.worker_id,
-                    status="released",
+                    status=status,
                     expires_at=func.now(),
                 )
             )
@@ -357,6 +357,17 @@ def test_every_table_that_names_a_job_or_an_attempt_is_known() -> None:
 
 
 # ------------------------------------------------------- jobs something still names
+
+
+def test_a_released_session_lease_goes_with_its_job(
+    maker: Maker, factory: Factory
+) -> None:
+    job_id = maker.job(attempts=1)
+    maker.lease(job_id, status="released")
+    assert maker.delete() == 1
+    assert job_id not in _jobs(factory)
+    with factory() as session:
+        assert session.scalars(select(SessionLease)).all() == []
 
 
 def test_a_job_with_an_artifact_or_a_session_lease_stays_whole(

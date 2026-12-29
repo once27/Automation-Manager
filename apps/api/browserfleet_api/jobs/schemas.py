@@ -58,6 +58,23 @@ def execution_spec(config: dict[str, Any], timeout_seconds: Any) -> ExecutionSpe
     )
 
 
+def session_reference(config: dict[str, Any]) -> UUID | None:
+    """The persistent session that the execution settings name, if any.
+
+    Raises ``ValueError``, without the value, for one that is not an ID.
+    """
+    session: Any = config.get("session", {})
+    if not isinstance(session, dict) or "session_id" not in session:
+        return None
+    value: Any = cast(dict[str, Any], session)["session_id"]
+    if not isinstance(value, str):
+        raise ValueError("session.session_id must be a session ID")  # noqa: TRY004
+    try:
+        return UUID(value)
+    except ValueError:
+        raise ValueError("session.session_id must be a session ID") from None
+
+
 def artifact_policy_spec(artifacts: dict[str, Any]) -> ArtifactPolicySpec:
     return ArtifactPolicySpec.model_validate(
         {
@@ -149,7 +166,9 @@ class JobSubmission(RequestBody):
         if isinstance(timeout, bool) or not isinstance(timeout, int):
             raise ValueError("timeout_seconds must be an integer")  # noqa: TRY004
         # Accept only what can be dispatched, using the dispatch contract itself.
-        execution_spec(value, timeout)
+        spec = execution_spec(value, timeout)
+        if session_reference(value) is not None and spec.session_mode != "persistent":
+            raise ValueError("session.session_id is only for the mode persistent")
         return value
 
     @field_validator("requirements")
@@ -231,6 +250,8 @@ class JobSummary(BaseModel):
     run_started_at: datetime | None = None
     # Only for a FAILED or TIMED_OUT job.
     last_error_code: str | None = None
+    # The persistent browser session the job runs with; null for none.
+    session_id: UUID | None = None
     links: JobLinks
 
     @field_serializer("created_at", "updated_at", when_used="json")

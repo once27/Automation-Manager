@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from browserfleet_worker.workflows.base import Workflow, WorkflowNotFoundError
 from browserfleet_worker.workflows.demo import DemoExtractionWorkflow
+from browserfleet_worker.workflows.session_demo import SessionDemoWorkflow
 from browserfleet_worker.workflows.side_effect import SideEffectDemoWorkflow
 
 
@@ -44,4 +45,6 @@ def default_registry() -> WorkflowRegistry:
     # One class, two versions: the API's retry_safe flag tells them apart (ADR-0010).
     registry.register("side_effect_demo", "1.0.0", SideEffectDemoWorkflow())
     registry.register("side_effect_demo", "1.1.0", SideEffectDemoWorkflow())
+    # The one approved workflow that is given a saved login (ADR-0020).
+    registry.register("session_demo", "1.0.0", SessionDemoWorkflow())
     return registry

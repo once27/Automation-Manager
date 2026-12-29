@@ -966,6 +966,7 @@ def test_a_failed_history_reading_keeps_the_gauges(
         "outbox_events": "status, created_at",
         "api_instances": "last_seen_at",
         "scheduler_instances": "last_pass_at",
+        "browser_sessions": "lease_conflicts",
     }
     new_grants = {
         "outbox_events": "aggregate_type, aggregate_id, event_type, payload",

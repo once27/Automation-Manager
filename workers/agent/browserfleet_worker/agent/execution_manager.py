@@ -7,13 +7,15 @@ import logging
 import traceback
 from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from playwright.async_api import Browser, BrowserContext, Page
+from playwright.async_api import Browser, BrowserContext, Page, StorageState
+from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
+from browserfleet_worker import session_snapshot
 from browserfleet_worker.agent.artifact_uploader import StoredFile
 from browserfleet_worker.agent.run_steps import begin_step, fail_open_steps
 from browserfleet_worker.agent.trace_recorder import TraceRecorder, trace_wanted
@@ -23,7 +25,14 @@ from browserfleet_worker.environments.base import (
     DisplayUnavailable,
 )
 from browserfleet_worker.job_log import log_step
-from browserfleet_worker.protocol import JobDispatchPayload
+from browserfleet_worker.job_secrets import is_exact_origin
+from browserfleet_worker.protocol import (
+    ERROR_SESSION_RESTORE_FAILED,
+    ERROR_SESSION_UNAVAILABLE,
+    JobDispatchPayload,
+    SessionGrant,
+    SessionNotSavedReason,
+)
 from browserfleet_worker.workflows.base import (
     WorkflowError,
     WorkflowNotFoundError,
@@ -50,6 +59,9 @@ _CLEAR_GRACE_SECONDS = 0.1
 # How long an interrupted job waits for the browser it was launching, in order to
 # close it before it frees its slot. After that it is closed whenever it comes.
 _LATE_LAUNCH_SECONDS = 5
+# Reading a session's state out of the browser, and sealing it: each this long at most.
+_CAPTURE_SECONDS = 30
+_SEAL_SECONDS = 30
 
 _NO_DISPLAY_HERE = (
     "this worker cannot run a headed job: it has no display. "
@@ -59,6 +71,24 @@ _NO_DISPLAY_HERE = (
 _CANCELLED = ("JOB_CANCELLED", "the job was stopped on request")
 
 ProgressReporter = Callable[[int, str], Awaitable[None]]
+# The sealed bytes of the state to restore. The client fetches them.
+SessionLoader = Callable[[], Awaitable[bytes]]
+
+
+class _RestoreFailed(Exception):
+    """The run did not get the saved state of its session into the browser.
+
+    ``unreadable`` says that the state itself cannot be opened or read, which blocks
+    the session until it is reset. Otherwise the run only did not get it this time.
+
+    ``reason`` is a fixed code or an error's type name. Nothing else of the error is
+    kept, also not as this one's context: it can quote the state.
+    """
+
+    def __init__(self, reason: str, *, unreadable: bool = True) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.unreadable = unreadable
 
 
 def frames_only(error: BaseException) -> str:
@@ -144,6 +174,80 @@ class ExecutionResult:
     workflow_started: bool = False
     browser_launch_ms: int | None = None  # None if the browser did not start
     trace: StoredFile | None = None  # whoever gets the result has to discard it
+    # Of a persistent run that succeeded, one of the two: the new state, encrypted,
+    # for the client to upload, or why there is none.
+    session_sealed: bytes | None = field(default=None, repr=False)
+    session_not_saved: SessionNotSavedReason | None = None
+
+
+def _session_problem(
+    dispatch: JobDispatchPayload, session: SessionGrant | None
+) -> str | None:
+    """Why the grant's session cannot be used for this run, or None."""
+    if session is None:
+        return "the server sent no session for this run"
+    if (
+        dispatch.execution.browser.lower() != "chromium"
+        or session.browser != "chromium"
+    ):
+        return "a session runs in chromium only"
+    if not all(is_exact_origin(origin) for origin in session.origins):
+        return "a website of the session is not an exact origin"
+    try:
+        # Now, not after a run whose state could then not be saved.
+        session_snapshot.decode_key(session.save.key.get_secret_value())
+    except session_snapshot.SessionSnapshotError:
+        return "the key to save the session with is not usable"
+    return None
+
+
+def _bound_to(session: SessionGrant, version: int) -> bytes:
+    return session_snapshot.associated_data(
+        tenant_id=session.associated.tenant_id,
+        session_id=session.session_id,
+        generation=session.associated.generation,
+        version=version,
+    )
+
+
+async def _saved_state(
+    session: SessionGrant, load_state: SessionLoader | None
+) -> StorageState | None:
+    """The state to begin with; None for a session that has none yet."""
+    restore = session.restore
+    if restore is None:
+        return None
+    if load_state is None:
+        raise _RestoreFailed("not_loaded", unreadable=False)
+    sealed: bytes | None = None
+    reason = ""
+    unreadable = False
+    try:
+        sealed = await load_state()
+    except session_snapshot.SessionSnapshotError as error:
+        # An object over the size limit, which nothing will ever read.
+        reason, unreadable = error.reason, True
+    except Exception as error:  # noqa: BLE001
+        reason = type(error).__name__
+    # Raised outside the except blocks, so that no error is attached as the context.
+    if sealed is None:
+        raise _RestoreFailed(reason, unreadable=unreadable)
+    try:
+        return await asyncio.to_thread(
+            session_snapshot.open_state,
+            sealed,
+            browser=session.browser,
+            origins=session.origins,
+            key=session_snapshot.decode_key(restore.key.get_secret_value()),
+            associated=_bound_to(session, restore.version),
+        )
+    except session_snapshot.SessionSnapshotError as error:
+        # A key of the wrong length is the grant's fault, not the saved state's.
+        reason, unreadable = error.reason, error.reason != "bad_key"
+    except Exception as error:  # noqa: BLE001
+        # Such as no memory: nothing says that the state is bad.
+        reason = type(error).__name__
+    raise _RestoreFailed(reason, unreadable=unreadable)
 
 
 def _failed(launching: asyncio.Task[Browser]) -> bool:
@@ -182,6 +286,8 @@ class ExecutionManager:
         shutdown: asyncio.Event | None = None,
         cancel: asyncio.Event | None = None,
         captures: CaptureFolders | None = None,
+        session: SessionGrant | None = None,
+        load_state: SessionLoader | None = None,
     ) -> ExecutionResult:
         """Execute a dispatched job to completion or structured failure.
 
@@ -200,6 +306,11 @@ class ExecutionManager:
         ``_CLOSE_SECONDS`` is killed, so that the job is reported.
 
         A trace is recorded in a folder of ``captures``, if the dispatch wants one.
+
+        A persistent run needs ``session``, the grant's, and ``load_state`` if that
+        has a state to restore. It never runs without the state that was asked for,
+        saves a new one only after the workflow returned, and records no trace,
+        which would hold the whole state.
         """
         started_at = datetime.now(UTC)
         workflow_started = False
@@ -211,6 +322,7 @@ class ExecutionManager:
             error: tuple[str, str] | None = None,
             screenshot: bytes | None = None,
             cancelled: bool = False,
+            state: tuple[bytes | None, SessionNotSavedReason | None] = (None, None),
         ) -> ExecutionResult:
             finished_at = datetime.now(UTC)
             return ExecutionResult(
@@ -225,6 +337,8 @@ class ExecutionManager:
                 cancelled=cancelled,
                 workflow_started=workflow_started,
                 browser_launch_ms=launch_ms,
+                session_sealed=state[0],
+                session_not_saved=state[1],
             )
 
         # Refuse before launching a browser.
@@ -234,10 +348,20 @@ class ExecutionManager:
             )
         except WorkflowNotFoundError as error:
             return outcome(error=("WORKFLOW_NOT_APPROVED", str(error)))
-        if dispatch.execution.session_mode != "ephemeral":
-            return outcome(
-                error=("SESSION_MODE_UNSUPPORTED", "only ephemeral sessions are supported")
-            )
+        persistent = dispatch.execution.session_mode == "persistent"
+        if persistent:
+            # Its own say, beside the server's: only reviewed code is given a login.
+            if getattr(workflow, "keeps_session", False) is not True:
+                return outcome(
+                    error=(
+                        "SESSION_MODE_UNSUPPORTED",
+                        "this workflow does not keep a session",
+                    )
+                )
+            if problem := _session_problem(dispatch, session):
+                return outcome(error=(ERROR_SESSION_UNAVAILABLE, problem))
+        else:
+            session = None  # never a state for a run that did not ask for one
 
         headed = dispatch.execution.mode == "headed"
         if headed and not self._environment.supports_headed:
@@ -282,7 +406,12 @@ class ExecutionManager:
                 ),
                 deadline,
             ):
-                if captures is not None and trace_wanted(dispatch):
+                if persistent and trace_wanted(dispatch):
+                    log_step(
+                        "trace.dropped",
+                        "trace not kept: no trace is recorded with a session",
+                    )
+                elif captures is not None and trace_wanted(dispatch):
                     trace = TraceRecorder(
                         captures, self._environment.browser_proxies()
                     )
@@ -314,7 +443,8 @@ class ExecutionManager:
                         dispatch.job_id,
                         error,
                     )
-                context = await self._environment.create_context(browser)
+                assert browser is not None
+                context = await self._new_context(browser, session, load_state)
                 assert context is not None
                 if trace is not None:
                     await trace.start(context)
@@ -331,7 +461,14 @@ class ExecutionManager:
             screenshot = (
                 await self._screenshot(page, shutdown) if policy == "always" else None
             )
-            return await with_trace(outcome(result=result, screenshot=screenshot))
+            state = (
+                (None, None)
+                if session is None
+                else await self._capture_state(context, session, shutdown)
+            )
+            return await with_trace(
+                outcome(result=result, screenshot=screenshot, state=state)
+            )
         except Exception as error:
             fail_open_steps()
             # Decided here, before any await: a shutdown or a cancel that arrives
@@ -355,6 +492,20 @@ class ExecutionManager:
                     "WORKER_SHUTDOWN",
                     "the worker was shut down while the job was running",
                 )
+            elif isinstance(error, _RestoreFailed):
+                code, problem = (
+                    (ERROR_SESSION_RESTORE_FAILED, "could not be restored")
+                    if error.unreadable
+                    else (ERROR_SESSION_UNAVAILABLE, "was not available")
+                )
+                logger.warning(
+                    "job %s: the session state %s: %s",
+                    dispatch.job_id,
+                    problem,
+                    error.reason,
+                )
+                log_step("session.restore_failed", f"the session {problem}")
+                failure = (code, f"the saved state of the session {problem}")
             elif isinstance(error, DisplayUnavailable):
                 # Before the workflow began; the operator has to fix the display.
                 logger.error("job %s: %s", dispatch.job_id, error)
@@ -413,6 +564,104 @@ class ExecutionManager:
                 await self._clear_shared_desktop(shutdown)
             if trace is not None:
                 await trace.clean(shutdown)
+
+    async def _new_context(
+        self,
+        browser: Browser,
+        session: SessionGrant | None,
+        load_state: SessionLoader | None,
+    ) -> BrowserContext:
+        """The job's own context, with the saved state of its session if it has one."""
+        state = None if session is None else await _saved_state(session, load_state)
+        if state is None:
+            if session is not None:
+                log_step("session.new", "the session has no saved state yet")
+            return await self._environment.create_context(browser)
+        reason: str
+        try:
+            context = await self._environment.create_context(
+                browser, {"storage_state": state}
+            )
+        except Exception as error:  # noqa: BLE001
+            # Its text quotes what could not be set.
+            reason = type(error).__name__
+            # A slow or full machine says nothing about the state.
+            of_the_machine = isinstance(error, MemoryError | PlaywrightTimeoutError)
+        else:
+            log_step("session.restored", "the saved state of the session was restored")
+            return context
+        # The state is to blame only if the browser can do the same without it.
+        unreadable = not of_the_machine and await self._makes_a_context(browser)
+        raise _RestoreFailed(reason, unreadable=unreadable)
+
+    async def _makes_a_context(self, browser: Browser) -> bool:
+        """Whether the browser still works. The context made to see it is closed at
+        once: no workflow runs in it."""
+        try:
+            if not browser.is_connected():
+                return False
+            context = await self._environment.create_context(browser)
+            await self._environment.close_context(context)
+        except Exception as error:  # noqa: BLE001
+            logger.warning("the browser made no context: %s", type(error).__name__)
+            return False
+        return True
+
+    async def _capture_state(
+        self,
+        context: BrowserContext,
+        session: SessionGrant,
+        shutdown: asyncio.Event | None,
+    ) -> tuple[bytes | None, SessionNotSavedReason | None]:
+        """The sealed state after a successful run, or why there is none.
+
+        Never raises for a state that cannot be saved: the run keeps its result. No
+        time for it in a shutdown.
+        """
+
+        def not_saved(
+            reason: SessionNotSavedReason, detail: str
+        ) -> tuple[None, SessionNotSavedReason]:
+            # ``detail`` is a fixed code or a type name, never an error's text.
+            logger.warning("the session state was not saved: %s (%s)", reason, detail)
+            log_step("session.not_saved", f"the session was not saved: {reason}")
+            return None, reason
+
+        def stopping() -> bool:
+            return shutdown is not None and shutdown.is_set()
+
+        if stopping():
+            return not_saved("shutdown", "not begun")
+
+        async def read() -> StorageState:
+            return await context.storage_state(indexed_db=True)
+
+        reading = asyncio.create_task(read())
+        if not await finishes_in_time(reading, shutdown, 0, _CAPTURE_SECONDS):
+            return not_saved("shutdown" if stopping() else "timeout", "capture")
+        if error := reading.exception():
+            return not_saved("capture_failed", type(error).__name__)
+
+        sealing = asyncio.create_task(
+            asyncio.to_thread(
+                session_snapshot.seal_state,
+                reading.result(),
+                browser=session.browser,
+                origins=session.origins,
+                key=session_snapshot.decode_key(session.save.key.get_secret_value()),
+                associated=_bound_to(session, session.save.version),
+            )
+        )
+        if not await finishes_in_time(sealing, shutdown, 0, _SEAL_SECONDS):
+            return not_saved("shutdown" if stopping() else "timeout", "seal")
+        if error := sealing.exception():
+            if not isinstance(error, session_snapshot.SessionSnapshotError):
+                return not_saved("capture_failed", type(error).__name__)
+            too_large = error.reason == "too_large"
+            return not_saved(
+                "too_large" if too_large else "capture_failed", error.reason
+            )
+        return sealing.result(), None
 
     async def _clear_shared_desktop(self, shutdown: asyncio.Event | None) -> None:
         """Once the job's browser has gone; its failure does not cost the outcome."""

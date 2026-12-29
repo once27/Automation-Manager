@@ -13,8 +13,9 @@ from sqlalchemy.orm import Session
 
 from browserfleet_api.audit.actions import Action
 from browserfleet_api.audit.log import record
-from browserfleet_api.auth import Principal, require_access
+from browserfleet_api.auth import Principal, insufficient_scope, require_access
 from browserfleet_api.db.models import (
+    BrowserSession,
     Job,
     JobAttempt,
     JobEvent,
@@ -39,12 +40,16 @@ from browserfleet_api.jobs.schemas import (
     JobStatsResponse,
     JobSubmission,
     JobSummary,
+    execution_spec,
+    session_reference,
 )
 from browserfleet_api.jobs.service import (
+    SessionUnavailableError,
     cancel_job,
     create_queued_job,
     database_clock,
     retry_failed_job,
+    session_refusal,
 )
 from browserfleet_api.jobs.state_machine import (
     DeadlinePassedError,
@@ -61,7 +66,7 @@ from browserfleet_api.jobs.state_machine import (
 )
 from browserfleet_api.jobs.stats import read_job_stats
 from browserfleet_api.request_body import is_storable
-from browserfleet_api.result_access import may_see_results
+from browserfleet_api.result_access import effective_result_access, may_see_results
 from browserfleet_api.scheduler.capacity import counts_as_active
 from browserfleet_api.structured_logs import bind_log_context
 from browserfleet_api.tracing import SpanName, record_span
@@ -252,18 +257,23 @@ def _summary(
             job.started_at if job.status == JobState.RUNNING.value else None
         ),
         last_error_code=last_run.error_code,
+        session_id=job.session_id,
         links=_links(job.id),
     )
 
 
 def _shown_result(
-    principal: Principal, workflow: Workflow, result: dict[str, Any] | None
+    principal: Principal,
+    job: Job,
+    workflow: Workflow,
+    result: dict[str, Any] | None,
 ) -> tuple[dict[str, Any] | None, bool]:
     """The result as this caller may see it, and whether one is kept from them.
 
     Every result that leaves through a route goes through here.
     """
-    if result is None or may_see_results(principal.scopes, workflow.result_access):
+    access = effective_result_access(workflow.result_access, job.session_id)
+    if result is None or may_see_results(principal.scopes, access):
         return result, False
     return None, True
 
@@ -275,7 +285,7 @@ def _detail(
     workflow: Workflow,
     family: WorkflowFamily,
 ) -> JobDetailResponse:
-    result, withheld = _shown_result(principal, workflow, job.result_payload)
+    result, withheld = _shown_result(principal, job, workflow, job.result_payload)
     last_runs = read_last_runs(session, tenant_id=job.tenant_id, jobs=[job])
     last_run = last_runs.get(job.id, NO_LAST_RUN)
     return JobDetailResponse(
@@ -289,7 +299,7 @@ def _detail(
         priority=job.priority,
         result_payload=result,
         result_withheld=withheld,
-        result_access=workflow.result_access,
+        result_access=effective_result_access(workflow.result_access, job.session_id),
     )
 
 
@@ -378,6 +388,12 @@ def _raise_job_error(error: JobDomainError) -> NoReturn:
             status_code=409,
             code="WORKFLOW_DISABLED",
             message="The job workflow is disabled.",
+        ) from error
+    if isinstance(error, SessionUnavailableError):
+        raise APIError(
+            status_code=409,
+            code="SESSION_UNAVAILABLE",
+            message="The job's session is revoked, expired or waits for a reset.",
         ) from error
     if isinstance(error, OutcomeUnknownError):
         raise APIError(
@@ -484,6 +500,7 @@ def submit_job(
     idempotency_key = _resolve_idempotency_header(idempotency_header)
     execution, timeout_seconds, retry_policy, max_attempts = _normalize_submission(body)
     request_id: str | None = getattr(request.state, "request_id", None)
+    sessions_on = _sessions_on(request)
     result: JobAccepted
     created = False
 
@@ -512,8 +529,8 @@ def submit_job(
                     result = _create_job(
                         session,
                         body,
-                        tenant_id=principal.tenant_id,
-                        created_by=principal.actor.user_id,
+                        principal=principal,
+                        sessions_on=sessions_on,
                         idempotency_key=idempotency_key,
                         execution=execution,
                         timeout_seconds=timeout_seconds,
@@ -526,8 +543,8 @@ def submit_job(
                 result = _create_job(
                     session,
                     body,
-                    tenant_id=principal.tenant_id,
-                    created_by=principal.actor.user_id,
+                    principal=principal,
+                    sessions_on=sessions_on,
                     idempotency_key=None,
                     execution=execution,
                     timeout_seconds=timeout_seconds,
@@ -571,12 +588,83 @@ def submit_job(
     return result
 
 
+def _sessions_on(request: Request) -> bool:
+    """Persistent sessions need a key file and artifact storage (ADR-0020)."""
+    state = request.app.state
+    return (
+        getattr(state, "session_keys", None) is not None
+        and getattr(state, "artifact_store", None) is not None
+    )
+
+
+def _session_of_submission(
+    session: Session,
+    principal: Principal,
+    *,
+    execution: dict[str, Any],
+    family_name: str,
+    browser: str,
+    sessions_on: bool,
+) -> UUID:
+    """The session a new persistent job may run with.
+
+    Read without a lock: a revocation meanwhile is found by the scheduler, which fails
+    the job. No message repeats what was submitted.
+    """
+    if "session:use" not in principal.scopes:
+        raise insufficient_scope(principal)
+    if not sessions_on:
+        raise APIError(
+            status_code=503,
+            code="SESSIONS_DISABLED",
+            message="Persistent sessions are not configured.",
+        )
+    session_id = session_reference(execution)
+    if session_id is None:
+        raise APIError(
+            status_code=422,
+            code="SESSION_ID_REQUIRED",
+            message="execution.session.session_id is required for a persistent session.",
+        )
+    found = session.scalar(
+        select(BrowserSession).where(
+            BrowserSession.tenant_id == principal.tenant_id,
+            BrowserSession.id == session_id,
+        )
+    )
+    if found is None:
+        raise APIError(
+            status_code=422,
+            code="UNKNOWN_SESSION",
+            message="execution.session.session_id names no session of this tenant.",
+        )
+    if session_refusal(session, found, database_clock(session)) is not None:
+        raise APIError(
+            status_code=409,
+            code="SESSION_UNAVAILABLE",
+            message="The session is revoked, expired or waits for a reset.",
+        )
+    if family_name not in found.allowed_workflows:
+        raise APIError(
+            status_code=422,
+            code="SESSION_WORKFLOW_NOT_ALLOWED",
+            message="The session does not allow this workflow.",
+        )
+    if found.browser != browser:
+        raise APIError(
+            status_code=422,
+            code="SESSION_BROWSER_MISMATCH",
+            message="The session is for another browser.",
+        )
+    return found.id
+
+
 def _create_job(
     session: Session,
     request: JobSubmission,
     *,
-    tenant_id: UUID,
-    created_by: UUID | None,  # the person who submitted it; null for a key
+    principal: Principal,
+    sessions_on: bool,
     idempotency_key: str | None,
     execution: dict[str, Any],
     timeout_seconds: int,
@@ -584,6 +672,7 @@ def _create_job(
     max_attempts: int,
     request_id: str | None,
 ) -> JobAccepted:
+    tenant_id = principal.tenant_id
     workflow, family = _workflow_for_request(
         session, tenant_id=tenant_id, request=request
     )
@@ -614,6 +703,17 @@ def _create_job(
                 code="UNKNOWN_WORKER_POOL",
                 message="requirements.worker_pool names no worker pool of this tenant.",
             ) from None
+    spec = execution_spec(execution, timeout_seconds)
+    session_id = None
+    if spec.session_mode == "persistent":
+        session_id = _session_of_submission(
+            session,
+            principal,
+            execution=execution,
+            family_name=family.name,
+            browser=spec.browser,
+            sessions_on=sessions_on,
+        )
     # Refuse a job no worker could ever be sent, before it is stored. The message
     # says nothing about the submitted values. The attempt number is in the message,
     # so the longest one is used: a job accepted here still fits after any retry.
@@ -640,7 +740,8 @@ def _create_job(
 
     job = Job(
         tenant_id=tenant_id,
-        created_by=created_by,
+        created_by=principal.actor.user_id,
+        session_id=session_id,
         workflow_id=workflow.id,
         workflow_version=workflow.version,
         idempotency_key=idempotency_key,
@@ -804,13 +905,13 @@ def get_job_result(
         )
     except JobDomainError as error:
         _raise_job_error(error)
-    result, withheld = _shown_result(principal, workflow, job.result_payload)
+    result, withheld = _shown_result(principal, job, workflow, job.result_payload)
     return JobResultResponse(
         job_id=job.id,
         status=parse_storage_state(job.status),
         result=result,
         result_withheld=withheld,
-        result_access=workflow.result_access,
+        result_access=effective_result_access(workflow.result_access, job.session_id),
     )
 
 
@@ -864,7 +965,7 @@ def list_job_attempts(
 ) -> JobAttemptListResponse:
     """List safe attempt metadata; queued Phase 2 jobs have no attempts yet."""
     try:
-        _, workflow, _ = _job_context(
+        job, workflow, _ = _job_context(
             session, tenant_id=principal.tenant_id, job_id=job_id
         )
     except JobDomainError as error:
@@ -881,7 +982,9 @@ def list_job_attempts(
     )
     items: list[JobAttemptResponse] = []
     for attempt in rows:
-        result, withheld = _shown_result(principal, workflow, attempt.result_payload)
+        result, withheld = _shown_result(
+            principal, job, workflow, attempt.result_payload
+        )
         items.append(
             JobAttemptResponse(
                 id=attempt.id,
@@ -913,6 +1016,19 @@ def _mutate_job(
     """Change one job and record who asked, or neither (ADR-0013)."""
     try:
         with session.begin():
+            # A retry runs the job with its stored login again. The column never
+            # changes, so it is read before the job is locked.
+            if (
+                action is Action.JOB_RETRY_REQUESTED
+                and "session:use" not in principal.scopes
+                and session.scalar(
+                    select(Job.session_id).where(
+                        Job.tenant_id == principal.tenant_id, Job.id == job_id
+                    )
+                )
+                is not None
+            ):
+                raise insufficient_scope(principal)
             job = operation(
                 session,
                 tenant_id=principal.tenant_id,

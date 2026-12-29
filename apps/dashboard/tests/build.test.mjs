@@ -4,7 +4,7 @@ import { once } from "node:events";
 import { readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
-import { API_KEY, JOB_ID, MISSING_ID, POOL_ID, WORKER_ID, WORKFLOW_ID, defaultHandler, jobDetail, startFakeApi } from "./support/fake-api.mjs";
+import { API_KEY, JOB_ID, MISSING_ID, POOL_ID, SESSION_ID, WORKER_ID, WORKFLOW_ID, defaultHandler, jobDetail, startFakeApi } from "./support/fake-api.mjs";
 import { appDirectory, startDashboard } from "./support/dashboard.mjs";
 import { ask, assertBuiltFilesChecked, assertHostCheck } from "./support/hosts.mjs";
 import { h1Count, testid, titleOf } from "./support/html.mjs";
@@ -16,7 +16,7 @@ const DIST_DIR = ".next-build-check";
 // throwaway file (which extends the real one) so the checked-in tsconfig.json is never rewritten, even if the
 // test run is killed. It is git-ignored.
 const BUILD_TSCONFIG = "tsconfig.build-check.json";
-const ROUTES = ["/", "/jobs", "/jobs/[id]", "/jobs/[id]/files/[artifact]", "/jobs/[id]/log/[artifact]", "/jobs/[id]/result", "/workers", "/workers/[id]", "/pools", "/pools/new", "/pools/[id]", "/workflows", "/workflows/[id]", "/settings", "/settings/keys", "/login", "/auth/start", "/auth/callback", "/auth/logout", "/actions/workers/[id]", "/actions/jobs/[id]", "/actions/pools", "/actions/pools/[id]", "/actions/pools/[id]/workers", "/actions/keys", "/actions/keys/[id]"];
+const ROUTES = ["/", "/jobs", "/jobs/[id]", "/jobs/[id]/files/[artifact]", "/jobs/[id]/log/[artifact]", "/jobs/[id]/result", "/workers", "/workers/[id]", "/pools", "/pools/new", "/pools/[id]", "/workflows", "/workflows/[id]", "/settings", "/settings/keys", "/sessions", "/sessions/[id]", "/login", "/auth/start", "/auth/callback", "/auth/logout", "/actions/workers/[id]", "/actions/jobs/[id]", "/actions/pools", "/actions/pools/[id]", "/actions/pools/[id]/workers", "/actions/keys", "/actions/keys/[id]", "/actions/sessions/[id]"];
 
 function files(directory) {
   const found = [];
@@ -93,7 +93,7 @@ async function assertLoginInProduction(css) {
     // The forms, which only an administrator gets.
     const admin = openBrowser(ask, server.base, origin);
     await admin.logIn("cleo");
-    for (const page of ["/pools", "/pools/new", `/pools/${POOL_ID}`, "/settings/keys"]) {
+    for (const page of ["/pools", "/pools/new", `/pools/${POOL_ID}`, "/settings/keys", "/sessions", `/sessions/${SESSION_ID}`]) {
       const { status, body } = await admin.get(page);
       assert.equal(status, 200, page);
       assertClassesBuilt(body, css, page);
@@ -178,7 +178,7 @@ test("a production build makes no API calls, bundles no key and renders every ro
     try {
       // A result that is shown, so that the classes of its page are checked too.
       defaultHandler.data.jobDetail = jobDetail({ status: "SUCCEEDED", result_access: "restricted", result: { count: 2 ** 60, rows: [1] } });
-      const pages = ["/", "/jobs", "/workers", `/jobs/${JOB_ID}`, `/jobs/${JOB_ID}/result`, `/workers/${WORKER_ID}`, "/pools", `/pools/${POOL_ID}`, "/workflows", `/workflows/${WORKFLOW_ID}`, "/settings", "/settings/keys"];
+      const pages = ["/", "/jobs", "/workers", `/jobs/${JOB_ID}`, `/jobs/${JOB_ID}/result`, `/workers/${WORKER_ID}`, "/pools", `/pools/${POOL_ID}`, "/workflows", `/workflows/${WORKFLOW_ID}`, "/settings", "/settings/keys", "/sessions", `/sessions/${SESSION_ID}`];
       const views = ["/jobs?workflow_id=33333333-3333-4333-8333-333333333333", `/jobs/${JOB_ID}?events=200`];
       for (const page of [...pages, ...views, "/no-such-page"]) {
         const { body } = await server.get(page);

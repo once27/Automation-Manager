@@ -17,6 +17,9 @@ SCOPES = (
     "audit:read",
     "key:read",
     "key:write",
+    "session:read",
+    "session:use",
+    "session:write",
 )
 
 Role = Literal["viewer", "operator", "admin"]
@@ -27,9 +30,11 @@ Role = Literal["viewer", "operator", "admin"]
 # ``trace:read`` is in none of them: a trace holds the passwords and cookies of the sites
 # a job visited, so it is given to a key by name, and to people with an access rule.
 # ``result:read`` counts only for workflow versions that are restricted
-# (``result_access.py``).
-_VIEWER = ("workflow:read", "job:read", "worker:read")
-_OPERATOR = (*_VIEWER, "result:read", "job:write", "worker:write")
+# (``result_access.py``), and for jobs with a persistent browser session.
+# ``session:use`` runs a job with a saved login; ``session:write`` decides which code may
+# (ADR-0020).
+_VIEWER = ("workflow:read", "job:read", "worker:read", "session:read")
+_OPERATOR = (*_VIEWER, "result:read", "job:write", "worker:write", "session:use")
 _ADMIN = (
     *_OPERATOR,
     "workflow:write",
@@ -38,6 +43,7 @@ _ADMIN = (
     "audit:read",
     "key:read",
     "key:write",
+    "session:write",
 )
 ROLE_SCOPES: Mapping[Role, tuple[str, ...]] = {
     "viewer": _VIEWER,

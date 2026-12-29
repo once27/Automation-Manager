@@ -24,7 +24,11 @@ from minio import Minio
 from minio.commonconfig import REPLACE, CopySource
 from minio.error import InvalidResponseError, MinioException, S3Error, ServerError
 
-from browserfleet_api.artifacts.keys import UPLOAD_PREFIX, upload_key
+from browserfleet_api.artifacts.keys import (
+    SESSION_UPLOAD_PREFIX,
+    UPLOAD_PREFIX,
+    upload_key,
+)
 from browserfleet_api.artifacts.kinds import KindRules
 from browserfleet_api.structured_logs import current_log_context, start_log_context
 
@@ -240,6 +244,43 @@ class ArtifactStore:
         """A signed URL to GET one object, for clients; computed locally."""
         return self._for_clients.presigned_get_object(self.bucket, key, expires=expires)
 
+    def worker_download_url(self, key: str, *, expires: timedelta) -> str:
+        """A signed URL to GET one object, for workers; computed locally."""
+        return self._for_workers.presigned_get_object(self.bucket, key, expires=expires)
+
+    def read(self, key: str, *, max_bytes: int, deadline_seconds: float) -> bytes:
+        """The whole of one object of at most ``max_bytes``, held in memory.
+
+        Raises ``UploadRefusedError`` if it is not there or larger, and
+        ``StorageUnavailableError`` if asking again later may help.
+        """
+
+        def get(abandoned: threading.Event) -> bytes:
+            try:
+                response = self._internal.get_object(self.bucket, key)
+                try:
+                    data = bytearray()
+                    while chunk := response.read1(_READ_BYTES):
+                        if abandoned.is_set():
+                            raise _NotInTimeError
+                        data += chunk
+                        if len(data) > max_bytes:
+                            raise UploadRefusedError("it is larger than the limit")
+                    return bytes(data)
+                finally:
+                    response.close()
+                    response.release_conn()
+            except _STORAGE_ERRORS as error:
+                try:
+                    _raise_storage_error(error)
+                except (StorageRefusedError, BucketMissingError) as refused:
+                    raise UploadRefusedError(str(refused)) from error
+
+        try:
+            return _by_deadline(get, deadline_seconds)
+        except _NotInTimeError:
+            raise StorageUnavailableError("not read within the deadline") from None
+
     def inspect(self, key: str) -> StoredObject | None:
         """Put the upload for ``key`` in place; return its size and SHA-256.
 
@@ -444,9 +485,16 @@ class ArtifactStore:
 
         Raises one of the three errors above, also part of the way through.
         """
+        return self._listed(UPLOAD_PREFIX)
+
+    def session_uploads(self) -> Iterator[Upload]:
+        """``uploads`` of session states only."""
+        return self._listed(SESSION_UPLOAD_PREFIX)
+
+    def _listed(self, prefix: str) -> Iterator[Upload]:
         try:
             for item in self._internal.list_objects(
-                self.bucket, prefix=UPLOAD_PREFIX, recursive=True
+                self.bucket, prefix=prefix, recursive=True
             ):
                 if item.object_name is not None and item.last_modified is not None:
                     yield Upload(item.object_name, item.last_modified)

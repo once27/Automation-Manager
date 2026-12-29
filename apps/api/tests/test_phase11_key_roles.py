@@ -7,11 +7,12 @@ from uuid import UUID
 
 import pytest
 from browserfleet_api import cli
-from browserfleet_api.db.models import Artifact, Job, Workflow
+from browserfleet_api.db.models import Artifact, Job, Tenant, Workflow
 from browserfleet_api.main import app
 from browserfleet_api.scopes import ROLE_SCOPES, SCOPES, Role
 from database_support import migrated_engine  # noqa: F401  (fixture)
 from retention_support import RecordingStore, make_run
+from scheduling_support import make_workflow
 from test_phase11_api_keys import (
     MARK,
     UNKNOWN,
@@ -47,6 +48,10 @@ DECIDED = {
     "audit:read": ADMIN,
     "key:read": ADMIN,
     "key:write": ADMIN,
+    # Saved logins (owner, 2026-12-28, ADR-0020).
+    "session:read": ALL,
+    "session:use": CHANGERS,
+    "session:write": ADMIN,
 }
 # One request for each scope. With the scope it gets past the check, and then fails or
 # succeeds without changing anything.
@@ -64,6 +69,18 @@ PROBES = {
     "audit:read": ("GET", "/audit-logs", 200),
     "key:read": ("GET", "/api-keys", 200),
     "key:write": ("POST", "/api-keys", 422),
+    "session:read": ("GET", "/sessions", 200),
+    # A job that names a session that is not there.
+    "session:use": ("POST", "/jobs", 422),
+    "session:write": ("POST", f"/sessions/{UNKNOWN}/reset", 404),
+}
+SESSION_JOB = {
+    "workflow": {"name": "demo_extraction", "version": "1.0.0"},
+    "execution": {"session": {"mode": "persistent", "session_id": UNKNOWN}},
+    "requirements": {},
+    "input": {},
+    "retry_policy": {},
+    "artifacts": {},
 }
 
 
@@ -117,6 +134,8 @@ def test_every_scope_has_been_decided_for_every_role() -> None:
 def test_a_role_from_the_cli_can_do_exactly_its_part(
     world: World, command: str, role: Role
 ) -> None:
+    with world.factory.begin() as session:  # the workflow of ``SESSION_JOB``
+        make_workflow(session, session.get_one(Tenant, world.tenant_id))
     key = made_by_cli(world, command, "--role", role)
     assert stored(world, key.id).scopes == list(ROLE_SCOPES[role])
     # The log says what was given out, not the name of the list.
@@ -126,6 +145,8 @@ def test_a_role_from_the_cli_can_do_exactly_its_part(
     for scope, (method, path, status) in PROBES.items():
         allowed = role in DECIDED[scope]
         options: dict[str, Any] = {"json": {}} if status == 422 else {}
+        if scope == "session:use":
+            options = {"json": SESSION_JOB}
         path = path.format(trace=trace, restricted=restricted)
         # The probe is a good one: the key with every scope gets past the check.
         call(world, None, method, path, status, **options)

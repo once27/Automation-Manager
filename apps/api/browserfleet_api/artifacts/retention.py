@@ -19,6 +19,7 @@ from sqlalchemy import ColumnElement, delete, func, literal, or_, select, tuple_
 from sqlalchemy.orm import Session, sessionmaker
 
 from browserfleet_api.artifacts.keys import (
+    SESSION_UPLOAD_PREFIX,
     UPLOAD_PREFIX,
     UploadIdentity,
     parse_upload_key,
@@ -435,7 +436,9 @@ class ArtifactCleanUp:
             if (identity := parse_upload_key(upload.key)) is not None
         ]
         recorded, attempts = self._known([identity for _, identity in ours])
-        foreign = len(page) - len(ours)
+        # Session states have a clean-up of their own (``sessions/cleanup.py``).
+        sessions = sum(u.key.startswith(SESSION_UPLOAD_PREFIX) for u in page)
+        foreign = len(page) - len(ours) - sessions
         for upload, identity in ours:
             if self._stopping():
                 break

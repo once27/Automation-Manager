@@ -24,6 +24,9 @@ const WORDS: Record<string, string> = {
   "audit:read": "read the audit log",
   "key:read": "see the list of API keys",
   "key:write": "make and revoke API keys",
+  "session:read": "see browser sessions",
+  "session:use": "run jobs with a saved browser session",
+  "session:write": "make, reset and revoke browser sessions",
 };
 
 /** The API refuses these for every key that a person makes, whatever the person may do. */

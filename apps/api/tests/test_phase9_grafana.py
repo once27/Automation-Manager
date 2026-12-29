@@ -54,7 +54,7 @@ CUMULATIVE = ("_total", "_bucket", "_count", "_sum")
 # above 22; above 10 as seen with either kind of red-green colour blindness).
 COLOURS = {
     "#1b94ff", "#108492", "#bb3247", "#949494", "#7c41e7", "#979718", "#e064be",
-    "#a85c02", "#059e69",
+    "#a85c02", "#059e69", "#d9480f",
 }  # fmt: skip
 PAGES = ("#181b1f", "#ffffff")  # Grafana's panels, dark and light
 

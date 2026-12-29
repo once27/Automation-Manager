@@ -16,11 +16,11 @@ const formats = Object.fromEntries(Object.entries(contract.formats).map(([name, 
 
 /** What each role may do, as in the API's `scopes.py`. */
 export const ROLE_SCOPES = {
-  viewer: ["workflow:read", "job:read", "worker:read"],
-  operator: ["workflow:read", "job:read", "worker:read", "result:read", "job:write", "worker:write"],
+  viewer: ["workflow:read", "job:read", "worker:read", "session:read"],
+  operator: ["workflow:read", "job:read", "worker:read", "session:read", "result:read", "job:write", "worker:write", "session:use"],
   admin: [
-    "workflow:read", "job:read", "worker:read", "result:read", "job:write", "worker:write",
-    "workflow:write", "worker:provision", "pool:write", "audit:read", "key:read", "key:write",
+    "workflow:read", "job:read", "worker:read", "session:read", "result:read", "job:write", "worker:write", "session:use",
+    "workflow:write", "worker:provision", "pool:write", "audit:read", "key:read", "key:write", "session:write",
   ],
 };
 /** The API never puts these into a key that a person makes. */
@@ -30,6 +30,7 @@ const JOB_CHANGE = /^\/api\/v1\/jobs\/([^/]+)\/(cancel|retry)$/;
 const POOL = /^\/api\/v1\/worker-pools\/([^/]+)$/;
 const WORKERS_POOL = /^\/api\/v1\/workers\/([^/]+)\/pool$/;
 const REVOKE = /^\/api\/v1\/api-keys\/([^/]+)\/revoke$/;
+const SESSION_CHANGE = /^\/api\/v1\/sessions\/([^/]+)\/(reset|revoke)$/;
 /** The changes that carry JSON. */
 const isPoolChange = (method, path) =>
   (method === "POST" && path === "/api/v1/worker-pools") || (method === "PATCH" && POOL.test(path)) || (method === "PUT" && WORKERS_POOL.test(path));
@@ -147,6 +148,23 @@ export async function startLoginApi() {
     return { status: 202, headers: { ETag: `"${detail.version}"` }, body: detail };
   }
 
+  /** Reset and revoke of a browser session as the API does them. */
+  function changeSession(url, person, tenant) {
+    const failed = state.fail.change?.(url);
+    if (failed !== undefined) return failed;
+    if (!ROLE_SCOPES[person.role].includes("session:write")) return refusal(403, "INSUFFICIENT_SCOPE");
+    const [, id, action] = SESSION_CHANGE.exec(url.pathname);
+    const found = state.tenants[tenant].handler.data.sessions.find((item) => item.id === id);
+    if (!found) return refusal(404, "SESSION_NOT_FOUND");
+    if (action === "reset") {
+      if (["revoked", "expired"].includes(found.status)) return refusal(409, "SESSION_UNAVAILABLE");
+      Object.assign(found, { status: found.current_job_id ? "in_use" : "available", state_version: null, restore_failed_at: null });
+    } else {
+      Object.assign(found, { status: "revoked", state_version: null, revoked_at: new Date().toISOString() });
+    }
+    return { body: found };
+  }
+
   /** A new pool, a change of one, and a worker's pool, as the API does them. */
   async function changePools(url, method, person, tenant, ifMatch, sent) {
     const failed = await state.fail.change?.(url, method);
@@ -212,7 +230,7 @@ export async function startLoginApi() {
       if (body && request.headers["content-type"] !== "application/json") state.violations.push(`${route}: not sent as JSON`);
     } else if (withJson) {
       if (request.headers["content-type"] !== "application/json") state.violations.push(`${url.pathname}: not sent as JSON`);
-    } else if (request.method === "POST" && [CHANGE, JOB_CHANGE, REVOKE].some((path) => path.test(url.pathname))) {
+    } else if (request.method === "POST" && [CHANGE, JOB_CHANGE, REVOKE, SESSION_CHANGE].some((path) => path.test(url.pathname))) {
       if (body !== "") state.violations.push(`${url.pathname}: a body was sent`);
     } else if (request.method !== "GET") state.violations.push(`${request.method} ${url.pathname}`);
 
@@ -253,6 +271,7 @@ export async function startLoginApi() {
     if (isNewKey(request.method, url.pathname)) return changeKeys(url, person, tenant, JSON.parse(body));
     if (request.method === "POST") {
       if (REVOKE.test(url.pathname)) return changeKeys(url, person, tenant);
+      if (SESSION_CHANGE.test(url.pathname)) return changeSession(url, person, tenant);
       if (JOB_CHANGE.test(url.pathname)) return changeJob(url, person, tenant, request.headers["if-match"]);
       return changeWorker(url, person, tenant);
     }

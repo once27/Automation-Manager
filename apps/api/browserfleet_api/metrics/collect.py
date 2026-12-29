@@ -9,12 +9,13 @@ found in the database counts as ``other``.
 
 from collections import Counter
 
-from prometheus_client.core import GaugeMetricFamily, Metric
+from prometheus_client.core import CounterMetricFamily, GaugeMetricFamily, Metric
 from sqlalchemy import String, bindparam, func, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from browserfleet_api.db.models import (
     ApiInstance,
+    BrowserSession,
     Job,
     OutboxEvent,
     SchedulerInstance,
@@ -41,6 +42,7 @@ WAITING_REASONS = (
     eligibility.WORKFLOW_DISABLED,
     eligibility.POOL_LIMIT_REACHED,
     eligibility.TENANT_LIMIT_REACHED,
+    eligibility.SESSION_IN_USE,
 )
 WORKER_STATUSES = (
     "REGISTERING",
@@ -255,7 +257,26 @@ def _processes(session: Session) -> list[Metric]:
     ]
 
 
+def _sessions(session: Session) -> list[Metric]:
+    # Session rows are never deleted, so the sum never falls.
+    total = session.scalar(
+        select(func.coalesce(func.sum(BrowserSession.lease_conflicts), 0))
+    )
+    return [
+        CounterMetricFamily(
+            PREFIX + "session_lease_conflicts",
+            "Jobs that had to wait because another run had their browser session.",
+            value=float(total or 0),
+        )
+    ]
+
+
 def collect(session_factory: sessionmaker[Session]) -> list[Metric]:
-    """One reading of every gauge. Raises if the database cannot be read."""
+    """One reading of every metric of this module. Raises if the database cannot be read."""
     with session_factory() as session:
-        return [*_jobs(session), *_workers(session), *_processes(session)]
+        return [
+            *_jobs(session),
+            *_workers(session),
+            *_processes(session),
+            *_sessions(session),
+        ]

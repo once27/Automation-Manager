@@ -461,8 +461,8 @@ def scopes(world: World, token: str | None) -> set[str]:
     return set(shown["scopes"])
 
 
-VIEWER = {"workflow:read", "job:read", "worker:read"}
-OPERATOR = VIEWER | {"result:read", "job:write", "worker:write"}
+VIEWER = {"workflow:read", "job:read", "worker:read", "session:read"}
+OPERATOR = VIEWER | {"result:read", "job:write", "worker:write", "session:use"}
 
 
 def test_the_rules_of_a_person_add_up(

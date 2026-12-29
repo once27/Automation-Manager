@@ -8,6 +8,7 @@ import httpx2
 
 from browserfleet.artifacts import Artifacts
 from browserfleet.jobs import Jobs
+from browserfleet.sessions import Sessions
 from browserfleet.transport import Transport
 from browserfleet.workflows import Workflows
 
@@ -45,6 +46,7 @@ class BrowserFleet:
         self.jobs = Jobs(self._transport)
         self.artifacts = Artifacts(self._transport)
         self.workflows = Workflows(self._transport)
+        self.sessions = Sessions(self._transport)
 
     def close(self) -> None:
         self._transport.close()

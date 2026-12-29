@@ -26,6 +26,18 @@ class JobStatus(StrEnum):
     TIMED_OUT = "TIMED_OUT"
 
 
+class SessionStatus(StrEnum):
+    """The session states known to this version. ``BrowserSession.status`` is a
+    ``str``."""
+
+    AVAILABLE = "available"
+    IN_USE = "in_use"
+    #: A run could not open the saved state: no job is taken until a reset.
+    NEEDS_RESET = "needs_reset"
+    REVOKED = "revoked"
+    EXPIRED = "expired"
+
+
 class _Model(BaseModel):
     model_config = ConfigDict(extra="ignore", frozen=True)
 
@@ -65,6 +77,8 @@ class JobSummary(_Model):
     run_started_at: datetime | None = None
     #: The latest attempt's error code, for a FAILED or TIMED_OUT job. May be None.
     last_error_code: str | None = None
+    #: The persistent session the job runs with. None for none, or an older API.
+    session_id: UUID | None = None
     links: JobLinks
 
 
@@ -164,6 +178,51 @@ class WorkflowVersion(_Model):
 
 class WorkflowDetail(Workflow):
     versions: list[WorkflowVersion]
+
+
+class BrowserSession(_Model):
+    """What is known about a persistent session. Never what it holds."""
+
+    id: UUID
+    name: str
+    browser: str
+    status: str
+    #: Names of the workflows that may act with the saved login.
+    workflows: list[str]
+    #: Websites whose cookies and storage are kept.
+    origins: list[str]
+    worker_pool: str | None
+    #: Empty for any region.
+    regions: list[str]
+    idle_timeout_seconds: int
+    created_at: datetime
+    #: When it ends even if it is used.
+    expires_at: datetime | None
+    #: When it ends if it is not used; None while in use and once it has ended.
+    idle_expires_at: datetime | None
+    last_used_at: datetime | None
+    revoked_at: datetime | None
+    #: When a run could not open the saved state.
+    restore_failed_at: datetime | None
+    #: None while there is no saved state.
+    state_version: int | None
+    #: The job whose run has the session now.
+    current_job_id: UUID | None
+
+
+class SessionLease(_Model):
+    """One run that had a session."""
+
+    job_id: UUID
+    worker_id: UUID
+    status: str
+    created_at: datetime
+    released_at: datetime | None
+    #: What became of the state; None while the run has the session.
+    outcome: str | None
+    not_saved_reason: str | None
+    base_version: int | None
+    saved_version: int | None
 
 
 class Page[Item](_Model):

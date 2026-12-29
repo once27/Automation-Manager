@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "BrowserFleet distributed browser worker."
 requires-python = ">=3.12"
 dependencies = [
+    "cryptography==51.0.1",
     "playwright==1.65.1",
     "psutil==7.2.2",
     "pydantic==2.14.3",

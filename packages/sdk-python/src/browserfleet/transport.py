@@ -32,8 +32,8 @@ _BACKOFF_FIRST_SECONDS = 0.5
 _BACKOFF_MAX_SECONDS = 8.0
 _RETRY_AFTER_MAX_SECONDS = 30.0
 _TRANSIENT_STATUSES = frozenset({429, 500, 502, 503, 504})
-# A 503 that says the deployment has no artifact storage will not change.
-_PERMANENT_CODES = frozenset({"ARTIFACT_STORAGE_UNAVAILABLE"})
+# A 503 that says the deployment lacks a feature will not change.
+_PERMANENT_CODES = frozenset({"ARTIFACT_STORAGE_UNAVAILABLE", "SESSIONS_DISABLED"})
 # The request cannot have reached the server.
 _NEVER_SENT = (httpx2.ConnectError, httpx2.ConnectTimeout, httpx2.PoolTimeout)
 _TRANSIENT_FAILURES = (

@@ -8,6 +8,7 @@ dependencies = [
     "yarl==1.25.1",
     "alembic==1.17.2",
     "authlib==1.9.11",
+    "cryptography==51.0.1",
     "fastapi==0.136.1",
     "httpx2==2.16.2",
     "joserfc==1.8.0",

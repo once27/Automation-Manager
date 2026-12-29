@@ -37,6 +37,9 @@ _CATEGORIES: dict[str, ErrorCategory] = {
     "JOB_NOT_DISPATCHABLE": ErrorCategory.UNSUPPORTED,
     "WORKFLOW_NOT_APPROVED": ErrorCategory.UNSUPPORTED,
     "SESSION_MODE_UNSUPPORTED": ErrorCategory.UNSUPPORTED,
+    # Neither is retried by itself: the session needs a reset, or is gone (ADR-0020).
+    "SESSION_RESTORE_FAILED": ErrorCategory.UNSUPPORTED,
+    "SESSION_UNAVAILABLE": ErrorCategory.UNSUPPORTED,
     "RESULT_TOO_LARGE": ErrorCategory.RESULT,
     "RESULT_NOT_SERIALIZABLE": ErrorCategory.RESULT,
 }

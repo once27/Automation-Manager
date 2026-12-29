@@ -191,6 +191,43 @@ export type ApiKeyRow = {
   ends_unknown: boolean;
 };
 
+/** One persistent browser session. The API never says what is saved in it. A null list could not be read. */
+export type BrowserSessionRow = {
+  id: string;
+  name: string | null;
+  /** available, in_use, needs_reset, revoked or expired. */
+  status: string | null;
+  workflows: string[] | null;
+  origins: string[] | null;
+  /** Null: any pool. */
+  worker_pool: string | null;
+  /** Empty: any region. */
+  regions: string[] | null;
+  idle_timeout_seconds: number | null;
+  created_at: string | null;
+  expires_at: string | null;
+  idle_expires_at: string | null;
+  last_used_at: string | null;
+  revoked_at: string | null;
+  restore_failed_at: string | null;
+  /** Null: nothing is saved. */
+  state_version: number | null;
+  current_job_id: string | null;
+};
+
+/** One run that had a browser session. */
+export type SessionRun = {
+  job_id: string;
+  worker_id: string | null;
+  status: string | null;
+  created_at: string | null;
+  released_at: string | null;
+  outcome: string | null;
+  not_saved_reason: string | null;
+  base_version: number | null;
+  saved_version: number | null;
+};
+
 export type Page<T> = { items: T[] };
 
 /** Who is logged in, as the header shows it. */

@@ -1,10 +1,10 @@
 """Delete jobs that ended long ago, with their history (off unless a period is set).
 
-A job goes whole or not at all: its events, its attempts and the job itself, in one
-transaction, which also writes its entry in the audit log. It goes only if it ended
-before the period, and nothing else names it: an artifact row must have been removed
-first by the artifact clean-up, which deletes the stored object before the row
-(ADR-0012). Audit entries and outbox rows name a job without a foreign key and are left
+A job goes whole or not at all: its events, its attempts, its released session leases
+and the job itself, in one transaction, which also writes its entry in the audit log. It
+goes only if it ended before the period, and nothing else names it: an artifact row must
+have been removed first by the artifact clean-up, which deletes the stored object before
+the row (ADR-0012), and an active session lease must have ended (ADR-0020). Audit entries and outbox rows name a job without a foreign key and are left
 alone.
 
 Nearly every job has a log, so a log goes with its job: if nothing but logs keeps an old
@@ -167,7 +167,7 @@ def _page(
 def _still_named(
     session: Session, tenant_id: UUID, job_ids: Sequence[UUID]
 ) -> tuple[set[UUID], set[UUID]]:
-    """The jobs that an artifact or a session lease names. They stay.
+    """The jobs that an artifact or an active session lease names. They stay.
 
     And those of them that only logs name, of which one has not expired yet.
     """
@@ -188,7 +188,9 @@ def _still_named(
     leased = set(
         session.scalars(
             select(SessionLease.job_id).where(
-                SessionLease.tenant_id == tenant_id, SessionLease.job_id.in_(job_ids)
+                SessionLease.tenant_id == tenant_id,
+                SessionLease.job_id.in_(job_ids),
+                SessionLease.status == "active",
             )
         )
     )
@@ -277,6 +279,15 @@ def _delete_jobs(
         == EVENTS_AT_ONCE
     ):
         pass
+    # Only ended ones: a job with an active lease is not here.
+    _rows_deleted(
+        session,
+        delete(SessionLease).where(
+            SessionLease.tenant_id == tenant_id,
+            SessionLease.job_id.in_(job_ids),
+            SessionLease.status != "active",
+        ),
+    )
     _rows_deleted(
         session,
         delete(JobAttempt).where(

@@ -88,6 +88,7 @@ const REASONS: Record<string, string> = {
   TENANT_LIMIT_REACHED: "Tenant job limit reached",
   REQUIREMENTS_UNSUPPORTED: "Requirements unsupported",
   WORKFLOW_DISABLED: "Workflow disabled",
+  SESSION_IN_USE: "Waiting for its browser session to be free",
 };
 
 /** The label of a waiting reason. The API's text is never shown: an unlisted value is "Other reason". */

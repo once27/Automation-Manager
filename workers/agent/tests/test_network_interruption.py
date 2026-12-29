@@ -14,6 +14,7 @@ from typing import Any
 
 import pytest
 import websockets.asyncio.client
+from browserfleet_worker import client as client_module
 from browserfleet_worker.agent.execution_manager import ExecutionManager
 from browserfleet_worker.client import WorkerClient, connect_websocket
 from browserfleet_worker.config import WorkerConfig
@@ -157,14 +158,13 @@ async def _interruptible(
     monkeypatch: pytest.MonkeyPatch,
 ) -> AsyncGenerator[tuple[WorkerClient, _Held, _Server, _Relay]]:
     """A worker that runs one job, connected to the server through the relay."""
-    # The library's defaults notice a silent link in 40 s. Shortened here only.
+    # The worker's pings notice a silent link in 40 s. Shortened here only.
+    monkeypatch.setattr(client_module, "_DEFAULT_PING_SECONDS", _PING_SECONDS)
     monkeypatch.setattr(
         websockets.asyncio.client,
         "connect",
         partial(
             websockets.asyncio.client.connect,
-            ping_interval=_PING_SECONDS,
-            ping_timeout=_PING_SECONDS,
             proxy=None,
         ),
     )

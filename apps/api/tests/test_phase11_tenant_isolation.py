@@ -47,6 +47,7 @@ from browserfleet_api.db.base import Base
 from browserfleet_api.db.models import (
     ApiKey,
     Artifact,
+    BrowserSession,
     Job,
     JobAttempt,
     User,
@@ -62,6 +63,7 @@ from browserfleet_api.jobs.service import (
     record_job_failed,
 )
 from browserfleet_api.main import app
+from browserfleet_api.sessions.keys import KeyringFile
 from browserfleet_api.workers.connections import WorkerConnectionRegistry
 from browserfleet_api.workers.pools import pool_version
 from browserfleet_api.workers.protocol import SUPPORTED_WORKER_MESSAGE_TYPES
@@ -119,6 +121,10 @@ class Side:
     @property
     def worker_name(self) -> str:
         return f"{self.name}-worker"
+
+    @property
+    def session_name(self) -> str:
+        return f"{self.name}-session"
 
 
 @dataclass(frozen=True, slots=True)
@@ -255,6 +261,20 @@ CASES: dict[str, Case] = {
     "POST /api/v1/api-keys/{api_key_id}/revoke": Hidden(
         "key:write", seeded={"api_key_id": "other_api_key_id"}
     ),
+    "GET /api/v1/sessions": Listed("session:read"),
+    # With A's session name, and the workflow that both tenants have.
+    "POST /api/v1/sessions": Created(
+        "session:write",
+        lambda a: {
+            "name": a.session_name,
+            "workflows": [SHARED_WORKFLOW],
+            "origins": ["https://example.com"],
+        },
+    ),
+    "GET /api/v1/sessions/{session_id}": Hidden("session:read"),
+    "GET /api/v1/sessions/{session_id}/history": Hidden("session:read"),
+    "POST /api/v1/sessions/{session_id}/revoke": Hidden("session:write"),
+    "POST /api/v1/sessions/{session_id}/reset": Hidden("session:write"),
 }
 
 # Routes that hold no tenant's data, and those with tests of their own.
@@ -391,6 +411,7 @@ def client(
         "worker_bindings": None,
         "screenshot_checks": None,
         "job_artifacts": None,
+        "session_keys": KeyringFile("k1", {"k1": bytes(32)}),
         # Links are signed locally: nothing is sent to this address.
         "artifact_store": ArtifactStore(
             endpoint="http://127.0.0.1:9",
@@ -564,6 +585,15 @@ def _seed(engine: Engine, name: str, *, extra_jobs: int = 0) -> Side:
             checksum="sha256:demo",
         )
         session.add(artifact)
+        browser_session = BrowserSession(
+            tenant_id=tenant.id,
+            name=f"{name}-session",
+            browser="chromium",
+            session_mode="persistent",
+            allowed_workflows=[SHARED_WORKFLOW],
+            allowed_origins=["https://example.com"],
+        )
+        session.add(browser_session)
         session.flush()
         for each in (*jobs.values(), pool):
             session.refresh(each)
@@ -584,6 +614,7 @@ def _seed(engine: Engine, name: str, *, extra_jobs: int = 0) -> Side:
                 "api_key_id": api_key.id,
                 "other_api_key_id": other_key.id,
                 "user_id": user.id,
+                "session_id": browser_session.id,
             },
             etags={
                 "job_id": f'"{jobs["running"].version}"',

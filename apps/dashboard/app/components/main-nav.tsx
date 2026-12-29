@@ -8,6 +8,7 @@ const LINKS = [
   { href: "/jobs", text: "Jobs" },
   { href: "/workers", text: "Workers" },
   { href: "/pools", text: "Pools" },
+  { href: "/sessions", text: "Sessions" },
   { href: "/workflows", text: "Workflows" },
   { href: "/settings", text: "Settings" },
 ];
