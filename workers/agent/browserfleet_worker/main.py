@@ -28,6 +28,7 @@ from browserfleet_worker.client import WorkerClient
 from browserfleet_worker.config import WorkerConfig, load_config
 from browserfleet_worker.debug_switches import remove_debug_switches
 from browserfleet_worker.environments.base import BrowserEnvironment
+from browserfleet_worker.environments.container_limits import missing_limits
 from browserfleet_worker.environments.headed_check import (
     HeadedCheckError,
     check_headed,
@@ -481,6 +482,13 @@ async def _run_worker(config: WorkerConfig, shutdown: _Shutdown) -> None:
             log.warning(_NO_DISPLAYS_TO_SHOW)
         await _run_windows(config, shutdown)
         return
+    if missing := missing_limits():
+        log.warning(
+            "this container has no %s limit: one job page can use up the machine. "
+            "Start the worker with workers/docker/run.py, or pass --memory and "
+            "--pids-limit to docker run",
+            " and no ".join(missing),
+        )
     if config.environment != "linux_headed":
         if viewer:
             log.warning(_NO_DISPLAYS_TO_SHOW)

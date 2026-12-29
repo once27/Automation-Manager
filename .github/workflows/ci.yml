@@ -228,6 +228,13 @@ jobs:
       - name: Check that Ubuntu offers nothing newer than the viewer's pins
         run: python3 workers/docker/viewer/check_pins.py
 
+  # What a Docker worker's job pages can reach, and the launcher's limits.
+  worker-isolation:
+    name: Docker worker isolation
+    needs: changes
+    if: needs.changes.outputs.workers == 'true'
+    uses: ./.github/workflows/worker-isolation.yml
+
   # A worker installed directly on Linux, under systemd and Ubuntu's AppArmor
   # restriction, neither of which a container shows. 24.04 is the supported version.
   native-worker:
@@ -390,6 +397,7 @@ jobs:
       - changes
       - python
       - worker-image
+      - worker-isolation
       - native-worker
       - windows-worker
       - windows-firewall

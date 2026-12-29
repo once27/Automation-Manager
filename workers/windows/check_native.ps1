@@ -529,6 +529,75 @@ function Assert-NoServiceProfile([string]$Name) {
     Assert-That (-not (Test-ServiceProfile $Name)) "the profile of $Name is left: its folder or ProfileList entry"
 }
 
+# ---- the resource limits
+
+# Have the worker open a page that asks for 5000 MB, more than the default limit of
+# 4096 MB and less than the machine has. It says by requests how far it got. Returns how
+# the job ended and what was asked of the page server.
+function Open-HogPage([hashtable]$Api, [string]$Work) {
+    $site = Join-Path $Work "site-$([guid]::NewGuid().ToString('N'))"
+    New-Item -ItemType Directory $site | Out-Null
+    Write-Utf8 (Join-Path $site 'hog.html') @'
+<script>
+function say(path) { const request = new XMLHttpRequest(); request.open('GET', path, false); request.send(); }
+let held = [];
+say('/began');
+try { while (held.length < 100) held.push(new Uint8Array(50e6).fill(1)); say('/held-all'); }
+catch (error) { const mb = held.length * 50; held = []; say('/refused?mb=' + mb + '&error=' + error.name); }
+</script>
+'@
+    $said = "$site.log"
+    $asked = "$site-requests.log"
+    $server = Start-Process -FilePath (Join-Path $Checkout '.venv\Scripts\python.exe') -PassThru -WindowStyle Hidden `
+        -ArgumentList @('-I', '-u', '-m', 'http.server', '0', '--bind', '127.0.0.1', '--directory', "`"$site`"") `
+        -RedirectStandardOutput $said -RedirectStandardError $asked
+    try {
+        Wait-Until 30 'the page server listening' { (Read-Shared $said) -match 'port \d+' }
+        [void]((Read-Shared $said) -match 'port (\d+)')
+        $port = $Matches[1]
+        $ended = Open-Page $Api "http://127.0.0.1:$port/hog.html"
+        $requests = Read-Shared $asked
+        Assert-That $requests.Contains('GET /began') "the page that takes memory did not run: $ended"
+        Write-Host "the job that takes memory ended: $ended"
+        $after = Open-Page $Api "http://127.0.0.1:$port/"
+        Assert-That ($after -eq 'completed') "the job after it ended with $after"
+        return $requests
+    } finally {
+        Stop-Tree $server.Id
+    }
+}
+
+# Under the default limit the page is refused memory, and the worker goes on. Then, as a
+# control, the same page under no memory limit gets it all: so it was the limit, not the
+# machine or the browser. The variable reaches the worker through the service's
+# definition, which is read at each start, so no restart of Windows is needed.
+function Assert-MemoryLimit([hashtable]$Api, [string]$Work) {
+    $ready = Join-Path $DataRoot 'temp\worker.ready'
+    $worker = Get-ReadyPid $ready
+    $requests = Open-HogPage $Api $Work
+    Assert-That (-not $requests.Contains('GET /held-all')) 'a job page held 5000 MB: the memory limit does not hold'
+    Assert-That ($requests -match 'GET /refused\?mb=(\d+)&error=RangeError') 'the page was not told that memory is refused, so nothing shows the limit'
+    $held = [int]$Matches[1]
+    Assert-That ($held -gt 0 -and $held -lt 4096) "the page was refused after $held MB, which the limit does not explain"
+    Assert-That ((Get-ReadyPid $ready) -eq $worker) 'the worker did not go on'
+
+    $path = Get-DefinitionPath
+    $definition = [IO.File]::ReadAllText($path)
+    Assert-That $definition.Contains('</service>') 'the definition has no end to add a variable before'
+    Stop-WorkerService
+    try {
+        Write-Utf8 $path $definition.Replace('</service>', '<env name="BROWSERFLEET_WORKER_MEMORY_MB" value="0"/></service>')
+        [void](Start-Worker $Api $ready)
+        Assert-That (Read-Shared (Join-Path $DataRoot "logs\$ServiceName.err.log")).Contains('BROWSERFLEET_WORKER_MEMORY_MB=0') 'the worker did not get the variable'
+        $requests = Open-HogPage $Api $Work
+        Assert-That $requests.Contains('GET /held-all') 'with no memory limit the page did not get 5000 MB either, so the run above shows nothing'
+    } finally {
+        Stop-WorkerService
+        Write-Utf8 $path $definition
+    }
+    [void](Start-Worker $Api $ready)
+}
+
 # ---- the check
 
 function Invoke-Checks([string]$Work, [hashtable]$Api) {
@@ -584,6 +653,9 @@ function Invoke-Checks([string]$Work, [hashtable]$Api) {
     # Or "removed" at the end would show nothing.
     Assert-That (Test-ServiceProfile $ServiceName) 'the worker service has no profile to remove later'
     Assert-That ([Diagnostics.EventLog]::SourceExists($ServiceName)) 'the worker service has no event log source to remove later'
+
+    Write-Host '== a job page cannot take more memory than the worker may have'
+    Assert-MemoryLimit $Api $Work
 
     # These come first: Windows counts crashes against the service for 5 minutes, so
     # after the broken releases below it would not restart a killed worker.
