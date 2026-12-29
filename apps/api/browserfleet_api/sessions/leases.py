@@ -91,6 +91,39 @@ def unusable_reason(
     return None
 
 
+def idle_ends_at() -> ColumnElement[datetime]:
+    """When the idle time of a session ends, as SQL; see ``unusable_reason``."""
+    return func.coalesce(
+        BrowserSession.last_used_at, BrowserSession.created_at
+    ) + func.make_interval(0, 0, 0, 0, 0, 0, BrowserSession.idle_timeout_seconds)
+
+
+def count_saved_logins(session: Session) -> int:
+    """Sessions with a saved state that a key would open: a run could still use them.
+
+    For the warning at startup, across all tenants: it returns a number only.
+    """
+    return session.scalars(
+        select(func.count())
+        .select_from(BrowserSession)
+        .where(
+            BrowserSession.status == "available",
+            BrowserSession.restore_failed_at.is_(None),  # needs a reset, key or not
+            or_(
+                BrowserSession.expires_at.is_(None),
+                BrowserSession.expires_at > func.now(),
+            ),
+            idle_ends_at() > func.now(),
+            exists().where(
+                SessionSnapshot.tenant_id == BrowserSession.tenant_id,
+                SessionSnapshot.session_id == BrowserSession.id,
+                SessionSnapshot.status == "current",
+                SessionSnapshot.wrapped_key.is_not(None),
+            ),
+        )
+    ).one()
+
+
 def active_lease_exists(
     tenant_id: InstrumentedAttribute[UUID],
     session_id: InstrumentedAttribute[UUID | None],

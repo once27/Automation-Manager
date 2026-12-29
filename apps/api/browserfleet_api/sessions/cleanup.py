@@ -41,6 +41,7 @@ from browserfleet_api.sessions.leases import (
     active_lease,
     end_lease,
     find_overdue_saves,
+    idle_ends_at,
     lock_session,
     unusable_reason,
 )
@@ -179,9 +180,6 @@ class SessionCleanUp:
                     )
 
     def _expire_sessions(self) -> None:
-        idle_ends = func.coalesce(
-            BrowserSession.last_used_at, BrowserSession.created_at
-        ) + func.make_interval(0, 0, 0, 0, 0, 0, BrowserSession.idle_timeout_seconds)
         with self._session_factory() as session:
             due = session.execute(
                 select(BrowserSession.tenant_id, BrowserSession.id)
@@ -189,7 +187,7 @@ class SessionCleanUp:
                     BrowserSession.status == "available",
                     or_(
                         BrowserSession.expires_at <= func.now(),
-                        idle_ends <= func.now(),
+                        idle_ends_at() <= func.now(),
                     ),
                     ~exists().where(
                         SessionLease.tenant_id == BrowserSession.tenant_id,

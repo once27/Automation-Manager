@@ -15,6 +15,8 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
+from browserfleet_api.audit.actions import Action
+from browserfleet_api.audit.log import cli_actor, record
 from browserfleet_api.db.config import get_database_url
 from browserfleet_api.db.models import SessionSnapshot
 from browserfleet_api.db.session import create_engine, create_session_factory
@@ -177,5 +179,14 @@ def _rewrap(factory: sessionmaker[Session], provider: KeyProvider) -> tuple[int,
                 failed += 1
                 continue
             snapshot.key_id, snapshot.wrapped_key = provider.wrap(data_key, bound)
+            record(
+                session,
+                cli_actor(),
+                tenant_id=snapshot.tenant_id,
+                action=Action.SESSION_KEY_REWRAPPED,
+                target_id=snapshot.session_id,
+                generation=snapshot.generation,
+                version=snapshot.version,
+            )
             rewrapped += 1
     return rewrapped, failed
