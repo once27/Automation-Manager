@@ -21,6 +21,7 @@ from browserfleet_api.scheduler.capacity import capacity_limit
 from browserfleet_api.workers.protocol import (
     FEATURE_JOB_CONTEXT,
     FEATURE_JOB_LEASE,
+    FEATURE_JOB_SECRETS,
     FEATURE_SESSION_STATE,
 )
 from browserfleet_api.workers.usage import read_usage
@@ -31,6 +32,8 @@ NO_COMPATIBLE_WORKER = "NO_COMPATIBLE_WORKER"
 WORKFLOW_NOT_ADVERTISED = "WORKFLOW_NOT_ADVERTISED"
 # Only with ``enforce``: a worker has the workflow, but not the registered code of it.
 WORKFLOW_CHECKSUM_MISMATCH = "WORKFLOW_CHECKSUM_MISMATCH"
+# A worker could run the workflow, but none has all the secrets the job names.
+SECRET_NOT_AVAILABLE = "SECRET_NOT_AVAILABLE"
 NO_FREE_CAPACITY = "NO_FREE_CAPACITY"
 REQUIREMENTS_UNSUPPORTED = "REQUIREMENTS_UNSUPPORTED"
 WORKFLOW_DISABLED = "WORKFLOW_DISABLED"
@@ -101,6 +104,8 @@ class WorkerView:
     )
     # Declares all that restoring and saving a session needs.
     sessions: bool = False
+    # The names in its secrets folder; none for a worker that does not take secrets.
+    secret_names: frozenset[str] = frozenset()
 
     @property
     def free(self) -> int:
@@ -120,6 +125,8 @@ class JobNeeds:
     # Of a persistent session: its pool, if it has one, and its regions (none: any).
     session_pool_id: UUID | None = None
     session_regions: frozenset[str] = frozenset()
+    # Names in the worker's secrets folder that the job asks for.
+    secret_names: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,6 +142,13 @@ def _strings(value: Any) -> frozenset[str]:
         return frozenset()
     items: list[Any] = list(value)  # pyright: ignore[reportUnknownArgumentType]
     return frozenset(item for item in items if isinstance(item, str))
+
+
+def secret_names_of(capabilities: Mapping[str, Any]) -> frozenset[str]:
+    """The secrets a worker can be given: none unless it declared the feature."""
+    if FEATURE_JOB_SECRETS not in _strings(capabilities.get("features")):
+        return frozenset()
+    return _strings(capabilities.get("secret_names"))
 
 
 def advertised_workflows(value: Any) -> frozenset[tuple[str, str]]:
@@ -208,6 +222,7 @@ def view_of(
         cpu_headroom=_headroom(usage, "cpu"),
         checksums=reported_checksums(capabilities),
         sessions=_SESSION_FEATURES <= _strings(capabilities.get("features")),
+        secret_names=secret_names_of(capabilities),
     )
 
 
@@ -267,7 +282,7 @@ def _rank_key(worker: WorkerView) -> tuple[float, datetime, str]:
 
 
 def match_workers(needs: JobNeeds, workers: Sequence[WorkerView]) -> Match:
-    """Filter in six stages; the reason is the first one that left nothing."""
+    """Filter in stages; the reason is the first one that left nothing."""
     left = [
         worker
         for worker in workers
@@ -293,6 +308,10 @@ def match_workers(needs: JobNeeds, workers: Sequence[WorkerView]) -> Match:
         ]
         if not left:
             return Match((), WORKFLOW_CHECKSUM_MISMATCH)
+    if needs.secret_names:
+        left = [worker for worker in left if needs.secret_names <= worker.secret_names]
+        if not left:
+            return Match((), SECRET_NOT_AVAILABLE)
     left = [worker for worker in left if worker.free > 0]
     if not left:
         return Match((), NO_FREE_CAPACITY)

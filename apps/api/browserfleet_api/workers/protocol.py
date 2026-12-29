@@ -33,6 +33,9 @@ FEATURE_JOB_CONTEXT = "job.context"
 # and reports ``session_state``. Declared only by a worker configured for sessions,
 # and only together with ``FEATURE_JOB_CONTEXT``.
 FEATURE_SESSION_STATE = "session.state"
+# Has a secrets folder: sends the names in it as ``capabilities.secret_names`` and takes
+# ``secrets`` in a dispatch (ADR-0019).
+FEATURE_JOB_SECRETS = "job.secrets"
 # ``error_code`` of a ``job.failed`` whose workflow never started: the saved state could
 # not be restored, or the session cannot be used.
 ERROR_SESSION_RESTORE_FAILED = "SESSION_RESTORE_FAILED"
@@ -272,6 +275,13 @@ class JobDispatchPayload(BaseModel):
         min_length=1,
         max_length=64,
         exclude_if=lambda value: value is None,
+    )
+
+    # Names only: the workflow's name to the one in the worker's secrets folder. Left
+    # out when there are none, since an older worker refuses the field. Sent only to a
+    # worker that declared ``FEATURE_JOB_SECRETS``.
+    secrets: dict[str, str] = Field(
+        default_factory=dict, exclude_if=lambda value: not value
     )
 
     @field_validator("lease_expires_at")

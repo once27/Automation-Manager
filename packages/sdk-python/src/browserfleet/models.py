@@ -88,12 +88,15 @@ class Job(JobSummary):
     input: dict[str, Any]
     retry_policy: dict[str, Any]
     artifacts: dict[str, Any]
+    #: The names of the secrets the job uses, never values. Empty for none, and from an
+    #: older API.
+    secrets: dict[str, str] = Field(default_factory=dict)
     #: What the workflow handed back. None also if ``result_withheld``.
     result: dict[str, Any] | None
     #: There is a result, and this API key may not see it (``result:read``).
     result_withheld: bool = False
-    #: Who may see results of this workflow version: ``job_readers``, ``restricted``, or
-    #: None if nobody has said.
+    #: Who may see the results of this job: ``job_readers``, ``restricted``, or None if
+    #: nobody has said. Always ``restricted`` with a session or with secrets.
     result_access: str | None = None
     #: The latest moment a run may still be going on; None for no limit.
     deadline_at: datetime | None = None

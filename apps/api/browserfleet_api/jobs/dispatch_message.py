@@ -7,6 +7,7 @@ broker.
 """
 
 import json
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid4
@@ -77,6 +78,7 @@ def build_payload(
     timeout_seconds: Any,
     input_payload: dict[str, Any],
     artifact_policy: dict[str, Any],
+    secret_refs: Mapping[str, str] | None = None,
 ) -> JobDispatchPayload:
     """Raises ``ValueError`` for settings a worker cannot be sent."""
     return JobDispatchPayload(
@@ -89,6 +91,7 @@ def build_payload(
         execution=execution_spec(execution_config, timeout_seconds),
         input=input_payload,
         artifact_policy=artifact_policy_spec(artifact_policy),
+        secrets=dict(secret_refs or {}),
     )
 
 
@@ -180,6 +183,7 @@ def check_sendable(
     timeout_seconds: Any,
     input_payload: dict[str, Any],
     artifact_policy: dict[str, Any],
+    secret_refs: Mapping[str, str] | None = None,
 ) -> None:
     """Raise ``NotDispatchable`` unless the job can be sent in one message.
 
@@ -200,6 +204,7 @@ def check_sendable(
             timeout_seconds=timeout_seconds,
             input_payload=input_payload,
             artifact_policy=artifact_policy,
+            secret_refs=secret_refs,
         )
         reserve_upload_room(payload)
         encode(uuid4(), payload)

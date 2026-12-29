@@ -122,7 +122,7 @@ const isChecksumMap = (value: unknown): boolean =>
 
 type Reported = Pick<WorkerDetail, "capabilities" | "resource_capacity" | "resource_usage">;
 
-/** Every key the page puts into words, with the values it can read. `features` and `workflow_checksums` are for the API: only in the raw JSON. */
+/** Every key the page puts into words, with the values it can read. `features`, `workflow_checksums` and `secret_names` are for the API: only in the raw JSON. */
 const KNOWN: Record<keyof Reported, Record<string, (value: unknown) => boolean>> = {
   capabilities: {
     browsers: isTextList,
@@ -132,6 +132,7 @@ const KNOWN: Record<keyof Reported, Record<string, (value: unknown) => boolean>>
     features: isTextList,
     workflows: isWorkflowList,
     workflow_checksums: isChecksumMap,
+    secret_names: isTextList,
     max_concurrency: isCount,
   },
   resource_capacity: { cpu_cores: isCount, memory_mb: isCount },

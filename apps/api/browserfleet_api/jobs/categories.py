@@ -33,10 +33,13 @@ _CATEGORIES: dict[str, ErrorCategory] = {
     "DEADLINE_PASSED": ErrorCategory.TIMEOUT,  # never started in time
     "EXECUTION_ERROR": ErrorCategory.EXECUTION,
     "DISPLAY_UNAVAILABLE": ErrorCategory.EXECUTION,  # no browser was started
+    # Another worker, or this one a moment later, may have it (ADR-0019).
+    "SECRET_UNAVAILABLE": ErrorCategory.EXECUTION,
     "WORKFLOW_ERROR": ErrorCategory.WORKFLOW,
     "JOB_NOT_DISPATCHABLE": ErrorCategory.UNSUPPORTED,
     "WORKFLOW_NOT_APPROVED": ErrorCategory.UNSUPPORTED,
     "SESSION_MODE_UNSUPPORTED": ErrorCategory.UNSUPPORTED,
+    "SECRET_NOT_ALLOWED": ErrorCategory.UNSUPPORTED,
     # Neither is retried by itself: the session needs a reset, or is gone (ADR-0020).
     "SESSION_RESTORE_FAILED": ErrorCategory.UNSUPPORTED,
     "SESSION_UNAVAILABLE": ErrorCategory.UNSUPPORTED,

@@ -45,7 +45,7 @@ export const FILE_PROBLEMS = {
  */
 export function traceRefused(restricted: boolean): string {
   return restricted
-    ? "You cannot open this recording (Playwright trace). It needs two rights, and at least one is missing: “trace:read”, because it can hold passwords and cookies, and “result:read”, because the results of this workflow version are restricted. Ask whoever runs BrowserFleet for you."
+    ? "You cannot open this recording (Playwright trace). It needs two rights, and at least one is missing: “trace:read”, because it can hold passwords and cookies, and “result:read”, because the results of this job are restricted. Ask whoever runs BrowserFleet for you."
     : FILE_PROBLEMS["no-right"];
 }
 
