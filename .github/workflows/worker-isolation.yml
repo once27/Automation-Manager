@@ -4,25 +4,14 @@ name: Worker isolation
 # metadata, private networks or the machine itself. Each address is reached WITHOUT
 # the rules first: a block of something that is not there would prove nothing.
 #
-# Not part of `ci-ok`, so it blocks no merge yet. A workflow of its own, because it
-# changes the runner's firewall and restarts Docker. No secret is used.
+# ci.yml calls it when a worker path changed, so its result is part of `ci-ok`. A
+# file of its own, because it changes the runner's firewall and restarts Docker. No
+# secret is used.
 #
 # Actions are pinned by commit, as in security.yml.
 on:
   workflow_dispatch:
-  pull_request:
-    branches: [main]
-    paths: &paths
-      - "workers/docker/**"
-      - "workers/agent/browserfleet_worker/**"
-      - "workers/agent/pyproject.toml"
-      - "uv.lock"
-      # One list of metadata addresses for all worker types.
-      - "workers/windows/install.ps1"
-      - ".github/workflows/worker-isolation.yml"
-  push:
-    branches: [main]
-    paths: *paths
+  workflow_call:
 
 permissions:
   contents: read
