@@ -752,6 +752,7 @@ function Get-WorkerProcesses($Python) { Get-ProcessesUnder | Where-Object { $_.E
 function Get-ProcessHandle($Id) { New-Object PSObject | Add-Member -PassThru ScriptMethod WaitForExit { $true } }
 function Assert-ExitedCleanly {}
 function Assert-WorkerToken {}
+function Assert-MemoryLimit {}
 function Stop-WorkerService { if ($sim.State -ne 'Absent') { $sim.State = 'Stopped' } }
 function Remove-ServiceByName($Name) { $sim.State = $sim.Mode = 'Absent' }
 function Register-WorkerService($Definition) {
