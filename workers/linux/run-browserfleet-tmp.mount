@@ -1,0 +1,25 @@
+# The native worker's /tmp: a file system in memory with a fixed size, so that what jobs
+# write cannot fill the machine's disk. browserfleet-worker.service binds it over its own
+# /tmp and /var/tmp. What it holds counts against the service's MemoryMax.
+#
+# workers/linux/install.sh installs this file beside the service and replaces it on every
+# update, so put local changes in a drop-in:
+# /etc/systemd/system/run-browserfleet-tmp.mount.d/size.conf
+
+[Unit]
+Description=/tmp of the BrowserFleet worker
+# Unmounted, and so emptied, once the service is stopped.
+StopWhenUnneeded=yes
+# The service limits its own restarts. systemd's default for this unit, 5 starts in
+# 10 s, would otherwise refuse a mount after a few quick ones.
+StartLimitIntervalSec=0
+
+[Mount]
+What=tmpfs
+Where=/run/browserfleet/tmp
+Type=tmpfs
+# An option line replaces the whole list: a drop-in must give all of them again.
+Options=mode=1777,size=512M,nosuid,nodev
+# For /run/browserfleet, which systemd makes: only root may go through it, so no other
+# user of the machine can read the jobs' files.
+DirectoryMode=0700

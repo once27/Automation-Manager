@@ -15,6 +15,11 @@ PROFILE=/etc/apparmor.d/browserfleet-chromium
 DROP_IN=/etc/systemd/system/$SERVICE.d
 SMOKE=/usr/local/lib/browserfleet-check/smoke.py
 REACH=/usr/local/lib/browserfleet-check/reach.py
+DISK=/usr/local/lib/browserfleet-check/disk.py
+# The service's /tmp: a mount of its own on the host.
+MOUNT=run-browserfleet-tmp.mount
+TMP_FOLDER=/run/browserfleet/tmp
+MOUNT_UNIT=/etc/systemd/system/$MOUNT
 CREDENTIAL=not-a-real-native-check-credential
 # The single addresses that the unit denies.
 read -ra METADATA < <(sed -n 's/^IPAddressDeny=localhost link-local //p' \
@@ -76,6 +81,15 @@ logged() {
 }
 state_is() { [ "$(property ActiveState)" = "$1" ]; }
 no_processes() { ! pgrep -u browserfleet >/dev/null; }
+not_mounted() { ! mountpoint -q "$1"; }
+# The trial unit's /tmp is gone once the install is over.
+no_check_mount() {
+    [ ! -e /run/systemd/system/run-browserfleet-check.mount ] ||
+        fail "the check's mount unit is still there"
+    not_mounted /run/browserfleet/check || fail "the check's /tmp is still mounted"
+}
+# A command as the running worker sees the files.
+inside() { nsenter -t "$(property MainPID)" -m -- "$@"; }
 
 echo "== the restriction is on"
 expect restriction "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)" 1
@@ -176,6 +190,9 @@ done
 FIRST="$(readlink "$PREFIX/current")"
 expect enabled "$(systemctl is-enabled "$SERVICE")" enabled
 runs_release "$FIRST"
+cmp -s "$PREFIX/$FIRST/workers/linux/$MOUNT" "$MOUNT_UNIT" ||
+    fail "the mount unit is not that release's"
+no_check_mount
 
 echo "== without the AppArmor profile both browsers fail"
 apparmor_parser -R "$PROFILE"
@@ -259,6 +276,114 @@ done
 # By its name it comes after reach.conf, and would keep try_private from running.
 rm -f "$DROP_IN/smoke.conf"
 systemctl daemon-reload
+
+echo "== a full /tmp fails one job, and the same worker runs the next"
+# Beside smoke.py, which it takes the test page from.
+cat >"$DISK" <<'EOF'
+import asyncio
+import errno
+import sys
+import threading
+from datetime import UTC, datetime
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from uuid import uuid4
+
+from browserfleet_worker.agent.execution_manager import ExecutionManager
+from browserfleet_worker.environments.docker_linux import DockerLinuxEnvironment
+from browserfleet_worker.protocol import JobDispatchPayload, WorkflowRef
+from smoke import _Page
+
+FILLER = Path("/tmp/filler")
+MB = 1024 * 1024
+
+
+def fill(path: Path) -> int:
+    """Write until the file system is full, and say how many MB that took."""
+    written = 0
+    block = bytes(MB)
+    with path.open("wb", buffering=0) as file:
+        while written < 1024 * MB:
+            try:
+                written += file.write(block)
+            except OSError as error:
+                if error.errno != errno.ENOSPC:
+                    raise
+                return written // MB
+    raise SystemExit("1 GB was written: /tmp has no limit")
+
+
+async def main(url: str) -> None:
+    environment = DockerLinuxEnvironment()
+    manager = ExecutionManager(environment)
+
+    async def job() -> bool:
+        outcome = await manager.execute_job(
+            JobDispatchPayload(
+                job_id=uuid4(),
+                attempt_number=1,
+                dispatch_id=uuid4(),
+                lease_id=uuid4(),
+                lease_expires_at=datetime.now(UTC),
+                workflow=WorkflowRef(name="demo_extraction", version="1.0.0"),
+                input={"url": url},
+                execution={"mode": "headless", "timeout_seconds": 60},
+                artifact_policy={"screenshots": "always"},
+            )
+        )
+        passed = outcome.success and bool(outcome.screenshot)
+        print(f"job passed: {passed} ({outcome.error_code}: {outcome.error_message})")
+        sys.stdout.flush()
+        return passed
+
+    if not await job():
+        raise SystemExit("a job failed with an empty /tmp")
+    size = fill(FILLER)
+    print(f"/tmp was full after {size} MB", flush=True)
+    # Less than 512 only by what the worker and the first job left there.
+    if not 400 <= size <= 512:
+        raise SystemExit("that is not the fixed size")
+    try:
+        Path("/var/tmp/more").write_bytes(bytes(MB))
+    except OSError as error:
+        if error.errno != errno.ENOSPC:
+            raise
+    else:
+        raise SystemExit("/var/tmp is not on the same file system")
+    Path("/var/tmp/more").unlink(missing_ok=True)
+    if await job():
+        raise SystemExit("a job passed with a full /tmp")
+    FILLER.unlink()
+    if not await job():
+        raise SystemExit("no job ran after /tmp had room again")
+    await environment.stop()
+    print("ok: one job failed with a full /tmp, the next one ran", flush=True)
+
+
+server = ThreadingHTTPServer((sys.argv[1], 0), _Page)
+threading.Thread(target=server.serve_forever, daemon=True).start()
+asyncio.run(main(f"http://{sys.argv[1]}:{server.server_address[1]}/"))
+EOF
+cat >"$DROP_IN/disk.conf" <<EOF
+[Service]
+Type=oneshot
+TimeoutStartSec=400
+ExecStart=
+ExecStart=$PREFIX/current/.venv/bin/python $DISK $ADDRESS
+Environment=PYTHONPATH=$PREFIX/current/workers/agent
+Restart=no
+EOF
+systemctl daemon-reload
+systemctl reset-failed "$SERVICE" 2>/dev/null || true
+from="$(cursor)"
+status=0
+systemctl restart "$SERVICE" || status=$?
+since "$from"
+expect "exit status of the job with a full /tmp" "$status" 0
+logged "$from" "ok: one job failed with a full /tmp" || fail "the disk test did not finish"
+rm -f "$DROP_IN/disk.conf"
+systemctl daemon-reload
+wait_for 20 "the stopped service's /tmp being unmounted" not_mounted "$TMP_FOLDER"
 
 echo "== private networks are open without the optional file"
 for address in "${PRIVATE[@]}"; do
@@ -416,6 +541,19 @@ systemctl restart "$SERVICE"
 wait_for 60 "the worker trying to connect" logged "$from" reconnecting
 logged "$from" "headed browsers can be opened" || fail "no startup check"
 
+# What the worker itself sees, not what the unit file says.
+mountpoint -q "$TMP_FOLDER" || fail "$TMP_FOLDER is not mounted"
+expect "the worker's /tmp" "$(inside stat -f -c %T /tmp)" tmpfs
+expect "size of /tmp" "$(inside df --output=size -BM /tmp | tail -n 1 | tr -d ' ')" 512M
+expect "/var/tmp" "$(inside stat -c %d:%i /var/tmp)" "$(inside stat -c %d:%i /tmp)"
+expect "/tmp on the host" "$(stat -c %d:%i "$TMP_FOLDER")" "$(inside stat -c %d:%i /tmp)"
+# Made by ExecStartPre, in an earlier process than the worker.
+expect "the display folder" "$(inside stat -c %a /tmp/.X11-unix)" 1777
+expect "/run/browserfleet" "$(stat -c '%U %a' /run/browserfleet)" "root 700"
+if runuser -u nobody -- ls "$TMP_FOLDER" >/dev/null 2>&1; then
+    fail "another user can read the worker's /tmp"
+fi
+
 expect TasksMax "$(property TasksMax)" 512
 expect MemoryMax "$(property MemoryMax)" 2147483648
 expect MemorySwapMax "$(property MemorySwapMax)" 0
@@ -449,6 +587,7 @@ fi
 
 before="$(property MainPID)"
 from="$(cursor)"
+install -o browserfleet -m 600 /dev/null "$TMP_FOLDER/left-by-a-killed-worker"
 kill -9 "$before"
 # One systemctl call, so that the state and the process id come from the same moment.
 # Two calls could read "active" just before systemd noticed the kill and then read
@@ -478,9 +617,14 @@ connecting() {
 }
 echo "waiting for the log lines of process $after" >&2
 wait_for 60 "the restarted worker trying to connect" connecting
+[ ! -e "$TMP_FOLDER/left-by-a-killed-worker" ] ||
+    fail "a killed worker's file is still in /tmp after the restart"
+touch "$TMP_FOLDER/left-by-a-stopped-worker"
 systemctl stop "$SERVICE"
 expect "stop: ExecMainStatus" "$(property ExecMainStatus)" 0
 expect "stop: Result" "$(property Result)" success
+wait_for 20 "the stopped service's /tmp being unmounted" not_mounted "$TMP_FOLDER"
+[ ! -e "$TMP_FOLDER/left-by-a-stopped-worker" ] || fail "/tmp was not emptied by the stop"
 systemctl start "$SERVICE"
 
 echo "== update"
@@ -547,11 +691,41 @@ expect current "$(readlink "$PREFIX/current")" "$FIRST"
 systemctl enable --now "$SERVICE"
 runs_release "$FIRST"
 
+echo "== a release from before the fixed /tmp leaves no mount unit, either way round"
+changed_source "$WORK/plain" __init__.py "# from before the fixed /tmp"
+rm "$WORK/plain/workers/linux/$MOUNT"
+sed -i '/^    workers\/linux\/run-browserfleet-tmp\.mount$/d' \
+    "$WORK/plain/workers/linux/install.sh"
+sed -i -e '/^RequiresMountsFor=/d' -e '/^BindPaths=/d' \
+    "$WORK/plain/workers/linux/browserfleet-worker.service"
+no_mount_unit() {
+    state_is active || fail "no worker is running"
+    [ ! -e "$MOUNT_UNIT" ] || fail "the mount unit is still there"
+    not_mounted "$TMP_FOLDER" || fail "$TMP_FOLDER is still mounted"
+}
+with_mount_unit() {
+    runs_release "$FIRST"
+    [ -e "$MOUNT_UNIT" ] || fail "the mount unit is not back"
+    mountpoint -q "$TMP_FOLDER" || fail "$TMP_FOLDER is not mounted"
+}
+bash "$WORK/plain/workers/linux/install.sh"
+no_mount_unit
+bash "$ROOT/workers/linux/install.sh" --rollback
+with_mount_unit
+bash "$ROOT/workers/linux/install.sh" --rollback
+no_mount_unit
+no_check_mount
+bash "$ROOT/workers/linux/install.sh" --rollback
+with_mount_unit
+
 uninstalled() {
     bash "$ROOT/workers/linux/install.sh" --uninstall
     [ ! -e "$PREFIX" ] || fail "$PREFIX is still there"
     [ ! -e "$PROFILE" ] || fail "the profile is still there"
     [ ! -e "/etc/systemd/system/$SERVICE" ] || fail "the unit is still there"
+    [ ! -e "$MOUNT_UNIT" ] || fail "the mount unit is still there"
+    not_mounted "$TMP_FOLDER" || fail "$TMP_FOLDER is still mounted"
+    no_check_mount
     if id browserfleet >/dev/null 2>&1; then fail "the user is still there"; fi
     [ -f "$CONFIG" ] || fail "the credential was removed"
 }
@@ -569,6 +743,8 @@ refused "$ROOT" "FAILED: IPAddressAllow= opens the cloud metadata address 100.10
 cat "$LOG"
 [ ! -e "$PREFIX/current" ] || fail "the refused release is the current one"
 [ ! -e "/etc/systemd/system/$SERVICE" ] || fail "the refused release's unit is installed"
+[ ! -e "$MOUNT_UNIT" ] || fail "the refused release's mount unit is installed"
+no_check_mount
 state_is inactive || fail "the service was started"
 no_processes || fail "a process of the worker is running"
 private_file_kept

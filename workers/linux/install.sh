@@ -36,6 +36,11 @@ PRIVATE_NETWORKS=$UNIT.d/private-networks.conf
 CHECK_UNIT=browserfleet-check.service
 CHECK_FILE=/run/systemd/system/$CHECK_UNIT
 CHECK_DROP_INS=$CHECK_FILE.d
+# The service's /tmp, and the one the check unit has in its place.
+MOUNT=run-browserfleet-tmp.mount
+TMP_FOLDER=/run/browserfleet/tmp
+CHECK_MOUNT=run-browserfleet-check.mount
+CHECK_TMP_FOLDER=/run/browserfleet/check
 PROFILE=/etc/apparmor.d/browserfleet-chromium
 SERVICE_USER=browserfleet
 # After the worker has said it started, how long it must go on running. A startup
@@ -54,6 +59,7 @@ FILES=(
     workers/linux/check.py
     workers/linux/browserfleet-worker.service
     workers/linux/private-networks.conf
+    workers/linux/run-browserfleet-tmp.mount
 )
 LISTENER=""
 PORT_FILE=""
@@ -73,10 +79,20 @@ cleanup() {
     if [ -n "$PORT_FILE" ]; then
         rm -f "$PORT_FILE"
     fi
-    if [ -e "$CHECK_FILE" ] || [ -e "$CHECK_DROP_INS" ]; then
+    if [ -e "$CHECK_FILE" ] || [ -e "$CHECK_DROP_INS" ] ||
+        [ -e "${CHECK_FILE%/*}/$CHECK_MOUNT" ]; then
+        remove_check_mount
         rm -rf "$CHECK_FILE" "$CHECK_DROP_INS"
         systemctl daemon-reload || true
     fi
+}
+
+# Unmount and remove the check unit's /tmp, if it has one.
+remove_check_mount() {
+    local file="${CHECK_FILE%/*}/$CHECK_MOUNT"
+    [ -e "$file" ] || return 0
+    systemctl stop "$CHECK_MOUNT" || true
+    rm -f "$file"
 }
 
 require_platform() {
@@ -120,12 +136,19 @@ if browsers != ["chromium"]:
 # Run check.py from a release in a one-off unit: the service file's hardening, with
 # no credential and no restart. Prints what it wrote; fails if it failed.
 run_check() {
-    local release=$1 status=0 cursor
+    local release=$1 status=0 cursor mount="$1/workers/linux/$MOUNT"
     shift
     sed -e '/^\[Install\]/,$d' \
         -e '/^\(Type\|TimeoutStartSec\|ExecStart\|LoadCredential\|Restart\|RestartSec\|WorkingDirectory\|StartLimit[A-Za-z]*\)=/d' \
+        -e "s,$TMP_FOLDER,$CHECK_TMP_FOLDER,g" \
         "$release/workers/linux/browserfleet-worker.service" \
         >"$CHECK_FILE" || return 1
+    # A /tmp of its own, made as the service's is: the worker's, which may be running,
+    # is not touched.
+    if [ -e "$mount" ]; then
+        sed "s,$TMP_FOLDER,$CHECK_TMP_FOLDER,g" "$mount" \
+            >"${CHECK_FILE%/*}/$CHECK_MOUNT" || return 1
+    fi
     cat >>"$CHECK_FILE" <<EOF || return 1
 Type=oneshot
 WorkingDirectory=$release/workers/agent
@@ -144,6 +167,7 @@ EOF
     journalctl --sync || true
     journalctl -u "$CHECK_UNIT" --after-cursor="$cursor" -o cat --no-pager || true
     systemctl reset-failed "$CHECK_UNIT" 2>/dev/null || true
+    remove_check_mount
     rm -f "$CHECK_FILE"
     systemctl daemon-reload || true
     return "$status"
@@ -299,7 +323,19 @@ point() {
     mv -T "$PREFIX/$1.new" "$PREFIX/$1"
 }
 
+# Also the mount unit of the service's /tmp, or removes it for a release that has none.
 install_unit() {
+    local file="$1/workers/linux/$MOUNT" installed="${UNIT%/*}/$MOUNT"
+    # Stopped, it is mounted afresh with the new settings. That stops the service too,
+    # which the caller restarts.
+    if [ -e "$installed" ] && ! cmp -s "$file" "$installed"; then
+        systemctl stop "$MOUNT" || true
+    fi
+    if [ -e "$file" ]; then
+        install -m 644 "$file" "$installed"
+    else
+        rm -f "$installed"
+    fi
     install -m 644 "$1/workers/linux/browserfleet-worker.service" "$UNIT"
     systemctl daemon-reload
 }
@@ -513,7 +549,8 @@ do_rollback() {
 
 do_uninstall() {
     systemctl disable --now "$SERVICE" 2>/dev/null || true
-    rm -f "$UNIT"
+    systemctl stop "$MOUNT" 2>/dev/null || true
+    rm -f "$UNIT" "${UNIT%/*}/$MOUNT"
     systemctl daemon-reload
     systemctl reset-failed "$SERVICE" 2>/dev/null || true
     if [ -f "$PROFILE" ]; then
@@ -525,7 +562,7 @@ do_uninstall() {
         userdel "$SERVICE_USER"
     fi
     echo "removed. Kept: /etc/browserfleet (it holds the credential) and any drop-ins" \
-        "in $UNIT.d"
+        "in $UNIT.d (and in ${UNIT%/*}/$MOUNT.d)"
 }
 
 [ "$#" -le 1 ] || fail "one option at most"

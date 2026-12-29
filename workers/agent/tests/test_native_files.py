@@ -901,3 +901,43 @@ def test_native_check_shows_private_addresses_open_before_the_file_blocks_them()
     # Kept through update, rollback and uninstall.
     assert script.index("== rollback") < script.rindex("private_file_kept")
     assert script.index("--uninstall\n") < script.rindex("private_file_kept")
+
+
+MOUNT_UNIT = "run-browserfleet-tmp.mount"
+TMP_FOLDER = "/run/browserfleet/tmp"
+
+
+def test_the_mount_unit_is_a_memory_file_system_of_a_fixed_size() -> None:
+    lines = _read(MOUNT_UNIT).splitlines()
+
+    assert "Type=tmpfs" in lines
+    assert f"Where={TMP_FOLDER}" in lines
+    assert "Options=mode=1777,size=512M,nosuid,nodev" in lines
+    # systemd takes the name of a mount unit from where it mounts.
+    assert MOUNT_UNIT == TMP_FOLDER.strip("/").replace("/", "-") + ".mount"
+    # Other users of the machine must not get to the jobs' files.
+    assert "DirectoryMode=0700" in lines
+    assert "StopWhenUnneeded=yes" in lines
+    assert "StartLimitIntervalSec=0" in lines
+
+
+def test_the_unit_uses_the_mount_as_both_temporary_folders() -> None:
+    unit = _read("browserfleet-worker.service")
+
+    assert f"RequiresMountsFor={TMP_FOLDER}\n" in unit.split("[Service]")[0]
+    assert _settings()["BindPaths"] == [f"{TMP_FOLDER}:/tmp {TMP_FOLDER}:/var/tmp"]
+
+
+def test_the_unit_empties_tmp_before_it_makes_the_display_folder() -> None:
+    before = _settings()["ExecStartPre"]
+
+    # As the service's user, and never a reason not to start.
+    assert before[0] == "-/usr/bin/find /tmp/ -mindepth 1 -user browserfleet -delete"
+    assert before[1].endswith("/tmp/.X11-unix")
+
+
+def test_the_installer_ships_the_mount_unit_and_uninstall_removes_it() -> None:
+    assert f"    workers/linux/{MOUNT_UNIT}\n" in _read("install.sh")
+    uninstall = _function("do_uninstall")
+    assert 'systemctl stop "$MOUNT"' in uninstall
+    assert '"${UNIT%/*}/$MOUNT"' in uninstall
