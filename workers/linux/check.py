@@ -1,6 +1,7 @@
 """Check what a natively installed worker needs, without connecting to anything.
 
-check.py                   open Chromium headless and headed, sandboxed
+check.py                   open Chromium headless and headed, sandboxed, and load the
+                           secrets folder that the unit names, if any
 check.py --blocked <port>  this machine's own loopback and the cloud metadata
                            addresses must be out of reach
 check.py --lists <effective> [<file>]
@@ -30,6 +31,7 @@ import ipaddress
 import os
 import socket
 import sys
+from collections.abc import Mapping
 from contextlib import suppress
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -37,6 +39,11 @@ from urllib.parse import urlsplit
 from browserfleet_worker.config import ConfigError, load_config
 from browserfleet_worker.environments.headed_check import require_sandbox
 from browserfleet_worker.environments.linux_headed import LinuxHeadedEnvironment
+from browserfleet_worker.job_secrets import (
+    SECRETS_DIR_ENV,
+    SecretFolderError,
+    load_secret_folder,
+)
 
 # Everything the worker imports to run: a release that cannot start fails here,
 # though opening a browser needs little of it.
@@ -111,6 +118,28 @@ async def check_browsers() -> bool:
     finally:
         await environment.stop()
     return passed
+
+
+def check_secrets(environment: Mapping[str, str]) -> bool:
+    """False if the worker would not start with its secrets folder. A value's file
+    that this account cannot read is only a warning: its jobs fail, not the worker.
+    """
+    try:
+        folder = load_secret_folder(environment)
+    except SecretFolderError as error:
+        print(f"FAILED: {error}", flush=True)
+        return False
+    if folder is None:
+        return True
+    for warning in folder.warnings():
+        print(f"WARNING: {warning}", flush=True)
+    path = Path(environment[SECRETS_DIR_ENV].strip())
+    for name in folder.names:
+        rule = folder.rule(name)
+        if rule is not None and not os.access(path / rule.file, os.R_OK):
+            print(f"WARNING: secret {name}: this account cannot read it", flush=True)
+    print(f"ok: the secrets folder loads ({len(folder.names)} secrets)", flush=True)
+    return True
 
 
 def check_blocked(port: int) -> bool:
@@ -432,7 +461,8 @@ def main(arguments: list[str]) -> int:
         config = Path(arguments[3]) if len(arguments) > 3 else None
         warn_cut_off(Path(arguments[1]), Path(arguments[2]), config)
         return 0
-    return 0 if asyncio.run(check_browsers()) else 1
+    results = [check_secrets(os.environ), asyncio.run(check_browsers())]
+    return 0 if all(results) else 1
 
 
 if __name__ == "__main__":

@@ -43,7 +43,7 @@ function Assert-HeadedWorker([string]$Release) {
 # The user reads the config and writes only in "logs" and "temp"; no one else has access.
 function Assert-HeadedAccess {
     $write = [Security.AccessControl.FileSystemRights]'WriteData, AppendData, Delete, ChangePermissions, TakeOwnership'
-    foreach ($relative in @('', 'config', 'config\worker.json', 'logs', 'temp')) {
+    foreach ($relative in @('', 'config', 'config\worker.json', 'logs', 'temp', 'secrets', 'secrets\secrets.json')) {
         $path = if ($relative) { Join-Path $DataRoot $relative } else { $DataRoot }
         $rules = @(Get-AccessRules $path)
         $others = @($rules | Where-Object { @($ServiceSids + $HeadedSid) -notcontains $_.IdentityReference.Value })

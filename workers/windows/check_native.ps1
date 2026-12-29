@@ -447,17 +447,22 @@ function Get-AccessRules([string]$Path) {
     (Get-Acl -LiteralPath $Path).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
 }
 
+function Assert-SecretAccess([string]$value, [string]$sid) {
+    $others = @(Get-AccessRules $value | Where-Object { @('S-1-5-32-544', 'S-1-5-18', $sid) -notcontains $_.IdentityReference.Value })
+    Assert-That ($others.Count -eq 0) 'a secret is open to another account'
+    Assert-That (@(Get-AccessRules $value | Where-Object { $_.IdentityReference.Value -eq $sid }).Count -gt 0) 'the worker cannot read a secret'
+}
 function Assert-Access {
     $sid = Get-ServiceSid $ServiceName
     $write = [Security.AccessControl.FileSystemRights]'WriteData, AppendData, Delete, ChangePermissions, TakeOwnership'
-    foreach ($relative in @('', 'config', 'config\worker.json', 'logs', 'temp')) {
+    foreach ($relative in @('', 'config', 'config\worker.json', 'logs', 'temp', 'secrets', 'secrets\secrets.json')) {
         $path = if ($relative) { Join-Path $DataRoot $relative } else { $DataRoot }
         $others = @(Get-AccessRules $path | Where-Object { @('S-1-5-32-544', 'S-1-5-18', $sid) -notcontains $_.IdentityReference.Value })
         Assert-That ($others.Count -eq 0) "$path is open to $(@($others | ForEach-Object { $_.IdentityReference.Value }) -join ', ')"
         Assert-That ($ServiceSids -contains (Get-Acl -LiteralPath $path).GetOwner([Security.Principal.SecurityIdentifier]).Value) "$path has another owner"
     }
     Assert-That (Get-Acl -LiteralPath $DataRoot).AreAccessRulesProtected 'the data folder inherits permissions'
-    foreach ($relative in @('config', 'config\worker.json')) {
+    foreach ($relative in @('config', 'config\worker.json', 'secrets', 'secrets\secrets.json')) {
         $writing = @(Get-AccessRules (Join-Path $DataRoot $relative) |
                 Where-Object { $_.IdentityReference.Value -eq $sid -and ($_.FileSystemRights -band $write) })
         Assert-That ($writing.Count -eq 0) "the worker can change $relative"
@@ -624,9 +629,17 @@ function Invoke-Checks([string]$Work, [hashtable]$Api) {
     Copy-Item -LiteralPath (Join-Path $Work 'cert.pem') -Destination $certificate
     Write-WorkerConfig (Join-Path $Work 'worker.json') $endpoint $Credential
     Copy-Item -LiteralPath (Join-Path $Work 'worker.json') -Destination $config
+    # Rules that the worker reads at its start, and a value that another user may read:
+    # the installer takes that away.
+    Write-Utf8 (Join-Path (Get-SecretsFolder) 'secrets.json') '{"version": 1, "secrets": {"check": {"file": "check", "workflows": ["demo_extraction"], "origins": ["https://example.com"]}}}'
+    $value = Join-Path (Get-SecretsFolder) 'check'
+    Write-Utf8 $value 'not-a-real-secret'
+    Invoke-Native 'icacls.exe' @($value, '/grant', '*S-1-5-32-545:R', '/q')
     $from = @(Get-FakeApiEvents $Api.Events).Count
     Step-Installer 'Install'
     Wait-FakeApiEvent $Api $from 'registered *' 60
+    Assert-SecretAccess $value $sid
+    Assert-That ([IO.File]::ReadAllText((Get-DefinitionPath)).Contains('BROWSERFLEET_SECRETS_DIR')) 'the worker was not given the secrets folder'
     $first = Get-CurrentRelease
     Assert-Worker $first $PythonVersion
     Assert-That ((Get-ServiceMode $ServiceName) -eq 'Auto') 'the service does not start at boot'
@@ -917,6 +930,8 @@ function Invoke-Checks([string]$Work, [hashtable]$Api) {
     Assert-That (-not (Test-Path -LiteralPath $InstallRoot)) 'the install folder is left'
     Assert-That (-not (Test-Path -LiteralPath (Join-Path $DataRoot 'temp'))) 'the temp folder is left'
     Assert-That ((Get-FileHash -LiteralPath $config).Hash -eq $kept) 'the config changed'
+    Assert-That (Test-Path -LiteralPath (Join-Path (Get-SecretsFolder) 'check')) 'the secrets are gone'
+    Assert-That (@(Get-AccessRules (Join-Path (Get-SecretsFolder) 'check') | Where-Object { $_.IdentityReference.Value -eq $sid }).Count -eq 0) 'the removed service can still read a secret'
     Assert-That (Test-Path -LiteralPath $logs) 'the logs are gone'
     Assert-That (@(Get-AccessRules $config | Where-Object { $_.IdentityReference.Value -eq $sid }).Count -eq 0) 'the removed service can still read the config'
     Assert-That (@(Get-InstallRules).Count -eq 0) 'firewall rules are left'

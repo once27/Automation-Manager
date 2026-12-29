@@ -20,6 +20,7 @@ DISK=/usr/local/lib/browserfleet-check/disk.py
 MOUNT=run-browserfleet-tmp.mount
 TMP_FOLDER=/run/browserfleet/tmp
 MOUNT_UNIT=/etc/systemd/system/$MOUNT
+SECRETS=/etc/browserfleet/secrets
 CREDENTIAL=not-a-real-native-check-credential
 # The single addresses that the unit denies.
 read -ra METADATA < <(sed -n 's/^IPAddressDeny=localhost link-local //p' \
@@ -121,6 +122,13 @@ install -d -m 755 /etc/browserfleet
 EOF
 )
 
+# A secret made as an operator might, open to root alone: the installer must let the
+# service read it, and no one else.
+install -d -m 700 "$SECRETS"
+printf '%s\n' '{"version": 1, "secrets": {"check": {"file": "check", "workflows": ["demo_extraction"], "origins": ["https://example.com"]}}}' >"$SECRETS/secrets.json"
+printf 'not-a-real-secret' >"$SECRETS/check"
+chmod 600 "$SECRETS/secrets.json" "$SECRETS/check"
+
 # A copy of the checkout with one change, so that it is another release.
 changed_source() { # <folder> <module of the worker package> <line to add to it>
     mkdir -p "$1"
@@ -181,9 +189,10 @@ refused "$WORK/dies" "no earlier release to go back to"
 echo "== install"
 bash "$ROOT/workers/linux/install.sh" 2>&1 | tee "$LOG"
 for line in "ok: worker.json loads" "ok: headless Chromium" "ok: headed Chromium" "ok: 127.0.0.1 is blocked" \
-    "ok: 0.0.0.0 is blocked" "installed: release"; do
+    "ok: 0.0.0.0 is blocked" "ok: the secrets folder loads (1 secrets)" "installed: release"; do
     grep -qF "$line" "$LOG" || fail "the installer did not say: $line"
 done
+if grep -q "cannot read it" "$LOG"; then fail "the service cannot read a secret"; fi
 for address in 169.254.169.254 "${METADATA[@]}"; do
     grep -qxF "ok: $address is blocked" "$LOG" || fail "$address was not shown to be blocked"
 done
@@ -555,6 +564,25 @@ if runuser -u nobody -- ls "$TMP_FOLDER" >/dev/null 2>&1; then
     fail "another user can read the worker's /tmp"
 fi
 
+# The secrets folder, as the worker's own user in the worker's own view of the files.
+as_worker() { inside setpriv --reuid=browserfleet --regid=browserfleet --clear-groups "$@"; }
+tr '\0' '\n' <"/proc/$(property MainPID)/environ" >"$WORK/environ"
+grep -qxF "BROWSERFLEET_SECRETS_DIR=$SECRETS" "$WORK/environ" ||
+    fail "the worker was not given the secrets folder"
+expect "secrets folder" "$(stat -c '%U %G %a' "$SECRETS")" "root browserfleet 2750"
+expect "secret file" "$(stat -c '%U %G %a' "$SECRETS/check")" "root browserfleet 640"
+expect "the secret, as the worker" "$(as_worker cat "$SECRETS/check")" not-a-real-secret
+if as_worker test -w "$SECRETS/check" || inside test -w "$SECRETS"; then
+    fail "the service can change its secrets"
+fi
+if runuser -u nobody -- cat "$SECRETS/check" >/dev/null 2>&1; then
+    fail "another user can read a secret"
+fi
+# Replaced as the guide says, while the worker runs: the new file takes the folder's group.
+(umask 027 && printf 'another-made-up-value' >"$SECRETS/.new")
+mv "$SECRETS/.new" "$SECRETS/check"
+expect "the replaced secret" "$(as_worker cat "$SECRETS/check")" another-made-up-value
+
 expect TasksMax "$(property TasksMax)" 512
 expect MemoryMax "$(property MemoryMax)" 2147483648
 expect MemorySwapMax "$(property MemorySwapMax)" 0
@@ -729,6 +757,7 @@ uninstalled() {
     no_check_mount
     if id browserfleet >/dev/null 2>&1; then fail "the user is still there"; fi
     [ -f "$CONFIG" ] || fail "the credential was removed"
+    expect "the kept secret" "$(stat -c '%G' "$SECRETS/check")" root
 }
 echo "== uninstall"
 # Only so that the next install need not download them again.

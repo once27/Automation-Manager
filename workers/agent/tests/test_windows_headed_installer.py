@@ -278,6 +278,7 @@ def test_the_task_starts_the_releases_own_session_with_its_settings(
         *("--data", str(tmp_path / "data")),
         *("--env", "BROWSERFLEET_BROWSER_PROXY_BYPASS=localhost,a.b,c.d"),
         *("--env", "BROWSERFLEET_BROWSER_PROXY_URL=http://p:1"),
+        *("--env", f"BROWSERFLEET_SECRETS_DIR={tmp_path / 'data' / 'secrets'}"),
         *("--env", "HTTP_PROXY=http://p:1", "--env", "HTTPS_PROXY=http://p:1"),
         *("--env", "NO_PROXY=localhost,a.b,c.d"),
         *("--env", "SSL_CERT_FILE=C:\\c & d\\cert.pem"),
@@ -526,6 +527,7 @@ def test_a_first_install_is_checked_before_the_task_exists(tmp_path: Path) -> No
         "grant config RX",
         "grant logs M",
         "grant temp M",
+        "grant secrets RX",
         "register",
         "start worker r1",
         "record r1 settled",
@@ -639,6 +641,7 @@ def test_an_update_replaces_the_release_and_keeps_one_before(tmp_path: Path) -> 
         "grant config RX",
         "grant logs M",
         "grant temp M",
+        "grant secrets RX",
         "register",
         "start worker r3",
         "record r3 settled",
@@ -988,6 +991,24 @@ def test_the_check_leaves_the_worker_and_notices_another_task(tmp_path: Path) ->
     assert found["code"] == 1 and "nothing is installed" in found["said"]
 
 
+def test_a_check_accepts_a_task_from_before_the_secrets_folder(tmp_path: Path) -> None:
+    older = (
+        "$action = $script:tasks[$ServiceName].Actions[0]\n"
+        "$action.Arguments = $action.Arguments.Replace("
+        """' "--env" "BROWSERFLEET_SECRETS_DIR=' + (Get-SecretsFolder) + '"', '')\n"""
+    )
+    note = "does not give the worker the secrets folder yet"
+
+    found = _install(tmp_path / "older", f"{_FIRST}{older}Invoke-Run 'Check'\n")
+
+    assert found["code"] == 0, found["said"]
+    assert "ok: release r1 passes its check" in found["said"]
+    assert note in found["said"]
+
+    found = _install(tmp_path / "now", f"{_FIRST}Invoke-Run 'Check'\n")
+    assert found["code"] == 0 and note not in found["said"]
+
+
 def test_an_uninstall_keeps_config_logs_and_the_proxy_for_the_next(
     tmp_path: Path,
 ) -> None:
@@ -1271,10 +1292,10 @@ def test_a_stop_request_from_before_the_install_is_removed(tmp_path: Path) -> No
         r"""
 $HeadedSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 function Get-FolderOwner { 'S-1-5-32-544' }
-New-Item -ItemType Directory "$DataRoot\config", "$DataRoot\logs", "$DataRoot\temp" | Out-Null
+New-Item -ItemType Directory "$DataRoot\config", "$DataRoot\logs", "$DataRoot\temp", "$DataRoot\secrets" | Out-Null
 Write-Utf8 "$DataRoot\stop-request.txt" 'of another user'
 Invoke-Native 'icacls.exe' @($DataRoot, '/grant', "*${HeadedSid}:(RX)", '/q') | Out-Null
-foreach ($folder in @('config', 'logs', 'temp')) { Invoke-Native 'icacls.exe' @("$DataRoot\$folder", '/grant', "*${HeadedSid}:(OI)(CI)RX", '/q') | Out-Null }
+foreach ($folder in @('config', 'logs', 'temp', 'secrets')) { Invoke-Native 'icacls.exe' @("$DataRoot\$folder", '/grant', "*${HeadedSid}:(OI)(CI)RX", '/q') | Out-Null }
 Initialize-DataFolders 6>&1 | Out-Null
 "left=$(Test-Path "$DataRoot\stop-request.txt")"
 """,
@@ -1345,10 +1366,10 @@ function Get-Entries($Path, $Sid) {
 function Get-Sddl { @($outside, "$outside\file.txt" | ForEach-Object { (Get-Acl -LiteralPath $_).Sddl }) -join ' ' }
 $users = 'S-1-5-32-545'
 $outside = Join-Path (Split-Path $DataRoot) 'protected'
-New-Item -ItemType Directory $outside, "$DataRoot\config", "$DataRoot\logs", "$DataRoot\temp" | Out-Null
+New-Item -ItemType Directory $outside, "$DataRoot\config", "$DataRoot\logs", "$DataRoot\temp", "$DataRoot\secrets" | Out-Null
 foreach ($file in @("$outside\file.txt", "$DataRoot\config\worker.json", "$DataRoot\logs\old.log")) { Write-Utf8 $file 'x' }
 Invoke-Native 'icacls.exe' @($DataRoot, '/grant', "*${HeadedSid}:(RX)", '/q') | Out-Null
-foreach ($folder in @('config', 'logs', 'temp')) { Invoke-Native 'icacls.exe' @("$DataRoot\$folder", '/grant', "*${HeadedSid}:(OI)(CI)RX", '/q') | Out-Null }
+foreach ($folder in @('config', 'logs', 'temp', 'secrets')) { Invoke-Native 'icacls.exe' @("$DataRoot\$folder", '/grant', "*${HeadedSid}:(OI)(CI)RX", '/q') | Out-Null }
 Invoke-Native 'icacls.exe' @("$DataRoot\logs", '/grant', "*${users}:(OI)(CI)R", '/q') | Out-Null
 New-Item -ItemType HardLink -Path "$DataRoot\logs\hard" -Target "$outside\file.txt" | Out-Null
 $sddl = Get-Sddl
