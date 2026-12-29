@@ -240,6 +240,8 @@ def _complaints(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
 def test_only_the_last_minutes_are_read_again(
     exporter_engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # One reading stops after LIMIT_SECONDS; a slow runner must not end it early.
+    monkeypatch.setattr(day_module, "LIMIT_SECONDS", 60.0)
     asked = _asked(monkeypatch)
     running = ArtifactBytes(_at(NOON))
     factory = create_session_factory(exporter_engine)
@@ -260,6 +262,8 @@ def test_a_piece_that_is_too_slow_is_made_smaller(
         migrated_engine,
         _artifact(_job(migrated_engine), DAY + timedelta(minutes=50), 9),
     )
+    # One reading stops after LIMIT_SECONDS; a slow runner must not end it early.
+    monkeypatch.setattr(day_module, "LIMIT_SECONDS", 60.0)
     asked = _asked(monkeypatch, slow_over=timedelta(minutes=20))
     running = ArtifactBytes(_at(DAY + timedelta(hours=2)))
     factory = create_session_factory(exporter_engine)
