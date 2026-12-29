@@ -11,7 +11,8 @@ of its frames: errors of Playwright and of the UTF-8 decoder can hold it. Two ot
 have one in the variables of their frames, never in their text: the cancellation of a
 ``fill`` from outside, and the TypeError of ``clean``. So never record frame variables.
 
-Not connected yet: nothing in the worker calls this module.
+``ExecutionManager`` reads the folder at the start and the values for each job. While a
+job has its secrets, every log line of the worker is searched for them.
 """
 
 from __future__ import annotations
@@ -32,7 +33,7 @@ from urllib.parse import quote, quote_plus
 from playwright.async_api import ElementHandle, Locator
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
-from browserfleet_worker.workflows.base import WorkflowExecutionError
+from browserfleet_worker.workflows.base import SECRET_NAME, WorkflowExecutionError
 
 SECRETS_DIR_ENV = "BROWSERFLEET_SECRETS_DIR"
 RULES_FILE = "secrets.json"
@@ -206,7 +207,6 @@ def _value(data: bytes) -> str:
 
 # --------------------------------------------------------------------------- rules
 
-_NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,99}")
 _FILE = re.compile(r"[A-Za-z0-9_](?:[A-Za-z0-9._-]{0,253}[A-Za-z0-9_-])?")
 # Windows opens a device for these names, whatever follows a dot.
 _DEVICE = re.compile(r"(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\..*)?", re.IGNORECASE)
@@ -305,7 +305,7 @@ def _rules(data: bytes) -> dict[str, _Rule]:
         raise SecretFolderError(f"it has more than {_MAX_SECRETS} secrets")
     rules: dict[str, _Rule] = {}
     for number, (name, entry) in enumerate(entries.items(), start=1):
-        if not _NAME.fullmatch(name):
+        if not SECRET_NAME.fullmatch(name):
             raise SecretFolderError(
                 f"the name of entry {number} must be 1 to 100 of a-z, 0-9, '.', '_' "
                 "and '-', and start with a letter or digit"
@@ -504,14 +504,51 @@ class JobSecrets:
             return cleaned
         raise TypeError(f"not JSON data: {type(data).__name__}")
 
+    def clean_text(self, text: str) -> str:
+        """As ``clean``, for one text."""
+        return self._clean_text(text)
+
     def _clean_text(self, text: str) -> str:
-        if text in self._short or text.strip() in self._short:
-            return REDACTED
-        # In pieces, so that a value is not looked for inside the replacement.
-        pieces = [text]
-        for form in self._searched:
-            pieces = [part for piece in pieces for part in piece.split(form)]
-        return REDACTED.join(pieces)
+        return _without(text, self._searched, self._short)
+
+    def hide_in_logs(self) -> None:
+        """From now on ``redact_open`` removes these values too."""
+        global _open
+        _open = (*_open, self)
+
+    def stop_hiding(self) -> None:
+        global _open
+        _open = tuple(one for one in _open if one is not self)
+
+    @staticmethod
+    def redact_open(text: str) -> str:
+        """``text`` without the values of any run that is going on: for every log
+        line."""
+        runs = _open
+        if not runs:
+            return text
+        # Together: one run's value can be part of another's.
+        searched = {form for run in runs for form in run._searched}
+        short = {form for run in runs for form in run._short}
+        return _without(text, sorted(searched, key=len, reverse=True), short)
+
+
+def _without(text: str, searched: list[str], short: set[str]) -> str:
+    """``searched`` is removed wherever it stands, the longest first; ``short`` only
+    where it is the whole text."""
+    if text in short or text.strip() in short:
+        return REDACTED
+    # In pieces, so that a value is not looked for inside the replacement.
+    pieces = [text]
+    for form in searched:
+        pieces = [part for piece in pieces for part in piece.split(form)]
+    return REDACTED.join(pieces)
+
+
+# The secrets of the runs that are going on, of the whole process and not of one task:
+# a line written by a task that an earlier run started, such as one of the browser
+# driver's, must not hold them either. Replaced whole, as other threads read it.
+_open: tuple[JobSecrets, ...] = ()
 
 
 def open_job_secrets(

@@ -35,8 +35,9 @@ FEATURE_JOB_CONTEXT = "job.context"
 # and reports ``session_state``. Declared only by a worker configured for sessions,
 # and only together with ``FEATURE_JOB_CONTEXT``.
 FEATURE_SESSION_STATE = "session.state"
-# Has a secrets folder and takes ``secrets`` in a dispatch. No worker declares it yet:
-# running a job with secrets is not built (Phase 11 slice 11c).
+# Has a secrets folder: sends the names in it as ``capabilities.secret_names`` and takes
+# ``secrets`` in a dispatch (ADR-0019). Declared only by a worker that also approves a
+# workflow that uses secrets.
 FEATURE_JOB_SECRETS = "job.secrets"
 # ``error_code`` of a ``job.failed`` whose workflow never started: the saved state could
 # not be restored, or the session cannot be used.
@@ -135,6 +136,11 @@ class RegistrationCapabilities(WorkerCapabilities):
     # ``{name: {version: "sha256:..."}}`` of the approved workflows (ADR-0016).
     workflow_checksums: dict[str, dict[str, str]] = Field(
         default_factory=dict[str, dict[str, str]]
+    )
+    # The names in the secrets folder, never a value (ADR-0019). Left out when there
+    # are none.
+    secret_names: list[str] = Field(
+        default_factory=list[str], exclude_if=lambda value: not value
     )
 
 

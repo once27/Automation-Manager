@@ -122,6 +122,33 @@ def test_every_limit_is_passed(run: Any, docker: _Docker, tmp_path: Path) -> Non
     assert command[-1] == "browserfleet-worker"
 
 
+def test_the_secrets_folder_is_mounted_read_only(
+    run: Any, docker: _Docker, tmp_path: Path
+) -> None:
+    config = _config(tmp_path)
+    folder = tmp_path / "secrets"
+    folder.mkdir()
+
+    assert run.main(["--config", str(config), "--secrets-dir", str(folder)]) == 0
+
+    command = docker.started
+    assert f"{folder.resolve()}:/run/browserfleet/secrets:ro" in _values(command, "-v")
+    assert _values(command, "-e")[-1] == (
+        "BROWSERFLEET_SECRETS_DIR=/run/browserfleet/secrets"
+    )
+
+
+def test_a_missing_secrets_folder_is_refused(
+    run: Any, docker: _Docker, tmp_path: Path
+) -> None:
+    config = _config(tmp_path)
+
+    code = run.main(["--config", str(config), "--secrets-dir", str(tmp_path / "none")])
+
+    assert code == 1
+    assert docker.commands == []
+
+
 def test_nothing_weakens_the_container() -> None:
     text = (DOCKER / "run.py").read_text(encoding="utf-8")
 

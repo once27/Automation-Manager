@@ -52,10 +52,12 @@ from browserfleet_worker.client import (
 )
 from browserfleet_worker.config import WorkerCapabilities, WorkerConfig, WorkerResources
 from browserfleet_worker.environments.docker_linux import DockerLinuxEnvironment
-from playwright.async_api import Browser, BrowserContext
+from browserfleet_worker.job_secrets import REDACTED, SECRETS_DIR_ENV, JobSecrets
+from browserfleet_worker.workflows.registry import WorkflowRegistry
+from playwright.async_api import Browser, BrowserContext, Page, Route
 from playwright.sync_api import sync_playwright
 from pydantic import SecretStr
-from sqlalchemy import create_engine, select, text
+from sqlalchemy import create_engine, inspect, select, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session
 
@@ -265,10 +267,30 @@ def environment() -> _RecordingEnvironment:
     return _RecordingEnvironment()
 
 
+class _Recorded:
+    def __init__(self, inner: WorkerTransport, frames: list[str]) -> None:
+        self._inner = inner
+        self._frames = frames
+
+    async def send(self, data: str) -> None:
+        self._frames.append(data)
+        await self._inner.send(data)
+
+    async def recv(self) -> str:
+        data = await self._inner.recv()
+        self._frames.append(data)
+        return data
+
+    async def close(self) -> None:
+        await self._inner.close()
+
+
 class _Link:
-    """The shipped connector, with a way for the test to cut the connection."""
+    """The shipped connector, with a way for the test to cut the connection. It keeps
+    every frame that goes either way."""
 
     def __init__(self) -> None:
+        self.frames: list[str] = []
         self.connections: list[WorkerTransport] = []
         self.may_reconnect = threading.Event()
         self.may_reconnect.set()
@@ -276,7 +298,7 @@ class _Link:
     async def connect(self, config: WorkerConfig) -> WorkerTransport:
         while not self.may_reconnect.is_set():
             await asyncio.sleep(0.05)
-        connection = await connect_websocket(config)
+        connection = _Recorded(await connect_websocket(config), self.frames)
         self.connections.append(connection)
         return connection
 
@@ -313,6 +335,8 @@ def _running_worker(
     environment: _RecordingEnvironment,
     max_concurrency: int = 1,
     name: str = "e2e-worker",
+    registry: WorkflowRegistry | None = None,
+    link: _Link | None = None,
 ) -> Generator[_Worker]:
     registered = api.post(
         "/api/v1/workers/register",
@@ -346,11 +370,11 @@ def _running_worker(
         }
     )
     loop = asyncio.new_event_loop()
-    link = _Link()
+    link = link or _Link()
     client = WorkerClient(
         config,
         connector=link.connect,
-        execution_manager=ExecutionManager(environment),
+        execution_manager=ExecutionManager(environment, registry),
     )
 
     async def run() -> None:
@@ -1374,3 +1398,100 @@ def test_killed_worker_safe_job_succeeds_elsewhere_end_to_end(
         assert types.count("job.retry_scheduled") == 1
         assert types.count("job.retry_ready") == 1
         assert "job.failed" not in types
+
+
+_SECRET_SITE = "https://portal.example.com"
+
+
+class _SecretLogin:
+    """For this test only: no shipped workflow uses a secret. It returns what it
+    typed, which the worker has to remove."""
+
+    secret_names = frozenset({"password"})
+
+    async def run_with_secrets(
+        self, page: Page, input_payload: dict[str, Any], secrets: JobSecrets
+    ) -> dict[str, Any]:
+        async def serve(route: Route) -> None:
+            await route.fulfill(
+                content_type="text/html", body='<input id="password" type="password">'
+            )
+
+        await page.route("**/*", serve)
+        await page.goto(f"{_SECRET_SITE}/login")
+        field = page.locator("#password")
+        await secrets.fill(field, "password")
+        return {"typed": await field.input_value()}
+
+
+def test_a_job_with_a_secret_end_to_end(
+    api: httpx2.Client,
+    chromium: None,
+    environment: _RecordingEnvironment,
+    database_url: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO)
+    value = "made-up-end-to-end/value"
+    (tmp_path / "portal").write_bytes(value.encode())
+    rule = {"file": "portal", "workflows": ["secret_login"], "origins": [_SECRET_SITE]}
+    (tmp_path / "secrets.json").write_text(
+        json.dumps({"version": 1, "secrets": {"portal": rule}}), encoding="utf-8"
+    )
+    monkeypatch.setenv(SECRETS_DIR_ENV, str(tmp_path))
+    registry = WorkflowRegistry()
+    registry.register("secret_login", "1.0.0", _SecretLogin())
+    link = _Link()
+
+    with _running_worker(api, environment, registry=registry, link=link):
+        registered = api.post(
+            "/api/v1/workflows",
+            json={
+                "name": "secret_login",
+                "version": "1.0.0",
+                "package_ref": "local/secret_login",
+                "entrypoint": "run",
+                "checksum": "sha256:secret_login",
+            },
+        )
+        assert registered.status_code == 201, registered.text
+        job = api.post(
+            "/api/v1/jobs",
+            json={
+                "workflow": {"name": "secret_login", "version": "1.0.0"},
+                "execution": {"browser": "chromium", "mode": "headless"},
+                "requirements": {},
+                "input": {},
+                "retry_policy": {"max_attempts": 1},
+                "secrets": {"password": "portal"},
+            },
+        ).json()
+        _wait_for(
+            lambda: (
+                api.get(f"/api/v1/jobs/{job['id']}").json()["status"]
+                in ("SUCCEEDED", "FAILED", "TIMED_OUT")
+            ),
+            "the job to finish",
+        )
+        assert api.get(f"/api/v1/jobs/{job['id']}").json()["status"] == "SUCCEEDED"
+
+    engine = create_engine(database_url)
+    try:
+        with engine.connect() as connection:
+            stored = "\n".join(
+                row
+                for table in inspect(connection).get_table_names()
+                for row in connection.execute(
+                    text(f'SELECT t::text FROM "{table}" AS t')
+                ).scalars()
+            )
+    finally:
+        engine.dispose()
+    frames = "\n".join(link.frames)
+    assert "portal" in frames and "portal" in stored  # the name did travel
+    assert REDACTED in frames and REDACTED in stored
+    assert value not in frames
+    assert value not in stored
+    assert value not in caplog.text

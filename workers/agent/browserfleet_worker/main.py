@@ -52,6 +52,7 @@ from browserfleet_worker.environments.windows_native import (
     WindowsNativeEnvironment,
     check_browsers,
 )
+from browserfleet_worker.job_secrets import load_secret_folder
 from browserfleet_worker.session_end import watch_session_end
 from browserfleet_worker.single_start import hold_worker_id
 from browserfleet_worker.structured_logs import (
@@ -470,6 +471,9 @@ async def _hold_worker_id(
 
 async def _run_worker(config: WorkerConfig, shutdown: _Shutdown) -> None:
     log = logging.getLogger(__name__)
+    # A folder of secrets that cannot be used stops the worker here, before it says
+    # that it has started. ``ExecutionManager`` reads it again.
+    load_secret_folder(os.environ)
     viewer = os.environ.get("BROWSERFLEET_VIEWER") == "1"
     if config.environment == "windows_native":
         if not _on_windows():

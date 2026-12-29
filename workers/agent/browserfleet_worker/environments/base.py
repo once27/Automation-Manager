@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -123,3 +124,13 @@ class BrowserEnvironment(ABC):
     async def capture_screenshot(self, page: Any) -> bytes | None:
         """Capture screenshot bytes from the active page if available."""
         raise NotImplementedError
+
+    async def capture_masked_screenshot(
+        self, page: Any, mask: Sequence[Any]
+    ) -> bytes | None:
+        """``capture_screenshot`` with these locators covered: fields that hold a
+        secret.
+
+        Optional: by default none, as a picture that cannot be covered is not taken.
+        """
+        return None

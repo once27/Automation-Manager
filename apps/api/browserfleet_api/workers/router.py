@@ -647,8 +647,8 @@ async def connect_worker(websocket: WebSocket) -> None:
                 await _close(
                     websocket,
                     principal.worker_id,
-                    # The worker was disabled, its credential ended, or a message
-                    # could not be sent to it.
+                    # The worker was disabled, its credential ended, its tenant was
+                    # suspended, or a message could not be sent to it.
                     "this server ended the connection"
                     if closing.is_set()
                     else "no heartbeat in time",
