@@ -144,6 +144,7 @@ def _job(name: str) -> str:
     ("job", "output"),
     [
         ("worker-image", "workers"),
+        ("worker-isolation", "workers"),
         ("native-worker", "workers"),
         ("windows-worker", "workers"),
         ("windows-firewall", "workers"),

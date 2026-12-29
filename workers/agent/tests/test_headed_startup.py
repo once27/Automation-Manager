@@ -392,6 +392,20 @@ def test_a_docker_worker_does_not_need_the_sandbox_variable(
     assert recorder.order == ["client built", "client run"]
 
 
+def test_a_container_without_limits_is_warned_about_at_startup(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(main_module, "missing_limits", lambda: ["memory", "process"])
+    with caplog.at_level(logging.WARNING):
+        code, recorder = _command(
+            monkeypatch, _config("docker", ["headless"]), _Probe()
+        )
+
+    assert code == 0
+    assert "this container has no memory and no process limit" in caplog.text
+    assert recorder.order == ["client built", "client run"]  # a warning, no more
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="systemd's socket is Linux's")
 @pytest.mark.parametrize(
     ("environment", "modes", "fail"),
