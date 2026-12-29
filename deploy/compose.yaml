@@ -1,0 +1,461 @@
+# BrowserFleet's control plane on one Linux host, with TLS at an nginx proxy. Not the
+# development stack (compose.yaml at the root). Workers run on other machines and are not
+# part of this file.
+#
+#   bash deploy/setup.sh --host fleet.example.com
+#   docker compose -f deploy/compose.yaml build
+#   docker compose -f deploy/compose.yaml up -d --wait
+#
+# Settings come from deploy/.env (setup.sh makes it) and files from deploy/secrets/.
+# Only the proxy's three ports are published, and Prometheus and Grafana on 127.0.0.1
+# if their profiles are on.
+name: browserfleet-server
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+# Every container of BrowserFleet's own images.
+x-app: &app
+  restart: unless-stopped
+  read_only: true
+  cap_drop: ["ALL"]
+  security_opt: ["no-new-privileges:true"]
+  stop_grace_period: 30s
+  logging: *logging
+
+x-server: &server
+  <<: *app
+  image: ${BROWSERFLEET_SERVER_IMAGE:-browserfleet-server}
+  # "never": an image that is not here is built, not fetched from a registry under this
+  # short name. For published images set the two image names and "missing".
+  pull_policy: ${BROWSERFLEET_PULL_POLICY:-never}
+  tmpfs:
+    - /tmp:size=256m,mode=1777
+
+x-database: &database
+  BROWSERFLEET_DATABASE_URL: postgresql+psycopg://browserfleet:${POSTGRES_PASSWORD:?run deploy/setup.sh}@postgres:5432/browserfleet
+
+x-broker: &broker
+  BROWSERFLEET_RABBITMQ_URL: amqp://browserfleet:${RABBITMQ_PASSWORD:?run deploy/setup.sh}@rabbitmq:5672/
+  # Plain AMQP on the private network of this host.
+  BROWSERFLEET_RABBITMQ_ALLOW_INSECURE: "true"
+  BROWSERFLEET_BROKER_PREFIX: ${BROWSERFLEET_BROKER_PREFIX:-}
+
+# Read by the API and the scheduler, which need the same values.
+x-jobs: &jobs
+  BROWSERFLEET_JOB_LEASE_SECONDS: ${BROWSERFLEET_JOB_LEASE_SECONDS:-}
+  BROWSERFLEET_WORKFLOW_CHECKSUMS: ${BROWSERFLEET_WORKFLOW_CHECKSUMS:-}
+
+x-migrated: &migrated
+  migrate:
+    condition: service_completed_successfully
+
+services:
+  postgres:
+    image: postgres:17.6-alpine@sha256:ef257d85f76e48da1c64832459b59fcaba1a4dac97bf5d7450c77753542eee94
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: browserfleet
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run deploy/setup.sh}
+      POSTGRES_DB: browserfleet
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks: [data]
+    healthcheck:
+      # Over TCP: the server that first sets up the database listens on a socket only.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U browserfleet -d browserfleet"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 10s
+    logging: *logging
+
+  rabbitmq:
+    image: rabbitmq:4.1.3-management-alpine@sha256:7be3e8a1cf96af968cda654d7a80fd6e9faf036da6acb3927b784944c6502f58
+    restart: unless-stopped
+    # RabbitMQ names its data folder after the host name: a fixed one, so that a new
+    # container finds the data.
+    hostname: rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: browserfleet
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:?run deploy/setup.sh}
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    networks: [data]
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    logging: *logging
+
+  minio:
+    image: cgr.dev/chainguard/minio:latest@sha256:a983f12acfd924339915814eac52147034055aaf58d3f1374f1f51dd4a1bc8e9
+    restart: unless-stopped
+    environment:
+      MINIO_ROOT_USER: browserfleet
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?run deploy/setup.sh}
+    command: ["server", "/data"]
+    volumes:
+      - minio_data:/data
+      - ../infra/minio-healthcheck.sh:/usr/local/bin/minio-healthcheck.sh:ro
+    networks: [data, web]
+    healthcheck:
+      test: ["CMD", "/usr/bin/bash", "/usr/local/bin/minio-healthcheck.sh"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    logging: *logging
+
+  # Brings the database to the schema of this image, once, before the others start.
+  migrate:
+    <<: *server
+    restart: "no"
+    command: ["alembic", "upgrade", "head"]
+    environment: *database
+    networks: [data]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    <<: *server
+    build:
+      context: ..
+      dockerfile: deploy/docker/server.Dockerfile
+    environment:
+      <<: [*database, *broker, *jobs]
+      BROWSERFLEET_ARTIFACT_ENDPOINT: http://minio:9000
+      # Workers and people reach storage through the proxy; links are signed for that
+      # address.
+      BROWSERFLEET_ARTIFACT_WORKER_ENDPOINT: https://${BROWSERFLEET_HOST:?run deploy/setup.sh}:${BROWSERFLEET_STORAGE_PORT:-9443}
+      BROWSERFLEET_ARTIFACT_PUBLIC_ENDPOINT: https://${BROWSERFLEET_HOST}:${BROWSERFLEET_STORAGE_PORT:-9443}
+      BROWSERFLEET_ARTIFACT_ACCESS_KEY: browserfleet
+      BROWSERFLEET_ARTIFACT_SECRET_KEY: ${MINIO_ROOT_PASSWORD:?run deploy/setup.sh}
+      BROWSERFLEET_ARTIFACT_RETENTION_DAYS: ${BROWSERFLEET_ARTIFACT_RETENTION_DAYS:-}
+      BROWSERFLEET_TRACE_RETENTION_DAYS: ${BROWSERFLEET_TRACE_RETENTION_DAYS:-}
+      BROWSERFLEET_MAX_REQUEST_BODY_BYTES: ${BROWSERFLEET_MAX_REQUEST_BODY_BYTES:-}
+      # Off until set. Paths are inside the container: /run/browserfleet/secrets is
+      # deploy/secrets/api.
+      BROWSERFLEET_SESSION_KEY_FILE: ${BROWSERFLEET_SESSION_KEY_FILE:-}
+      BROWSERFLEET_OIDC_ISSUER: ${BROWSERFLEET_OIDC_ISSUER:-}
+      BROWSERFLEET_OIDC_CLIENT_ID: ${BROWSERFLEET_OIDC_CLIENT_ID:-}
+      BROWSERFLEET_OIDC_CLIENT_SECRET_FILE: ${BROWSERFLEET_OIDC_CLIENT_SECRET_FILE:-}
+      BROWSERFLEET_OIDC_GROUPS_CLAIM: ${BROWSERFLEET_OIDC_GROUPS_CLAIM:-}
+      BROWSERFLEET_OIDC_SCOPES: ${BROWSERFLEET_OIDC_SCOPES:-}
+      BROWSERFLEET_SESSION_HOURS: ${BROWSERFLEET_SESSION_HOURS:-}
+      BROWSERFLEET_SESSION_IDLE_MINUTES: ${BROWSERFLEET_SESSION_IDLE_MINUTES:-}
+      BROWSERFLEET_DASHBOARD_URL: ${BROWSERFLEET_DASHBOARD_URL:?run deploy/setup.sh}
+    group_add: ["${BROWSERFLEET_SECRETS_GID:?run deploy/setup.sh}"]
+    volumes:
+      - type: bind
+        source: ./secrets/api
+        target: /run/browserfleet/secrets
+        read_only: true
+        bind:
+          create_host_path: false
+    # egress: only for an OpenID provider. Nothing else is in it.
+    networks: [data, web, egress]
+    depends_on:
+      <<: *migrated
+      rabbitmq:
+        condition: service_started
+      minio:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4)"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
+  scheduler:
+    <<: *server
+    command: ["python", "-m", "browserfleet_api.scheduler"]
+    environment:
+      <<: [*database, *jobs]
+      BROWSERFLEET_JOB_RETENTION_DAYS: ${BROWSERFLEET_JOB_RETENTION_DAYS:-}
+    networks: [data]
+    depends_on: *migrated
+
+  publisher:
+    <<: *server
+    command: ["python", "-m", "browserfleet_api.broker"]
+    environment:
+      <<: [*database, *broker]
+      BROWSERFLEET_OUTBOX_RETENTION_DAYS: ${BROWSERFLEET_OUTBOX_RETENTION_DAYS:-}
+    networks: [data]
+    depends_on:
+      <<: *migrated
+      rabbitmq:
+        condition: service_started
+
+  # The admin CLI, run by hand:
+  #   docker compose -f deploy/compose.yaml run --rm admin bootstrap-tenant ...
+  # The only container that can write deploy/secrets/api (generate-session-key).
+  admin:
+    <<: *server
+    restart: "no"
+    profiles: ["admin"]
+    entrypoint: ["python", "-m", "browserfleet_api.cli"]
+    environment:
+      <<: *database
+      BROWSERFLEET_SESSION_KEY_FILE: ${BROWSERFLEET_SESSION_KEY_FILE:-}
+    group_add: ["${BROWSERFLEET_SECRETS_GID:?run deploy/setup.sh}"]
+    volumes:
+      - type: bind
+        source: ./secrets/api
+        target: /run/browserfleet/secrets
+        bind:
+          create_host_path: false
+    networks: [data]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  dashboard:
+    <<: *app
+    image: ${BROWSERFLEET_DASHBOARD_IMAGE:-browserfleet-dashboard}
+    pull_policy: ${BROWSERFLEET_PULL_POLICY:-never}
+    build:
+      context: ..
+      dockerfile: deploy/docker/dashboard.Dockerfile
+    environment:
+      # Through the proxy, as people and workers: the dashboard refuses http:// to
+      # another host.
+      BROWSERFLEET_DASHBOARD_API_URL: https://${BROWSERFLEET_HOST:?run deploy/setup.sh}:${BROWSERFLEET_API_PORT:-8443}
+      BROWSERFLEET_DASHBOARD_URL: ${BROWSERFLEET_DASHBOARD_URL:?run deploy/setup.sh}
+      BROWSERFLEET_DASHBOARD_AUTH: ${BROWSERFLEET_DASHBOARD_AUTH:-key}
+      BROWSERFLEET_DASHBOARD_API_KEY: ${BROWSERFLEET_DASHBOARD_API_KEY:-}
+      # The same value as the proxy's port mapping; dashboard-entry.cjs checks it.
+      BROWSERFLEET_DASHBOARD_BIND: ${BROWSERFLEET_DASHBOARD_BIND:-127.0.0.1}
+      NODE_EXTRA_CA_CERTS: /run/browserfleet/ca.crt
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+      - /app/apps/dashboard/.next/cache:size=64m,uid=1000,gid=1000,mode=0700
+    volumes:
+      - type: bind
+        source: ./secrets/tls/ca.crt
+        target: /run/browserfleet/ca.crt
+        read_only: true
+        bind:
+          create_host_path: false
+    networks: [web]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/login',{redirect:'manual'}).then(()=>process.exit(0),()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
+  proxy:
+    <<: *app
+    image: nginx:1.30.9-alpine@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce
+    # What the image's own start needs as root; nginx then works as user "nginx".
+    cap_add: ["CHOWN", "NET_BIND_SERVICE", "SETGID", "SETUID"]
+    group_add: ["${BROWSERFLEET_SECRETS_GID:?run deploy/setup.sh}"]
+    environment:
+      BROWSERFLEET_HOST: ${BROWSERFLEET_HOST:?run deploy/setup.sh}
+      BROWSERFLEET_DASHBOARD_PORT: ${BROWSERFLEET_DASHBOARD_PORT:-443}
+      BROWSERFLEET_API_PORT: ${BROWSERFLEET_API_PORT:-8443}
+      BROWSERFLEET_STORAGE_PORT: ${BROWSERFLEET_STORAGE_PORT:-9443}
+      NGINX_ENVSUBST_FILTER: ^BROWSERFLEET_
+    # The same port inside and outside: containers use the addresses that people and
+    # workers use. Docker's published ports bypass ufw.
+    ports:
+      - "${BROWSERFLEET_DASHBOARD_BIND:-127.0.0.1}:${BROWSERFLEET_DASHBOARD_PORT:-443}:${BROWSERFLEET_DASHBOARD_PORT:-443}"
+      - "${BROWSERFLEET_BIND_ADDRESS:-0.0.0.0}:${BROWSERFLEET_API_PORT:-8443}:${BROWSERFLEET_API_PORT:-8443}"
+      - "${BROWSERFLEET_BIND_ADDRESS:-0.0.0.0}:${BROWSERFLEET_STORAGE_PORT:-9443}:${BROWSERFLEET_STORAGE_PORT:-9443}"
+    tmpfs:
+      - /etc/nginx/conf.d:size=1m,mode=0755
+      - /var/cache/nginx:size=256m
+      - /run:size=1m
+    volumes:
+      - ./nginx/browserfleet.conf.template:/etc/nginx/templates/browserfleet.conf.template:ro
+      - type: bind
+        source: ./secrets/tls/server.crt
+        target: /etc/nginx/tls/server.crt
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./secrets/tls/server.key
+        target: /etc/nginx/tls/server.key
+        read_only: true
+        bind:
+          create_host_path: false
+    networks:
+      front:
+        aliases: ["${BROWSERFLEET_HOST}"]
+      web:
+        aliases: ["${BROWSERFLEET_HOST}"]
+    depends_on:
+      api:
+        condition: service_started
+      dashboard:
+        condition: service_started
+      minio:
+        condition: service_started
+
+  # Off unless asked for: --profile metrics (after setup.sh --monitoring).
+  metrics:
+    <<: *server
+    profiles: ["metrics"]
+    command: ["python", "-m", "browserfleet_api.metrics"]
+    environment:
+      <<: *database
+      BROWSERFLEET_METRICS_HOST: 0.0.0.0
+      BROWSERFLEET_METRICS_TOKEN_FILE: /run/browserfleet/metrics/token
+      BROWSERFLEET_METRICS_TLS_CERT_FILE: /run/browserfleet/metrics/cert.pem
+      BROWSERFLEET_METRICS_TLS_KEY_FILE: /run/browserfleet/metrics/key.pem
+    group_add: ["${BROWSERFLEET_SECRETS_GID:?run deploy/setup.sh}"]
+    volumes:
+      - type: bind
+        source: ./secrets/metrics
+        target: /run/browserfleet/metrics
+        read_only: true
+        bind:
+          create_host_path: false
+    networks: [data, monitoring]
+    depends_on: *migrated
+
+  prometheus:
+    image: prom/prometheus:v3.5.0@sha256:63805ebb8d2b3920190daf1cb14a60871b16fd38bed42b857a3182bc621f4996
+    profiles: ["metrics"]
+    restart: unless-stopped
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    group_add: ["${BROWSERFLEET_SECRETS_GID:?run deploy/setup.sh}"]
+    # As in the development stack: the web config is written here from the bcrypt hash
+    # (user "admin"), and without one Prometheus does not start. $$ is a literal $.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        hash=$$(tr -d ' \r\n' < /etc/prometheus/password-hash)
+        case "$$hash" in
+          '$$2'[aby]'$$'*) ;;
+          *)
+            echo "Prometheus not started: deploy/secrets/monitoring/prometheus-password-hash must hold a bcrypt hash." >&2
+            exit 1
+            ;;
+        esac
+        printf 'basic_auth_users:\n  admin: "%s"\n' "$$hash" > /tmp/web.yml || exit 1
+        exec /bin/prometheus --config.file=/etc/prometheus/prometheus.yml --storage.tsdb.path=/prometheus --web.config.file=/tmp/web.yml
+    ports:
+      - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ../infra/prometheus-rules.yml:/etc/prometheus/browserfleet-rules.yml:ro
+      - prometheus_data:/prometheus
+      - type: bind
+        source: ./secrets/metrics/token
+        target: /etc/prometheus/metrics-token
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./secrets/metrics/cert.pem
+        target: /etc/prometheus/metrics-cert.pem
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./secrets/monitoring/prometheus-password-hash
+        target: /etc/prometheus/password-hash
+        read_only: true
+        bind:
+          create_host_path: false
+    networks: [monitoring, local]
+    depends_on:
+      metrics:
+        condition: service_started
+    logging: *logging
+
+  # Off unless asked for: --profile metrics --profile grafana
+  grafana:
+    image: grafana/grafana:13.4.1@sha256:5733544633c2af3000acf7cb689848aaa9a87f8562d15e3f27b3f0f1341263a7
+    profiles: ["grafana"]
+    restart: unless-stopped
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    group_add: ["${BROWSERFLEET_SECRETS_GID:?run deploy/setup.sh}"]
+    # Without a password file Grafana's own default is admin/admin.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        if [ ! -r /etc/grafana/admin-password ] || [ ! -s /etc/grafana/admin-password ]; then
+          echo "Grafana not started: deploy/secrets/monitoring/grafana-password is empty or cannot be read." >&2
+          exit 1
+        fi
+        exec /run.sh
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      # Read by Grafana itself, so that the password is not in the environment.
+      GF_SECURITY_ADMIN_PASSWORD: $$__file{/etc/grafana/admin-password}
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_PUBLIC_DASHBOARDS_ENABLED: "false"
+      GF_SNAPSHOTS_ENABLED: "false"
+      GF_METRICS_ENABLED: "false"
+      # No calls to the internet.
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"
+      GF_PLUGINS_PREINSTALL_AUTO_UPDATE: "false"
+      GF_PLUGINS_PLUGIN_ADMIN_ENABLED: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+      GF_SECURITY_DISABLE_GRAVATAR: "true"
+    ports:
+      - "127.0.0.1:${GRAFANA_PORT:-3001}:3000"
+    # In memory: the dashboards come from files, and no password is kept on disk.
+    tmpfs:
+      - /var/lib/grafana:uid=472,gid=0,mode=0700,size=256m
+    volumes:
+      - ../infra/grafana/provisioning/datasources/browserfleet.yml:/etc/grafana/provisioning/datasources/browserfleet.yml:ro
+      - ../infra/grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ../infra/grafana/dashboards:/etc/grafana/dashboards:ro
+      - type: bind
+        source: ./secrets/monitoring/grafana-password
+        target: /etc/grafana/admin-password
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./secrets/monitoring/prometheus-password
+        target: /etc/grafana/prometheus-password
+        read_only: true
+        bind:
+          create_host_path: false
+    networks: [monitoring, local]
+    logging: *logging
+
+networks:
+  # The proxy's published ports. No worker or other container belongs in it.
+  front:
+  # Proxy, API, dashboard and storage.
+  web:
+    internal: true
+  # Database, broker, storage and the processes that use them.
+  data:
+    internal: true
+  # The API's way out, to an OpenID provider.
+  egress:
+  # Exporter, Prometheus and Grafana.
+  monitoring:
+    internal: true
+  # For the two ports that Prometheus and Grafana publish on 127.0.0.1.
+  local:
+
+volumes:
+  postgres_data:
+  rabbitmq_data:
+  minio_data:
+  prometheus_data:
