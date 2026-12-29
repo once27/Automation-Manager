@@ -10,7 +10,13 @@ jobs stay QUEUED):
 
     uv run --all-packages python scripts/load/run.py --smoke
 
-Both work in a temporary database next to the one in BROWSERFLEET_DATABASE_URL
+Submission burst (the API only, plain HTTP, no workers; how fast jobs are accepted):
+
+    uv run --all-packages python scripts/load/run.py --burst
+
+``--report-file PATH`` also saves the report as PATH.txt and PATH.json.
+
+All work in a temporary database next to the one in BROWSERFLEET_DATABASE_URL
 (needs CREATEDB), under their own RabbitMQ prefix, and remove everything in
 ``finally``. Locust submits and reads; this script then reads the database for the
 timings and the pass checks (``checks.py``, ``report.py``). Exit code 1 when a check
@@ -29,6 +35,7 @@ import tempfile
 import threading
 import time
 from collections import Counter
+from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -43,8 +50,10 @@ from report import (
     load_rows,
     read_locust,
     render,
+    software,
     timing_summary,
     utilization,
+    write_report,
 )
 from sqlalchemy import create_engine
 from sqlalchemy.engine import make_url
@@ -141,13 +150,117 @@ async def _delete_exchanges(url: str, prefix: str) -> None:
                 await channel.exchange_delete(f"{prefix}.{name}")
 
 
+def _bootstrap(
+    env: dict[str, str],
+    tenants: tuple[tuple[str, int, int, int], ...],
+    *,
+    set_limits: bool,
+) -> dict[str, str]:
+    """Make the tenants; returns an API key for each."""
+    keys: dict[str, str] = {}
+    for slug, _workers, _pool, limit in tenants:
+        output = _cli(
+            env, "bootstrap-tenant", "--tenant-name", slug, "--tenant-slug", slug,
+            "--key-name", "load", "--scope", "workflow:write", "--scope", "job:read",
+            "--scope", "job:write", "--scope", "worker:read", "--scope", "worker:provision",
+        )  # fmt: skip
+        keys[slug] = next(word for word in output.split() if word.startswith("bf_"))
+        if set_limits:
+            _cli(
+                env,
+                "set-tenant-limit",
+                "--tenant-slug",
+                slug,
+                "--max-concurrent-jobs",
+                str(limit),
+            )
+    return keys
+
+
+def _client(base_url: str, key: str, verify: str | bool) -> httpx2.Client:
+    return httpx2.Client(
+        base_url=base_url, headers={"Authorization": f"Bearer {key}"}, verify=verify
+    )
+
+
+def _register_workflow(base_url: str, keys: dict[str, str], verify: str | bool) -> None:
+    for key in keys.values():
+        _client(base_url, key, verify).post(
+            "/api/v1/workflows",
+            json={
+                "name": "demo_extraction",
+                "version": "1.0.0",
+                "package_ref": "local/demo_extraction",
+                "entrypoint": "run",
+                "checksum": "sha256:demo_extraction",
+            },
+        ).raise_for_status()
+
+
+def _create_pools(
+    env: dict[str, str],
+    tenants: tuple[tuple[str, int, int, int], ...],
+    worker_ids: dict[str, list[str]],
+) -> None:
+    for slug, _count, pool_limit, _ in tenants:
+        _cli(
+            env,
+            "create-pool",
+            "--tenant-slug",
+            slug,
+            "--name",
+            f"pool-{slug}",
+            "--max-concurrency",
+            str(pool_limit),
+        )
+        for worker_id in worker_ids[slug]:
+            _cli(
+                env,
+                "set-worker-pool",
+                "--tenant-slug",
+                slug,
+                "--worker-id",
+                worker_id,
+                "--pool",
+                f"pool-{slug}",
+            )
+
+
+def _wait_online(
+    base_url: str,
+    keys: dict[str, str],
+    verify: str | bool,
+    worker_ids: dict[str, list[str]],
+) -> None:
+    for slug, ids in worker_ids.items():
+        api = _client(base_url, keys[slug], verify)
+        for worker_id in ids:
+            _wait(
+                lambda a=api, w=worker_id: a.get(f"/api/v1/workers/{w}").json()["status"] == "ONLINE",
+                f"worker {worker_id}",
+            )  # fmt: skip
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawTextHelpFormatter
     )
-    parser.add_argument(
+    kind = parser.add_mutually_exclusive_group()
+    kind.add_argument(
         "--smoke", action="store_true", help="API only, plain HTTP, short"
     )
+    kind.add_argument(
+        "--burst",
+        action="store_true",
+        help="API only, plain HTTP, submit as fast as possible",
+    )
+    parser.add_argument(
+        "--burst-clients",
+        type=int,
+        default=10,
+        help="concurrent submitting clients per tenant in a burst",
+    )
+    parser.add_argument("--report-file", type=Path, help="save it as .txt and .json")
     parser.add_argument("--image", default="browserfleet-worker", help="worker image")
     parser.add_argument("--jobs-per-tenant", type=int)
     parser.add_argument(
@@ -166,10 +279,13 @@ def main() -> int:
     )
     parser.add_argument("--keep-output", type=Path, help="copy the Locust CSVs here")
     args = parser.parse_args()
-    smoke = args.smoke
-    jobs_per_tenant = args.jobs_per_tenant or (10 if smoke else 100)
+    smoke, burst = args.smoke, args.burst
+    api_only = smoke or burst
+    if args.burst_clients < 1:
+        parser.error("--burst-clients must be at least 1")
+    jobs_per_tenant = args.jobs_per_tenant or (10 if smoke else 500 if burst else 100)
     tenants = TENANTS[:1] if smoke else TENANTS
-    run_time = args.run_time or ("20s" if smoke else "15m")
+    run_time = args.run_time or ("20s" if smoke else "5m" if burst else "15m")
 
     server_url = os.environ["BROWSERFLEET_DATABASE_URL"]
     broker_url = (
@@ -211,23 +327,7 @@ def main() -> int:
             "head",
             env=env,
         )
-        keys: dict[str, str] = {}
-        for slug, _workers, _pool, limit in tenants:
-            output = _cli(
-                env, "bootstrap-tenant", "--tenant-name", slug, "--tenant-slug", slug,
-                "--key-name", "load", "--scope", "workflow:write", "--scope", "job:read",
-                "--scope", "job:write", "--scope", "worker:read", "--scope", "worker:provision",
-            )  # fmt: skip
-            keys[slug] = next(word for word in output.split() if word.startswith("bf_"))
-            if not smoke:
-                _cli(
-                    env,
-                    "set-tenant-limit",
-                    "--tenant-slug",
-                    slug,
-                    "--max-concurrent-jobs",
-                    str(limit),
-                )
+        keys = _bootstrap(env, tenants, set_limits=not api_only)
 
         command = [
             sys.executable, "-m", "uvicorn", "browserfleet_api.main:app",
@@ -235,7 +335,7 @@ def main() -> int:
         ]  # fmt: skip
         verify: str | bool = True
         scheme = "http"
-        if not smoke:
+        if not api_only:
             _certificate(folder)
             command += [
                 "--ssl-keyfile",
@@ -255,24 +355,9 @@ def main() -> int:
         probe = httpx2.Client(base_url=base_url, verify=verify)
         _wait(lambda: probe.get("/health").is_success, "the API")
 
-        for slug, *_ in tenants:
-            api = httpx2.Client(
-                base_url=base_url,
-                headers={"Authorization": f"Bearer {keys[slug]}"},
-                verify=verify,
-            )
-            api.post(
-                "/api/v1/workflows",
-                json={
-                    "name": "demo_extraction",
-                    "version": "1.0.0",
-                    "package_ref": "local/demo_extraction",
-                    "entrypoint": "run",
-                    "checksum": "sha256:demo_extraction",
-                },
-            ).raise_for_status()
+        _register_workflow(base_url, keys, verify)
 
-        if not smoke:
+        if not api_only:
             for name in ("publisher", "scheduler"):
                 module = (
                     "browserfleet_api.broker"
@@ -289,44 +374,13 @@ def main() -> int:
             worker_ids = _start_workers(
                 args.image, tenants, keys, folder, env, args.port, verify, containers
             )
-            for slug, count, pool_limit, _ in tenants:
-                _cli(
-                    env,
-                    "create-pool",
-                    "--tenant-slug",
-                    slug,
-                    "--name",
-                    f"pool-{slug}",
-                    "--max-concurrency",
-                    str(pool_limit),
-                )
-                for worker_id in worker_ids[slug]:
-                    _cli(
-                        env,
-                        "set-worker-pool",
-                        "--tenant-slug",
-                        slug,
-                        "--worker-id",
-                        worker_id,
-                        "--pool",
-                        f"pool-{slug}",
-                    )
-            for slug, ids in worker_ids.items():
-                api = httpx2.Client(
-                    base_url=base_url,
-                    headers={"Authorization": f"Bearer {keys[slug]}"},
-                    verify=verify,
-                )
-                for worker_id in ids:
-                    _wait(
-                        lambda a=api, w=worker_id: a.get(f"/api/v1/workers/{w}").json()["status"] == "ONLINE",
-                        f"worker {worker_id}",
-                    )  # fmt: skip
+            _create_pools(env, tenants, worker_ids)
+            _wait_online(base_url, keys, verify, worker_ids)
 
-        site = _site(counts, 0.0 if smoke else args.hold_seconds)
+        site = _site(counts, 0.0 if api_only else args.hold_seconds)
         threading.Thread(target=site.serve_forever, daemon=True).start()
         target_base = (
-            f"http://{'127.0.0.1' if smoke else HOST}:{site.server_address[1]}"
+            f"http://{'127.0.0.1' if api_only else HOST}:{site.server_address[1]}"
         )
         submitted = folder / "submitted.jsonl"
         config = folder / "load.json"
@@ -339,7 +393,8 @@ def main() -> int:
                     ],
                     "target_base": target_base,
                     "rate_per_s": args.rate,
-                    "wait_for_completion": not smoke,
+                    "wait_for_completion": not api_only,
+                    "clients_per_tenant": args.burst_clients if burst else 0,
                     "verify": verify,
                     "submitted_log": str(submitted),
                 }
@@ -347,11 +402,13 @@ def main() -> int:
             encoding="utf-8",
         )
         csv_prefix = folder / "locust"
+        started_at = datetime.now(UTC).isoformat(timespec="seconds")
         started = time.monotonic()
         locust = subprocess.run(
             [
                 sys.executable, "-m", "locust", "-f", str(ROOT / "scripts/load/locustfile.py"),
-                "--headless", "-u", str(len(tenants)), "-r", "10", "--host", base_url,
+                "--headless", "-u", str(len(tenants) * (args.burst_clients if burst else 1)),
+                "-r", "100" if burst else "10", "--host", base_url,
                 "--run-time", run_time, "--csv", str(csv_prefix), "--only-summary",
             ],
             cwd=ROOT, env={**env, "BF_LOAD_CONFIG": str(config)}, check=False,
@@ -374,24 +431,48 @@ def main() -> int:
             )
         finally:
             reader.dispose()
+        hold = 0.0 if api_only else args.hold_seconds
+        if burst:
+            mode = "submission burst (API only, plain HTTP, no workers)"
+            workload = (
+                f"{jobs_per_tenant} jobs x {len(tenants)} tenants, submitted as fast as "
+                f"possible by {args.burst_clients} clients per tenant"
+            )
+        else:
+            mode = "smoke (API only)" if smoke else "full (real worker containers, TLS)"
+            workload = (
+                f"{jobs_per_tenant} jobs x {len(tenants)} tenants at {args.rate}/s, "
+                f"page hold {hold}s, tenants (slug, workers, pool limit, tenant limit) "
+                f"{[(t[0], t[1], t[2], t[3]) for t in tenants]}"
+            )
         header = {
-            "mode": "smoke (API only)" if smoke else "full (real worker containers)",
+            "mode": mode,
+            "started (UTC)": started_at,
             "hardware": hardware(),
-            "workload": f"{jobs_per_tenant} jobs x {len(tenants)} tenants at {args.rate}/s, "
-            f"page hold {0.0 if smoke else args.hold_seconds}s, tenants (slug, workers, pool limit, tenant limit)  {[(t[0], t[1], t[2], t[3]) for t in tenants]}",
+            **software(ROOT, image=None if api_only else args.image),
+            "workload": workload,
+            "method": "one machine runs the load generator, the control plane, "
+            "PostgreSQL, RabbitMQ and any workers; job times are database times",
             "wall time": f"{elapsed:.0f}s",
         }
-        if smoke:
+        if api_only:
             checks: list[Check] = [
                 check_no_errors(requests=totals.requests, failures=totals.failures),
-                check_latency(totals.p95_ms),
                 Check(
                     "all jobs submitted",
                     len(jobs) == jobs_per_tenant * len(tenants),
                     f"{len(jobs)} jobs in the database, expected {jobs_per_tenant * len(tenants)}",
                 ),
             ]
+            # A burst has no latency limit: it asks for more than the API can take.
+            if smoke:
+                checks.append(check_latency(totals.p95_ms))
             timings: dict[str, float | None] = {}
+            if burst:
+                timings = {
+                    "jobs_submitted": float(len(times)),
+                    "submitted_per_s": timing_summary(times)["submitted_per_s"],
+                }
             busy: dict[str, float] = {}
         else:
             tag_to_job = {
@@ -424,6 +505,11 @@ def main() -> int:
                 header=header, checks=checks, timings=timings, locust=totals, busy=busy
             )
         )
+        if args.report_file is not None:
+            write_report(
+                args.report_file, header=header, checks=checks, timings=timings,
+                locust=totals, busy=busy,
+            )  # fmt: skip
         code = 0 if all(c.passed for c in checks) else 1
     finally:
         if code != 0:
