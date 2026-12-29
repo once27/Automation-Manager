@@ -543,7 +543,7 @@ function say(path) { const request = new XMLHttpRequest(); request.open('GET', p
 let held = [];
 say('/began');
 try { while (held.length < 100) held.push(new Uint8Array(50e6).fill(1)); say('/held-all'); }
-catch (error) { const mb = held.length * 50; held = []; say('/refused?mb=' + mb + '&error=' + error.name); }
+catch (error) { const mb = held.length * 50; held.forEach(a => a.buffer.transfer(0)); held = []; say('/refused?mb=' + mb + '&error=' + error.name); }
 </script>
 '@
     $said = "$site.log"
@@ -555,7 +555,12 @@ catch (error) { const mb = held.length * 50; held = []; say('/refused?mb=' + mb 
         Wait-Until 30 'the page server listening' { (Read-Shared $said) -match 'port \d+' }
         [void]((Read-Shared $said) -match 'port (\d+)')
         $port = $Matches[1]
-        $ended = Open-Page $Api "http://127.0.0.1:$port/hog.html"
+        try {
+            $ended = Open-Page $Api "http://127.0.0.1:$port/hog.html"
+        } catch {
+            Write-Host "the page server was asked: $(Read-Shared $asked)"
+            throw
+        }
         $requests = Read-Shared $asked
         Assert-That $requests.Contains('GET /began') "the page that takes memory did not run: $ended"
         Write-Host "the job that takes memory ended: $ended"
