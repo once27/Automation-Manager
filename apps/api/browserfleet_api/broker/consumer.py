@@ -57,6 +57,7 @@ from browserfleet_api.jobs.dispatch_message import (
     uploads_after_result,
 )
 from browserfleet_api.jobs.service import seconds_until_deadline
+from browserfleet_api.scheduler.eligibility import secret_names_of
 from browserfleet_api.structured_logs import bind_log_context, log_context
 from browserfleet_api.tracing import record_span, trace_id_if_traced
 from browserfleet_api.workers.connections import WorkerConnectionRegistry
@@ -104,6 +105,7 @@ class _Plan:
     ask_checksum: bool
     artifact_kinds: tuple[ArtifactKind, ...]
     give_context: bool
+    secret_refs: dict[str, str]
 
 
 def plan_dispatch(
@@ -167,6 +169,10 @@ def plan_dispatch(
             return "no such job"
         if job.status != "DISPATCHED" or job.current_lease_id != attempt.lease_id:
             return f"the job is {job.status} and no longer holds this lease"
+        # The worker may have registered anew since the job was placed. Never send a
+        # job to a worker that does not have its secrets.
+        if not set(job.secret_refs.values()) <= secret_names_of(worker.capabilities):
+            return "the worker no longer has the job's secrets"
         flags = session.execute(
             select(Workflow, WorkflowFamily.enabled)
             .join(
@@ -212,6 +218,7 @@ def plan_dispatch(
             if uploads_after_result(worker)
             else (),
             give_context=takes_context(worker),
+            secret_refs=dict(job.secret_refs),
         )
 
 
@@ -229,6 +236,7 @@ def build_message(plan: _Plan, store: ArtifactStore | None) -> str:
         timeout_seconds=plan.timeout_seconds,
         input_payload=plan.input_payload,
         artifact_policy=plan.artifact_policy,
+        secret_refs=plan.secret_refs,
     )
     if plan.give_context:
         add_context(

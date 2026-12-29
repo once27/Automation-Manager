@@ -136,6 +136,7 @@ class Jobs:
         artifacts: ArtifactPolicy | Mapping[str, Any] | None = None,
         deadline_at: datetime | str | None = None,
         priority: int | None = None,
+        secrets: Mapping[str, str] | None = None,
         idempotency_key: str | None = None,
     ) -> JobAccepted:
         """Submit a job for one registered workflow version.
@@ -153,6 +154,11 @@ class Jobs:
 
         ``priority`` orders your tenant's own waiting jobs, highest first: -100 to
         100, 0 if not given. It never puts a job ahead of another tenant's.
+
+        ``secrets`` maps the name the workflow uses to the name in the secrets
+        folder of a worker, such as ``{"password": "invoice-portal"}``. Give names
+        only, never values. The job waits for a worker that has them all, no trace
+        of it is recorded, and its result and screenshots need ``result:read``.
 
         To run with a saved login, give ``execution`` the key ``session`` with
         ``{"mode": "persistent", "session_id": str(session.id)}``. The key then
@@ -173,6 +179,8 @@ class Jobs:
             body["deadline_at"] = _date_time(deadline_at)
         if priority is not None:
             body["priority"] = priority
+        if secrets:  # an older API refuses the field, even empty
+            body["secrets"] = dict(secrets)
         content = encode_body(body)
         try:
             response = self._transport.request(

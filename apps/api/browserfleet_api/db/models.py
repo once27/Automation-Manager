@@ -460,6 +460,10 @@ class Job(UUIDPrimaryKey, CreatedUpdatedAt, Base):
     input_payload: Mapped[dict[str, Any]] = mapped_column(
         JsonObject, nullable=False, default=dict, server_default=text("'{}'::jsonb")
     )
+    # Names only, never values: the workflow's name to the one on the worker (ADR-0019).
+    secret_refs: Mapped[dict[str, str]] = mapped_column(
+        JsonObject, nullable=False, default=dict, server_default=text("'{}'::jsonb")
+    )
     result_payload: Mapped[dict[str, Any] | None] = mapped_column(JsonObject)
     retry_policy: Mapped[dict[str, Any]] = mapped_column(
         JsonObject, nullable=False, default=dict, server_default=text("'{}'::jsonb")

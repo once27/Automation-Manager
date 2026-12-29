@@ -73,7 +73,8 @@ with BrowserFleet(base_url="https://browserfleet.example.com", api_key=key) as c
 
 `job.result` is also `None` if your API key may not see it: then
 `job.result_withheld` is true. This happens when the workflow version is marked as
-restricted (`job.result_access == "restricted"`) and the key lacks the scope
+restricted (`job.result_access == "restricted"`, always so for a job with a session
+or with secrets) and the key lacks the scope
 `result:read`. It is no error, so check it before you read `None` as "no result".
 A download link for a screenshot or trace of such a job raises an error with status
 403; `download_withheld` in the list of artifacts says so beforehand. An SDK from
@@ -259,6 +260,21 @@ A job with a session is refused with these codes:
 `sessions.create` is repeated only if the request never left, and `sessions.reset`
 only then or after a 429: if its error says `outcome_unknown`, read the session
 first. `sessions.revoke` is repeated like a read.
+
+## Secrets
+
+A job names a secret; its value is a file on the worker and never passes through the API:
+
+```python
+client.jobs.create(
+    "invoice_extraction",
+    "1.2.0",
+    input={"record_id": "invoice-123"},
+    secrets={"password": "invoice-portal"},
+)
+```
+
+The name on the left is the workflow's, the one on the right is the secret's name on the worker. **No worker can run such a job yet** (Phase 11 slice 11c): it waits with `scheduling_reason` `SECRET_NOT_AVAILABLE`. No trace of it is recorded, and its result and screenshots need `result:read`. `job.secrets` returns the names. A job may also use a saved session; the saved state may then hold what the website stores after the login.
 
 ## Errors
 

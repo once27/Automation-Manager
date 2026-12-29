@@ -54,7 +54,7 @@ export function withoutValues(found: JobResult, login: boolean): Told | null {
     return login
       ? {
           told: "You cannot see this result.",
-          lead: "The job has one, but the results of this workflow version are restricted, and your access does not include them. It needs the right “result:read”. Ask whoever runs BrowserFleet for you.",
+          lead: "The job has one, but the results of this job are restricted, and your access does not include them. It needs the right “result:read”. Ask whoever runs BrowserFleet for you.",
         }
       : {
           told: "This result is restricted.",

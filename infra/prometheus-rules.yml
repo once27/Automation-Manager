@@ -141,7 +141,7 @@ groups:
         expr: |
           last_over_time(browserfleet_queue_oldest_wait_seconds[2m]) > 3600
           and on (instance, job) sum by (instance, job) (
-            last_over_time(browserfleet_queued_jobs{reason=~"NO_WORKER_ONLINE|NO_COMPATIBLE_WORKER|WORKFLOW_NOT_ADVERTISED|WORKFLOW_CHECKSUM_MISMATCH|NO_FREE_CAPACITY|REQUIREMENTS_UNSUPPORTED"}[2m])
+            last_over_time(browserfleet_queued_jobs{reason=~"NO_WORKER_ONLINE|NO_COMPATIBLE_WORKER|WORKFLOW_NOT_ADVERTISED|WORKFLOW_CHECKSUM_MISMATCH|NO_FREE_CAPACITY|REQUIREMENTS_UNSUPPORTED|SECRET_NOT_AVAILABLE"}[2m])
           ) > 0
         for: 5m
         labels:

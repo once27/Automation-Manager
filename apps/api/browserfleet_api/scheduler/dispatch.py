@@ -164,6 +164,7 @@ class Candidate:
     session_id: UUID | None = None
     session_pool_id: UUID | None = None
     session_regions: list[str] | None = None
+    secret_refs: dict[str, str] = field(default_factory=dict[str, str])
 
 
 @dataclass(slots=True)
@@ -321,6 +322,7 @@ def _candidate_query(cut: int) -> Select[Any]:
             Job.session_id,
             BrowserSession.worker_pool_id.label("session_pool_id"),
             BrowserSession.allowed_regions.label("session_regions"),
+            Job.secret_refs,
         )
         .join(
             Workflow,
@@ -375,6 +377,7 @@ def _candidate_query(cut: int) -> Select[Any]:
             queue.c.session_id,
             queue.c.session_pool_id,
             queue.c.session_regions,
+            queue.c.secret_refs,
             queue.c.place,
             queue.c.created_at,
         )
@@ -408,6 +411,7 @@ def _needs_of(candidate: Candidate) -> JobNeeds | str:
         ),
         session_pool_id=candidate.session_pool_id,
         session_regions=frozenset(candidate.session_regions or ()),
+        secret_names=frozenset(candidate.secret_refs.values()),
     )
 
 
@@ -490,6 +494,7 @@ def _claim(session: Session, candidate: Candidate) -> Job | Outcome:
             timeout_seconds=job.timeout_seconds,
             input_payload=job.input_payload,
             artifact_policy=job.artifact_policy,
+            secret_refs=job.secret_refs,
         )
     except NotDispatchable as error:
         logger.warning("failing job %s: it can never be sent (%s)", job.id, error.reason)
@@ -1171,6 +1176,7 @@ def _sendable(candidate: Candidate, row: Row[Any]) -> bool:
             timeout_seconds=candidate.timeout_seconds,
             input_payload=row.input_payload,
             artifact_policy=row.artifact_policy,
+            secret_refs=candidate.secret_refs,
         )
     except NotDispatchable:
         return False

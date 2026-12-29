@@ -89,6 +89,7 @@ const REASONS: Record<string, string> = {
   REQUIREMENTS_UNSUPPORTED: "Requirements unsupported",
   WORKFLOW_DISABLED: "Workflow disabled",
   SESSION_IN_USE: "Waiting for its browser session to be free",
+  SECRET_NOT_AVAILABLE: "No worker has its secrets",
 };
 
 /** The label of a waiting reason. The API's text is never shown: an unlisted value is "Other reason". */

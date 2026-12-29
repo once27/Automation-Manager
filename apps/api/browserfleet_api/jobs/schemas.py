@@ -75,6 +75,22 @@ def session_reference(config: dict[str, Any]) -> UUID | None:
         raise ValueError("session.session_id must be a session ID") from None
 
 
+MAX_JOB_SECRETS = 20
+# The rule of a name in a worker's ``secrets.json``, used for both names of a pair.
+_SECRET_NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,99}")
+
+
+def _are_secret_references(value: object) -> bool:
+    if not isinstance(value, dict):
+        return False
+    pairs = cast(dict[object, object], value)
+    return len(pairs) <= MAX_JOB_SECRETS and all(
+        isinstance(name, str) and _SECRET_NAME.fullmatch(name) is not None
+        for pair in pairs.items()
+        for name in pair
+    )
+
+
 def artifact_policy_spec(artifacts: dict[str, Any]) -> ArtifactPolicySpec:
     return ArtifactPolicySpec.model_validate(
         {
@@ -135,10 +151,25 @@ class JobSubmission(RequestBody):
     input: dict[str, Any]
     retry_policy: dict[str, Any]
     artifacts: dict[str, Any] = Field(default_factory=dict)
+    # From the name the workflow uses to the name in the worker's secrets folder. The
+    # values never reach the control plane (ADR-0019).
+    secrets: dict[str, str] = Field(default_factory=dict)
     # The latest moment a run may still be going on; absent means no limit.
     deadline_at: AwareDatetime | None = None
     # Orders the tenant's own waiting jobs, highest first; never against another's.
     priority: Annotated[int, Field(strict=True, ge=-100, le=100)] = 0
+
+    @field_validator("secrets", mode="before")
+    @classmethod
+    def require_secret_references(cls, value: object) -> object:
+        # Checked before the types are, so that no error names what was submitted:
+        # someone may have put a value where a name belongs.
+        if not _are_secret_references(value):
+            raise ValueError(
+                f"secrets must be at most {MAX_JOB_SECRETS} pairs of names, each 1 to "
+                "100 of a-z, 0-9, '.', '_' and '-', starting with a letter or digit"
+            )
+        return value
 
     @field_validator("deadline_at", mode="before")
     @classmethod
@@ -305,6 +336,7 @@ class JobDetailResponse(JobSummary):
     input_payload: dict[str, Any] = Field(serialization_alias="input")
     retry_policy: dict[str, Any]
     artifacts: dict[str, Any]
+    secrets: dict[str, str]
     deadline_at: datetime | None
     priority: int
     result_payload: dict[str, Any] | None = Field(serialization_alias="result")

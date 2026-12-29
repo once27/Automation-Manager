@@ -124,7 +124,7 @@ def artifact_download_url(
 
     What is done with the link is not recorded: storage serves the file itself. A trace
     needs ``trace:read`` as well: it holds what the job typed, and its cookies. If the
-    results of the job's workflow version are restricted, a file that shows the pages
+    job's results are restricted, a file that shows the pages
     needs ``result:read``.
     """
     artifact = session.scalar(

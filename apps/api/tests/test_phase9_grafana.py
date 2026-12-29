@@ -53,10 +53,10 @@ CUMULATIVE = ("_total", "_bucket", "_count", "_sum")
 # The only colours of graphs. Every two of them were compared (CIEDE2000, also as seen
 # with either kind of red-green colour blindness). The first nine are far apart: above
 # 22, and above 10 with colour blindness. No tenth colour that reads on both pages was
-# found that keeps this, so the two after them are the best found: at least 18, and 8.
+# found that keeps this, so the three after them are the best found: at least 18, and 8.
 COLOURS = {
     "#1b94ff", "#108492", "#bb3247", "#949494", "#7c41e7", "#979718", "#e064be",
-    "#a85c02", "#059e69", "#fc5a78", "#786072",
+    "#a85c02", "#059e69", "#fc5a78", "#786072", "#60725a",
 }  # fmt: skip
 PAGES = ("#181b1f", "#ffffff")  # Grafana's panels, dark and light
 

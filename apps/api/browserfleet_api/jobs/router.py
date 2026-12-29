@@ -196,6 +196,7 @@ def _matches_idempotent_request(
         and job.timeout_seconds == timeout_seconds
         and job.requirements == request.requirements
         and job.input_payload == request.input
+        and job.secret_refs == request.secrets
         and job.retry_policy == retry_policy
         and job.artifact_policy == request.artifacts
         and job.deadline_at == request.deadline_at
@@ -272,7 +273,9 @@ def _shown_result(
 
     Every result that leaves through a route goes through here.
     """
-    access = effective_result_access(workflow.result_access, job.session_id)
+    access = effective_result_access(
+        workflow.result_access, job.session_id, job.secret_refs
+    )
     if result is None or may_see_results(principal.scopes, access):
         return result, False
     return None, True
@@ -295,11 +298,14 @@ def _detail(
         input_payload=job.input_payload,
         retry_policy=job.retry_policy,
         artifacts=job.artifact_policy,
+        secrets=job.secret_refs,
         deadline_at=job.deadline_at,
         priority=job.priority,
         result_payload=result,
         result_withheld=withheld,
-        result_access=effective_result_access(workflow.result_access, job.session_id),
+        result_access=effective_result_access(
+            workflow.result_access, job.session_id, job.secret_refs
+        ),
     )
 
 
@@ -727,6 +733,7 @@ def _create_job(
             timeout_seconds=timeout_seconds,
             input_payload=request.input,
             artifact_policy=request.artifacts,
+            secret_refs=request.secrets,
         )
     except NotDispatchable:
         raise APIError(
@@ -749,6 +756,7 @@ def _create_job(
         execution_config=execution,
         artifact_policy=request.artifacts,
         input_payload=request.input,
+        secret_refs=request.secrets,
         retry_policy=retry_policy,
         max_attempts=max_attempts,
         timeout_seconds=timeout_seconds,
@@ -911,7 +919,9 @@ def get_job_result(
         status=parse_storage_state(job.status),
         result=result,
         result_withheld=withheld,
-        result_access=effective_result_access(workflow.result_access, job.session_id),
+        result_access=effective_result_access(
+            workflow.result_access, job.session_id, job.secret_refs
+        ),
     )
 
 

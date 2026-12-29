@@ -31,6 +31,12 @@ def test_a_job_has_a_priority_zero_from_an_older_server() -> None:
     assert Job.model_validate(job(priority=-7)).priority == -7
 
 
+def test_a_job_has_its_secret_names_none_from_an_older_server() -> None:
+    assert Job.model_validate(job()).secrets == {}
+    refs = {"password": "invoice-portal"}
+    assert Job.model_validate(job(secrets=refs)).secrets == refs
+
+
 def test_a_job_has_its_last_run_or_none_from_an_older_server() -> None:
     older = Job.model_validate(job("FAILED"))
     assert older.last_run_duration_ms is None

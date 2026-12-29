@@ -44,6 +44,7 @@ WAITING_REASONS = (
     eligibility.POOL_LIMIT_REACHED,
     eligibility.TENANT_LIMIT_REACHED,
     eligibility.SESSION_IN_USE,
+    eligibility.SECRET_NOT_AVAILABLE,
 )
 WORKER_STATUSES = (
     "REGISTERING",

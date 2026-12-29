@@ -117,10 +117,11 @@ def artifact_kinds(session: Session, job: Job) -> tuple[ArtifactKind, ...]:
     Every job has a log. A trace needs both the operator, who allows it for the tenant,
     and the job, whose policy asks for one unless it says ``never``. A job with a
     persistent session has none: a trace would hand out the session's cookies
-    (ADR-0020).
+    (ADR-0020). Nor has a job with secrets: a trace holds what was typed (ADR-0019).
     """
     if (
         job.session_id is None
+        and not job.secret_refs
         and job.artifact_policy.get("trace") != "never"
         and session.scalar(
             select(Tenant.capture_traces).where(Tenant.id == job.tenant_id)

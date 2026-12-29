@@ -236,6 +236,20 @@ def test_create_sends_a_priority_only_when_given() -> None:
     assert "priority" not in sent_body(script.requests[1])
 
 
+def test_create_sends_secret_names_only_when_given() -> None:
+    script = Script(ok(accepted(), 202), ok(accepted(), 202), ok(accepted(), 202))
+    client = make_client(script)
+
+    _create(client, secrets={"password": "invoice-portal"})
+    _create(client, secrets={})
+    _create(client)
+
+    assert sent_body(script.requests[0])["secrets"] == {"password": "invoice-portal"}
+    # An older API refuses the field, even when it is empty.
+    assert "secrets" not in sent_body(script.requests[1])
+    assert "secrets" not in sent_body(script.requests[2])
+
+
 def test_a_value_json_cannot_carry_is_refused_before_anything_is_sent() -> None:
     script = Script()
     with pytest.raises(ValueError):
