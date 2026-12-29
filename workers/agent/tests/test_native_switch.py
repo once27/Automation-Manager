@@ -33,7 +33,10 @@ systemctl() {
         is-active) [ -e "$T/running" ] ;;
         enable) touch "$T/enabled" ;;
         daemon-reload | reset-failed) ;;
-        stop) rm -f "$T/running" "$T/activating" ;;
+        stop)
+            [ "$2" != "$MOUNT" ] || echo "stop $2" >>"$T/calls"
+            rm -f "$T/running" "$T/activating"
+            ;;
         restart)
             rm -f "$T/activating"
             readlink -f "$PREFIX/current" >"$T/running"
@@ -597,3 +600,103 @@ def test_a_refused_drop_in_stops_the_install_before_the_switch(
     assert result.returncode == 1
     assert "SWITCHED" not in result.stdout
     assert "removes a block" in result.stderr
+
+
+MOUNT_UNIT = "run-browserfleet-tmp.mount"
+
+
+def _mount_file(machine: Machine, release: str) -> Path:
+    return machine.prefix / "releases" / release / "workers" / "linux" / MOUNT_UNIT
+
+
+def test_an_update_installs_the_releases_mount_unit(machine: Machine) -> None:
+    _updated_from_a_good_release(machine, "ok")
+    _mount_file(machine, "new").write_text("mount-of-new")
+
+    result = machine.update("new")
+
+    assert result.returncode == 0, result.stderr
+    assert (machine.folder / MOUNT_UNIT).read_text() == "mount-of-new"
+    assert machine.calls() == ["restart new unit=unit-of-new"]
+
+
+@pytest.mark.parametrize(
+    ("there", "stopped"), [("mount-of-good", False), ("older-mount", True)]
+)
+def test_the_mount_is_stopped_only_when_its_unit_changes(
+    machine: Machine, there: str, stopped: bool
+) -> None:
+    _updated_from_a_good_release(machine, "ok")
+    _mount_file(machine, "new").write_text("mount-of-good")
+    (machine.folder / MOUNT_UNIT).write_text(there)
+
+    result = machine.update("new")
+
+    assert result.returncode == 0, result.stderr
+    assert (f"stop {MOUNT_UNIT}" in machine.calls()) is stopped
+
+
+def test_a_rollback_to_a_release_without_a_mount_unit_removes_it(
+    machine: Machine,
+) -> None:
+    machine.release("old", proven=True)
+    machine.release("new", proven=True)
+    machine.link("previous", "old")
+    machine.link("current", "new")
+    machine.on()
+    _mount_file(machine, "new").write_text("mount-of-new")
+    (machine.folder / MOUNT_UNIT).write_text("mount-of-new")
+
+    result = machine.rollback()
+
+    assert result.returncode == 0, result.stderr
+    assert not (machine.folder / MOUNT_UNIT).exists()
+    assert machine.calls() == [f"stop {MOUNT_UNIT}", "restart old unit=unit-of-old"]
+
+
+def test_going_back_after_a_failed_update_removes_the_mount_unit(
+    machine: Machine,
+) -> None:
+    _updated_from_a_good_release(machine, "dies")
+    _mount_file(machine, "new").write_text("mount-of-new")
+
+    result = machine.update("new")
+
+    assert result.returncode == 1
+    assert "release good is running again" in result.stderr
+    assert not (machine.folder / MOUNT_UNIT).exists()
+
+
+# A systemd that keeps what the trial unit and its mount were.
+TRIAL = r"""
+CHECK_FILE=$T/run/$CHECK_UNIT CHECK_DROP_INS=$T/run/$CHECK_UNIT.d
+journalctl() { echo "-- cursor: here"; }
+systemctl() {
+    case "$1" in
+        start) cp -r "$T/run" "$T/seen" ;;
+        stop) echo "stop $2" >>"$T/calls" ;;
+        daemon-reload | reset-failed) ;;
+        *) echo "unexpected: systemctl $*" >&2; return 9 ;;
+    esac
+}
+"""
+
+
+def test_the_trial_unit_has_a_tmp_of_its_own(machine: Machine) -> None:
+    """It may run beside the worker, whose files and displays it must not touch."""
+    (machine.folder / "run").mkdir()
+    release = machine.prefix / "releases" / "new"
+    shutil.copytree(SCRIPT.parent, release / "workers" / "linux")
+
+    result = machine.run(f'{TRIAL}\nrun_check "$PREFIX/releases/new"')
+
+    assert result.returncode == 0, result.stderr
+    seen = machine.folder / "seen"
+    unit = (seen / "browserfleet-check.service").read_text()
+    mount = (seen / "run-browserfleet-check.mount").read_text()
+    assert "/run/browserfleet/tmp" not in unit
+    assert "BindPaths=/run/browserfleet/check:/tmp " in unit
+    assert "RequiresMountsFor=/run/browserfleet/check\n" in unit
+    assert "Where=/run/browserfleet/check\n" in mount
+    assert machine.calls() == ["stop run-browserfleet-check.mount"]
+    assert not list((machine.folder / "run").iterdir()), "the trial left files"

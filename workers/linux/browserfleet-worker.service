@@ -6,6 +6,8 @@
 Description=BrowserFleet worker
 Wants=network-online.target
 After=network-online.target
+# The service's /tmp: see run-browserfleet-tmp.mount.
+RequiresMountsFor=/run/browserfleet/tmp
 # A startup check that keeps failing must not be retried for ever.
 StartLimitIntervalSec=300
 StartLimitBurst=5
@@ -20,7 +22,11 @@ User=browserfleet
 Group=browserfleet
 # The worker is not an installed package: Python finds it from here.
 WorkingDirectory=/opt/browserfleet/current/workers/agent
-# Where headed displays put their sockets. PrivateTmp starts empty.
+# What an earlier run left, after a crash or a kill: /tmp stays mounted over a restart,
+# and it is small. Runs as the service's user, and a leftover it cannot remove is no
+# reason not to start.
+ExecStartPre=-/usr/bin/find /tmp/ -mindepth 1 -user browserfleet -delete
+# Where headed displays put their sockets. A new /tmp starts empty.
 ExecStartPre=!/usr/bin/install -d -m 1777 /tmp/.X11-unix
 ExecStart=/opt/browserfleet/current/.venv/bin/python -m browserfleet_worker --config %d/worker.json
 # A copy that only this service can read. The original stays root's.
@@ -59,6 +65,9 @@ CapabilityBoundingSet=
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
+# A file system of a fixed size over both, so that jobs cannot fill the disk. It takes
+# the place of PrivateTmp's own folders there.
+BindPaths=/run/browserfleet/tmp:/tmp /run/browserfleet/tmp:/var/tmp
 PrivateDevices=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
