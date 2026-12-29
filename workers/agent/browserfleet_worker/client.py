@@ -59,6 +59,7 @@ from browserfleet_worker.protocol import (
     FEATURE_JOB_CANCEL,
     FEATURE_JOB_CONTEXT,
     FEATURE_JOB_LEASE,
+    FEATURE_JOB_SECRETS,
     FEATURE_REPORT_ACK,
     FEATURE_SESSION_STATE,
     HeartbeatPayload,
@@ -432,6 +433,7 @@ class WorkerClient:
         )
         # Read once: the code that runs is the code that was loaded at start.
         self._workflow_checksums = self._execution_manager.workflow_checksums()
+        self._secret_names = self._execution_manager.secret_names()
         self._check_registration_fits()
 
     @property
@@ -700,10 +702,16 @@ class WorkerClient:
             self._encode(MessageType.WORKER_REGISTER, payload)
         except ValueError:
             # Not chained: a validation error quotes what it was given.
+            secrets = (
+                f", and of {len(self._secret_names)} secret names,"
+                if self._secret_names
+                else ""
+            )
             raise RuntimeError(
                 f"the registration of {len(self._execution_manager.approved_workflows())} "
-                "approved workflows and their checksums does not fit in one protocol "
-                "message; this worker needs a build with fewer approved workflows"
+                f"approved workflows and their checksums{secrets} does not fit in one "
+                "protocol message; this worker needs a build with fewer approved "
+                "workflows, or fewer secrets"
             ) from None
 
     def _registration(
@@ -713,10 +721,12 @@ class WorkerClient:
     ) -> RegistrationPayload:
         # Only a worker whose operator chose it is given logins.
         sessions = [FEATURE_SESSION_STATE] if _keeps_sessions(self._config) else []
+        secrets = [FEATURE_JOB_SECRETS] if self._secret_names else []
         capabilities: dict[str, Any] = {
             **dict(self._config.capabilities),
             "execution_modes": list(modes),
             "workflow_checksums": self._workflow_checksums,
+            "secret_names": self._secret_names,
         }
         return RegistrationPayload(
             worker_name=self._config.worker_name,
@@ -738,6 +748,7 @@ class WorkerClient:
                 FEATURE_JOB_ARTIFACTS,
                 FEATURE_JOB_CONTEXT,
                 *sessions,
+                *secrets,
             ],
             workflows=[
                 WorkflowRef(name=name, version=version)

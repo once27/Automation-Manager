@@ -7,6 +7,7 @@ import asyncio
 import ipaddress
 import logging
 import os
+from collections.abc import Sequence
 from contextlib import suppress
 from contextvars import Context
 from pathlib import Path
@@ -246,10 +247,18 @@ class DockerLinuxEnvironment(BrowserEnvironment):
 
     async def capture_screenshot(self, page: Any) -> bytes | None:
         """Capture PNG screenshot from the page."""
+        return await self._picture(page)
+
+    async def capture_masked_screenshot(
+        self, page: Any, mask: Sequence[Any]
+    ) -> bytes | None:
+        return await self._picture(page, mask=list(mask))
+
+    async def _picture(self, page: Any, **options: Any) -> bytes | None:
         if page is None:
             return None
         try:
-            return await page.screenshot(type="png", full_page=False)
+            return await page.screenshot(type="png", full_page=False, **options)
         except (PlaywrightError, OSError, RuntimeError) as error:
             logger.warning("failed to capture failure screenshot: %s", error)
             return None

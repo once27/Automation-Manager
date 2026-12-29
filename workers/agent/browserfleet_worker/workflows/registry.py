@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
-from browserfleet_worker.workflows.base import Workflow, WorkflowNotFoundError
+from browserfleet_worker.workflows.base import (
+    SecretWorkflow,
+    Workflow,
+    WorkflowNotFoundError,
+    declared_secrets,
+)
 from browserfleet_worker.workflows.demo import DemoExtractionWorkflow
 from browserfleet_worker.workflows.session_demo import SessionDemoWorkflow
 from browserfleet_worker.workflows.side_effect import SideEffectDemoWorkflow
@@ -12,13 +17,17 @@ class WorkflowRegistry:
     """In-memory registry of approved workflow implementations."""
 
     def __init__(self) -> None:
-        self._registry: dict[tuple[str, str], Workflow] = {}
+        self._registry: dict[tuple[str, str], Workflow | SecretWorkflow] = {}
 
-    def register(self, name: str, version: str, workflow: Workflow) -> None:
-        """Register an approved workflow version."""
+    def register(
+        self, name: str, version: str, workflow: Workflow | SecretWorkflow
+    ) -> None:
+        """Register an approved workflow version. Raises TypeError or ValueError for a
+        declaration of secrets that cannot be met."""
+        declared_secrets(workflow)
         self._registry[(name.strip(), version.strip())] = workflow
 
-    def get(self, name: str, version: str) -> Workflow:
+    def get(self, name: str, version: str) -> Workflow | SecretWorkflow:
         """Retrieve an approved workflow or raise if unapproved/unrecognized."""
         key = (name.strip(), version.strip())
         workflow = self._registry.get(key)

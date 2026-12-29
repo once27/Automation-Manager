@@ -22,6 +22,7 @@ import network
 _PROFILE = Path(__file__).resolve().with_name("seccomp_profile.json")
 _FOLDER = "/run/browserfleet"
 _DISPLAYS = "/tmp/.X11-unix"
+_SECRETS = f"{_FOLDER}/secrets"
 _USER = 1001  # the image's pwuser, and its group
 _MEMORY_MB = 2048
 _TMP_MB = 512
@@ -125,6 +126,7 @@ def flags(
     hosts: "tuple[str, ...]" = (),
     settings: "tuple[str, ...]" = (),
     log_limits: bool = True,
+    secrets_dir: "Path | None" = None,
 ) -> "list[str]":
     """The ``docker run`` flags of a worker, without the image."""
     small = "rw,noexec,nosuid,nodev"
@@ -162,6 +164,9 @@ def flags(
         found += ["--add-host", host]
     for setting in settings:
         found += ["-e", setting]
+    if secrets_dir is not None:  # last: an --env of the same name does not count
+        found += ["-v", f"{secrets_dir}:{_SECRETS}:ro"]
+        found += ["-e", f"BROWSERFLEET_SECRETS_DIR={_SECRETS}"]
     return found
 
 
@@ -214,6 +219,11 @@ def _start(arguments: argparse.Namespace) -> None:
         ca_file = arguments.ca_file.expanduser().resolve()
         if not ca_file.is_file():
             raise Refused(f"there is no file {ca_file}")
+    secrets_dir = None
+    if arguments.secrets_dir is not None:
+        secrets_dir = arguments.secrets_dir.expanduser().resolve()
+        if not secrets_dir.is_dir():  # Docker would make an empty one
+            raise Refused(f"there is no folder {secrets_dir}")
 
     if sys.platform == "linux":  # elsewhere Docker Desktop decides who may read it
         status = config.stat()
@@ -255,6 +265,7 @@ def _start(arguments: argparse.Namespace) -> None:
             hosts=tuple(arguments.add_host),
             settings=tuple(arguments.env),
             log_limits=driver in ("json-file", "local"),
+            secrets_dir=secrets_dir,
         ),
         arguments.image,
     )
@@ -290,6 +301,12 @@ def main(argv: "list[str] | None" = None) -> int:
         "decides that for each tenant (set-artifact-capture)",
     )
     parser.add_argument("--ca-file", type=Path, help="certificate to trust (PEM)")
+    parser.add_argument(
+        "--secrets-dir",
+        type=Path,
+        help="folder of the secrets that jobs may name, mounted read-only; the "
+        "worker's user must be able to read it",
+    )
     parser.add_argument("--viewer-volume", help="turn the live viewer on, with this")
     parser.add_argument("--add-host", action="append", default=[], metavar="NAME:IP")
     parser.add_argument("--env", action="append", default=[], metavar="NAME=VALUE")

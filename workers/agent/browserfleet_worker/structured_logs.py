@@ -30,6 +30,7 @@ from typing import Any, cast
 from urllib.parse import quote
 from uuid import UUID
 
+from browserfleet_worker.job_secrets import JobSecrets
 from browserfleet_worker.workflows.base import failure_reason
 
 FORMAT_ENV = "BROWSERFLEET_LOG_FORMAT"
@@ -142,6 +143,7 @@ def _clean_token(match: re.Match[str]) -> str:
 
 def scrub(text: str, limit: int = _MAX_MESSAGE) -> str:
     """Remove what looks like a secret, then cut the text to ``limit``."""
+    text = JobSecrets.redact_open(text)  # first: a cut or changed value is not found
     for form in _credential_forms:
         text = text.replace(form, _REDACTED)
     longest = 4 * limit
@@ -346,7 +348,8 @@ def _message(record: logging.LogRecord) -> str:
         text = text % _safe_argument(record.args)
     if record.name == "asyncio":
         # Its later lines and its arguments are the repr of tasks and exceptions.
-        text = re.split(r"[\n(<]", text, maxsplit=1)[0].strip()
+        # Redacted first: a value can hold one of these characters.
+        text = re.split(r"[\n(<]", JobSecrets.redact_open(text), maxsplit=1)[0].strip()
     return text
 
 
@@ -377,7 +380,8 @@ def _entry(record: logging.LogRecord, service: str) -> dict[str, object]:
         "level": record.levelname,
         "service": service,
         "logger": record.name,
-        "message": scrub(text.strip()),
+        # Redacted before the strip, which would cut the edge of a value off.
+        "message": scrub(JobSecrets.redact_open(text).strip()),
     }
     context = current_log_context()
     if record.name == "asyncio":

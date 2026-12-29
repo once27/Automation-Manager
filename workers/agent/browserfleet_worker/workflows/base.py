@@ -3,10 +3,17 @@
 from __future__ import annotations
 
 import re
-from typing import Any, Protocol
+from collections.abc import Collection
+from typing import TYPE_CHECKING, Any, Protocol, cast
 from urllib.parse import urlsplit
 
 from playwright.async_api import Page
+
+if TYPE_CHECKING:  # that module imports this one
+    from browserfleet_worker.job_secrets import JobSecrets
+
+# The name of a secret: the workflow's own, and the one in the worker's folder.
+SECRET_NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,99}")
 
 
 class WorkflowError(Exception):
@@ -75,3 +82,43 @@ class Workflow(Protocol):
     async def run(self, page: Page, input_payload: dict[str, Any]) -> dict[str, Any]:
         """Execute the workflow on an active browser page and return structured data."""
         ...
+
+
+class SecretWorkflow(Protocol):
+    """An approved workflow that types secrets (ADR-0019).
+
+    ``secret_names`` are its own names for them. A job has to name a secret of the
+    worker for exactly these, and the workflow runs with ``run_with_secrets``:
+    ``await secrets.fill(locator, name)`` types one, only on a website listed for it.
+    It must not put a value anywhere else, and must not keep ``secrets``.
+    """
+
+    secret_names: frozenset[str]
+
+    async def run_with_secrets(
+        self, page: Page, input_payload: dict[str, Any], secrets: JobSecrets
+    ) -> dict[str, Any]:
+        """As ``Workflow.run``. The result must be plain JSON data."""
+        ...
+
+
+def declared_secrets(workflow: object) -> frozenset[str]:
+    """The names a workflow declares, or none. Raises TypeError or ValueError for a
+    declaration that no job could satisfy."""
+    declared: object = getattr(workflow, "secret_names", None)
+    if declared is None:
+        return frozenset()
+    if isinstance(declared, str) or not isinstance(declared, Collection):
+        raise TypeError("secret_names must be a set of names")
+    names = list(cast(Collection[object], declared))
+    found = frozenset(
+        name for name in names if isinstance(name, str) and SECRET_NAME.fullmatch(name)
+    )
+    if len(found) != len(set(names)):
+        raise ValueError(
+            "each of secret_names must be 1 to 100 of a-z, 0-9, '.', '_' and '-', "
+            "and start with a letter or digit"
+        )
+    if found and not callable(getattr(workflow, "run_with_secrets", None)):
+        raise ValueError("a workflow with secret_names needs run_with_secrets")
+    return found

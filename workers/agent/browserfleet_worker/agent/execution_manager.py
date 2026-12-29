@@ -4,19 +4,21 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import traceback
 from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
-from playwright.async_api import Browser, BrowserContext, Page, StorageState
+from playwright.async_api import Browser, BrowserContext, Locator, Page, StorageState
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from browserfleet_worker import session_snapshot
-from browserfleet_worker.agent.artifact_uploader import StoredFile
+from browserfleet_worker.agent.artifact_uploader import StoredFile, in_background
 from browserfleet_worker.agent.run_steps import begin_step, fail_open_steps
 from browserfleet_worker.agent.trace_recorder import TraceRecorder, trace_wanted
 from browserfleet_worker.capture_folder import CaptureFolders
@@ -25,7 +27,13 @@ from browserfleet_worker.environments.base import (
     DisplayUnavailable,
 )
 from browserfleet_worker.job_log import log_step
-from browserfleet_worker.job_secrets import is_exact_origin
+from browserfleet_worker.job_secrets import (
+    JobSecrets,
+    SecretError,
+    is_exact_origin,
+    load_secret_folder,
+    open_job_secrets,
+)
 from browserfleet_worker.protocol import (
     ERROR_SESSION_RESTORE_FAILED,
     ERROR_SESSION_UNAVAILABLE,
@@ -34,8 +42,11 @@ from browserfleet_worker.protocol import (
     SessionNotSavedReason,
 )
 from browserfleet_worker.workflows.base import (
+    SecretWorkflow,
+    Workflow,
     WorkflowError,
     WorkflowNotFoundError,
+    declared_secrets,
     failure_reason,
 )
 from browserfleet_worker.workflows.checksum import registry_checksums
@@ -264,8 +275,23 @@ class ExecutionManager:
         environment: BrowserEnvironment,
         registry: WorkflowRegistry | None = None,
     ) -> None:
+        """Raises SecretFolderError if the folder of secrets cannot be used."""
         self._environment = environment
         self._registry = registry or default_registry()
+        self._secrets = load_secret_folder(os.environ)
+        self._uses_secrets = any(
+            declared_secrets(self._registry.get(*key))
+            for key in self._registry.approved()
+        )
+        if self._secrets is not None:
+            for warning in self._secrets.warnings():
+                logger.warning("%s", warning)
+            # Not for an empty folder, which every installed worker has.
+            if self._secrets.names and not self._uses_secrets:
+                logger.warning(
+                    "no approved workflow of this worker uses secrets, so it takes "
+                    "no job with secrets"
+                )
         self._late: set[asyncio.Task[None]] = set()  # keeps them from being collected
 
     def approved_workflows(self) -> list[tuple[str, str]]:
@@ -275,6 +301,12 @@ class ExecutionManager:
     def workflow_checksums(self) -> dict[str, dict[str, str]]:
         """The checksum of each approved workflow's code, for registration."""
         return registry_checksums(self._registry)
+
+    def secret_names(self) -> list[str]:
+        """The names of the secrets to register: none unless a job could use one."""
+        if self._secrets is None or not self._uses_secrets:
+            return []
+        return self._secrets.names
 
     def headed_problem(self) -> str | None:
         """Why a headed job cannot run here right now, or None."""
@@ -312,6 +344,10 @@ class ExecutionManager:
 
         A trace is recorded in a folder of ``captures``, if the dispatch wants one.
 
+        The secrets that the dispatch names are read before a browser starts. Their
+        values are removed from the result, the error and every log line, masked in a
+        screenshot, and no trace is recorded.
+
         A persistent run needs ``session``, the grant's, and ``load_state`` if that
         has a state to restore. It never runs without the state that was asked for,
         saves a new one only after the workflow returned, and records no trace,
@@ -320,6 +356,7 @@ class ExecutionManager:
         started_at = datetime.now(UTC)
         workflow_started = False
         launch_ms: int | None = None
+        secrets: JobSecrets | None = None
 
         def outcome(
             *,
@@ -329,6 +366,21 @@ class ExecutionManager:
             cancelled: bool = False,
             state: tuple[bytes | None, SessionNotSavedReason | None] = (None, None),
         ) -> ExecutionResult:
+            if secrets is not None:
+                # Before anything is cut to length: a cut value is not found.
+                if error is not None:
+                    error = (error[0], secrets.clean_text(error[1]))
+                try:
+                    result = None if result is None else secrets.clean(result)
+                except (TypeError, ValueError, RecursionError):
+                    # Not passed on: its text form could hold a value. Nor is the
+                    # error logged: its frames do.
+                    result = None
+                    error = (
+                        "RESULT_NOT_SERIALIZABLE",
+                        "the workflow result cannot be encoded as JSON",
+                    )
+                    state = (None, None)
             finished_at = datetime.now(UTC)
             return ExecutionResult(
                 success=error is None,
@@ -411,10 +463,26 @@ class ExecutionManager:
                 ),
                 deadline,
             ):
-                if persistent and trace_wanted(dispatch):
+                declared = declared_secrets(workflow)
+                if declared or dispatch.secrets:
+                    # In a thread: a slow disk must not hold up heartbeats.
+                    opened = await in_background(
+                        partial(
+                            open_job_secrets,
+                            self._secrets,
+                            dispatch.workflow.name.strip(),
+                            declared,
+                            dispatch.secrets,
+                        )
+                    )
+                    opened.hide_in_logs()
+                    secrets = opened
+                if (persistent or secrets is not None) and trace_wanted(dispatch):
+                    # It would hold the whole state, or the values.
+                    kept_from = "a session" if persistent else "secrets"
                     log_step(
                         "trace.dropped",
-                        "trace not kept: no trace is recorded with a session",
+                        f"trace not kept: no trace is recorded with {kept_from}",
                     )
                 elif captures is not None and trace_wanted(dispatch):
                     trace = TraceRecorder(
@@ -460,11 +528,18 @@ class ExecutionManager:
                 workflow_started = True
                 log_step("workflow.started", "the workflow started")
                 running = begin_step("workflow")
-                result = await workflow.run(page, dispatch.input)
+                if secrets is None:
+                    result = await cast(Workflow, workflow).run(page, dispatch.input)
+                else:
+                    result = await cast(SecretWorkflow, workflow).run_with_secrets(
+                        page, dispatch.input, secrets
+                    )
                 running.done()
                 log_step("workflow.finished", "the workflow finished")
             screenshot = (
-                await self._screenshot(page, shutdown) if policy == "always" else None
+                await self._screenshot(page, shutdown, secrets)
+                if policy == "always"
+                else None
             )
             state = (
                 (None, None)
@@ -515,6 +590,12 @@ class ExecutionManager:
                 # Before the workflow began; the operator has to fix the display.
                 logger.error("job %s: %s", dispatch.job_id, error)
                 failure = ("DISPLAY_UNAVAILABLE", str(error))
+            elif isinstance(error, SecretError):
+                # Its text names the workflow's own fields, never a value or a page.
+                logger.warning("job %s: %s", dispatch.job_id, str(error))
+                if workflow_started:
+                    log_step("workflow.failed", str(error))
+                failure = (error.code, str(error))
             elif isinstance(error, WorkflowError):
                 # Not its message: a workflow may quote the job's input in it.
                 cause = error.__cause__ or error
@@ -557,7 +638,7 @@ class ExecutionManager:
                 )
             screenshot = None
             if policy != "never" and failure[0] != "WORKER_SHUTDOWN":
-                screenshot = await self._screenshot(page, shutdown)
+                screenshot = await self._screenshot(page, shutdown, secrets)
             return await with_trace(outcome(error=failure, screenshot=screenshot))
         finally:
             if browser is not None:
@@ -569,6 +650,8 @@ class ExecutionManager:
                 await self._clear_shared_desktop(shutdown)
             if trace is not None:
                 await trace.clean(shutdown)
+            if secrets is not None:
+                secrets.stop_hiding()  # once the browser has gone
 
     async def _new_context(
         self,
@@ -776,15 +859,24 @@ class ExecutionManager:
         return True
 
     async def _screenshot(
-        self, page: Page | None, shutdown: asyncio.Event | None
+        self,
+        page: Page | None,
+        shutdown: asyncio.Event | None,
+        secrets: JobSecrets | None,
     ) -> bytes | None:
-        """Best effort: a hung or broken page must not hold up the report."""
+        """Best effort: a hung or broken page must not hold up the report. Fields
+        that were given a secret are covered."""
         if page is None:
             return None
         taking = begin_step("screenshot")
+        filled: list[Locator] = [] if secrets is None else secrets.fields
 
         async def capture() -> bytes | None:
             async with asyncio.timeout(_SCREENSHOT_TIMEOUT_SECONDS):
+                if filled:
+                    return await self._environment.capture_masked_screenshot(
+                        page, filled
+                    )
                 return await self._environment.capture_screenshot(page)
 
         task = asyncio.create_task(capture())

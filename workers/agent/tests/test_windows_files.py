@@ -193,6 +193,9 @@ class _Executions:
     def workflow_checksums(self) -> dict[str, dict[str, str]]:
         return {}
 
+    def secret_names(self) -> list[str]:
+        return []
+
     async def execute_job(
         self,
         dispatch: Any,
