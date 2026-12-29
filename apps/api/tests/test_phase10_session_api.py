@@ -6,8 +6,11 @@ Tenant isolation and roles are in ``test_phase11_tenant_isolation.py`` and
 ``test_phase11_people_routes.py``; the audit rows in ``test_phase11_audit.py``.
 """
 
+import asyncio
 import base64
+import contextlib
 import json
+import logging
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -17,6 +20,7 @@ import pytest
 from browserfleet_api import cli, main
 from browserfleet_api.audit.log import SYSTEM
 from browserfleet_api.db.models import (
+    AuditLog,
     BrowserSession,
     Job,
     JobAttempt,
@@ -29,9 +33,11 @@ from browserfleet_api.sessions.crypto import associated_data, new_data_key
 from browserfleet_api.sessions.keys import KeyringFile, SessionKeyError
 from browserfleet_worker.job_secrets import is_exact_origin
 from database_support import migrated_engine  # noqa: F401  (fixture)
+from fastapi import FastAPI
+from log_support import clean_logging  # noqa: F401  (fixture)
 from retention_support import RecordingStore, Run, make_run
-from sqlalchemy import select
-from test_phase11_audit import MARK, World, world  # noqa: F401  (fixture)
+from sqlalchemy import Engine, select
+from test_phase11_audit import MARK, OPERATOR, World, world  # noqa: F401  (fixture)
 
 FLOW = f"{MARK} flow"  # the name ``World.workflow`` gives a family
 ORIGIN = "https://portal.example.com"
@@ -462,6 +468,96 @@ def test_startup_refuses_a_key_file_that_lacks_a_stored_key(world: World) -> Non
         main.check_session_keys(world.factory, KeyringFile("k2", {"k2": bytes(32)}))
 
 
+UNUSABLE = "saved logins cannot be used"
+
+
+def warnings_of_saved_logins(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == main.__name__ and record.levelno >= logging.WARNING
+    ]
+
+
+def test_the_api_starts_and_warns_of_saved_logins_without_a_key_file(
+    world: World,
+    clean_logging: None,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The real start of the API, with a broker that is down."""
+    add_current_state(world, make_session(world))
+    monkeypatch.setenv("BROWSERFLEET_RABBITMQ_URL", "amqp://u:p@127.0.0.1:1/")
+    for name in (
+        "BROWSERFLEET_SESSION_KEY_FILE",
+        "BROWSERFLEET_ARTIFACT_ENDPOINT",
+        "BROWSERFLEET_TRACES_ENDPOINT",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    def engine(_url: str) -> Engine:
+        return world.engine
+
+    monkeypatch.setattr(main, "create_engine", engine)
+    monkeypatch.setattr(main, "get_database_url", lambda: "unused")
+    monkeypatch.setattr(main, "load_login_settings", lambda: None)
+    # It replaces the handlers, pytest's among them.
+    monkeypatch.setattr(main, "configure_request_logging", lambda: None)
+
+    async def run() -> None:
+        async with main.lifespan(FastAPI()):
+            pass
+
+    asyncio.run(run())
+
+    [warning] = warnings_of_saved_logins(caplog)
+    assert warning.startswith(UNUSABLE) and "1 session(s)" in warning
+    assert OBJECT_KEY not in warning
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "no session",
+        "nothing saved",
+        "revoked",
+        "expired",
+        "over",
+        "idle",
+        "destroyed",
+        "needs reset",
+    ],
+)
+def test_no_warning_without_a_saved_login_that_needs_a_key(
+    world: World, caplog: pytest.LogCaptureFixture, case: str
+) -> None:
+    if case != "no session":
+        session_id = make_session(world)
+        if case != "nothing saved":
+            add_current_state(world, session_id)
+            main.warn_of_unusable_saved_logins(world.factory)
+            assert len(warnings_of_saved_logins(caplog)) == 1
+            caplog.clear()
+        with world.factory.begin() as session:
+            found = session.get_one(BrowserSession, UUID(session_id))
+            long_ago = datetime.now(UTC) - timedelta(days=365)
+            if case in ("revoked", "expired"):
+                found.status = case
+            elif case == "over":  # not yet swept
+                found.expires_at = long_ago
+            elif case == "idle":
+                found.last_used_at = long_ago
+            elif case == "needs reset":
+                found.restore_failed_at = long_ago
+            elif case == "destroyed":
+                snapshot = session.scalars(select(SessionSnapshot)).one()
+                snapshot.status, snapshot.wrapped_key = "discarded", None
+
+    main.warn_of_unusable_saved_logins(world.factory)
+
+    assert warnings_of_saved_logins(caplog) == []
+
+
 def test_a_new_key_is_added_and_the_data_keys_move_to_it(
     world: World,
     tmp_path: Path,
@@ -495,7 +591,20 @@ def test_a_new_key_is_added_and_the_data_keys_move_to_it(
     assert cli.main(["generate-session-key", "--key-id", "k2"]) == 1
     assert json.loads(path.read_bytes()) == document
     path.write_text(json.dumps({**document, "active": "k2"}))
+    before = len(world.rows())
     assert cli.main(["rewrap-session-keys"]) == 0
+    [entry] = world.rows()[before:]
+    assert (entry.tenant_id, entry.action, entry.target_type, entry.target_id) == (
+        world.tenant_id,
+        "session.key_rewrapped",
+        "session",
+        UUID(session_id),
+    )
+    assert (entry.actor_type, entry.actor_label) == ("cli", OPERATOR)
+    assert entry.metadata_json == {"generation": 1, "version": 1}
+    # Nothing is left to wrap, so nothing is recorded.
+    assert cli.main(["rewrap-session-keys"]) == 0
+    assert len(world.rows()) == before + 1
 
     with world.factory() as session:
         snapshot = session.scalars(select(SessionSnapshot)).one()
@@ -505,6 +614,57 @@ def test_a_new_key_is_added_and_the_data_keys_move_to_it(
     printed = capsys.readouterr()
     for key in document["keys"].values():
         assert key not in printed.out and key not in printed.err
+
+
+def test_a_failed_check_for_saved_logins_does_not_stop_the_start(
+    world: World, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    def fail(_: object) -> int:
+        raise RuntimeError("the database is away")
+
+    monkeypatch.setattr(main, "count_saved_logins", fail)
+
+    main.warn_of_unusable_saved_logins(world.factory)
+
+    assert "could not check for saved logins" in caplog.text
+
+
+def test_a_rewrap_without_its_audit_row_changes_nothing(
+    world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(session_cli, "create_engine", lambda _: world.engine)  # pyright: ignore[reportUnknownArgumentType, reportUnknownLambdaType]
+    monkeypatch.setattr(session_cli, "get_database_url", lambda: "unused")
+    path = tmp_path / "session-keys.json"
+    monkeypatch.setenv("BROWSERFLEET_SESSION_KEY_FILE", str(path))
+    assert cli.main(["generate-session-key"]) == 0
+    session_id = make_session(world)
+    add_current_state(world, session_id)
+    bound = associated_data(
+        tenant_id=world.tenant_id,
+        session_id=UUID(session_id),
+        generation=1,
+        version=1,
+    )
+    with world.factory.begin() as session:
+        snapshot = session.scalars(select(SessionSnapshot)).one()
+        snapshot.key_id, snapshot.wrapped_key = KeyringFile.read(path).wrap(
+            bytes(range(32)), bound
+        )
+        wrapped = snapshot.wrapped_key
+    assert cli.main(["generate-session-key"]) == 0
+    document = json.loads(path.read_bytes())
+    path.write_text(json.dumps({**document, "active": "k2"}))
+
+    def fail(*_: object, **__: object) -> None:
+        raise RuntimeError("no audit row")
+
+    monkeypatch.setattr(session_cli, "record", fail)
+    with contextlib.suppress(RuntimeError):
+        cli.main(["rewrap-session-keys"])
+
+    with world.factory() as session:
+        snapshot = session.scalars(select(SessionSnapshot)).one()
+    assert (snapshot.key_id, snapshot.wrapped_key) == ("k1", wrapped)
 
 
 def test_rewrapping_says_what_it_could_not_do(
@@ -524,6 +684,10 @@ def test_rewrapping_says_what_it_could_not_do(
 
     assert "keep the old keys" in capsys.readouterr().err
     assert snapshots(world)[OBJECT_KEY] == ("current", WRAPPED)
+    with world.factory() as session:
+        assert not session.scalars(
+            select(AuditLog).where(AuditLog.action == "session.key_rewrapped")
+        ).all()
 
 
 def test_a_broken_key_file_is_not_overwritten(

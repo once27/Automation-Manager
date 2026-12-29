@@ -55,6 +55,7 @@ from browserfleet_api.sessions.keys import (
     unknown_key_ids,
     unopenable_key_ids,
 )
+from browserfleet_api.sessions.leases import count_saved_logins
 from browserfleet_api.sessions.router import router as sessions_router
 from browserfleet_api.tenant_settings_router import router as tenant_settings_router
 from browserfleet_api.tracing import start_tracing, stop_tracing
@@ -118,6 +119,25 @@ def check_session_keys(
         )
 
 
+def warn_of_unusable_saved_logins(session_factory: sessionmaker[Session]) -> None:
+    """Say so when no key file is named and there are saved logins that need one.
+
+    It never stops the start.
+    """
+    try:
+        with session_factory() as session:
+            count = count_saved_logins(session)
+    except Exception:
+        logger.exception("could not check for saved logins")
+        return
+    if count:
+        logger.warning(
+            "saved logins cannot be used: BROWSERFLEET_SESSION_KEY_FILE is not set, "
+            "and %d session(s) have a saved state",
+            count,
+        )
+
+
 @asynccontextmanager
 async def lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
     """Own the database engine for the API process lifetime.
@@ -143,7 +163,11 @@ async def lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
     try:
         start_tracing("api")
         await asyncio.to_thread(verify_schema_is_current, engine)
-        if session_keys is not None:
+        if session_keys is None:
+            await asyncio.to_thread(
+                warn_of_unusable_saved_logins, create_session_factory(engine)
+            )
+        else:
             await asyncio.to_thread(
                 check_session_keys, create_session_factory(engine), session_keys
             )

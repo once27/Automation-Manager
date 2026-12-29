@@ -78,6 +78,7 @@ class Action(StrEnum):
     SESSION_EXPIRED = "session.expired"
     SESSION_USED = "session.used"
     SESSION_STATE_SAVED = "session.state_saved"
+    SESSION_KEY_REWRAPPED = "session.key_rewrapped"
 
 
 class TargetType(StrEnum):
@@ -327,6 +328,11 @@ SPECS: Mapping[Action, ActionSpec] = {
     ),
     Action.SESSION_STATE_SAVED: ActionSpec(
         TargetType.SESSION, {"job_id": _id, "version": _number}
+    ),
+    # One stored data key, by the admin CLI: which state it opens. Not the IDs of the
+    # master keys: they are names that somebody typed.
+    Action.SESSION_KEY_REWRAPPED: ActionSpec(
+        TargetType.SESSION, {"generation": _number, "version": _number}
     ),
 }
 

@@ -721,6 +721,8 @@ def test_every_action_has_a_case() -> None:
     # by the scheduler: ``test_phase9_log_expiry.py``.
     cases = {*HTTP_CASES, *CLI_CASES, *LOGIN_ACTIONS}
     cases |= {Action.TENANT_CREATED, Action.JOB_DELETED, *SESSION_SYSTEM_ACTIONS}
+    # Its command takes no tenant: ``test_phase10_session_api.py``.
+    cases |= {Action.SESSION_KEY_REWRAPPED}
     assert set(Action) == cases == set(SPECS)
 
 
