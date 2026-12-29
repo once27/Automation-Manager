@@ -177,6 +177,11 @@ jobs:
       - name: Build the worker image
         run: docker build -f workers/docker/Dockerfile -t browserfleet-worker .
 
+      # The image holds a copy of the code, which the control plane compares with
+      # what was registered (ADR-0016). It must be the released list.
+      - name: Check the workflow checksums of the image
+        run: python3 workers/docker/check_checksums.py browserfleet-worker
+
       # Read-only. Ubuntu can also block Chromium's sandbox through AppArmor,
       # which the seccomp profile does not affect.
       - name: Show the host's sandbox settings

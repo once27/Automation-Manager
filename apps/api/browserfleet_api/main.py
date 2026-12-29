@@ -68,6 +68,7 @@ from browserfleet_api.workers.router import router as workers_router
 from browserfleet_api.workers.screenshots import ScreenshotChecks
 from browserfleet_api.workers.service import expire_worker_leases
 from browserfleet_api.workers.usage_history import run_round, run_usage_history
+from browserfleet_api.workflow_checksums import checksum_mode
 from browserfleet_api.workflows import router as workflows_router
 
 _WORKER_LEASE_SWEEP_INTERVAL_SECONDS = 15
@@ -122,6 +123,7 @@ async def lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
     """
     configure_request_logging()
     job_lease_seconds()  # a bad setting stops the start, not the first dispatch
+    checksum_mode()
     default_retention_days()
     trace_retention_days()
     max_request_body_bytes()

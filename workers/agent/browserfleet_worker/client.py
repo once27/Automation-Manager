@@ -80,6 +80,7 @@ from browserfleet_worker.protocol import (
     MessageType,
     ProtocolError,
     RegisteredPayload,
+    RegistrationCapabilities,
     RegistrationPayload,
     SessionGrant,
     SessionNotSavedReason,
@@ -429,6 +430,9 @@ class WorkerClient:
         self._artifacts = ArtifactUploader(
             encode=self._encode_with_id, send=self._send_for_job, changed=self._wake.set
         )
+        # Read once: the code that runs is the code that was loaded at start.
+        self._workflow_checksums = self._execution_manager.workflow_checksums()
+        self._check_registration_fits()
 
     @property
     def draining(self) -> bool:
@@ -685,11 +689,36 @@ class WorkerClient:
     async def _connect(self) -> WorkerTransport:
         return await self._connector(self._config)
 
-    async def _send_registration(self, transport: WorkerTransport) -> None:
-        self._renewing = False  # with the modes read here
+    def _check_registration_fits(self) -> None:
+        """Stop at start, and not at each connection, if it can never be sent."""
+        try:
+            # The largest one: every mode, and a run in every slot.
+            payload = self._registration(
+                self._config.capabilities.execution_modes,
+                [uuid4() for _ in range(self._slots)],
+            )
+            self._encode(MessageType.WORKER_REGISTER, payload)
+        except ValueError:
+            # Not chained: a validation error quotes what it was given.
+            raise RuntimeError(
+                f"the registration of {len(self._execution_manager.approved_workflows())} "
+                "approved workflows and their checksums does not fit in one protocol "
+                "message; this worker needs a build with fewer approved workflows"
+            ) from None
+
+    def _registration(
+        self,
+        modes: list[Literal["headless", "headed"]],
+        active_execution_ids: list[UUID],
+    ) -> RegistrationPayload:
         # Only a worker whose operator chose it is given logins.
         sessions = [FEATURE_SESSION_STATE] if _keeps_sessions(self._config) else []
-        payload = RegistrationPayload(
+        capabilities: dict[str, Any] = {
+            **dict(self._config.capabilities),
+            "execution_modes": list(modes),
+            "workflow_checksums": self._workflow_checksums,
+        }
+        return RegistrationPayload(
             worker_name=self._config.worker_name,
             hostname=self._config.hostname,
             platform=self._config.platform,
@@ -697,12 +726,10 @@ class WorkerClient:
             worker_version=self._config.worker_version,
             # A copy is not validated again: the server takes a worker with no mode,
             # and places nothing there.
-            capabilities=self._config.capabilities.model_copy(
-                update={"execution_modes": list(self._modes)}
-            ),
+            capabilities=RegistrationCapabilities.model_construct(**capabilities),
             resources=self._config.resources,
             # What it still runs, so that a reconnect keeps their leases.
-            active_execution_ids=list(self._executions.values())[:_MAX_ACTIVE_LEASES],
+            active_execution_ids=active_execution_ids,
             features=[
                 FEATURE_JOB_LEASE,
                 FEATURE_REPORT_ACK,
@@ -716,6 +743,12 @@ class WorkerClient:
                 WorkflowRef(name=name, version=version)
                 for name, version in self._execution_manager.approved_workflows()
             ],
+        )
+
+    async def _send_registration(self, transport: WorkerTransport) -> None:
+        self._renewing = False  # with the modes read here
+        payload = self._registration(
+            self._modes, list(self._executions.values())[:_MAX_ACTIVE_LEASES]
         )
         await self._send(transport, MessageType.WORKER_REGISTER, payload)
 

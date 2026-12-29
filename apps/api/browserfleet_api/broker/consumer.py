@@ -72,6 +72,11 @@ from browserfleet_api.workers.protocol import (
     server_envelope,
 )
 from browserfleet_api.workers.provisioning import credential_works
+from browserfleet_api.workflow_checksums import (
+    ChecksumMode,
+    checksum_mode,
+    reported_checksums,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -176,6 +181,14 @@ def plan_dispatch(
         workflow, family_enabled = flags
         if not workflow.enabled or not family_enabled:
             return "the workflow is disabled"
+        # It may have registered anew, with other code, since the scheduler looked.
+        if checksum_mode() is ChecksumMode.ENFORCE and (
+            reported_checksums(worker.capabilities).get(
+                (workflow.name, workflow.version)
+            )
+            != workflow.checksum
+        ):
+            return "the worker does not report the registered checksum"
         timeout_seconds = job.timeout_seconds
         left = seconds_until_deadline(session, job)
         if left is not None:

@@ -38,6 +38,7 @@ from browserfleet_worker.workflows.base import (
     WorkflowNotFoundError,
     failure_reason,
 )
+from browserfleet_worker.workflows.checksum import registry_checksums
 from browserfleet_worker.workflows.registry import WorkflowRegistry, default_registry
 
 logger = logging.getLogger(__name__)
@@ -270,6 +271,10 @@ class ExecutionManager:
     def approved_workflows(self) -> list[tuple[str, str]]:
         """The ``(name, version)`` pairs this worker will run, for registration."""
         return self._registry.approved()
+
+    def workflow_checksums(self) -> dict[str, dict[str, str]]:
+        """The checksum of each approved workflow's code, for registration."""
+        return registry_checksums(self._registry)
 
     def headed_problem(self) -> str | None:
         """Why a headed job cannot run here right now, or None."""

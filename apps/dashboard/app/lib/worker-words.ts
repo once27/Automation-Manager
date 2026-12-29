@@ -104,6 +104,8 @@ const isText = (value: unknown): value is string => typeof value === "string";
 const isTextList = (value: unknown): value is string[] => Array.isArray(value) && value.every(isText);
 const isCount = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 const isShare = (value: unknown): value is number => typeof value === "number" && value >= 0 && value <= 1;
+const isObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
 
 type WorkflowRef = { name: string; version: string };
 const isWorkflowList = (value: unknown): value is WorkflowRef[] =>
@@ -114,9 +116,13 @@ const isWorkflowList = (value: unknown): value is WorkflowRef[] =>
     return isText(name) && isText(version);
   });
 
+/** `{name: {version: checksum}}`, as a worker reports the code of its workflows. */
+const isChecksumMap = (value: unknown): boolean =>
+  isObject(value) && Object.values(value).every((versions) => isObject(versions) && Object.values(versions).every(isText));
+
 type Reported = Pick<WorkerDetail, "capabilities" | "resource_capacity" | "resource_usage">;
 
-/** Every key the page puts into words, with the values it can read. `features` is for the API: only in the raw JSON. */
+/** Every key the page puts into words, with the values it can read. `features` and `workflow_checksums` are for the API: only in the raw JSON. */
 const KNOWN: Record<keyof Reported, Record<string, (value: unknown) => boolean>> = {
   capabilities: {
     browsers: isTextList,
@@ -125,6 +131,7 @@ const KNOWN: Record<keyof Reported, Record<string, (value: unknown) => boolean>>
     workflow_tags: isTextList,
     features: isTextList,
     workflows: isWorkflowList,
+    workflow_checksums: isChecksumMap,
     max_concurrency: isCount,
   },
   resource_capacity: { cpu_cores: isCount, memory_mb: isCount },

@@ -121,6 +121,8 @@ tests:
       - {series: 'browserfleet_queued_jobs{reason="NO_COMPATIBLE_WORKER",instance="NO_COMPATIBLE_WORKER",job="browserfleet"}', values: '1x40'}
       - {series: 'browserfleet_queue_oldest_wait_seconds{instance="WORKFLOW_NOT_ADVERTISED",job="browserfleet"}', values: '3601x40'}
       - {series: 'browserfleet_queued_jobs{reason="WORKFLOW_NOT_ADVERTISED",instance="WORKFLOW_NOT_ADVERTISED",job="browserfleet"}', values: '1x40'}
+      - {series: 'browserfleet_queue_oldest_wait_seconds{instance="WORKFLOW_CHECKSUM_MISMATCH",job="browserfleet"}', values: '3601x40'}
+      - {series: 'browserfleet_queued_jobs{reason="WORKFLOW_CHECKSUM_MISMATCH",instance="WORKFLOW_CHECKSUM_MISMATCH",job="browserfleet"}', values: '1x40'}
       - {series: 'browserfleet_queue_oldest_wait_seconds{instance="NO_FREE_CAPACITY",job="browserfleet"}', values: '3601x40'}
       - {series: 'browserfleet_queued_jobs{reason="NO_FREE_CAPACITY",instance="NO_FREE_CAPACITY",job="browserfleet"}', values: '1x40'}
       - {series: 'browserfleet_queue_oldest_wait_seconds{instance="REQUIREMENTS_UNSUPPORTED",job="browserfleet"}', values: '3601x40'}
@@ -145,6 +147,7 @@ tests:
           - {labels: 'ALERTS{alertname="BrowserFleetJobWaitingLong",alertstate="firing",severity="warning",instance="NO_COMPATIBLE_WORKER",job="browserfleet"}', value: 1}
           - {labels: 'ALERTS{alertname="BrowserFleetJobWaitingLong",alertstate="firing",severity="warning",instance="WORKFLOW_NOT_ADVERTISED",job="browserfleet"}', value: 1}
           - {labels: 'ALERTS{alertname="BrowserFleetJobWaitingLong",alertstate="firing",severity="warning",instance="NO_FREE_CAPACITY",job="browserfleet"}', value: 1}
+          - {labels: 'ALERTS{alertname="BrowserFleetJobWaitingLong",alertstate="firing",severity="warning",instance="WORKFLOW_CHECKSUM_MISMATCH",job="browserfleet"}', value: 1}
           - {labels: 'ALERTS{alertname="BrowserFleetJobWaitingLong",alertstate="firing",severity="warning",instance="REQUIREMENTS_UNSUPPORTED",job="browserfleet"}', value: 1}
 
   # In each pair one deployment has the first half of a rule and the other the second.

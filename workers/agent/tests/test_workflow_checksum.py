@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import re
+import runpy
 import sys
 from pathlib import Path
 from types import ModuleType
@@ -187,6 +188,47 @@ def test_what_an_instance_was_created_with_is_not_part_of_it(
     assert workflow_checksum(one) == workflow_checksum(other)
 
 
+def _instance_state(workflow: object) -> list[str]:
+    """The names of what this one instance holds, in ``__dict__`` or in slots."""
+    names: set[str] = set(getattr(workflow, "__dict__", ()))
+    for cls in type(workflow).__mro__:
+        slots: str | tuple[str, ...] = cls.__dict__.get("__slots__", ())
+        names.update([slots] if isinstance(slots, str) else slots)
+    return sorted(names)
+
+
+def test_no_approved_workflow_carries_instance_state() -> None:
+    """The checksum would not see it (the test above), so none is approved.
+
+    A setting belongs in the workflow's class, which is hashed.
+    """
+    registry = default_registry()
+    for name, version in registry.approved():
+        state = _instance_state(registry.get(name, version))
+        assert not state, (
+            f"{name} {version} carries {state}: make it a class of its own"
+        )
+
+
+def test_instance_state_is_noticed() -> None:
+    class Plain:
+        timeout = 5  # of the class, and so of its source
+
+    class Set:
+        def __init__(self) -> None:
+            self.timeout = 5
+
+    class Slotted:
+        __slots__ = ("limit",)
+
+    class OneSlot(Slotted):
+        __slots__ = "other"  # noqa: PLC0205
+
+    assert _instance_state(Plain()) == []
+    assert _instance_state(Set()) == ["timeout"]
+    assert _instance_state(OneSlot()) == ["limit", "other"]
+
+
 # ------------------------------------------------------------- when there is none
 
 
@@ -286,3 +328,14 @@ def test_other_packages_are_not_files_of_the_worker() -> None:
         "import json\nfrom playwright.async_api import Page\nimport browserfleet_api"
     )
     assert _imported(source, ("workflows",)) == set()
+
+
+def test_the_image_check_expects_what_the_command_prints(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """``workers/docker/check_checksums.py`` reads ``RELEASED`` without importing it."""
+    script = Path(__file__).parents[2] / "docker" / "check_checksums.py"
+    released_lines = runpy.run_path(str(script))["released_lines"]
+
+    assert checksum.main() == 0
+    assert released_lines() == capsys.readouterr().out.splitlines()

@@ -190,6 +190,9 @@ class _Executions:
     def approved_workflows(self) -> list[tuple[str, str]]:
         return [("demo_extraction", "1.0.0"), ("side_effect_demo", "1.0.0")]
 
+    def workflow_checksums(self) -> dict[str, dict[str, str]]:
+        return {}
+
     async def execute_job(
         self,
         dispatch: Any,

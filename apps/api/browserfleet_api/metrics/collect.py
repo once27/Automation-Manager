@@ -37,6 +37,7 @@ WAITING_REASONS = (
     eligibility.NO_WORKER_ONLINE,
     eligibility.NO_COMPATIBLE_WORKER,
     eligibility.WORKFLOW_NOT_ADVERTISED,
+    eligibility.WORKFLOW_CHECKSUM_MISMATCH,
     eligibility.NO_FREE_CAPACITY,
     eligibility.REQUIREMENTS_UNSUPPORTED,
     eligibility.WORKFLOW_DISABLED,

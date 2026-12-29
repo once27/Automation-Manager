@@ -12,6 +12,7 @@ from pydantic import (
     ConfigDict,
     Field,
     SecretStr,
+    SerializeAsAny,
     field_serializer,
     field_validator,
     model_validator,
@@ -125,6 +126,15 @@ class WorkflowRef(BaseModel):
     version: str = Field(min_length=1, max_length=40)
 
 
+class RegistrationCapabilities(WorkerCapabilities):
+    """What is registered: the configured capabilities and what the code adds."""
+
+    # ``{name: {version: "sha256:..."}}`` of the approved workflows (ADR-0016).
+    workflow_checksums: dict[str, dict[str, str]] = Field(
+        default_factory=dict[str, dict[str, str]]
+    )
+
+
 class RegistrationPayload(BaseModel):
     """Initial capability and resource declaration from a provisioned worker."""
 
@@ -135,7 +145,8 @@ class RegistrationPayload(BaseModel):
     platform: str = Field(min_length=1, max_length=30)
     environment: str = Field(min_length=1, max_length=40)
     worker_version: str = Field(min_length=1, max_length=30)
-    capabilities: WorkerCapabilities
+    # As any: the fields that ``RegistrationCapabilities`` adds are sent too.
+    capabilities: SerializeAsAny[WorkerCapabilities]
     resources: WorkerResources
     # Executions still running here, so that a reconnect keeps their leases.
     active_execution_ids: list[UUID] = Field(default_factory=list[UUID], max_length=100)
