@@ -222,6 +222,7 @@ def test_metrics_report_queue_depth_and_oldest_wait(
     assert _get(samples, "queued_jobs", reason="none") == 5
     assert _get(samples, "queued_jobs", reason="other") == 1
     assert _get(samples, "queued_jobs", reason="NO_FREE_CAPACITY") == 0
+    assert _get(samples, "queued_jobs", reason="WORKFLOW_CHECKSUM_MISMATCH") == 0
     wait = _get(samples, "queue_oldest_wait_seconds")
     assert wait is not None and 300 <= wait < 420
     assert _get(samples, "metrics_collect_success") == 1

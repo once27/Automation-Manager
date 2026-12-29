@@ -1,7 +1,9 @@
 # ruff: noqa: F811
 # pyright: reportPrivateUsage=false, reportUnusedImport=false
-"""Phase 11 slice 12b: the registered checksum against what each worker reports."""
+"""Phase 11 slices 12b and 12c: the registered checksum against what each worker
+reports."""
 
+import asyncio
 import hashlib
 import io
 import json
@@ -14,15 +16,19 @@ from typing import Any
 from uuid import UUID
 
 import pytest
-from browserfleet_api import cli
+from browserfleet_api import cli, main
 from browserfleet_api.api_keys import cli as api_keys_cli
 from browserfleet_api.audit.log import SYSTEM
+from browserfleet_api.broker.consumer import plan_dispatch
+from browserfleet_api.broker.messages import DispatchMessage
 from browserfleet_api.db.models import (
     ApiKey,
     AuditLog,
     Job,
+    JobAttempt,
     Tenant,
     Worker,
+    WorkerCredential,
     Workflow,
     WorkflowFamily,
 )
@@ -52,6 +58,8 @@ from browserfleet_api.workflow_checksums import (
 from browserfleet_api.workflow_checksums_cli import correct_checksum
 from browserfleet_api.workflow_locks import lock_family_shared
 from browserfleet_api.workflows import router as workflows_router
+from browserfleet_worker.workflows.checksum import registry_checksums
+from browserfleet_worker.workflows.registry import default_registry
 from database_support import migrated_engine  # noqa: F401  (fixture)
 from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
@@ -467,6 +475,94 @@ def test_switching_back_to_report_frees_the_queue(
     monkeypatch.setenv(CHECKSUMS_ENV, "report")
     assert run_dispatch_pass(factory) == 1
     assert _job(factory, job_id).status == "DISPATCHED"
+
+
+# ------------------------------------------------------- the consumer, once more
+
+
+def test_what_a_worker_sends_is_what_is_read() -> None:
+    sent = registry_checksums(default_registry())
+
+    read = reported_checksums({"workflow_checksums": sent})
+
+    assert sorted(read) == default_registry().approved()
+
+
+def _placed(factory: Factory) -> tuple[DispatchMessage, UUID, UUID]:
+    """A dispatch of a job that was placed on a worker with the registered code.
+
+    Returns it with the worker's connection and credential.
+    """
+    tenant_id, [worker_id], job_id = _queued(factory, workers=[GOOD])
+    assert run_dispatch_pass(factory) == 1
+    with factory.begin() as session:
+        credential = WorkerCredential(
+            tenant_id=tenant_id,
+            worker_id=worker_id,
+            key_prefix="bfw_checksum_01",
+            secret_hash=hashlib.sha256(b"unused").hexdigest(),
+        )
+        session.add(credential)
+        session.flush()
+        connection_id = session.get_one(Worker, worker_id).connection_id
+        assert connection_id is not None
+        attempt = session.scalars(
+            select(JobAttempt).where(JobAttempt.job_id == job_id)
+        ).one()
+        assert attempt.dispatch_id is not None and attempt.lease_id is not None
+        message = DispatchMessage(
+            tenant_id, job_id, attempt.dispatch_id, attempt.lease_id, worker_id
+        )
+        return message, connection_id, credential.id
+
+
+@pytest.mark.parametrize("reported", [None, OTHER])
+@pytest.mark.parametrize("mode", list(ChecksumMode))
+def test_a_dispatch_is_dropped_when_the_code_changed(
+    factory: Factory,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: ChecksumMode,
+    reported: str | None,
+) -> None:
+    """The worker registered anew, with other code, after the job was placed."""
+    monkeypatch.setenv(CHECKSUMS_ENV, mode.value)
+    message, connection_id, credential_id = _placed(factory)
+
+    def planned() -> object:
+        return plan_dispatch(
+            factory,
+            message,
+            connection_id=connection_id,
+            credential_id=credential_id,
+        )
+
+    assert not isinstance(planned(), str), planned()
+    with factory.begin() as session:
+        session.get_one(Worker, message.worker_id).capabilities = _capabilities(
+            reported
+        )
+
+    if mode is ChecksumMode.ENFORCE:
+        assert planned() == "the worker does not report the registered checksum"
+    else:
+        assert not isinstance(planned(), str), planned()
+
+
+# ------------------------------------------------------------- the API's start
+
+
+def test_the_api_does_not_start_with_a_bad_setting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(CHECKSUMS_ENV, "enforced")
+    monkeypatch.setattr(main, "configure_request_logging", lambda: None)
+
+    async def start() -> None:
+        async with main.lifespan(FastAPI()):
+            pass
+
+    with pytest.raises(RuntimeError, match=CHECKSUMS_ENV):
+        asyncio.run(start())
 
 
 # ------------------------------------------------------------- registering a version

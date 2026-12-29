@@ -141,7 +141,7 @@ groups:
         expr: |
           last_over_time(browserfleet_queue_oldest_wait_seconds[2m]) > 3600
           and on (instance, job) sum by (instance, job) (
-            last_over_time(browserfleet_queued_jobs{reason=~"NO_WORKER_ONLINE|NO_COMPATIBLE_WORKER|WORKFLOW_NOT_ADVERTISED|NO_FREE_CAPACITY|REQUIREMENTS_UNSUPPORTED"}[2m])
+            last_over_time(browserfleet_queued_jobs{reason=~"NO_WORKER_ONLINE|NO_COMPATIBLE_WORKER|WORKFLOW_NOT_ADVERTISED|WORKFLOW_CHECKSUM_MISMATCH|NO_FREE_CAPACITY|REQUIREMENTS_UNSUPPORTED"}[2m])
           ) > 0
         for: 5m
         labels:
@@ -151,7 +151,9 @@ groups:
           description: >-
             Jobs also wait because no worker can take them. Do: see on the fleet dashboard
             which reasons are given; start a worker that fits or has the workflow, or cancel
-            the job. The oldest job and the jobs with those reasons need not be the same.
+            the job. For a checksum mismatch, compare the registered checksums with the
+            workers' in the admin CLI. The oldest job and the jobs with those reasons need
+            not be the same.
 
       - alert: BrowserFleetFailureRateHigh
         expr: |

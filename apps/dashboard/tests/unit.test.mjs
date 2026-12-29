@@ -1495,6 +1495,15 @@ test("a list that is missing, empty or odd is told apart, and odd values are kep
       { name: "resource_usage.disk", value: 0.1 },
     ],
   );
+
+  // Checksums are for the API, as `features` is; a form that cannot be read is kept as sent.
+  const also = (workflow_checksums) =>
+    alsoReported({ capabilities: { workflow_checksums }, resource_capacity: {}, resource_usage: {} });
+  assert.deepEqual(also({ demo: { "1.0.0": "sha256:0a" } }), []);
+  assert.deepEqual(also({}), []);
+  for (const odd of ["x", ["x"], { demo: "x" }, { demo: { "1.0.0": 5 } }]) {
+    assert.deepEqual(also(odd), [{ name: "workflow_checksums", value: odd }]);
+  }
 });
 
 test("only a Windows worker that names its modes is said to lack headed", () => {

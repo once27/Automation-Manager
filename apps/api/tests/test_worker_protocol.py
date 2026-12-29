@@ -294,11 +294,12 @@ def test_the_worker_reads_what_the_api_sends_and_the_api_reads_what_it_sends() -
         platform="linux",
         environment="docker",
         worker_version="0.1.0",
-        capabilities=worker.WorkerCapabilities(
+        capabilities=worker.RegistrationCapabilities(
             browsers=["chromium"],
             execution_modes=["headless"],
             session_modes=["ephemeral"],
             max_concurrency=1,
+            workflow_checksums={"demo_extraction": {"1.0.0": "sha256:" + "0a" * 32}},
         ),
         resources=worker.WorkerResources(cpu_cores=1, memory_mb=1024),
         active_execution_ids=[uuid4()],
@@ -308,6 +309,9 @@ def test_the_worker_reads_what_the_api_sends_and_the_api_reads_what_it_sends() -
     sent = api.RegistrationPayload.model_validate(registration.model_dump(mode="json"))
     assert sent.features == [worker.FEATURE_JOB_LEASE]
     assert sent.active_execution_ids == registration.active_execution_ids
+    assert sent.capabilities["workflow_checksums"] == {
+        "demo_extraction": {"1.0.0": "sha256:" + "0a" * 32}
+    }
 
 
 def test_uploaded_files_are_named_in_the_same_words() -> None:

@@ -844,6 +844,21 @@
           {
             "matcher": {
               "id": "byName",
+              "options": "WORKFLOW_CHECKSUM_MISMATCH"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#786072"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
               "options": "NO_FREE_CAPACITY"
             },
             "properties": [
@@ -941,7 +956,7 @@
                 "id": "color",
                 "value": {
                   "mode": "fixed",
-                  "fixedColor": "#d9480f"
+                  "fixedColor": "#fc5a78"
                 }
               }
             ]
