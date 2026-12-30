@@ -156,7 +156,8 @@ def test_a_restricted_result_is_in_no_answer(world: World, lines: Lines) -> None
     answers = [
         call(world, old, "GET", path, 200)
         for path in (
-            "/jobs", "/jobs/stats", job, f"{job}/result", f"{job}/events",
+            "/jobs", "/jobs/stats", "/jobs/timeline", job, f"{job}/result",
+            f"{job}/events",
             f"{job}/attempts", f"{job}/artifacts", f"/workers/{run.worker_id}",
             f"/workflows/{version.workflow_family_id}", "/audit-logs",
         )

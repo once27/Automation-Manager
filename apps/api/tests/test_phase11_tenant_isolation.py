@@ -193,6 +193,7 @@ CASES: dict[str, Case] = {
         lambda a: {"Idempotency-Key": a.idempotency_key},
     ),
     "GET /api/v1/jobs/stats": Listed("job:read", ignore=("as_of",)),
+    "GET /api/v1/jobs/timeline": Listed("job:read", ignore=("as_of", "since")),
     "GET /api/v1/jobs/{job_id}": Hidden("job:read"),
     "GET /api/v1/jobs/{job_id}/result": Hidden("job:read"),
     "GET /api/v1/jobs/{job_id}/events": Hidden("job:read"),

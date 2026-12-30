@@ -58,6 +58,7 @@ OPEN = {
     "POST /api/v1/workflows/{workflow_id}/disable": "admin",
     "GET /api/v1/jobs": "viewer",
     "GET /api/v1/jobs/stats": "viewer",
+    "GET /api/v1/jobs/timeline": "viewer",
     "GET /api/v1/jobs/{job_id}": "viewer",
     "GET /api/v1/jobs/{job_id}/result": "viewer",  # says so if it is restricted
     "GET /api/v1/jobs/{job_id}/events": "viewer",

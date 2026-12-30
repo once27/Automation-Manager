@@ -40,6 +40,8 @@ from browserfleet_api.jobs.schemas import (
     JobStatsResponse,
     JobSubmission,
     JobSummary,
+    JobTimelineResponse,
+    JobTimelineRun,
     execution_spec,
     session_reference,
 )
@@ -65,6 +67,7 @@ from browserfleet_api.jobs.state_machine import (
     parse_storage_state,
 )
 from browserfleet_api.jobs.stats import read_job_stats
+from browserfleet_api.jobs.timeline import MAX_HOURS, MAX_RUNS, read_job_timeline
 from browserfleet_api.request_body import is_storable
 from browserfleet_api.result_access import effective_result_access, may_see_results
 from browserfleet_api.scheduler.capacity import counts_as_active
@@ -874,6 +877,40 @@ def get_job_stats(
                 cancelled=window.cancelled,
             )
             for window in stats.ended
+        ],
+    )
+
+
+# Before "/{job_id}", like "/stats".
+@router.get("/timeline", response_model=JobTimelineResponse)
+def get_job_timeline(
+    principal: JobReader,
+    session: Annotated[Session, Depends(_session)],
+    hours: Annotated[int, Query(ge=1, le=MAX_HOURS)] = 1,
+    limit: Annotated[int, Query(ge=1, le=MAX_RUNS)] = 2000,
+) -> JobTimelineResponse:
+    """The tenant's runs that go on, or finished in the last hours, newest first."""
+    timeline = read_job_timeline(
+        session, tenant_id=principal.tenant_id, hours=hours, limit=limit
+    )
+    return JobTimelineResponse(
+        as_of=timeline.as_of,
+        since=timeline.since,
+        truncated=timeline.truncated,
+        items=[
+            JobTimelineRun(
+                job_id=run.job_id,
+                attempt_number=run.attempt_number,
+                worker_id=run.worker_id,
+                workflow_name=run.workflow_name,
+                job_status=run.job_status,
+                status=run.status,
+                error_code=run.error_code,
+                started_at=run.started_at,
+                finished_at=run.finished_at,
+                delivered_at=run.delivered_at,
+            )
+            for run in timeline.runs
         ],
     )
 
