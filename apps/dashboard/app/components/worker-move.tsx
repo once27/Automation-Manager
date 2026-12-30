@@ -85,7 +85,7 @@ export function WorkerMove({
           {moved && now ? (
             <Button onClick={() => choose(now)}>Look at it again</Button>
           ) : (
-            <Button type="submit" aria-disabled={sending}>
+            <Button kind="main" type="submit" aria-disabled={sending}>
               {sending ? "Being sent" : takesOut(chosen.from, pool) ? "Take it out of this pool" : "Put it into this pool"}
             </Button>
           )}

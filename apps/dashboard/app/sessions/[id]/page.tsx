@@ -5,18 +5,32 @@ import { cache } from "react";
 import { Actions } from "../../components/actions";
 import { DataTable } from "../../components/data-table";
 import { ProblemPanel } from "../../components/problem";
+import { SessionLife } from "../../components/session-life";
+import { StateWord } from "../../components/state-word";
+import { Tile } from "../../components/tile";
 import { Time } from "../../components/time";
-import { Badge } from "../../components/ui/badge";
-import { Card } from "../../components/ui/card";
 import { Value } from "../../components/value";
 import { apiGet, type ApiResult } from "../../lib/api";
-import { WHAT_IT_IS, hasEnded, runOutcome, sessionOffers, sessionState, stateExplained, timeSpan } from "../../lib/browser-sessions";
+import {
+  WHAT_IT_IS,
+  hasEnded,
+  runMark,
+  runOutcome,
+  runsSay,
+  sessionAnswer,
+  sessionOffers,
+  sessionState,
+  stateExplained,
+  timeSpan,
+  type RunMark,
+} from "../../lib/browser-sessions";
 import { currentTimeMs, formatUtc, isUuid, label, shortId } from "../../lib/format";
 import { parseBrowserSession, parseSessionRunPage, parseWorkerPage } from "../../lib/guards";
 import { reader } from "../../lib/session";
 import type { BrowserSessionRow, Page, SessionRun } from "../../lib/types";
 
 const RUNS = 100;
+const STRIP = 40;
 const WORKERS = 1000;
 
 // The title and the page read the same record; `cache` makes that one request per view.
@@ -43,21 +57,30 @@ export default async function SessionPage({ params }: PageProps<"/sessions/[id]"
   const login = mode.kind === "oidc";
   const may = person !== null && person.scopes.includes("session:write");
   const names = new Map((workers.ok ? workers.data.items : []).map((worker) => [worker.id, worker.name]));
+  const now = currentTimeMs();
   // One tree for every case, with the buttons at the same place: otherwise React would forget an open question, or
   // the answer to the last one, just when the session or the person cannot be read.
   return (
     <>
-      <p className="eyebrow crumbs">
+      <p className="crumbs entry-crumbs">
         <Link href="/sessions">Sessions</Link> / {shortId(id)}
       </p>
-      <h1>{row ? label(row.name, id) : `Session ${id}`}</h1>
-      <p className="muted max-w-prose">{WHAT_IT_IS}</p>
-      {row ? <State row={row} /> : null}
-      {login ? <Actions key={id} offers={row === null || person === null ? null : may ? sessionOffers(row) : []} /> : null}
-      <Note role={person?.role ?? null} may={may} mode={mode.kind} />
-      <div className="stack">
-        {found.ok ? <Facts row={found.data} /> : <ProblemPanel problem={found.problem} />}
-        <History runs={runs} names={names} />
+      <section className={row?.status === "needs_reset" ? "pane entry-hero session-broken" : "pane entry-hero"}>
+        <Tile name={row?.workflows?.[0] ?? null} size="large" />
+        <div className="entry-main">
+          <h1>{row ? label(row.name, id) : `Session ${id}`}</h1>
+          {row ? <State row={row} /> : null}
+          {login ? <Actions key={id} offers={row === null || person === null ? null : may ? sessionOffers(row) : []} /> : null}
+          <Note role={person?.role ?? null} may={may} mode={mode.kind} />
+        </div>
+        {row ? <SessionLife row={row} now={now} /> : null}
+      </section>
+      <div className="split">
+        <History runs={runs} names={names} now={now} />
+        <aside>
+          {found.ok ? <Facts row={found.data} now={now} /> : <ProblemPanel problem={found.problem} />}
+          <p className="note entry-what">{WHAT_IT_IS}</p>
+        </aside>
       </div>
     </>
   );
@@ -81,12 +104,15 @@ function State({ row }: Readonly<{ row: BrowserSessionRow }>) {
   const failed = formatUtc(row.restore_failed_at);
   return (
     <>
-      <p>
-        <Badge tone={state.tone} data-testid="session-state">
+      <p className="entry-state">
+        <StateWord tone={state.tone} testid="session-state">
           {state.word}
-        </Badge>
+        </StateWord>
       </p>
-      <p className={row.status === "needs_reset" ? "warn max-w-prose" : "max-w-prose"} data-testid="session-explained">
+      <p className="entry-answer" data-testid="session-answer">
+        {sessionAnswer(row.status)}
+      </p>
+      <p className="entry-why" data-testid="session-explained">
         {stateExplained(row) + (row.status === "needs_reset" && failed ? ` This happened at ${failed}.` : "")}
       </p>
       {row.current_job_id === null || !isUuid(row.current_job_id) ? null : (
@@ -114,12 +140,11 @@ function placing({ worker_pool: pool, regions }: BrowserSessionRow): string {
   return `${where}, ${regions === null || regions.length === 0 ? "any region" : `region ${regions.join(" or ")}`}`;
 }
 
-function Facts({ row }: Readonly<{ row: BrowserSessionRow }>) {
-  const now = currentTimeMs();
+function Facts({ row, now }: Readonly<{ row: BrowserSessionRow; now: number }>) {
   return (
-    <Card>
-      <h2 className="mb-3">About this session</h2>
-      <dl className="facts">
+    <>
+      <h2 className="entry-title">About this session</h2>
+      <dl className="entry-facts">
         <div>
           <dt>Websites whose login is kept</dt>
           <dd>
@@ -134,9 +159,7 @@ function Facts({ row }: Readonly<{ row: BrowserSessionRow }>) {
         </div>
         <div>
           <dt>Where its jobs run</dt>
-          <dd data-testid="session-placing">
-            {placing(row)}
-          </dd>
+          <dd data-testid="session-placing">{placing(row)}</dd>
         </div>
         <div>
           <dt>Saved state</dt>
@@ -184,25 +207,48 @@ function Facts({ row }: Readonly<{ row: BrowserSessionRow }>) {
           </dd>
         </div>
       </dl>
-    </Card>
+    </>
   );
 }
 
-function History({ runs, names }: Readonly<{ runs: ApiResult<Page<SessionRun>>; names: Map<string, string | null> }>) {
-  if (!runs.ok) return <ProblemPanel problem={runs.problem} />;
-  const { items } = runs.data;
-  const now = currentTimeMs();
-  if (items.length === 0) {
+const MARKS: Record<RunMark, string> = {
+  kept: "run-kept",
+  now: "run-now",
+  lost: "run-lost",
+  bad: "run-bad",
+  other: "run-other",
+};
+
+function History({ runs, names, now }: Readonly<{ runs: ApiResult<Page<SessionRun>>; names: Map<string, string | null>; now: number }>) {
+  if (!runs.ok) {
     return (
-      <Card>
-        <h2>History</h2>
-        <p data-testid="no-runs">No job has used it yet. Runs of jobs that have since been deleted are not listed.</p>
-      </Card>
+      <div className="pane">
+        <ProblemPanel problem={runs.problem} />
+      </div>
     );
   }
+  const { items } = runs.data;
+  if (items.length === 0) {
+    return (
+      <div className="pane">
+        <h2 className="entry-title">Its runs</h2>
+        <p data-testid="no-runs">No job has used it yet. Runs of jobs that have since been deleted are not listed.</p>
+      </div>
+    );
+  }
+  const strip = items.slice(0, STRIP);
   return (
-    <>
-      <DataTable caption="History: the runs that had this session, newest first" columns={["Job", "Worker", "From", "Until", "Started with", "What happened"]}>
+    <div className="pane entry-table">
+      <h2 className="entry-title">{strip.length === 1 ? "Its last run" : `Its last ${strip.length} runs`}</h2>
+      <div className="session-strip" aria-hidden="true">
+        {strip.toReversed().map((run) => (
+          <i key={`${run.job_id} ${run.created_at}`} className={MARKS[runMark(run)]} title={runOutcome(run)} />
+        ))}
+      </div>
+      <p className="muted session-strip-say" data-testid="runs-say">
+        {runsSay(strip) ?? "The first run has it now."}
+      </p>
+      <DataTable caption="The runs that had this session, newest first" columns={["Job", "Worker", "From", "Until", "Started with", "What happened"]}>
         {items.map((run) => (
           <tr key={`${run.job_id} ${run.created_at}`}>
             <td>{isUuid(run.job_id) ? <Link href={`/jobs/${run.job_id}`}>{shortId(run.job_id)}</Link> : <Value value={null} />}</td>
@@ -219,7 +265,7 @@ function History({ runs, names }: Readonly<{ runs: ApiResult<Page<SessionRun>>; 
             <td>{run.released_at === null ? "still going" : <Time value={run.released_at} now={now} />}</td>
             <td>{run.base_version === null ? "no saved state" : `version ${run.base_version}`}</td>
             <td>
-              <div className="max-w-xs wrap-break-word" data-testid="run-outcome">
+              <div className="wrap-break-word" data-testid="run-outcome">
                 {runOutcome(run)}
               </div>
             </td>
@@ -227,6 +273,6 @@ function History({ runs, names }: Readonly<{ runs: ApiResult<Page<SessionRun>>; 
         ))}
       </DataTable>
       {items.length >= RUNS ? <p className="note">{`Only the newest ${RUNS} runs are shown.`}</p> : null}
-    </>
+    </div>
   );
 }

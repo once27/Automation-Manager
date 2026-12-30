@@ -11,8 +11,8 @@ export default function ErrorPage({ error, retry }: Readonly<{ error: unknown; r
       ? error.digest
       : undefined;
   return (
-    <>
-      <h1>Something went wrong</h1>
+    <div className="page">
+      <h1 className="mt-6">Something went wrong</h1>
       <section className="problem" role="alert">
         <p>This page could not be displayed. The rest of the dashboard still works.</p>
         {digest ? <p>Reference: {digest}</p> : null}
@@ -20,6 +20,6 @@ export default function ErrorPage({ error, retry }: Readonly<{ error: unknown; r
           Try again
         </button>
       </section>
-    </>
+    </div>
   );
 }

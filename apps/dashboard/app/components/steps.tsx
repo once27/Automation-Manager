@@ -1,11 +1,11 @@
 import { shortDuration } from "../lib/format";
 import type { Step, Story } from "../lib/story";
-import { Card } from "./ui/card";
 import { WorkerName, type WorkerNames } from "./worker-name";
 
 const MARKS: Record<Step["mark"], { sign: string; name: string; className: string }> = {
   done: { sign: "✓", name: "done", className: "ic" },
   failed: { sign: "✕", name: "failed", className: "ic x" },
+  late: { sign: "✕", name: "ran out of time", className: "ic l" },
   open: { sign: "…", name: "going on", className: "ic o" },
   none: { sign: "–", name: "did not happen or did not finish", className: "ic o" },
 };
@@ -14,7 +14,7 @@ const MARKS: Record<Step["mark"], { sign: string; name: string; className: strin
 export function Steps({ story, names, missing }: Readonly<{ story: Story; names: WorkerNames; missing: string }>) {
   const { steps, attemptNumber } = story;
   return (
-    <Card>
+    <section className="job-half">
       <div className="head">
         <h2>Step by step</h2>
         {attemptNumber !== null && attemptNumber > 1 ? <span className="muted">{`attempt ${attemptNumber}`}</span> : null}
@@ -43,7 +43,7 @@ export function Steps({ story, names, missing }: Readonly<{ story: Story; names:
                       </>
                     )}
                   </b>
-                  {step.note === undefined ? null : <span className="sub">{step.note}</span>}
+                  {step.note === undefined ? null : <span className="step-note">{step.note}</span>}
                 </span>
                 <span className="t">{step.seconds === null ? null : shortDuration(step.seconds)}</span>
               </li>
@@ -51,6 +51,6 @@ export function Steps({ story, names, missing }: Readonly<{ story: Story; names:
           })}
         </ol>
       )}
-    </Card>
+    </section>
   );
 }

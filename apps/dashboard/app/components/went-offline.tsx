@@ -1,8 +1,5 @@
 import Link from "next/link";
 import { NAMED_WORKERS } from "../lib/overview";
-import { Badge } from "./ui/badge";
-import { buttonVariants } from "./ui/button";
-import { Card } from "./ui/card";
 
 type GoneWorker = {
   id: string;
@@ -27,7 +24,7 @@ function detail({ status, seen, active_jobs: active }: GoneWorker): string {
 export function WentOffline({ workers, capped }: Readonly<{ workers: GoneWorker[]; capped: boolean }>) {
   const left = workers.length - NAMED_WORKERS;
   return (
-    <Card>
+    <section className="ov-part">
       <div className="head">
         <h2>Went offline in the last 24 hours</h2>
         <span className="muted" data-testid="offline-count">
@@ -37,14 +34,13 @@ export function WentOffline({ workers, capped }: Readonly<{ workers: GoneWorker[
       <ul className="rows">
         {workers.slice(0, NAMED_WORKERS).map((worker) => (
           <li key={worker.id}>
-            <Badge>Offline</Badge>
             <div>
               <b data-testid="offline-worker">{worker.name}</b>
               <span className="sub" data-testid="offline-detail">
                 {detail(worker)}
               </span>
             </div>
-            <Link className={buttonVariants()} href={worker.href}>
+            <Link href={worker.href}>
               Open the worker
             </Link>
           </li>
@@ -61,6 +57,6 @@ export function WentOffline({ workers, capped }: Readonly<{ workers: GoneWorker[
         These workers are still offline. BrowserFleet does not know why: a worker may have been stopped on purpose. The time
         is that of its last heartbeat.
       </p>
-    </Card>
+    </section>
   );
 }

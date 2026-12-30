@@ -39,7 +39,6 @@ export function timeSpan(seconds: number | null): string | null {
   return `${count} ${unit}${count === 1 ? "" : "s"}`;
 }
 
-/** What the state means for jobs, and what can be done about it. */
 export function hasEnded(status: string | null): boolean {
   return status === "revoked" || status === "expired";
 }
@@ -52,6 +51,72 @@ export function nextEnd(row: BrowserSessionRow): { at: string | null; why: strin
     : { at: row.expires_at, why: "at the latest" };
 }
 
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
+
+function timeLeft(ms: number): string {
+  if (ms < 2 * MINUTE) return "Ends in a moment";
+  if (ms < 2 * HOUR) return `${Math.floor(ms / MINUTE)} minutes left`;
+  return ms < 2 * DAY ? `${Math.floor(ms / HOUR)} hours left` : `${Math.floor(ms / DAY)} days left`;
+}
+
+/**
+ * How far a session is from when it was made to the end that comes first, or null when it has ended or a date cannot be
+ * read. `soon`: the last tenth of its whole lifetime. The other end is put off by every run, so it warns of nothing.
+ */
+export function lifetime(row: BrowserSessionRow, now: number): { share: number; left: string; soon: boolean } | null {
+  const { at } = nextEnd(row);
+  const from = Date.parse(row.created_at ?? "");
+  const end = Date.parse(at ?? "");
+  if (hasEnded(row.status) || !(end > from)) return null;
+  const share = Math.min(1, Math.max(0, (now - from) / (end - from)));
+  return { share, left: timeLeft(end - now), soon: share >= 0.9 && at === row.expires_at };
+}
+
+/** Those that need somebody first, those that have ended last; otherwise as the API lists them, the oldest first. */
+export function orderSessions(rows: readonly BrowserSessionRow[]): BrowserSessionRow[] {
+  const rank = ({ status }: BrowserSessionRow) => (status === "needs_reset" ? 0 : hasEnded(status) ? 2 : 1);
+  return [...rows].sort((a, b) => rank(a) - rank(b));
+}
+
+/** One line under the list's title: what there is, and whether something has to be done. `count` can end in "+". */
+export function sessionsSay(rows: readonly BrowserSessionRow[], count: string): string {
+  const all = `${count} saved ${count === "1" ? "login" : "logins"}`;
+  const broken = rows.filter(({ status }) => status === "needs_reset");
+  if (broken.length === 0) return `${all}. A job can start already signed in.`;
+  const [{ name, id }] = broken;
+  return `${all}. ${broken.length === 1 ? `${name ?? id} has` : `${broken.length} of them have`} to be reset before a job can use ${broken.length === 1 ? "it" : "them"}.`;
+}
+
+/** Whether a job can use it now, as a headline. */
+export function sessionAnswer(status: string | null): string {
+  switch (status) {
+    case "available":
+      return "Jobs can use it";
+    case "in_use":
+      return "A job is using it now";
+    case "needs_reset":
+      return "No job can use it until it is reset";
+    case "revoked":
+    case "expired":
+      return "No job can use it again";
+    default:
+      return "It is not known whether a job can use it";
+  }
+}
+
+/** The websites without the usual https, and never more than fit: the session's own page has them all. */
+export function siteNames(origins: readonly string[]): string {
+  return firstOf(origins.map((origin) => origin.replace(/^https:\/\//, "")));
+}
+
+export function firstOf(names: readonly string[]): string {
+  const more = names.length - 3;
+  return names.slice(0, 3).join(", ") + (more > 0 ? ` and ${more} more` : "");
+}
+
+/** What the state means for jobs, and what can be done about it. */
 export function stateExplained(row: BrowserSessionRow): string {
   switch (row.status) {
     case "available":
@@ -103,6 +168,32 @@ export function runOutcome({ status, outcome, not_saved_reason: reason, saved_ve
     return `The run succeeded, but its state was not saved: ${NOT_SENT[reason]}.`;
   }
   return Object.hasOwn(OUTCOMES, outcome) ? OUTCOMES[outcome] : "It ended in a way this dashboard does not know.";
+}
+
+export type RunMark = "kept" | "now" | "lost" | "bad" | "other";
+const MARKS: Record<string, RunMark> = {
+  saved: "kept",
+  unchanged: "kept",
+  run_failed: "bad",
+  lost: "bad",
+  refused: "lost",
+  not_sent: "lost",
+};
+
+/** How one run looks in the strip: the login was kept, the run failed, or it went well but its login was not saved. */
+export function runMark({ status, outcome }: SessionRun): RunMark {
+  if (outcome === null) return status === "active" ? "now" : "other";
+  return Object.hasOwn(MARKS, outcome) ? MARKS[outcome] : "other";
+}
+
+/** The strip in words, or null when no run has ended. */
+export function runsSay(runs: readonly SessionRun[]): string | null {
+  const ended = runs.filter((run) => runMark(run) !== "now");
+  if (ended.length === 0) return null;
+  const kept = ended.filter((run) => runMark(run) === "kept").length;
+  if (ended.length === 1) return kept === 1 ? "After its only run so far the login was saved or had not changed." : "Its only run so far left no login behind.";
+  const of = kept === ended.length ? `each of the last ${ended.length} runs` : `${kept} of the last ${ended.length} runs`;
+  return `After ${of} the login was saved or had not changed.`;
 }
 
 const NOT_LOGGED_OUT = "It does not log you out at the website. Do that there too.";
@@ -166,6 +257,11 @@ export function sessionOffers(row: BrowserSessionRow): Offer[] {
       body: { action: "revoke" },
     },
   ];
+}
+
+/** The answer with the session it is about, because the list shows it above its rows. */
+export function aboutSession(name: string, answer: Answer): Answer {
+  return { ...answer, message: `About the session “${name}”: ${answer.message}` };
 }
 
 export type SessionChange = "reset" | "revoke";

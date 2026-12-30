@@ -10,7 +10,7 @@ export function Card({
   return (
     <Element
       data-slot="card"
-      className={cn("min-w-0 rounded-2xl border border-line bg-card p-5 shadow-card", className)}
+      className={cn("min-w-0 rounded-xl border border-line bg-card p-5", className)}
       {...props}
     />
   );

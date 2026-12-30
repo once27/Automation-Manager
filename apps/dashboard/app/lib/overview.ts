@@ -1,24 +1,45 @@
-// What the overview puts first: whether anything needs a look, and the newest failed jobs. Only types are imported,
+// What the overview puts first: whether anything needs somebody, and the newest failed jobs. Only types are imported,
 // so tests can load this file directly; whether a heartbeat is stale is decided by the caller.
-import type { EndedJobs } from "./types";
+import type { Trouble } from "./aside";
+import type { BrowserSessionRow, EndedJobs } from "./types";
 
-/** Failures need a look from this share of the jobs that ended in the last hour, and from this many. */
+/** Failures need somebody from this share of the jobs that ended in the last hour, and from this many. */
 export const FAILURE_SHARE = 0.1;
 export const FAILURE_MINIMUM = 3;
-/** The most workers named under "Needs a look"; the rest are counted. */
+/** The most workers named in a list of the overview; the rest are counted. */
 export const NAMED_WORKERS = 5;
 /** How many failed jobs the overview lists. */
 export const NEWEST_FAILURES = 5;
 
-export type Look = { kind: "worker" | "jobs"; what: string; detail: string | null; href: string; action: string };
+/** The entries of "Needs you" that are drawn at once, and the most that are drawn when all are asked for. */
+export const FIRST_LOOKS = 4;
+export const MOST_LOOKS = 40;
+
+export type Look = {
+  kind: "worker" | "jobs" | "failures" | "session";
+  /** `bad` (red): jobs fail or cannot run, or a worker reports an error. `warn` (amber): quiet, timed out, needs a reset. */
+  tone: "bad" | "warn";
+  what: string;
+  detail: string | null;
+  href: string;
+  action: string;
+  /** The worker it is about, to tie it to its row. */
+  worker: string | null;
+  trouble: Trouble;
+  /** When it is shown again after somebody has set it aside. */
+  back: string;
+};
 
 type SeenWorker = {
+  id: string;
   name: string;
   href: string;
   status: string | null;
   silent: boolean;
   /** "4 min ago", or null when the time of its last heartbeat cannot be read. */
   seen: string | null;
+  /** The same time in milliseconds. */
+  beat: number | null;
   active_jobs: number | null;
 };
 
@@ -30,34 +51,57 @@ export type LookInput = {
   waiting: number | null;
   /** Null when the API cannot count jobs. */
   lastHour: EndedJobs | null;
+  /** The browser sessions, or none when they cannot be read. */
+  sessions: ReadonlyArray<Pick<BrowserSessionRow, "id" | "name" | "status" | "restore_failed_at">>;
+  /** What tells this tenant from another one (`tenantMark` in aside.ts), or null when nothing does. */
+  tenant: string | null;
+  now: number;
+  /** "4 min ago" for a time that can be read. */
+  ago: (iso: string | null) => string | null;
 };
 
+const HOUR = 3_600_000;
 const finished = (ended: EndedJobs) => ended.succeeded + ended.failed + ended.timed_out;
 
-/** Everything that needs a look, workers first. */
-export function needsALook({ workers, online, waiting, lastHour }: LookInput): Look[] {
+const AT_THE_HOUR = "It comes back at the next full hour (UTC) if it is still so";
+const HOURLY = `${AT_THE_HOUR}.`;
+const HOURLY_OR_WORSE = `${AT_THE_HOUR}, or earlier when there are clearly more jobs: at least twice as many, and at least three more.`;
+
+/** Everything that needs somebody, the most serious first: red before amber. */
+export function needsALook({ workers, online, waiting, lastHour, sessions, tenant, now, ago }: LookInput): Look[] {
   const looks: Look[] = [];
-  for (const { name, href, status, silent, seen, active_jobs: active } of workers) {
+  // A trouble without a time of its own is another one in the next full hour.
+  const hour = Math.floor(now / HOUR);
+  if (online === false && waiting !== 0) {
+    looks.push({
+      kind: "jobs",
+      tone: "bad",
+      what: `${waiting === null ? "Jobs wait" : waiting === 1 ? "1 job waits" : `${waiting.toLocaleString("en-US")} jobs wait`}, and no worker is online`,
+      detail: null,
+      href: "/jobs?status=QUEUED",
+      action: "See waiting jobs",
+      worker: null,
+      trouble: { kind: "o", id: tenant ?? "", since: hour, size: waiting },
+      back: waiting === null ? HOURLY : HOURLY_OR_WORSE,
+    });
+  }
+  for (const { id, name, href, status, silent, seen, beat, active_jobs: active } of workers) {
     if (!silent && status !== "ERROR") continue;
     const heard = seen === null ? "the time of its last heartbeat cannot be read" : `last heard from ${seen}`;
     const holds = active !== null && active > 0 ? `; ${active} ${active === 1 ? "job is" : "jobs are"} still assigned to it` : "";
     looks.push({
       kind: "worker",
+      tone: silent ? "warn" : "bad",
       what: silent
         ? `${name} ${status === "DRAINING" ? "is draining and " : ""}has gone quiet`
         : `${name} reports an error`,
       detail: `${heard}${holds}`,
       href,
       action: "Open the worker",
-    });
-  }
-  if (online === false && waiting !== 0) {
-    looks.push({
-      kind: "jobs",
-      what: `${waiting === null ? "Jobs wait" : waiting === 1 ? "1 job waits" : `${waiting.toLocaleString("en-US")} jobs wait`}, and no worker is online`,
-      detail: null,
-      href: "/jobs?status=QUEUED",
-      action: "See waiting jobs",
+      worker: id,
+      // A quiet worker keeps its last heartbeat until it is back; one with an error goes on sending them.
+      trouble: silent ? { kind: "w", id, since: beat, size: null } : { kind: "e", id, since: hour, size: null },
+      back: silent ? "It comes back when the worker goes quiet once more." : HOURLY,
     });
   }
   if (lastHour !== null) {
@@ -65,22 +109,97 @@ export function needsALook({ workers, online, waiting, lastHour }: LookInput): L
     const all = finished(lastHour);
     if (bad >= FAILURE_MINIMUM && bad / all >= FAILURE_SHARE) {
       looks.push({
-        kind: "jobs",
+        kind: "failures",
+        tone: lastHour.failed > 0 ? "bad" : "warn",
         what: `${bad.toLocaleString("en-US")} jobs failed or timed out in the last hour`,
         detail: `of ${all.toLocaleString("en-US")} that ended, cancelled ones not counted`,
         ...(lastHour.failed > 0
           ? { href: "/jobs?status=FAILED", action: "See failed jobs" }
           : { href: "/jobs?status=TIMED_OUT", action: "See timed out jobs" }),
+        worker: null,
+        // Time-outs that were set aside must not hide jobs that failed since.
+        trouble: { kind: lastHour.failed > 0 ? "f" : "t", id: tenant ?? "", since: hour, size: bad },
+        back: HOURLY_OR_WORSE,
       });
     }
   }
-  return looks;
+  for (const { id, name, status, restore_failed_at: failed } of sessions) {
+    if (status !== "needs_reset") continue;
+    const when = ago(failed);
+    const since = failed === null ? Number.NaN : Date.parse(failed);
+    looks.push({
+      kind: "session",
+      tone: "warn",
+      what: `The saved login ${name?.trim() || id} needs a reset`,
+      detail: `a run could not open it${when === null ? "" : ` ${when}`}; until it is reset, jobs that name it are refused`,
+      href: `/sessions/${encodeURIComponent(id)}`,
+      action: "Open the session",
+      worker: null,
+      trouble: { kind: "s", id, since: Number.isNaN(since) ? hour : since, size: null },
+      back: Number.isNaN(since) ? HOURLY : "It comes back when a run cannot open the login once more.",
+    });
+  }
+  const rank = ({ tone }: Look) => (tone === "bad" ? 0 : 1);
+  return looks.sort((a, b) => rank(a) - rank(b));
 }
 
-/** The page's heading. `sure` is false when something could not be checked: then nothing is ruled out. */
-export function headline(count: number, sure: boolean): string {
-  if (count === 0) return sure ? "Nothing needs a look" : "Overview";
-  return `${sure ? "" : "At least "}${count} ${count === 1 ? "thing needs" : "things need"} a look`;
+/**
+ * The same entries, such that no kind of trouble is missing from the first ones because another kind fills them. Those
+ * keep their order among themselves, and so do the rest.
+ */
+export function inFront(looks: ReadonlyArray<Look>, size = FIRST_LOOKS): Look[] {
+  const kinds = new Set<string>();
+  const firstOfKind = looks.filter(({ trouble: { kind } }) => !kinds.has(kind) && kinds.add(kind));
+  const front = new Set([...new Set([...firstOfKind, ...looks])].slice(0, size));
+  return [...looks.filter((look) => front.has(look)), ...looks.filter((look) => !front.has(look))];
+}
+
+const PLACES: Record<Look["kind"], { href: string; one: string; many: string }> = {
+  worker: { href: "/workers", one: "worker", many: "workers" },
+  session: { href: "/sessions", one: "saved login", many: "saved logins" },
+  jobs: { href: "/jobs", one: "thing about jobs", many: "things about jobs" },
+  failures: { href: "/jobs", one: "thing about jobs", many: "things about jobs" },
+};
+
+/** What is left out even when all are asked for: how many of what, and the page that has them. */
+export function leftOut(looks: ReadonlyArray<Look>): Array<{ href: string; text: string }> {
+  const counts = new Map<string, number>();
+  for (const { kind } of looks) counts.set(PLACES[kind].href, (counts.get(PLACES[kind].href) ?? 0) + 1);
+  return [...counts].map(([href, count]) => {
+    const { one, many } = Object.values(PLACES).find((place) => place.href === href)!;
+    return { href, text: `${count.toLocaleString("en-US")} more ${count === 1 ? one : many}` };
+  });
+}
+
+/**
+ * The page's heading. `sure` is false when something could not be checked: then nothing is ruled out. `aside` is how
+ * many entries somebody has set aside: they still need somebody, so "nothing" is never said while there is one.
+ */
+export function headline(count: number, sure: boolean, aside = 0): string {
+  if (count === 0 && aside > 0) return aside === 1 ? "1 thing is set aside" : `${aside} things are set aside`;
+  if (count === 0) return sure ? "Nothing needs you" : "Overview";
+  return `${sure ? "" : "At least "}${count} ${aside > 0 ? "other " : ""}${count === 1 ? "thing needs" : "things need"} you`;
+}
+
+/** What stands over the timeline when no run is in it, or null when there is one. `runs` is null when it is not known. */
+export function nothingRan({ workers, rows, runs, hours }: { workers: number; rows: number; runs: number | null; hours: number }): string | null {
+  if (runs === null) return null;
+  if (runs === 0) {
+    return workers === 0 ? "No worker, so no run. Runs are drawn here." : `No job ran in the last ${hours === 1 ? "hour" : `${hours} hours`}.`;
+  }
+  return rows === 0 ? "The runs of this time cannot be drawn here." : null;
+}
+
+/** Which counts of ended jobs are shown. */
+export type Window = "1h" | "24h";
+export function parseWindow(value: string | string[] | undefined): Window {
+  return value === "24h" ? "24h" : "1h";
+}
+
+/** The overview with these choices; what is the default is left out. */
+export function overviewPath({ ended = "1h", span = 1, all = false }: { ended?: Window; span?: number; all?: boolean }): string {
+  const query = [...(ended === "1h" ? [] : [`ended=${ended}`]), ...(span === 1 ? [] : [`span=${span}`]), ...(all ? ["needs=all"] : [])];
+  return query.length > 0 ? `/?${query.join("&")}` : "/";
 }
 
 /** The newest jobs of several lists by when they were submitted; one without a readable time comes last. */
@@ -106,7 +225,7 @@ type MaybeGone = {
 /**
  * The workers that went offline in the last 24 hours, the latest first. The API does not say when that was, so the last
  * heartbeat stands in for it; a worker that never sent one was never online. A worker that is drained and then stopped
- * keeps the status DRAINING, so it is known by its silence. One that is quiet but still has jobs needs a look instead.
+ * keeps the status DRAINING, so it is known by its silence. One that is quiet but still has jobs needs somebody instead.
  */
 export function wentOffline<T extends MaybeGone>(workers: ReadonlyArray<T>): T[] {
   return workers

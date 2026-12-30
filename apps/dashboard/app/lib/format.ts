@@ -121,7 +121,7 @@ const TONES: Record<StatusKind, Record<string, Tone>> = {
     SUCCEEDED: "success",
     FAILED: "danger",
     CANCELLED: "neutral",
-    TIMED_OUT: "danger",
+    TIMED_OUT: "warn",
   },
   worker: {
     REGISTERING: "neutral",

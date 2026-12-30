@@ -117,7 +117,7 @@ export function NewPool({ may }: Readonly<{ may: boolean }>) {
         {answer?.outcome === "done" && made !== null ? <Link href={`/pools/${made}`}>Open its page to put workers into it</Link> : null}
       </Outcome>
       <div className="answers">
-        <Button type="submit" aria-disabled={sending}>
+        <Button kind="main" type="submit" aria-disabled={sending}>
           {sending ? "Being sent" : "Make the pool"}
         </Button>
       </div>
@@ -188,7 +188,7 @@ export function ChangePool({ id, now, may }: Readonly<{ id: string; now: StoredP
       <Outcome answer={answer} />
       {conflict ? <StoredNow pool={conflict} /> : null}
       <div className="answers">
-        <Button type="submit" aria-disabled={sending}>
+        <Button kind="main" type="submit" aria-disabled={sending}>
           {sending ? "Being sent" : conflict ? "Save mine" : "Save"}
         </Button>
         <Button

@@ -200,6 +200,16 @@ describe("the pages and routes, with login", TIMEOUT, () => {
     }
   });
 
+  test("without a pool, only an administrator is told to make one here", async () => {
+    for (const [person, said] of [["cleo", /^Make the first one with “New pool”/], ["ada", /^An administrator can make one here\.$/]]) {
+      await open(person);
+      data().pools = [];
+      const { body } = await browser.get("/pools");
+      assert.match(testid(body, "first-pool"), said, person);
+      assert.equal(/href="\/pools\/new"/.test(body), person === "cleo", person);
+    }
+  });
+
   test("the forms keep their place, and their key, when nothing can be read", async () => {
     // The browser keeps what is typed as long as the element, its key and its place are the same. That is React's part.
     const forms = async () => {
@@ -227,7 +237,7 @@ describe("the pages and routes, with login", TIMEOUT, () => {
   test("the page of a pool lists its workers only, and one that is not there is not found", async () => {
     data().workers = [worker({ name: "inside", pool_id: POOL_ID.toUpperCase() }), worker({ id: MISSING_ID, name: "outside" })];
     const { body } = await browser.get(`/pools/${POOL_ID}`);
-    assert.deepEqual(testids(body, "pool-worker"), ["inside"]);
+    assert.deepEqual(testids(body, "worker-name"), ["inside"]);
     assert.match(body, /<optgroup label="In this pool"><option[^>]*>inside/);
     assert.match(body, /<optgroup label="In no pool"><option[^>]*>outside/);
     data().workers = [];

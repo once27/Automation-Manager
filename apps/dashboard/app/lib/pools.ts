@@ -31,6 +31,11 @@ export function poolUse(workers: ReadonlyArray<Pick<Worker, "pool_id" | "active_
   return { pools, outside };
 }
 
+/** Those that are in this pool. The API writes ids in lower case, but nothing here depends on it. */
+export function inPool<T>(all: readonly T[], pool: string, poolOf: (one: T) => string | null): T[] {
+  return all.filter((one) => poolOf(one)?.trim().toLowerCase() === pool.toLowerCase());
+}
+
 /** A count from a list that may be cut short: a trailing "+" says "at least this many". Unknown stays null. */
 export function atLeast(count: number | null, capped: boolean): string | null {
   if (count === null) return null;

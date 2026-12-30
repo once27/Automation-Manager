@@ -11,10 +11,11 @@ export function EventLog({ events, attempts }: Readonly<{ events: JobEvent[]; at
     <ol className={dated ? "events dated" : "events"}>
       {events.map((event) => {
         const attempt = event.attempt_id === null ? undefined : byId.get(event.attempt_id);
-        const failed = event.payload.to_status === "FAILED" || event.payload.to_status === "TIMED_OUT";
+        const late = event.payload.to_status === "TIMED_OUT";
+        const failed = late || event.payload.to_status === "FAILED";
         const utc = formatUtc(event.created_at);
         return (
-          <li key={event.id} className={failed ? "bad" : undefined}>
+          <li key={event.id} className={late ? "late" : failed ? "bad" : undefined}>
             {utc === null ? (
               <span className="mono muted">
                 <Value value={event.created_at} />

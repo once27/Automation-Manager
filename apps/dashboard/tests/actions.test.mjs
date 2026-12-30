@@ -382,7 +382,7 @@ test("with the shared key there is no button, and the route does not exist", TIM
   try {
     const { body } = await dashboard.get(`/workers/${WORKER_ID}`);
     assert.doesNotMatch(body, /data-action=|can look, not change/);
-    assert.match(visibleText(body), /Can it take a job now/);
+    assert.match(testid(body, "worker-answer"), /^It can take/);
     api.state.requests.length = 0;
     const { status } = await ask(dashboard.base, PATH, {
       method: "POST",

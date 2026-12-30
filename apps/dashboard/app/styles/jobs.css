@@ -1,0 +1,889 @@
+/* Jobs: the list, the report, the result and the log. */
+@layer components {
+  /* A state: a word with a dot */
+  .job-state {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .job-state::before {
+    content: "";
+    flex: none;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--control);
+  }
+  .job-quiet {
+    color: var(--muted);
+  }
+  .job-going {
+    color: var(--info);
+  }
+  .job-going::before {
+    background: var(--accent);
+  }
+  .job-good::before {
+    background: var(--ok);
+  }
+  .job-late {
+    color: var(--warn);
+  }
+  .job-late::before {
+    background: var(--late);
+    box-shadow: inset 0 0 0 1px var(--late-edge);
+  }
+  .job-bad {
+    color: var(--bad);
+  }
+  .job-bad::before {
+    background: var(--bad);
+  }
+  .job-odd::before {
+    border: 2px solid var(--control);
+    background: transparent;
+  }
+
+  /* The list */
+  .jobs-family {
+    display: inline-flex;
+    gap: 10px;
+    font-weight: 550;
+  }
+  .jobs-count {
+    font-weight: 450;
+  }
+  .jobs-notice {
+    margin: 0;
+    padding: 0 24px 12px;
+  }
+  .jobs-main {
+    display: flex;
+    flex-direction: column;
+    border-top: 1px solid var(--line);
+  }
+  .jobs-main > .pane {
+    border-top: 0;
+  }
+  .jobs-table {
+    table-layout: fixed;
+    background: var(--card);
+  }
+  .jobs-table :is(th, td) {
+    padding: 7px 12px;
+    vertical-align: middle;
+  }
+  .jobs-table :is(th, td):first-child {
+    width: 23%;
+    padding-left: 24px;
+  }
+  .jobs-table :is(th, td):nth-child(3) {
+    width: 19%;
+  }
+  .jobs-table :is(th, td):nth-child(4) {
+    width: 17%;
+    text-align: right;
+  }
+  .jobs-table :is(th, td):nth-child(5) {
+    width: 13%;
+    padding-right: 24px;
+    text-align: right;
+  }
+  .jobs-table th {
+    position: static;
+    background: var(--bg);
+  }
+  .jobs-table .jobs-group th {
+    padding: 13px 24px 8px;
+    color: var(--fg);
+    font-size: 14px;
+    font-weight: 650;
+  }
+  .jobs-table .jobs-group span {
+    margin-left: 6px;
+    color: var(--muted);
+    font-weight: 450;
+  }
+  .jobs-key {
+    display: inline-block;
+    width: 16px;
+    height: 9px;
+    margin: 0 2px;
+    border-radius: 2px;
+  }
+  .jobs-key.wait,
+  .jobs-bar .wait {
+    border: 1px solid var(--control);
+  }
+  .jobs-key.run {
+    background: var(--done);
+    box-shadow: inset 0 0 0 1px var(--done-edge);
+  }
+  .jobs-scale {
+    display: block;
+    font-weight: 450;
+  }
+  .jobs-row {
+    position: relative;
+  }
+  .jobs-row td {
+    height: 52px;
+  }
+  .jobs-table tbody:last-child > tr:last-child > td {
+    border-bottom: 1px solid var(--line);
+  }
+  .jobs-table .jobs-row.on > td {
+    background: var(--selected);
+  }
+  .jobs-name {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+  }
+  .jobs-name > div {
+    min-width: 0;
+  }
+  .jobs-name a {
+    display: block;
+    overflow: hidden;
+    color: var(--fg);
+    font-weight: 600;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  /* The link covers its row. */
+  .jobs-name a::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+  }
+  .jobs-name a:focus-visible {
+    outline: none;
+  }
+  .jobs-name a:focus-visible::after {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }
+  .jobs-name .jobs-open {
+    display: none;
+  }
+  .jobs-sub,
+  .jobs-why {
+    display: block;
+    overflow: hidden;
+    color: var(--muted);
+    font-size: 12.5px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .jobs-why {
+    display: -webkit-box;
+    margin-left: 16px;
+    font-size: 13px;
+    line-height: 1.35;
+    white-space: normal;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+  }
+  .jobs-ran {
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .jobs-ran .jobs-sub {
+    font-weight: 450;
+  }
+  .jobs-when {
+    color: var(--muted);
+  }
+  .jobs-bar {
+    position: relative;
+    display: flex;
+    height: 12px;
+  }
+  .jobs-bar i {
+    min-width: 3px;
+    height: 12px;
+  }
+  .jobs-bar .wait {
+    border-right: 0;
+    border-radius: 3px 0 0 3px;
+  }
+  .jobs-bar .wait:last-child {
+    border-right: 1px solid var(--control);
+    border-radius: 3px;
+  }
+  .jobs-bar .run {
+    border-radius: 0 3px 3px 0;
+    background: var(--control);
+  }
+  /* These two fills are pale beside the page: the edge draws the bar. */
+  .jobs-bar .run.good {
+    background: var(--done);
+    box-shadow: inset 0 0 0 1px var(--done-edge);
+  }
+  .jobs-bar .run.late {
+    background: var(--late);
+    box-shadow: inset 0 0 0 1px var(--late-edge);
+  }
+  .jobs-bar .run.going {
+    background: var(--accent);
+  }
+  .jobs-bar .run.bad {
+    background: var(--danger);
+  }
+  /* Longer than the scale: a break in the part for waiting. */
+  .jobs-bar.cut::before {
+    content: "";
+    position: absolute;
+    top: -2px;
+    bottom: -2px;
+    left: 12px;
+    width: 6px;
+    border: solid var(--control);
+    border-width: 0 1px;
+    background: var(--card);
+    transform: skewX(-18deg);
+  }
+  .jobs-foot {
+    padding: 14px 24px 24px;
+  }
+  .jobs-foot .note {
+    max-width: 100ch;
+  }
+  .split > .jobs-pane {
+    flex: 1 1 470px;
+    padding: 0;
+  }
+  .jobs-stay {
+    position: sticky;
+    top: 57px;
+    max-height: calc(100vh / var(--z) - 57px);
+    overflow-y: auto;
+  }
+  .jobs-picture:empty {
+    display: none;
+  }
+  .jobs-picture {
+    padding: 28px 32px;
+    background: var(--floor);
+  }
+  .jobs-about {
+    padding: 22px 32px 28px;
+  }
+  .jobs-told {
+    margin: 9px 0;
+    font-size: 25px;
+    font-weight: 650;
+    font-stretch: 112%;
+    line-height: 1.15;
+    letter-spacing: -0.022em;
+    overflow-wrap: anywhere;
+  }
+
+  /* The report: what the browser showed at the left, what happened at the right */
+  .job-halves {
+    display: flex;
+    flex-wrap: wrap;
+  }
+  .job-said {
+    flex: 1 1 440px;
+    min-width: 0;
+    padding: 26px 36px 28px;
+    border-left: 1px solid var(--line);
+    background: var(--card);
+  }
+  .job-said h2 {
+    margin: 22px 0 7px;
+  }
+  .job-said .question h2 {
+    margin: 0;
+  }
+  .job-picture {
+    order: -1;
+    flex: 1.45 1 620px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 26px;
+    min-width: 0;
+    min-height: 300px;
+    padding: 22px 32px 26px;
+    background: var(--floor);
+  }
+  .job-flow {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin: 14px 0 20px;
+    font-size: 15px;
+    font-weight: 600;
+  }
+  .job-flow-name {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .job-flow a {
+    color: var(--fg);
+  }
+  .job-now {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 2px 12px;
+    margin: 0;
+  }
+  .job-told {
+    margin: 8px 0 14px;
+    font-size: 36px;
+    line-height: 1.08;
+    text-wrap: balance;
+  }
+  .lead {
+    max-width: 58ch;
+    margin: 0 0 8px;
+    font-size: 16px;
+    line-height: 1.5;
+  }
+  .jobs-about .lead {
+    color: var(--muted);
+    font-size: 15px;
+  }
+  /* The accent colour would make a sentence look like a list of links. The line under a link stays. */
+  .lead a {
+    color: var(--fg);
+  }
+  .try {
+    max-width: 60ch;
+    color: var(--muted);
+    font-size: 15px;
+  }
+  .try li {
+    margin-bottom: 6px;
+  }
+  .quote {
+    margin-top: 14px;
+    padding: 9px 12px;
+    border-radius: 8px;
+    background: var(--soft);
+    font-size: 12.5px;
+    overflow-wrap: anywhere;
+  }
+  .quote code {
+    padding: 0;
+  }
+  .job-do {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    gap: 8px;
+    margin: 18px 0 22px;
+  }
+  .job-do:empty {
+    display: none;
+  }
+  .job-do .actions {
+    margin: 0;
+  }
+  .job-do .actions:has(.question, .outcome) {
+    flex-basis: 100%;
+  }
+  .job-do .note {
+    flex-basis: 100%;
+    margin: 0;
+  }
+  .job-facts {
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    margin-bottom: 16px;
+    padding-top: 18px;
+    border-top: 1px solid var(--line);
+  }
+  .job-facts .sub {
+    font-weight: 450;
+    white-space: normal;
+  }
+  .job-id {
+    grid-column: 1 / -1;
+  }
+
+  /* The picture. Its frame has the shape of a browser window; a longer page is shown whole inside it. */
+  .shot {
+    display: block;
+    width: 100%;
+    max-width: calc((100vh / var(--z) - 230px) * 1.6);
+    min-width: min(100%, 420px);
+    aspect-ratio: 16 / 10;
+    margin: 0 auto;
+    border-radius: 11px;
+    background: var(--free);
+    object-fit: contain;
+    box-shadow: var(--shadow);
+  }
+  .shot-box {
+    width: 100%;
+  }
+  .shot-text {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 4px 14px;
+    width: 100%;
+    max-width: calc((100vh / var(--z) - 230px) * 1.6);
+    margin: 12px auto 0;
+    color: var(--muted);
+  }
+  .shots {
+    width: 100%;
+    text-align: center;
+  }
+  .shots > summary {
+    display: inline-block;
+    padding: 6px 14px;
+    border-radius: 8px;
+    background: var(--card);
+    font-weight: 600;
+  }
+  .shots[open] > summary {
+    margin-bottom: 14px;
+  }
+  .job-plate {
+    max-width: 52ch;
+    color: var(--muted);
+    font-size: 15px;
+    text-align: center;
+  }
+  .job-plate b {
+    color: var(--fg);
+    font-size: 19px;
+    font-weight: 650;
+  }
+  .job-plate p {
+    margin: 4px 0 0;
+  }
+  /* An empty window in place of a picture. */
+  .job-picture > .job-plate:only-child {
+    display: grid;
+    align-content: center;
+    width: min(100%, 760px);
+    max-width: none;
+    aspect-ratio: 16 / 8;
+    padding: 24px max(24px, 12%);
+    border: 1px dashed var(--control);
+    border-radius: 11px;
+  }
+  .job-result {
+    text-align: center;
+  }
+  .job-result h2 {
+    font-size: 25px;
+    font-stretch: 112%;
+    letter-spacing: -0.022em;
+  }
+  .job-result p {
+    margin: 6px 0 16px;
+    font-size: 15px;
+  }
+
+  /* The job from start to end */
+  .strip {
+    display: flex;
+    height: 62px;
+    overflow: hidden;
+    border-radius: 9px;
+    background: var(--floor);
+  }
+  .seg {
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 4px;
+    overflow: hidden;
+    font-size: 13px;
+    font-weight: 600;
+  }
+  .seg > span {
+    overflow: hidden;
+    padding: 3px 9px;
+    border-radius: 5px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .seg + .seg {
+    border-left: 1px solid var(--card);
+  }
+  .seg.wait {
+    background: repeating-linear-gradient(-45deg, transparent 0 7px, var(--hatch) 7px 8px);
+  }
+  .seg.wait > span {
+    background: var(--floor);
+  }
+  .seg.handoff {
+    background: var(--soft);
+    color: var(--muted);
+  }
+  .seg.lost {
+    border: 1px dashed var(--control);
+    color: var(--muted);
+  }
+  .seg.run {
+    background: var(--done);
+    box-shadow: inset 0 0 0 1px var(--done-edge);
+    color: var(--done-fg);
+  }
+  .seg.run.open {
+    background: var(--accent);
+    box-shadow: none;
+    color: var(--on-accent);
+  }
+  .seg::after {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: 6px;
+  }
+  .seg.end-good::after {
+    content: "";
+    background: var(--ok);
+  }
+  .seg.end-bad::after {
+    content: "";
+    background: var(--danger);
+  }
+  .seg.end-late::after {
+    content: "";
+    background: var(--late);
+    box-shadow: inset 0 0 0 1px var(--late-edge);
+  }
+  .seg.end-stopped::after {
+    content: "";
+    background: var(--control);
+  }
+  .axis {
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+    margin-top: 6px;
+    color: var(--muted);
+    font-size: 12.5px;
+  }
+
+  .job-wide {
+    padding-inline: 32px;
+  }
+
+  /* Step by step, and tries and files */
+  .job-more {
+    display: flex;
+    flex-wrap: wrap;
+    border-top: 1px solid var(--line);
+  }
+  .job-half {
+    flex: 1.45 1 620px;
+    min-width: 0;
+    padding: 18px 32px 30px;
+  }
+  .job-half + .job-half {
+    flex: 1 1 440px;
+    padding: 18px 36px 30px;
+    border-left: 1px solid var(--line);
+  }
+  .job-half .head {
+    margin-bottom: 4px;
+  }
+  .job-half h2 {
+    font-size: 17px;
+  }
+  .steps li {
+    display: grid;
+    grid-template-columns: 26px minmax(0, 1fr) auto;
+    gap: 8px;
+    padding: 10px 0;
+    border-bottom: 1px solid var(--line);
+    overflow-wrap: anywhere;
+  }
+  .steps .t {
+    color: var(--muted);
+  }
+  .step-note {
+    display: block;
+    color: var(--muted);
+    font-size: 13px;
+  }
+  .ic {
+    display: grid;
+    place-items: center;
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    background: var(--ok-bg);
+    color: var(--ok);
+    font-size: 12px;
+    font-weight: 700;
+  }
+  .ic.x {
+    background: var(--bad-bg);
+    color: var(--bad);
+  }
+  .ic.l {
+    background: var(--warn-bg);
+    color: var(--warn);
+  }
+  .ic.o {
+    background: var(--soft);
+    color: var(--muted);
+  }
+  .file {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 16px;
+    padding: 11px 0;
+    border-bottom: 1px solid var(--line);
+  }
+  .file > div {
+    flex: 1;
+    min-width: 12rem;
+  }
+  .job-raw {
+    display: grid;
+    gap: 30px;
+    margin-top: 22px;
+  }
+  .job-raw > * {
+    min-width: 0;
+  }
+  .job-raw section > h2 {
+    margin-bottom: 12px;
+  }
+
+  /* Event log */
+  .events > li {
+    display: grid;
+    grid-template-columns: 74px 18px minmax(0, 1fr);
+    gap: 8px;
+    min-height: 46px;
+  }
+  .events.dated > li {
+    grid-template-columns: 148px 18px minmax(0, 1fr);
+  }
+  .events time {
+    color: var(--muted);
+    font-family: var(--font-mono);
+    font-size: 12px;
+    line-height: 1.8;
+  }
+  .node {
+    position: relative;
+  }
+  .node::before {
+    content: "";
+    position: absolute;
+    top: 6px;
+    left: 4px;
+    width: 10px;
+    height: 10px;
+    border: 2px solid var(--accent);
+    border-radius: 50%;
+    background: var(--card);
+  }
+  .node::after {
+    content: "";
+    position: absolute;
+    top: 18px;
+    bottom: -4px;
+    left: 8px;
+    width: 2px;
+    background: var(--line);
+  }
+  .events > li:last-child .node::after {
+    display: none;
+  }
+  .events > li.bad .node::before {
+    border-color: var(--bad);
+    background: var(--bad);
+  }
+  .events > li.bad b {
+    color: var(--bad);
+  }
+  .events > li.late .node::before {
+    border-color: var(--late-edge);
+    background: var(--late);
+  }
+  .events > li.late b {
+    color: var(--warn);
+  }
+  .events details {
+    margin: 2px 0 8px;
+  }
+  .events summary {
+    color: var(--muted);
+    font-size: 12px;
+  }
+  .events pre {
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: var(--soft);
+  }
+
+  /* The result and the log */
+  .job-values > div {
+    display: grid;
+    grid-template-columns: minmax(0, 260px) minmax(0, 110ch);
+    gap: 4px 28px;
+    padding: 13px 0;
+    border-bottom: 1px solid var(--line);
+  }
+  .job-values dt {
+    font-weight: 600;
+    overflow-wrap: anywhere;
+  }
+  .job-values dd > span {
+    white-space: pre-wrap;
+  }
+  .job-values .note {
+    display: block;
+  }
+  .job-words {
+    max-width: 78ch;
+  }
+  .log li {
+    display: grid;
+    grid-template-columns: 104px minmax(0, 130ch);
+    gap: 14px;
+    padding: 7px 0;
+    border-bottom: 1px solid var(--line);
+    overflow-wrap: anywhere;
+  }
+  .log li.bad b {
+    color: var(--bad);
+  }
+
+  /* No room beside the list: the job shown there goes away, and a row leads to its report. */
+  @media (max-width: 1100px) {
+    .split > .jobs-pane,
+    .jobs-name .jobs-pick {
+      display: none;
+    }
+    .jobs-name .jobs-open {
+      display: block;
+    }
+    .jobs-table .jobs-row.on > td {
+      background: transparent;
+    }
+    .job-picture {
+      order: 0;
+    }
+    .job-said,
+    .job-half + .job-half {
+      border-left: 0;
+    }
+    .job-half + .job-half {
+      padding: 18px 32px 30px;
+    }
+  }
+  @media (max-width: 760px) {
+    .jobs-table,
+    .jobs-table tbody {
+      display: block;
+    }
+    .jobs-table thead,
+    .jobs-table .jobs-bars {
+      display: none;
+    }
+    .jobs-table .jobs-group,
+    .jobs-table .jobs-group th {
+      display: block;
+      width: auto;
+      padding-inline: 14px;
+    }
+    .jobs-table .jobs-group {
+      padding: 0;
+    }
+    .jobs-table .jobs-row {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      padding: 9px 14px;
+      border-bottom: 1px solid var(--line);
+    }
+    .jobs-table .jobs-row > td {
+      width: auto;
+      height: auto;
+      padding: 0;
+      border: 0;
+    }
+    .jobs-table .jobs-row > td:nth-child(2) {
+      grid-row: 2;
+      padding: 5px 0 0 46px;
+    }
+    .jobs-table .jobs-when {
+      grid-area: 1 / 2;
+    }
+    .jobs-table .jobs-ran {
+      grid-area: 2 / 2;
+      padding-top: 5px;
+    }
+    .jobs-foot,
+    .jobs-notice {
+      padding-inline: 14px;
+    }
+    .job-said,
+    .job-picture,
+    .job-half,
+    .job-half + .job-half {
+      padding: 18px 14px 22px;
+    }
+    .job-wide {
+      padding-inline: 14px;
+    }
+    .job-picture {
+      min-height: 0;
+    }
+    .job-told {
+      font-size: 27px;
+    }
+    .job-values > div {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .log li {
+      grid-template-columns: minmax(0, 1fr);
+      gap: 0;
+    }
+    .events > li,
+    .events.dated > li {
+      grid-template-columns: 18px minmax(0, 1fr);
+    }
+    .events time {
+      grid-column: 2;
+    }
+    .events .node {
+      grid-column: 1;
+      grid-row: 1 / span 2;
+    }
+  }
+}
+
+/* Backgrounds are dropped here. A run, how it ended and a state's dot keep a system colour. */
+@media (forced-colors: active) {
+  .job-state::before,
+  .jobs-bar .run,
+  .jobs-key.run,
+  .seg.run,
+  .seg[class*="end-"]::after {
+    forced-color-adjust: none;
+    background: CanvasText;
+    box-shadow: none;
+  }
+  .seg.run {
+    color: Canvas;
+  }
+  .seg {
+    border: 1px solid CanvasText;
+  }
+  .jobs-table .jobs-row.on .jobs-pick {
+    text-decoration: underline;
+  }
+}
