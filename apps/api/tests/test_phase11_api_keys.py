@@ -518,7 +518,8 @@ def test_errors_come_in_the_documented_order(world: World) -> None:
     refused(world, caller, "/api-keys", 403, "API_KEY_REPLACED", body)
     with world.factory.begin() as session:
         session.get_one(ApiKey, caller.id).revoked_at = datetime.now(UTC)
-    rotate(UNKNOWN, 401, "INVALID_API_KEY")
+    # Not ``rotate``: a revoked key that is presented leaves an entry of its own.
+    assert _post(world, caller, f"/{UNKNOWN}/rotate", late) == (401, "INVALID_API_KEY")
 
 
 # ---------------------------------------------------------------------------- rotation
@@ -584,9 +585,9 @@ def test_a_key_can_rotate_itself(world: World, overlap: int) -> None:
     path = f"/api-keys/{caller.id}/rotate"
     answer = call(world, caller, "POST", path, 201, json={"overlap_seconds": overlap})
     successor = issued(answer)
-    assert works(world, successor) and works(world, caller) is (overlap > 0)
-    [row] = world.rows()
+    [row] = world.rows()  # before the old key is tried: a refusal adds one
     assert (row.actor_api_key_id, row.target_id) == (caller.id, caller.id)
+    assert works(world, successor) and works(world, caller) is (overlap > 0)
 
 
 # -------------------------------------------------------------------------- revocation
@@ -629,7 +630,9 @@ def test_revoking_leaves_the_successor_and_created_keys(world: World) -> None:
     assert not works(world, admin)
     assert works(world, child) and works(world, successor)
     # How to find what a leaked key has made.
-    shown = world.cli("list-audit-log", "--actor-key", str(admin.id))
+    shown = world.cli(
+        "list-audit-log", "--actor-key", str(admin.id), "--action", "api_key.created"
+    )
     assert str(child.id) in shown and len(shown.splitlines()) == 1
 
 
@@ -783,8 +786,8 @@ def test_a_key_created_before_the_revoke_names_its_maker(world: World) -> None:
         session.commit()
     thread.join(15)
     assert answers == [(204, "")]
-    assert not works(world, caller) and works(world, Key(made.key.id, made.secret))
     rows = [(row.action, row.actor_api_key_id, row.target_id) for row in world.rows()]
+    assert not works(world, caller) and works(world, Key(made.key.id, made.secret))
     assert rows == [
         ("api_key.created", caller.id, made.key.id),
         ("api_key.revoked", admin.id, caller.id),

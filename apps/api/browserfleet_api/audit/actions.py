@@ -45,6 +45,7 @@ class Action(StrEnum):
     API_KEY_CREATED = "api_key.created"
     API_KEY_ROTATED = "api_key.rotated"
     API_KEY_REVOKED = "api_key.revoked"
+    API_KEY_REFUSED = "api_key.refused"
     WORKER_REGISTERED = "worker.registered"
     WORKER_ENABLED = "worker.enabled"
     WORKER_DISABLED = "worker.disabled"
@@ -217,6 +218,11 @@ SPECS: Mapping[Action, ActionSpec] = {
         TargetType.API_KEY, {"new_key_id": _id, "overlap_seconds": _number}
     ),
     Action.API_KEY_REVOKED: ActionSpec(TargetType.API_KEY, {}),
+    # A real key of the tenant that no longer works; at most one per key and hour.
+    Action.API_KEY_REFUSED: ActionSpec(
+        TargetType.API_KEY,
+        {"reason": _word("revoked", "expired", "tenant_inactive")},
+    ),
     Action.WORKER_REGISTERED: ActionSpec(
         TargetType.WORKER,
         {

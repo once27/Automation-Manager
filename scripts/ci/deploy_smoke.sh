@@ -113,6 +113,18 @@ wait_for() {
 }
 reach() { curl -sS --fail --max-time 10 "${tls[@]}" "$@"; }
 wait_for "the API through the proxy" reach "$api_url/health"
+reach "$api_url/ready" >/dev/null || fail "the API is not ready"
+
+step "the security headers, also on errors, each once"
+# The dashboard, the API (200 and 404) and storage (the proxy's own 404).
+for url in "$dashboard_url/jobs" "$api_url/health" "$api_url/docs" "https://$host:9443/minio/x" \
+  "https://$host:9443/"; do
+  curl -sS -D - -o /dev/null --max-time 10 "${tls[@]}" "$url" | tr -d '\r' >"$work/headers.txt"
+  for header in 'x-content-type-options: nosniff' 'strict-transport-security: max-age=86400'; do
+    [ "$(grep -ci "^${header%%:*}:" "$work/headers.txt")" = "1" ] &&
+      grep -qix "$header" "$work/headers.txt" || fail "$url: wrong ${header%%:*}"
+  done
+done
 
 step "a tenant, its keys, a workflow and a worker"
 admin() { compose run --rm --no-deps -T admin "$@" | tr -d '\r'; }

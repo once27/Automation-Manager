@@ -723,6 +723,8 @@ def test_every_action_has_a_case() -> None:
     cases |= {Action.TENANT_CREATED, Action.JOB_DELETED, *SESSION_SYSTEM_ACTIONS}
     # Its command takes no tenant: ``test_phase10_session_api.py``.
     cases |= {Action.SESSION_KEY_REWRAPPED}
+    # No change makes it: ``test_phase11_refused_keys.py``.
+    cases |= {Action.API_KEY_REFUSED}
     assert set(Action) == cases == set(SPECS)
 
 

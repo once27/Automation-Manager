@@ -6,6 +6,7 @@ somebody decides.
 """
 
 import hashlib
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -14,10 +15,12 @@ from uuid import UUID
 
 from fastapi import Depends, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from sqlalchemy import or_, select, update
+from sqlalchemy import func, or_, select, text, update
+from sqlalchemy.orm import Session, sessionmaker
 
-from browserfleet_api.audit.log import Actor
-from browserfleet_api.db.models import ApiKey, Tenant
+from browserfleet_api.audit.actions import Action, TargetType
+from browserfleet_api.audit.log import Actor, record
+from browserfleet_api.db.models import ApiKey, AuditLog, Tenant
 from browserfleet_api.errors import APIError
 from browserfleet_api.login.sessions import (
     LoginRuntime,
@@ -31,6 +34,12 @@ from browserfleet_api.structured_logs import as_uuid, bind_log_context
 _bearer_scheme = HTTPBearer(auto_error=False)
 # Bounds the writes a busy key causes; last_used_at is only this precise.
 _LAST_USED_RESOLUTION = timedelta(minutes=1)
+# Bounds what a refused key can add to the audit log, which is kept for ever.
+_REFUSED_KEY_WINDOW = timedelta(hours=1)
+# The first of the two integer keys of the advisory lock; see ``workflow_locks``.
+REFUSED_KEY_LOCK_NAMESPACE = 0x42465734
+
+logger = logging.getLogger(__name__)
 Credentials = Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer_scheme)]
 
 
@@ -170,18 +179,33 @@ def _key(request: Request, raw_key: str) -> APIKeyPrincipal:
         .where(
             ApiKey.key_prefix == raw_key[:16],
             ApiKey.secret_hash == key_hash,
-            ApiKey.revoked_at.is_(None),
-            or_(ApiKey.expires_at.is_(None), ApiKey.expires_at > now),
         )
     )
 
     with session_factory() as session:
         row = session.execute(statement).one_or_none()
 
-    if row is None or row[1] != "active":
+    if row is None:  # no tenant's key: the request log has it
         raise invalid_api_key()
 
-    api_key = row[0]
+    api_key, tenant_status = row
+    refused = (
+        "revoked"
+        if api_key.revoked_at is not None
+        else "expired"
+        if api_key.expires_at is not None and api_key.expires_at <= now
+        else "tenant_inactive"
+        if tenant_status != "active"
+        else None
+    )
+    if refused is not None:
+        _record_refused_key(
+            session_factory,
+            api_key,
+            refused,
+            as_uuid(getattr(request.state, "request_id", None)),
+        )
+        raise invalid_api_key()
     # For the log only. The row's ID says nothing about the key itself.
     bind_log_context(tenant_id=api_key.tenant_id, api_key_id=api_key.id)
     if (
@@ -207,6 +231,49 @@ def _key(request: Request, raw_key: str) -> APIKeyPrincipal:
         scopes=frozenset(api_key.scopes),
         request_id=as_uuid(getattr(request.state, "request_id", None)),
     )
+
+
+def _record_refused_key(
+    session_factory: sessionmaker[Session],
+    api_key: ApiKey,
+    reason: str,
+    request_id: UUID | None,
+) -> None:
+    """One audit entry per key and hour; the request log has every refusal (ADR-0013).
+
+    Never raises: the key is refused whether or not this can be written.
+    """
+    try:
+        with session_factory.begin() as session:
+            # Not waited for: whoever holds it is writing this hour's entry, and
+            # refused requests must not queue up for database connections.
+            if not session.scalar(
+                text("SELECT pg_try_advisory_xact_lock(:namespace, hashtext(:key))"),
+                {"namespace": REFUSED_KEY_LOCK_NAMESPACE, "key": str(api_key.id)},
+            ):
+                return
+            recent = session.scalar(
+                select(AuditLog.id)
+                .where(
+                    AuditLog.tenant_id == api_key.tenant_id,
+                    AuditLog.target_type == TargetType.API_KEY.value,
+                    AuditLog.target_id == api_key.id,
+                    AuditLog.action == Action.API_KEY_REFUSED.value,
+                    AuditLog.created_at > func.clock_timestamp() - _REFUSED_KEY_WINDOW,
+                )
+                .limit(1)
+            )
+            if recent is None:
+                record(
+                    session,
+                    Actor("api_key", api_key_id=api_key.id, request_id=request_id),
+                    tenant_id=api_key.tenant_id,
+                    action=Action.API_KEY_REFUSED,
+                    target_id=api_key.id,
+                    reason=reason,
+                )
+    except Exception:
+        logger.exception("could not record that an API key was refused")
 
 
 def _require_scope(principal: Principal, scope: str) -> None:

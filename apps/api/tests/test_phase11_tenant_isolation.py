@@ -281,6 +281,7 @@ CASES: dict[str, Case] = {
 # Routes that hold no tenant's data, and those with tests of their own.
 EXCEPTIONS = {
     "GET /health": "says only that the process answers",
+    "GET /ready": "says only whether the database answers",
     "GET /openapi.json": "the API's description",
     "GET /docs": "the API's description",
     "GET /docs/oauth2-redirect": "the API's description",
