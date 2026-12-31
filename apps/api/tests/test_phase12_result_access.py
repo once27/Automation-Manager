@@ -49,6 +49,8 @@ from test_phase11_tenant_isolation import _submission
 REVISION = "d8b2f5e0a794"
 SECRET = "zqinvoice"
 RESULT = {"items": [SECRET]}
+TYPED = "zqpassword"
+INPUT = {"url": "https://example.com/", "password": TYPED}
 # Of an API key that was made before ``result:read`` existed, with all it could have
 # that shows something of a job.
 OLD_SCOPES = ("workflow:read", "job:read", "job:write", "worker:read", "audit:read")
@@ -61,6 +63,7 @@ def ran(world: World, access: str | None, status: str = "SUCCEEDED") -> Run:
     with world.factory.begin() as session:
         job = session.get_one(Job, run.job_id)
         job.status, job.result_payload = status, RESULT
+        job.input_payload = INPUT
         session.get_one(JobAttempt, run.attempt_id).result_payload = RESULT
         session.get_one(Workflow, job.workflow_id).result_access = access
         session.add(
@@ -140,6 +143,34 @@ def test_a_restricted_result_needs_result_read(
         assert {name: attempt[name] for name in shown} == shown
 
 
+@pytest.mark.parametrize(
+    ("access", "behind_a_login", "without_the_right"),
+    [
+        (None, None, True),
+        ("job_readers", None, True),
+        ("restricted", None, False),
+        # As the result: a job with secrets is restricted whatever its version says.
+        ("job_readers", "secrets", False),
+    ],
+)
+def test_the_input_of_a_restricted_job_needs_result_read(
+    world: World,
+    access: str | None,
+    behind_a_login: str | None,
+    without_the_right: bool,
+) -> None:
+    run = ran(world, access, "QUEUED")
+    if behind_a_login:
+        with world.factory.begin() as session:
+            session.get_one(Job, run.job_id).secret_refs = {"password": "shop"}
+    old = add_key(world, *OLD_SCOPES)
+    reader = add_key(world, "job:read", "result:read")
+    for key, allowed in ((old, without_the_right), (reader, True)):
+        detail = call(world, key, "GET", f"/jobs/{run.job_id}", 200).json()
+        assert detail["input"] == (INPUT if allowed else None)
+        assert detail["input_withheld"] is not allowed
+
+
 def test_the_right_alone_reads_no_job(world: World) -> None:
     run = ran(world, None)
     only = add_key(world, "result:read")
@@ -178,7 +209,7 @@ def test_a_restricted_result_is_in_no_answer(world: World, lines: Lines) -> None
 
     names = {"name": version.name, "version": version.version}
     headers = {"Idempotency-Key": "once", "Authorization": bearer}
-    body = _submission(workflow=names)
+    body = _submission(workflow=names, input=INPUT)
     for _ in range(2):
         answers.append(world.http("POST", "/jobs", 202, json=body, headers=headers))
         with world.factory.begin() as session:  # the second one finds a finished job
@@ -191,8 +222,9 @@ def test_a_restricted_result_is_in_no_answer(world: World, lines: Lines) -> None
     assert SECRET in world.http("GET", job, 200).text  # the probe finds it
     for answer in answers:
         assert SECRET not in answer.text, answer.request.url
-    assert SECRET not in lines.text
-    assert SECRET not in str([row.metadata_json for row in world.rows()])
+        assert TYPED not in answer.text, answer.request.url
+    for written in (lines.text, str([row.metadata_json for row in world.rows()])):
+        assert SECRET not in written and TYPED not in written
 
 
 def test_every_answer_with_a_result_can_say_that_it_is_withheld() -> None:
@@ -208,6 +240,13 @@ def test_every_answer_with_a_result_can_say_that_it_is_withheld() -> None:
         "JobResultResponse": True,
         "JobAttemptResponse": True,
     }
+    # The input of a job is withheld by the same rule.
+    with_input = {
+        name: "input_withheld" in schema["properties"]
+        for name, schema in schemas.items()
+        if "input" in schema.get("properties", {}) and name.endswith("Response")
+    }
+    assert with_input == {"JobDetailResponse": True}
 
 
 def test_a_job_without_a_result_is_not_called_withheld(world: World) -> None:

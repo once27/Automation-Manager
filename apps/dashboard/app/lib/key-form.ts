@@ -15,7 +15,7 @@ const WORDS: Record<string, string> = {
   "workflow:write": "add and change workflows",
   "job:read": "see jobs and their files",
   "job:write": "submit, cancel and retry jobs",
-  "result:read": "see restricted results",
+  "result:read": "see restricted results and job input",
   "trace:read": "open traces",
   "worker:read": "see workers and pools",
   "worker:write": "drain, disable and enable workers",
@@ -50,7 +50,7 @@ export const NEW_KEY: KeyText = { name: "", can: "viewer", scopes: [], days: Str
 
 /** The choices, with what each gives. An API that knows no restricted results gives no right to see them. */
 export function keyChoices(offered: readonly string[]): Array<{ can: KeyText["can"]; label: string }> {
-  const results = offered.includes("result:read") ? ", and see restricted results" : "";
+  const results = offered.includes("result:read") ? ", and see restricted results and job input" : "";
   return [
     { can: "viewer", label: "Look only: see jobs, workers, pools and workflows (viewer)" },
     { can: "operator", label: `Work with jobs and workers: also submit, cancel and retry jobs, drain and disable workers${results} (operator)` },

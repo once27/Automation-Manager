@@ -85,7 +85,10 @@ class JobSummary(_Model):
 class Job(JobSummary):
     execution: dict[str, Any]
     requirements: dict[str, Any]
-    input: dict[str, Any]
+    #: None if ``input_withheld``.
+    input: dict[str, Any] | None
+    #: This API key may not see the input (``result:read``). False from an older API.
+    input_withheld: bool = False
     retry_policy: dict[str, Any]
     artifacts: dict[str, Any]
     #: The names of the secrets the job uses, never values. Empty for none, and from an

@@ -139,3 +139,10 @@ def test_pages_of_jobs_events_and_attempts() -> None:
     assert attempts.items[0].status == "SOMETHING_NEW"
     # An older server does not send ``result``.
     assert [item.result for item in attempts.items] == [None, {"total": 3}]
+
+
+def test_a_withheld_input_is_none() -> None:
+    withheld = Job.model_validate(job("SUCCEEDED", input=None, input_withheld=True))
+    assert (withheld.input, withheld.input_withheld) == (None, True)
+    older = Job.model_validate(job("SUCCEEDED"))
+    assert (older.input, older.input_withheld) == ({"url": "https://example.com"}, False)

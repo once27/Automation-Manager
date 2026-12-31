@@ -158,7 +158,7 @@ class Jobs:
         ``secrets`` maps the name the workflow uses to the name in the secrets
         folder of a worker, such as ``{"password": "invoice-portal"}``. Give names
         only, never values. The job waits for a worker that has them all, no trace
-        of it is recorded, and its result and screenshots need ``result:read``.
+        of it is recorded, and its input, result and screenshots need ``result:read``.
 
         To run with a saved login, give ``execution`` the key ``session`` with
         ``{"mode": "persistent", "session_id": str(session.id)}``. The key then

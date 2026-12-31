@@ -126,9 +126,12 @@ def _set_workflow_result_access(args: argparse.Namespace) -> str:
     changed = f"{what} result access: {previous or _NOT_STATED} -> {args.access}\n"
     if is_restricted(access):
         return changed + (
-            "Its results, screenshots and traces now need result:read as well. Roles "
-            "operator and admin have it; an API key made before has it only if it was "
-            "named. Download links already given out work for up to 5 minutes."
+            "Its job input, results, screenshots and traces now need result:read as "
+            "well. Roles operator and admin have it; an API key made before has it "
+            "only if it was named. Download links already given out work for up to 5 "
+            "minutes."
             + still_open
         )
-    return changed + "Everybody who may read jobs can see its results and screenshots."
+    return changed + (
+        "Everybody who may read jobs can see its input, results and screenshots."
+    )
