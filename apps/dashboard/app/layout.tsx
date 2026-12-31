@@ -24,6 +24,9 @@ export default function RootLayout({ children }: Readonly<{ children: ReactNode 
         <script dangerouslySetInnerHTML={{ __html: THEME_SCRIPT }} />
       </head>
       <body>
+        <a className="skip" href="#content">
+          Skip to main content
+        </a>
         <header className="top">
           <Link className="brand" href="/">
             <svg width="26" height="22" viewBox="0 0 26 22" aria-hidden="true">
@@ -36,16 +39,14 @@ export default function RootLayout({ children }: Readonly<{ children: ReactNode 
           </Link>
           <MainNav />
           <span className="top-right">
-            <span className="ticks">
-              <span className="live" aria-hidden="true" />
-              Refreshes every 5 s
-            </span>
+            <AutoRefresh />
             <Account />
             <ThemeToggle />
           </span>
         </header>
-        <AutoRefresh />
-        <main>{children}</main>
+        <main id="content" tabIndex={-1}>
+          {children}
+        </main>
       </body>
     </html>
   );

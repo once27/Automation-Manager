@@ -223,3 +223,11 @@ test("the head script applies only a stored light or dark, and survives blocked 
     undefined,
   );
 });
+
+test("every page begins with a link to its main content, which shows when the keyboard reaches it", () => {
+  const layout = readFileSync(join(appRoot, "layout.tsx"), "utf8");
+  assert.match(layout, /<body>\s*<a className="skip" href="#content">\s*Skip to main content\s*<\/a>/);
+  assert.match(layout, /<main id="content" tabIndex=\{-1\}>/);
+  const frame = readFileSync(join(appRoot, "styles/frame.css"), "utf8");
+  assert.match(frame, /\.skip:not\(:focus\)/);
+});

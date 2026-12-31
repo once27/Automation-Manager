@@ -857,3 +857,29 @@ test("an entry set aside is hidden in that browser only, is still counted, and c
   assert.equal((await post({ key, span: "//evil.example", ended: "x" })).headers.location, "/");
   assert.equal((await ask(dashboard.base, "/actions/aside")).status, 405, "never by a link");
 });
+
+test("jobs no worker can run and a dead fleet need somebody, on every page a skip link and the pause button", async () => {
+  handler.data.jobs = [];
+  handler.data.workers = [worker({ id: UUID(1), status: "OFFLINE", active_jobs: 0, last_heartbeat_at: secondsAgo(600) })];
+  let { body } = await dashboard.get("/");
+  assert.equal(headline(body), "1 thing needs you");
+  assert.deepEqual(testids(body, "look"), ["No worker is online"]);
+  assert.match(body, /aria-label="Set aside: No worker is online"/);
+  assert.match(body, /<a class="skip" href="#content">Skip to main content<\/a>/);
+  assert.match(body, /<main id="content" tabindex="-1"/);
+  assert.match(body, /<button[^>]*aria-label="Pause auto-refresh"[^>]*>Pause<\/button>/);
+  assert.match(visibleText(body), /Refreshes every 5 s/);
+
+  handler.data.workers = [worker({ id: UUID(1) })];
+  handler.data.jobs = [job({ id: UUID(7), status: "QUEUED", scheduling_reason: "WORKFLOW_NOT_ADVERTISED" })];
+  handler.data.stats = jobStats({ queued_by_reason: [{ reason: "WORKFLOW_NOT_ADVERTISED", count: 1001 }] });
+  ({ body } = await dashboard.get("/"));
+  assert(testids(body, "look").includes("No worker can run 1,001 queued jobs: none has their workflow"));
+
+  handler.data.stats = null;
+  handler.data.lacksStats = true;
+  handler.data.jobs = jobs(9, () => ({ status: "QUEUED", scheduling_reason: "NO_COMPATIBLE_WORKER" }));
+  ({ body } = await dashboard.get("/"));
+  assert.deepEqual(testids(body, "look"), ["No worker can run at least 6 queued jobs: none fits what they ask for"]);
+  assert.match(visibleText(body), /Only the 6 oldest queued jobs were read\./);
+});

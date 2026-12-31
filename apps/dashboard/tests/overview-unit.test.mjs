@@ -288,3 +288,55 @@ test("without login the form must come from the host that was asked, or from the
   }
   assert.equal(isFromHere("http://evil.example", null, undefined), false);
 });
+
+const jobLooks = (change) => needsALook({ ...seen, ...change });
+const stuck = (reasons, readOnly = null) => ({ reasons: reasons.map(([reason, count]) => ({ reason, count })), readOnly });
+
+test("jobs no worker can run are one entry for each reason, in plain words, with the next step", () => {
+  const looks = jobLooks({
+    waiting: 1500,
+    queue: stuck([["WORKFLOW_NOT_ADVERTISED", 1000], ["NO_FREE_CAPACITY", 400], ["TENANT_LIMIT_REACHED", 50], ["POOL_LIMIT_REACHED", 9], ["SESSION_IN_USE", 8], ["WORKFLOW_DISABLED", 1], ["BRAND_NEW", 2], [null, 30]]),
+  });
+  assert.deepEqual(looks.map(({ what, tone, href }) => [what, tone, href]), [
+    ["No worker can run 1,000 queued jobs: none has their workflow", "bad", "/workers"],
+    ["No worker can run 1 queued job: its workflow is turned off", "bad", "/workflows"],
+  ]);
+  assert.match(looks[0].detail, /30 more queued jobs have not been checked yet/);
+  assert.doesNotMatch(looks[1].detail, /checked yet/, "said once");
+  for (const { detail } of looks) assert.doesNotMatch(detail, /[A-Z]{2,}_/);
+  const names = looks.map(({ trouble }) => asideKey(trouble));
+  assert(names.every(isAsideKey) && new Set(names).size === 2, "each can be set aside on its own");
+  for (const reason of ["NO_COMPATIBLE_WORKER", "WORKFLOW_CHECKSUM_MISMATCH", "SECRET_NOT_AVAILABLE", "REQUIREMENTS_UNSUPPORTED", "NO_WORKER_ONLINE"]) {
+    assert.equal(jobLooks({ waiting: 2, queue: stuck([[reason, 2]]) }).length, 1, reason);
+  }
+  assert.deepEqual(jobLooks({ waiting: 2, online: false, queue: stuck([["NO_WORKER_ONLINE", 2]]) }).map(({ what }) => what), ["2 jobs wait, and no worker is online"], "said once");
+});
+
+test("when only part of the queue was read, the entry says so and claims no exact number", () => {
+  const [look] = jobLooks({ waiting: null, queue: stuck([["NO_COMPATIBLE_WORKER", 6]], 6) });
+  assert.equal(look.what, "No worker can run at least 6 queued jobs: none fits what they ask for");
+  assert.match(look.detail, /Only the 6 oldest queued jobs were read\./);
+  assert.equal(look.trouble.size, null);
+});
+
+test("many reasons do not push another kind of trouble out of the first four", () => {
+  const reasons = ["NO_COMPATIBLE_WORKER", "WORKFLOW_NOT_ADVERTISED", "WORKFLOW_CHECKSUM_MISMATCH", "SECRET_NOT_AVAILABLE", "WORKFLOW_DISABLED"].map((reason) => [reason, 1]);
+  const looks = jobLooks({ waiting: 5, queue: stuck(reasons), sessions: [{ id: ID, name: "s", status: "needs_reset", restore_failed_at: null }] });
+  assert(inFront(looks).slice(0, 4).some(({ kind }) => kind === "session"));
+});
+
+test("a fleet with no worker online needs somebody although nothing waits, and can be set aside until it stops again", () => {
+  const off = (beat, change = {}) => ({ id: ID, name: "w", href: "/", status: "OFFLINE", silent: false, seen: "1 h ago", beat, stale: true, active_jobs: 0, ...change });
+  const look = (change) => jobLooks({ online: false, workers: [off(NOW - HOUR)], ...change });
+  const [entry] = look();
+  assert.deepEqual([entry.what, entry.tone, entry.href], ["No worker is online", "warn", "/workers"]);
+  const key = asideKey(entry.trouble);
+  assert.equal(isAside([key], look({ now: NOW + 3 * HOUR })[0].trouble), true, "stopped on purpose: it stays aside");
+  assert.equal(isAside([key], look({ workers: [off(NOW - MIN)] })[0].trouble), false, "it came back and went again");
+  const draining = look({ workers: [off(NOW, { status: "DRAINING", stale: false })] })[0].trouble;
+  assert.equal(draining.since, Math.floor(NOW / HOUR), "one that still beats: by the hour");
+  assert.equal(isAside([key], waiting(3, { workers: [off(NOW - HOUR)] })), false, "jobs that arrive are another trouble");
+  assert.deepEqual(look({ workers: [] }), [], "nothing registered: the page says how to add one");
+  assert.deepEqual(look({ online: null }), [], "not every worker is known");
+  assert.deepEqual(look({ online: true }), []);
+});

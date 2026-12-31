@@ -91,8 +91,8 @@ export function NeedsYou({
 export function AsideNote() {
   return (
     <p className="ov-aside-note" data-testid="aside-note">
-      What is set aside is hidden in this browser only and may still need somebody. A quiet worker or a saved login comes back
-      when it happens once more; anything else at the next full hour (UTC), or earlier when there are clearly more jobs.
+      What is set aside is hidden in this browser only and may still need somebody. A quiet worker, a saved login or a fleet with no
+      worker online comes back when it happens once more; anything else at the next full hour (UTC), or earlier when there are clearly more jobs.
     </p>
   );
 }

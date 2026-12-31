@@ -61,7 +61,7 @@ import {
   parseWorkflow,
   parseWorkflowDetail,
 } from "../app/lib/guards.ts";
-import { REFRESH_INTERVAL_MS, createRefresher, refreshesItself, startAutoRefresh } from "../app/lib/refresh-logic.ts";
+import { REFRESH_INTERVAL_MS, createPauseStore, createRefresher, refreshesItself, startAutoRefresh } from "../app/lib/refresh-logic.ts";
 import { MAX_CHARACTERS, MAX_LINES, readLog } from "../app/lib/job-log.ts";
 import { headline, needsALook, newestOf } from "../app/lib/overview.ts";
 import { OFFLINE_SECONDS, wentOffline } from "../app/lib/overview.ts";
@@ -1663,4 +1663,26 @@ test("each setting says its value and where it comes from", () => {
   assert.match(files(null, "forever").why, /was set for this tenant/);
   assert.equal(read({ traces: { allowed: true, max_days: 1 } }).traces.value, "Allowed, kept for 1 day");
   assert.equal(read({}).traces.value, "Not allowed");
+});
+
+test("a paused auto-refresh stays paused after the page is loaded again, and also without storage", () => {
+  const kept = new Map();
+  const storage = () => ({ getItem: (key) => kept.get(key) ?? null, setItem: (key, value) => kept.set(key, value), removeItem: (key) => kept.delete(key) });
+  const store = createPauseStore(storage);
+  let told = 0;
+  const stop = store.subscribe(() => (told += 1));
+  assert.equal(store.paused(), false);
+  store.set(true);
+  assert.deepEqual([store.paused(), told, createPauseStore(storage).paused()], [true, 1, true]);
+  store.set(false);
+  assert.deepEqual([store.paused(), told, createPauseStore(storage).paused()], [false, 2, false]);
+  stop();
+  store.set(true);
+  assert.equal(told, 2);
+  const blocked = createPauseStore(() => {
+    throw new Error("blocked");
+  });
+  assert.equal(blocked.paused(), false);
+  blocked.set(true);
+  assert.equal(blocked.paused(), true);
 });
