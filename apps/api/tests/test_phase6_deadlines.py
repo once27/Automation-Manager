@@ -583,7 +583,7 @@ def test_manual_retry_keeps_a_deadline_still_ahead(
     _set_deadline(migrated_engine, seed.job_id, 3600)
     before = _job(migrated_engine, seed.job_id).deadline_at
 
-    retried = _retry(api_client, migrated_engine, seed.job_id)
+    retried = _retry(api_client, migrated_engine, seed.job_id, CONFIRM)
 
     assert retried.status_code == 202, retried.text
     assert _job(migrated_engine, seed.job_id).deadline_at == before
