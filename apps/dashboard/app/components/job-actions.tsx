@@ -1,6 +1,6 @@
 import { currentTimeMs } from "../lib/format";
 import { loginMode } from "../lib/hosts";
-import { DEADLINE_PASSED, deadlinePassed, jobOffers } from "../lib/job-actions";
+import { DEADLINE_PASSED, deadlinePassed, jobOffers, type RetryReason } from "../lib/job-actions";
 import { currentPerson } from "../lib/session";
 import type { JobDetail } from "../lib/types";
 import { Actions } from "./actions";
@@ -14,14 +14,15 @@ export async function JobActions({
   id,
   job,
   outcomeUnknown,
-}: Readonly<{ id: string; job: JobDetail | null; outcomeUnknown: boolean }>) {
+  retryReason,
+}: Readonly<{ id: string; job: JobDetail | null; outcomeUnknown: boolean; retryReason?: RetryReason }>) {
   const mode = loginMode(process.env);
   if (mode.kind !== "oidc") return null;
   const person = await currentPerson(mode);
   const known = typeof person === "string" ? null : person;
   const allowed = known !== null && known.scopes.includes("job:write");
   const tooLate = job !== null && deadlinePassed(job, currentTimeMs());
-  const offers = job === null ? null : tooLate ? [] : jobOffers(job, outcomeUnknown);
+  const offers = job === null ? null : tooLate ? [] : jobOffers(job, outcomeUnknown, retryReason);
   return (
     <>
       <Actions key={id} offers={known === null || offers === null ? null : allowed ? offers : []} />

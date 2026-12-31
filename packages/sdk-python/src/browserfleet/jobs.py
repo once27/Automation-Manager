@@ -328,8 +328,8 @@ class Jobs:
     ) -> Job:
         """Queue a failed or timed-out job again. Its side effects run again.
 
-        If what the last run did is not known, the API refuses with a
-        ``ConflictError`` whose code is ``OUTCOME_UNKNOWN``. Check what the run did,
+        If the work may already have been done, the API refuses with a
+        ``ConflictError`` whose code is ``OUTCOME_UNKNOWN``. Check what was done,
         then pass ``confirm_unknown_outcome=True`` to run it again anyway.
 
         It is not repeated after an unclear outcome: if the error says

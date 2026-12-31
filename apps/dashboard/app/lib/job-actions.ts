@@ -4,6 +4,7 @@ import type { Offer } from "./actions";
 import type { JobAttempt, JobDetail, JobEvent, JobSummary } from "./types";
 
 export type JobAction = "cancel" | "retry";
+export type RetryReason = "finished" | "acted";
 
 /** What the button sends: `version` is that of the job the question was about, `confirmed` that the box was ticked. */
 export type JobChange = { action: JobAction; version: number; confirmed: boolean };
@@ -31,13 +32,33 @@ export function lastRunUnknown(
   attempts: ReadonlyArray<JobAttempt> | null,
   events: ReadonlyArray<JobEvent> | null,
 ): boolean {
-  const last = attempts?.findLast(
+  return lastRun(attempts, events)?.outcome_unknown === true;
+}
+
+/**
+ * Whether the last run's workflow ran and failed, so that what it did on a website stays done. The API then asks
+ * before a retry, unless the workflow version is safe to repeat.
+ */
+export function ranWorkflowLast(attempts: ReadonlyArray<JobAttempt> | null, events: ReadonlyArray<JobEvent> | null): boolean {
+  const code = lastRun(attempts, events)?.error_code;
+  return code === "WORKFLOW_ERROR" || code === "RESULT_TOO_LARGE" || code === "RESULT_NOT_SERIALIZABLE";
+}
+
+function lastRun(attempts: ReadonlyArray<JobAttempt> | null, events: ReadonlyArray<JobEvent> | null): JobAttempt | undefined {
+  return attempts?.findLast(
     ({ id, status }) =>
       status !== "REJECTED" &&
       status !== "EXPIRED" &&
       (events === null || events.some((event) => event.event_type === "job.started" && event.attempt_id === id)),
   );
-  return last?.outcome_unknown === true;
+}
+
+/**
+ * Whether a run of a job that did not succeed finished its work all the same: it was declared lost, and its worker
+ * reported the success later. The API asks before a retry then too. `attempts` is null when they are not all known.
+ */
+export function runFinished(attempts: ReadonlyArray<JobAttempt> | null): boolean {
+  return attempts?.some(({ status }) => status === "SUCCEEDED") === true;
 }
 
 const NO_WAY_BACK = "A cancelled job cannot be retried. To run it after all, submit it again.";
@@ -68,6 +89,8 @@ export function deadlinePassed({ status, deadline_at: deadline }: Pick<JobDetail
 export function jobOffers(
   { id, status, version }: Pick<JobSummary, "id" | "status" | "version">,
   outcomeUnknown: boolean,
+  /** Why else the work may be done: an earlier run finished it, or the workflow ran and is not safe to repeat. */
+  why?: RetryReason,
 ): Offer[] {
   if (status === null || !isVersion(version)) return [];
   const common = { state: `${status} ${version}`, instead: null, path: `/actions/jobs/${id}` };
@@ -106,9 +129,28 @@ export function jobOffers(
     bad: true,
     body: { action: "retry", version, confirmed: true },
   };
+  if (why === "finished") {
+    return [
+      {
+        ...unsure,
+        question: "Run this job again, although an earlier run already finished its work?",
+        told: ["The worker reported later that an earlier run had finished its work, so a retry repeats it. Check on the website first.", AGAIN],
+        tick: "I know that the work is already done, and the job may run again.",
+      },
+    ];
+  }
   if (outcomeUnknown) return [unsure];
+  if (why === "acted") {
+    return [
+      {
+        ...unsure,
+        question: "Run this job again, although its action may already have happened?",
+        told: ["The workflow ran before it failed, so the action may already have happened. Check on the website first.", AGAIN],
+      },
+    ];
+  }
   return [
-    { ...retry, followUp: { ...unsure, told: ["Nothing was changed yet: it is not known what the last run did.", ...unsure.told] } },
+    { ...retry, followUp: { ...unsure, told: ["Nothing was changed yet: the job's action may already have happened.", ...unsure.told] } },
   ];
 }
 
@@ -132,7 +174,7 @@ export function jobConflict(action: JobAction, code: string | undefined): string
     case "DEADLINE_PASSED":
       return "The job's deadline has passed, so it cannot run again. Nothing was changed. Submit a new job instead.";
     case "OUTCOME_UNKNOWN":
-      return "It is not known what the last run did, and nobody confirmed that it may run again. Nothing was changed.";
+      return "The job's work may already have been done, and nobody confirmed that it may run again. Nothing was changed.";
     case "RETRY_LIMIT_REACHED":
       return "The job cannot be given one more run: it has reached the highest number there is. Nothing was changed.";
     case "JOB_TERMINAL":

@@ -1095,6 +1095,50 @@ def test_a_late_report_that_settles_the_outcome_lifts_the_confirmation(
     assert _retry(api_client, migrated_engine, seed.job_id).status_code == 202
 
 
+def test_retry_after_a_late_success_needs_confirmation(
+    api_client: TestClient, seed: Seed, migrated_engine: Engine
+) -> None:
+    execution = _lose_a_run(api_client, migrated_engine, seed)
+    _deliver(api_client, seed, "job.completed", _late("job.completed", execution))
+
+    refused = _retry(api_client, migrated_engine, seed.job_id)
+
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["error"]["code"] == "OUTCOME_UNKNOWN"
+    assert _job(migrated_engine, seed.job_id).status == "FAILED"
+    confirmed = _retry(api_client, migrated_engine, seed.job_id, CONFIRM)
+    assert confirmed.status_code == 202, confirmed.text
+
+
+def test_a_late_success_counts_also_after_a_later_run_that_failed(
+    api_client: TestClient, seed: Seed, migrated_engine: Engine
+) -> None:
+    execution = _lose_a_run(api_client, migrated_engine, seed)
+    assert _retry(api_client, migrated_engine, seed.job_id, CONFIRM).status_code == 202
+    with _connect(api_client) as websocket:
+        _register(websocket, seed.worker_id, features=CANCEL_FEATURES)
+        dispatch = _dispatch(api_client, websocket, seed.job_id)
+        second, _ = _accept(websocket, seed, dispatch)
+        _send(websocket, seed, "job.completed", _late("job.completed", execution))
+        _answer(websocket, "job.report.ack")
+        _send(
+            websocket,
+            seed,
+            "job.failed",
+            {**_report("job.failed", second), "error_code": "SOMETHING_ELSE"},
+        )
+        _answer(websocket, "job.report.ack")
+    assert [a.status for a in _attempts(migrated_engine, seed.job_id)] == [
+        "SUCCEEDED",
+        "FAILED",
+    ]
+
+    refused = _retry(api_client, migrated_engine, seed.job_id)
+
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["error"]["code"] == "OUTCOME_UNKNOWN"
+
+
 def test_a_dispatch_that_never_ran_does_not_hide_an_unknown_outcome(
     api_client: TestClient, seed: Seed, migrated_engine: Engine
 ) -> None:
@@ -1124,11 +1168,42 @@ def test_retry_of_a_known_failure_needs_no_confirmation(
         api_client,
         migrated_engine,
         seed,
-        "WORKFLOW_ERROR",
+        "SOMETHING_ELSE",
         workflow_started=True,
     )
 
     assert _retry(api_client, migrated_engine, seed.job_id).status_code == 202
+
+
+@pytest.mark.parametrize("retry_safe", [False, True])
+@pytest.mark.parametrize(
+    "error_code", ["WORKFLOW_ERROR", "RESULT_TOO_LARGE", "RESULT_NOT_SERIALIZABLE"]
+)
+def test_retry_after_the_workflow_ran_asks_unless_it_is_safe_to_repeat(
+    api_client: TestClient,
+    seed: Seed,
+    migrated_engine: Engine,
+    error_code: str,
+    retry_safe: bool,
+) -> None:
+    with Session(migrated_engine) as session, session.begin():
+        session.execute(update(Workflow).values(retry_safe=retry_safe))
+    _failed_run(
+        api_client, migrated_engine, seed, error_code, workflow_started=True
+    )
+    # A retry_safe version is first repeated by itself, and then ends as this did.
+    with Session(migrated_engine) as session, session.begin():
+        session.execute(update(Job).values(status="FAILED"))
+
+    answer = _retry(api_client, migrated_engine, seed.job_id)
+
+    if retry_safe:
+        assert answer.status_code == 202, answer.text
+        return
+    assert answer.status_code == 409, answer.text
+    assert answer.json()["error"]["code"] == "OUTCOME_UNKNOWN"
+    confirmed = _retry(api_client, migrated_engine, seed.job_id, CONFIRM)
+    assert confirmed.status_code == 202, confirmed.text
 
 
 def test_a_disabled_workflow_is_refused_before_the_outcome_is_asked_about(

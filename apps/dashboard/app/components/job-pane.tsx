@@ -54,7 +54,7 @@ export async function ChosenJob({ id, clear }: Readonly<{ id: string; clear: str
           {leavesOpen(story) ? <Reported reported={story.reported} /> : null}
         </div>
         <div className="job-do">
-          <JobActions id={id} job={job} outcomeUnknown={report.data.outcomeUnknown} />
+          <JobActions id={id} job={job} outcomeUnknown={report.data.outcomeUnknown} retryReason={report.data.retryReason} />
           <OpenReport id={id} />
         </div>
         <Facts job={job} now={now} worker={workerOf(report.data)} />

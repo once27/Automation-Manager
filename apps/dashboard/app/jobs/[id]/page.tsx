@@ -135,7 +135,7 @@ export default async function JobPage({ params, searchParams }: PageProps<"/jobs
             <Advice advice={story.advice} />
           </>
         }
-        actions={<JobActions id={id} job={job} outcomeUnknown={report.data.outcomeUnknown} />}
+        actions={<JobActions id={id} job={job} outcomeUnknown={report.data.outcomeUnknown} retryReason={report.data.retryReason} />}
         rest={
           <>
             {/* Only words this dashboard knows are shown: anybody can make a link to this page. */}

@@ -409,8 +409,8 @@ def _raise_job_error(error: JobDomainError) -> NoReturn:
             status_code=409,
             code="OUTCOME_UNKNOWN",
             message=(
-                "What the job's last run did is not known. To retry anyway, add "
-                "confirm_unknown_outcome=true."
+                "The job's work may already have been done, so a retry may repeat it. "
+                "To retry anyway, add confirm_unknown_outcome=true."
             ),
         ) from error
     if isinstance(error, DeadlinePassedError):
@@ -1141,7 +1141,7 @@ def retry_job_route(
     if_match: Annotated[str | None, Header(alias="If-Match")] = None,
     confirm_unknown_outcome: Annotated[
         bool,
-        Query(description="Retry although what the last run did is not known."),
+        Query(description="Retry although the job's work may already have been done."),
     ] = False,
 ) -> JobDetailResponse:
     """Requeue one failed or timed-out job after a current-version precondition."""

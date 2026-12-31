@@ -2,8 +2,8 @@ import "server-only";
 import { cache } from "react";
 import { apiGet, type ApiResult } from "./api";
 import { currentTimeMs, isMissing, isUuid, pageSlice, shortDuration } from "./format";
-import { parseArtifactPage, parseAttemptPage, parseEventPage, parseJobDetail, parseWorker } from "./guards";
-import { lastRunUnknown } from "./job-actions";
+import { parseArtifactPage, parseAttemptPage, parseEventPage, parseJobDetail, parseWorker, parseWorkflowDetail } from "./guards";
+import { lastRunUnknown, ranWorkflowLast, runFinished, type RetryReason } from "./job-actions";
 import { tellStory, type Story } from "./story";
 import type { JobArtifact, JobAttempt, JobDetail, JobEvent, Page } from "./types";
 
@@ -34,10 +34,18 @@ export type JobReport = {
   allEvents: JobEvent[] | null;
   names: Record<string, string>;
   outcomeUnknown: boolean;
+  retryReason: RetryReason | undefined;
   attemptsResult: ApiResult<Page<JobAttempt>>;
   eventsResult: ApiResult<Page<JobEvent>>;
   artifactsResult: ApiResult<Page<JobArtifact>>;
 };
+
+/** The `retry_safe` of the job's workflow version, or null when it cannot be read: then the API's answer asks. */
+async function repeatable({ workflow_family_id: family, workflow_version: version }: JobDetail): Promise<boolean | null> {
+  if (family === null || !isUuid(family)) return null;
+  const result = await apiGet(`/api/v1/workflows/${family}`, {}, parseWorkflowDetail);
+  return result.ok ? (result.data.versions.find((item) => item.version === version)?.retry_safe ?? null) : null;
+}
 
 /** `id` must be a UUID. */
 export async function loadReport(id: string, offset = 0): Promise<ApiResult<JobReport>> {
@@ -68,8 +76,26 @@ export async function loadReport(id: string, offset = 0): Promise<ApiResult<JobR
   });
   const names = await workerNames(attempts?.shown.at(-1)?.worker_id);
   const outcomeUnknown = lastRunUnknown(every ? attempts.shown : null, allEvents);
+  // One success among the runs that are shown is enough, also when newer ones are not.
+  const retryReason = runFinished(attempts?.shown ?? null)
+    ? "finished"
+    : job.status === "FAILED" && ranWorkflowLast(every ? attempts.shown : null, allEvents) && (await repeatable(job)) === false
+      ? "acted"
+      : undefined;
   return {
     ok: true,
-    data: { job, now, story, attempts, allEvents, names, outcomeUnknown, attemptsResult, eventsResult, artifactsResult },
+    data: {
+      job,
+      now,
+      story,
+      attempts,
+      allEvents,
+      names,
+      outcomeUnknown,
+      retryReason,
+      attemptsResult,
+      eventsResult,
+      artifactsResult,
+    },
   };
 }
