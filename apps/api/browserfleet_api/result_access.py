@@ -2,8 +2,8 @@
 
 ``workflows.result_access`` says it for each version. Null, as for every version that
 nobody has marked, and ``job_readers`` ask for no more than ``job:read``. For anything
-else a caller also needs ``result:read``: for the result, and for the files that show
-the pages it was read from.
+else a caller also needs ``result:read``: for the job's input and result, and for the
+files that show the pages the result was read from.
 
 It is looked up at each request, so a change counts at once, for jobs that have already
 run too.

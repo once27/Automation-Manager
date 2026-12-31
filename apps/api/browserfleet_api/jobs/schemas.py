@@ -366,7 +366,9 @@ class JobTimelineResponse(BaseModel):
 class JobDetailResponse(JobSummary):
     execution: dict[str, Any]
     requirements: dict[str, Any]
-    input_payload: dict[str, Any] = Field(serialization_alias="input")
+    input_payload: dict[str, Any] | None = Field(serialization_alias="input")
+    # This caller may not see the input. ``input`` is then null.
+    input_withheld: bool
     retry_policy: dict[str, Any]
     artifacts: dict[str, Any]
     secrets: dict[str, str]

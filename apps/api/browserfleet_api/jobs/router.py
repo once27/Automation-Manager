@@ -292,13 +292,19 @@ def _detail(
     family: WorkflowFamily,
 ) -> JobDetailResponse:
     result, withheld = _shown_result(principal, job, workflow, job.result_payload)
+    access = effective_result_access(
+        workflow.result_access, job.session_id, job.secret_refs
+    )
+    # The input can hold what the result is restricted for, a password included.
+    input_shown = may_see_results(principal.scopes, access)
     last_runs = read_last_runs(session, tenant_id=job.tenant_id, jobs=[job])
     last_run = last_runs.get(job.id, NO_LAST_RUN)
     return JobDetailResponse(
         **_summary(job, workflow, family, last_run).model_dump(),
         execution=job.execution_config,
         requirements=job.requirements,
-        input_payload=job.input_payload,
+        input_payload=job.input_payload if input_shown else None,
+        input_withheld=not input_shown,
         retry_policy=job.retry_policy,
         artifacts=job.artifact_policy,
         secrets=job.secret_refs,
@@ -306,9 +312,7 @@ def _detail(
         priority=job.priority,
         result_payload=result,
         result_withheld=withheld,
-        result_access=effective_result_access(
-            workflow.result_access, job.session_id, job.secret_refs
-        ),
+        result_access=access,
     )
 
 

@@ -68,8 +68,8 @@ class Workflows:
         by itself. Say so only if it is safe even when an earlier run did all or
         part of its work, or is still running. It cannot be changed afterwards.
 
-        ``result_access="restricted"`` keeps the results and screenshots of this
-        version from everybody without ``result:read``.
+        ``result_access="restricted"`` keeps the job input, results and screenshots
+        of this version from everybody without ``result:read``.
         """
         body = {
             "name": name,
