@@ -1,7 +1,8 @@
 """The dispatch pass: place queued jobs on workers (ADR-0008).
 
 One pass reads every schedulable worker once, scans the queue with tenants taking
-turns, and takes locks only for a job that has a plausible worker and whose tenant is
+turns (reading again without the kinds of job no worker can take now, if those hid
+others), and takes locks only for a job that has a plausible worker and whose tenant is
 below its limit. Each placement is its own transaction, holding the locks in the order
 family advisory lock, job, workflow, tenant advisory lock (only for a tenant with a
 limit), pool advisory lock (only for a worker in a pool), worker, and one worker only
@@ -23,6 +24,7 @@ publisher sends the outbox row after the commit (ADR-0006).
 import logging
 import time
 from collections import Counter
+from collections.abc import Hashable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from enum import Enum
@@ -32,10 +34,17 @@ from uuid import UUID, uuid4
 
 import psycopg.errors
 from sqlalchemy import (
+    ColumnElement,
     Row,
     Select,
+    Text,
+    all_,
     and_,
+    any_,
+    cast,
     func,
+    literal,
+    literal_column,
     or_,
     select,
     text,
@@ -43,6 +52,7 @@ from sqlalchemy import (
     tuple_,
     update,
 )
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -79,16 +89,23 @@ from browserfleet_api.scheduler.capacity import (
     pool_active_counts,
 )
 from browserfleet_api.scheduler.eligibility import (
+    NO_COMPATIBLE_WORKER,
     NO_FREE_CAPACITY,
+    NO_WORKER_ONLINE,
     POOL_LIMIT_REACHED,
     REQUIREMENTS_UNSUPPORTED,
+    SECRET_NOT_AVAILABLE,
     SESSION_IN_USE,
     TENANT_LIMIT_REACHED,
+    WORKFLOW_CHECKSUM_MISMATCH,
     WORKFLOW_DISABLED,
+    WORKFLOW_NOT_ADVERTISED,
     JobNeeds,
     PoolState,
     WorkerView,
+    has_room,
     match_workers,
+    matching_profile,
     pool_labels_of,
     view_of,
 )
@@ -119,6 +136,24 @@ logger = logging.getLogger(__name__)
 CANDIDATE_LIMIT = 1000
 # Read of each tenant's queue at first; more only if that did not fill the limit.
 FIRST_CUT = 100
+# Reads of the queue in one pass, each without the kinds of job found before that no
+# worker can take now. Bounds the pass when there are very many such kinds.
+MAX_READS = 10
+# No further read is begun after this long, except the first one: the other passes of
+# the scheduler wait while this one reads.
+READ_SECONDS = 2.0
+# A worker could run the job, only not now.
+_CAPACITY_REASONS = (NO_FREE_CAPACITY, POOL_LIMIT_REACHED)
+# Reasons that say a job cannot run and can stop holding: a worker comes or changes,
+# or its workflow is enabled again. (``REQUIREMENTS_UNSUPPORTED`` never does.)
+_PASSING_REASONS = (
+    NO_WORKER_ONLINE,
+    NO_COMPATIBLE_WORKER,
+    WORKFLOW_NOT_ADVERTISED,
+    WORKFLOW_CHECKSUM_MISMATCH,
+    SECRET_NOT_AVAILABLE,
+    WORKFLOW_DISABLED,
+)
 # Jobs whose inputs are held in memory at once while checking that they can be sent.
 SEND_CHECK_CHUNK = 50
 # Placed per pass; a pass that placed this many is followed at once by another.
@@ -165,6 +200,8 @@ class Candidate:
     session_pool_id: UUID | None = None
     session_regions: list[str] | None = None
     secret_refs: dict[str, str] = field(default_factory=dict[str, str])
+    # The same for jobs that any set of workers would treat alike (``_kind_of``).
+    kind: str = ""
 
 
 @dataclass(slots=True)
@@ -193,6 +230,13 @@ class DispatchState:
     """What one scheduler process remembers between passes, to log things once."""
 
     paused: bool = False
+    # The workers' profiles and the enabled workflows of the last pass: what a new one
+    # of may let a kind of job run again.
+    could_run: frozenset[Hashable] = frozenset()
+    # While reasons that no longer hold are being cleared: the kinds found still to
+    # hold. ``None``: nothing to clear.
+    clearing: set[str] | None = None
+    reads_exhausted: bool = False  # logged once while it lasts
     unsupported_logged: set[UUID] = field(default_factory=lambda: set[UUID]())
     # Jobs already found sendable while they waited, pruned each pass to the current
     # candidates, so one that left the scan and came back is checked again. A queued
@@ -267,8 +311,20 @@ def _load_workers(session: Session) -> dict[UUID, list[WorkerView]]:
     return by_tenant
 
 
-def _load_candidates(session: Session) -> list[Candidate]:
+def _plan_with_values(session: Session) -> None:
+    """For a query with a list of kinds: a reused plan, made without the list, would
+    search it one kind at a time for every job.
+    """
+    session.execute(text("SET LOCAL plan_cache_mode = force_custom_plan"))
+
+
+def _load_candidates(
+    session: Session, passed_over: Sequence[str] = ()
+) -> list[Candidate]:
     """The jobs to look at, in the order to try them, tenants taking turns (ADR-0008).
+
+    Jobs of the kinds in ``passed_over`` are left out. Fewer than ``CANDIDATE_LIMIT``
+    of them means that no job was left out by the limit or a cut.
 
     Two decisions, kept apart. Which jobs are looked at goes by their place in their
     own tenant's queue (priority, then age), so every tenant gets an equal part of the
@@ -285,16 +341,89 @@ def _load_candidates(session: Session) -> list[Candidate]:
     """
     # Compiling this query can cost more than running it, and it runs every second.
     session.execute(text("SET LOCAL jit = off"))
+    _plan_with_values(session)
     cut = min(FIRST_CUT, CANDIDATE_LIMIT)
-    rows = session.execute(_candidate_query(cut)).all()
+    rows = session.execute(_candidate_query(cut, passed_over)).all()
     if len(rows) < CANDIDATE_LIMIT and any(row.place == cut for row in rows):
-        rows = session.execute(_candidate_query(CANDIDATE_LIMIT)).all()
+        rows = session.execute(_candidate_query(CANDIDATE_LIMIT, passed_over)).all()
     # Not the priority: a tie between tenants goes to the older job.
     rows = sorted(rows, key=lambda row: (row.running + row.place, row.created_at, row.id))
     return [Candidate(*row[:-2]) for row in rows]
 
 
-def _candidate_query(cut: int) -> Select[Any]:
+def _kind_of(
+    workflow_id: Any,
+    checksum: Any,
+    requirements: Any,
+    execution_config: Any,
+    secret_refs: Any,
+    session_id: Any,
+    session_pool_id: Any,
+    session_regions: Any,
+) -> ColumnElement[str]:
+    """A digest of everything about a job that decides which workers may take it
+    (``_needs_of``), worked out in the database so that a scan can leave a kind out.
+    """
+
+    def field_of(document: Any, key: str) -> Any:
+        return document.op("->>", return_type=Text)(literal_column(f"'{key}'"))
+
+    parts: tuple[Any, ...] = (
+        workflow_id,
+        checksum,
+        requirements,
+        field_of(execution_config, "browser"),
+        field_of(execution_config, "mode"),
+        field_of(execution_config, "session_mode"),
+        field_of(
+            execution_config.op("->", return_type=JSONB)(literal_column("'session'")),
+            "mode",
+        ),
+        secret_refs,
+        session_id.is_(None),
+        session_pool_id,
+        session_regions,
+    )
+    # An absent part stays in its place as an empty one. Plain text, not a JSON array:
+    # this is worked out for every queued job that a read leaves out.
+    empty = literal_column("''", Text)
+    return func.md5(
+        func.concat_ws(
+            literal_column("'|'"),
+            *(func.coalesce(cast(part, Text), empty) for part in parts),
+        )
+    )
+
+
+def _job_kind() -> ColumnElement[str]:
+    return _kind_of(
+        Workflow.id,
+        Workflow.checksum,
+        Job.requirements,
+        Job.execution_config,
+        Job.secret_refs,
+        Job.session_id,
+        BrowserSession.worker_pool_id,
+        BrowserSession.allowed_regions,
+    )
+
+
+def _could_go_now() -> tuple[ColumnElement[bool], ...]:
+    """What a queued job of an active tenant must be for a scan to look at it."""
+    return (
+        Job.status == "QUEUED",
+        or_(Job.available_at.is_(None), Job.available_at <= func.now()),
+        or_(Job.deadline_at.is_(None), Job.deadline_at > func.now()),
+        Workflow.enabled.is_(True),
+        WorkflowFamily.enabled.is_(True),
+        or_(
+            Job.session_id.is_(None),
+            ~session_taken(Job.tenant_id, Job.session_id),
+        ),
+    )
+
+
+def _candidate_query(cut: int, passed_over: Sequence[str]) -> Select[Any]:
     """The first jobs of every tenant that could be placed now, at most ``cut`` each.
 
     What cannot be placed now is left out before the cut, so it uses up no turn.
@@ -338,23 +467,15 @@ def _candidate_query(cut: int) -> Select[Any]:
             (BrowserSession.tenant_id == Job.tenant_id)
             & (BrowserSession.id == Job.session_id),
         )
-        .where(
-            Job.tenant_id == Tenant.id,
-            Job.status == "QUEUED",
-            or_(Job.available_at.is_(None), Job.available_at <= func.now()),
-            or_(Job.deadline_at.is_(None), Job.deadline_at > func.now()),
-            Workflow.enabled.is_(True),
-            WorkflowFamily.enabled.is_(True),
-            or_(
-                Job.session_id.is_(None),
-                ~session_taken(Job.tenant_id, Job.session_id),
-            ),
-        )
+        .where(Job.tenant_id == Tenant.id, *_could_go_now())
         .order_by(Job.priority.desc(), Job.created_at, Job.id)
         .limit(cut)
         .correlate(Tenant)
-        .subquery()
     )
+    if passed_over:
+        kinds = literal(list(passed_over), ARRAY(Text))
+        own_queue = own_queue.where(_job_kind() != all_(kinds))
+    own_queue = own_queue.subquery()
     place = func.row_number().over(
         order_by=(own_queue.c.priority.desc(), own_queue.c.created_at, own_queue.c.id)
     )
@@ -378,6 +499,16 @@ def _candidate_query(cut: int) -> Select[Any]:
             queue.c.session_pool_id,
             queue.c.session_regions,
             queue.c.secret_refs,
+            _kind_of(
+                queue.c.workflow_id,
+                queue.c.checksum,
+                queue.c.requirements,
+                queue.c.execution_config,
+                queue.c.secret_refs,
+                queue.c.session_id,
+                queue.c.session_pool_id,
+                queue.c.session_regions,
+            ),
             queue.c.place,
             queue.c.created_at,
         )
@@ -413,6 +544,79 @@ def _needs_of(candidate: Candidate) -> JobNeeds | str:
         session_regions=frozenset(candidate.session_regions or ()),
         secret_names=frozenset(candidate.secret_refs.values()),
     )
+
+
+def _why_none_can_take(
+    candidate: Candidate, workers: dict[UUID, list[WorkerView]]
+) -> str | None:
+    """Why no worker can take the job now; ``None`` if one can."""
+    try:
+        needs = _needs_of(candidate)
+    except ValueError:
+        return None  # the pass has to look at it, to fail it
+    if isinstance(needs, str):
+        return needs
+    return match_workers(needs, workers.get(candidate.tenant_id, [])).reason
+
+
+def _find_candidates(
+    session: Session, workers: dict[UUID, list[WorkerView]], state: "DispatchState"
+) -> tuple[list[Candidate], dict[str, str]]:
+    """The candidates of a pass, and the kinds it looked past, each with its reason.
+
+    Jobs no worker can take now stay queued, however many there are, so they must not
+    hide the others, and each of them must still say why it waits: while a read was
+    full and held a kind that no worker can run, it is made again without those kinds.
+    What can run keeps its order, and a kind is back as soon as a worker can take it,
+    as nothing is remembered between passes. A kind that only waits for a free slot or
+    for room in a pool causes a further read just when it may hide a job that could be
+    placed now, so a fleet that is simply busy is read once.
+    """
+    began = time.monotonic()
+    first = read = _load_candidates(session)
+    reads = 1
+    roomy = {tenant_id for tenant_id, views in workers.items() if has_room(views)}
+    found: dict[str, str | None] = {}
+    passed_over: dict[str, str] = {}
+    exhausted = False
+    while len(read) >= CANDIDATE_LIMIT:
+        # More tenants than one read holds: any of them can hide one with room.
+        crowded = bool(roomy - {candidate.tenant_id for candidate in read})
+        hiding = False
+        for candidate in read:
+            if candidate.kind not in found:
+                reason = found[candidate.kind] = _why_none_can_take(candidate, workers)
+                if reason is None:
+                    continue
+                passed_over[candidate.kind] = reason
+                full = TenantSlots(candidate.tenant_limit, candidate.tenant_active).full
+                hiding = (
+                    hiding
+                    or reason not in _CAPACITY_REASONS
+                    or crowded
+                    or (candidate.tenant_id in roomy and not full)
+                )
+        if not hiding:
+            break
+        if reads >= MAX_READS or (reads > 1 and time.monotonic() - began > READ_SECONDS):
+            exhausted = True
+            break
+        read = _load_candidates(session, list(passed_over))
+        reads += 1
+    if exhausted and not state.reads_exhausted:
+        logger.warning(
+            "queued jobs of more than %d kinds that no worker can take now are ahead "
+            "of others, more than a pass can look past; those may wait until some "
+            "are cancelled",
+            len(passed_over),
+        )
+    state.reads_exhausted = exhausted
+    if reads == 1:
+        return first, {}
+    # Those of the first read that were left out later still get the usual care.
+    later = {candidate.job_id for candidate in read}
+    kept = [c for c in first if c.kind in passed_over and c.job_id not in later]
+    return [*read, *kept], passed_over
 
 
 def _is_lock_timeout(error: OperationalError) -> bool:
@@ -863,6 +1067,159 @@ def _mark_sessions_in_use(session_factory: sessionmaker[Session]) -> None:
         write_reasons(session_factory, {key: SESSION_IN_USE for key in keys})
 
 
+def _mark_passed_over(
+    session_factory: sessionmaker[Session], passed_over: dict[str, str]
+) -> None:
+    """Show why they wait on the jobs that the pass looked past without reading.
+
+    Some at a time, like the other marks: a large backlog is explained over passes.
+    """
+    by_reason: dict[str, list[str]] = {}
+    for kind, reason in passed_over.items():
+        by_reason.setdefault(reason, []).append(kind)
+    for reason, kinds in by_reason.items():
+        with session_factory() as session:
+            session.execute(text("SET LOCAL jit = off"))
+            _plan_with_values(session)
+            keys = [
+                (row[0], row[1])
+                for row in session.execute(
+                    select(Job.tenant_id, Job.id)
+                    .join(
+                        Workflow,
+                        (Workflow.tenant_id == Job.tenant_id)
+                        & (Workflow.id == Job.workflow_id),
+                    )
+                    .join(
+                        WorkflowFamily,
+                        (WorkflowFamily.tenant_id == Workflow.tenant_id)
+                        & (WorkflowFamily.id == Workflow.workflow_family_id),
+                    )
+                    .join(Tenant, Tenant.id == Job.tenant_id)
+                    .outerjoin(
+                        BrowserSession,
+                        (BrowserSession.tenant_id == Job.tenant_id)
+                        & (BrowserSession.id == Job.session_id),
+                    )
+                    .where(
+                        Tenant.status == "active",
+                        *_could_go_now(),
+                        Job.scheduling_reason.is_distinct_from(reason),
+                        _job_kind() == any_(literal(kinds, ARRAY(Text))),
+                    )
+                    .limit(CANDIDATE_LIMIT)
+                )
+            ]
+        if keys:
+            write_reasons(session_factory, {key: reason for key in keys})
+
+
+def _what_could_run(
+    session: Session, workers: dict[UUID, list[WorkerView]]
+) -> frozenset[Hashable]:
+    """Everything that can turn "cannot run" into "can run" for a queued job."""
+    enabled = session.execute(
+        select(Workflow.id, Workflow.checksum)
+        .join(
+            WorkflowFamily,
+            (WorkflowFamily.tenant_id == Workflow.tenant_id)
+            & (WorkflowFamily.id == Workflow.workflow_family_id),
+        )
+        .join(Tenant, Tenant.id == Workflow.tenant_id)
+        .where(
+            Tenant.status == "active",
+            Workflow.enabled.is_(True),
+            WorkflowFamily.enabled.is_(True),
+        )
+    ).all()
+    found: set[Hashable] = {(row.id, row.checksum) for row in enabled}
+    for views in workers.values():
+        found.update(matching_profile(view) for view in views)
+    found.discard(None)
+    return frozenset(found)
+
+
+def _clear_passed_reasons(
+    session_factory: sessionmaker[Session],
+    workers: dict[UUID, list[WorkerView]],
+    state: "DispatchState",
+) -> None:
+    """Take back "cannot run" from queued jobs that can, also from those deeper than a
+    pass reads. Otherwise they would say so until they reach the head of the queue.
+
+    Some at a time, and only after something new could run them, until none is left.
+    Their reason becomes ``NULL``: not looked at yet.
+    """
+    if state.clearing is None:
+        return
+    with session_factory() as session:
+        session.execute(text("SET LOCAL jit = off"))
+        _plan_with_values(session)
+        statement = (
+            select(
+                Job.id.label("job_id"),
+                Job.tenant_id,
+                Workflow.workflow_family_id.label("family_id"),
+                Workflow.name.label("workflow_name"),
+                Workflow.version.label("workflow_version"),
+                Job.requirements,
+                Job.execution_config,
+                Job.timeout_seconds,
+                Job.scheduling_reason.label("reason"),
+                Workflow.id.label("workflow_id"),
+                Workflow.checksum,
+                Job.session_id,
+                BrowserSession.worker_pool_id.label("session_pool_id"),
+                BrowserSession.allowed_regions.label("session_regions"),
+                Job.secret_refs,
+                _job_kind().label("kind"),
+            )
+            .join(
+                Workflow,
+                (Workflow.tenant_id == Job.tenant_id) & (Workflow.id == Job.workflow_id),
+            )
+            .join(
+                WorkflowFamily,
+                (WorkflowFamily.tenant_id == Workflow.tenant_id)
+                & (WorkflowFamily.id == Workflow.workflow_family_id),
+            )
+            .join(Tenant, Tenant.id == Job.tenant_id)
+            .outerjoin(
+                BrowserSession,
+                (BrowserSession.tenant_id == Job.tenant_id)
+                & (BrowserSession.id == Job.session_id),
+            )
+            .where(
+                Tenant.status == "active",
+                *_could_go_now(),
+                Job.scheduling_reason.in_(_PASSING_REASONS),
+            )
+            .limit(CANDIDATE_LIMIT)
+        )
+        if state.clearing:
+            kinds = literal(list(state.clearing), ARRAY(Text))
+            statement = statement.where(_job_kind() != all_(kinds))
+        rows = session.execute(statement).mappings().all()
+    can_run: dict[str, bool] = {}
+    cleared: dict[JobKey, str | None] = {}
+    for row in rows:
+        candidate = Candidate(tenant_limit=None, tenant_active=0, **row)
+        if candidate.kind not in can_run:
+            reason = _why_none_can_take(candidate, workers)
+            can_run[candidate.kind] = reason is None or reason in _CAPACITY_REASONS
+        if can_run[candidate.kind]:
+            cleared[(candidate.tenant_id, candidate.job_id)] = None
+        else:
+            state.clearing.add(candidate.kind)
+    if cleared:
+        write_reasons(session_factory, cleared)
+    # Done once nothing is left to look at. A job that someone held is found again.
+    if not rows or (not cleared and len(rows) < CANDIDATE_LIMIT):
+        state.clearing = None
+    elif len(state.clearing) > _SEEN_LIMIT:
+        state.clearing = None  # the rest is put right as it is read
+
+
 def _find_unusable_session_jobs(session: Session) -> list[JobKey]:
     """Queued jobs whose session looks unusable. Reads only; the lock decides."""
     idle = func.coalesce(BrowserSession.last_used_at, BrowserSession.created_at)
@@ -1005,7 +1362,11 @@ def run_dispatch_pass(
             logger.info("dispatches are being published again; placing jobs")
         state.paused = False
         workers = _load_workers(session)
-        candidates = _load_candidates(session)
+        candidates, passed_over = _find_candidates(session, workers, state)
+        could_run = _what_could_run(session, workers)
+        if not could_run <= state.could_run:
+            state.clearing = set()  # from the start: what held before may not now
+        state.could_run = could_run
         # Ranked against stored times, so not this host's clock.
         read_at, started = database_clock(session), time.perf_counter()
     # Forget jobs that are no longer candidates, so the set stays within the limit.
@@ -1074,8 +1435,11 @@ def run_dispatch_pass(
             reasons[(candidate.tenant_id, candidate.job_id)] = reason
     if reasons:
         write_reasons(session_factory, reasons)
+    _mark_passed_over(session_factory, passed_over)
     _mark_disabled_workflows(session_factory)
     _mark_sessions_in_use(session_factory)
+    # After the loop and the marks, which write what holds for the jobs they look at.
+    _clear_passed_reasons(session_factory, workers, state)
     _fail_unsendable(session_factory, state, waiting)
     return placed
 
