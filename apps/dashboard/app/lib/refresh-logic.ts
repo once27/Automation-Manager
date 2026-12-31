@@ -11,6 +11,43 @@ export function refreshesItself(path: string): boolean {
   return path !== "/login" && !/^\/jobs\/[^/]+\/(?:log|result)(?:\/|$)/.test(path);
 }
 
+export const PAUSE_KEY = "bf-refresh-paused";
+
+type PauseStorage = Pick<Storage, "getItem" | "setItem" | "removeItem">;
+
+/**
+ * Whether somebody has paused the auto-refresh, kept in this browser so that it holds after a reload. Where storage is
+ * blocked it holds until the page is loaded again. `storage` is asked each time, because asking for it can throw.
+ */
+export function createPauseStore(storage: () => PauseStorage) {
+  let unsaved: boolean | null = null;
+  const listeners = new Set<() => void>();
+  return {
+    paused(): boolean {
+      if (unsaved !== null) return unsaved;
+      try {
+        return storage().getItem(PAUSE_KEY) === "1";
+      } catch {
+        return false;
+      }
+    },
+    set(paused: boolean): void {
+      try {
+        if (paused) storage().setItem(PAUSE_KEY, "1");
+        else storage().removeItem(PAUSE_KEY);
+        unsaved = null;
+      } catch {
+        unsaved = paused;
+      }
+      for (const listener of listeners) listener();
+    },
+    subscribe(listener: () => void): () => void {
+      listeners.add(listener);
+      return () => void listeners.delete(listener);
+    },
+  };
+}
+
 export type RefresherDeps = {
   visibility: () => string;
   pending: () => boolean;

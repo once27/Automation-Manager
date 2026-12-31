@@ -793,9 +793,12 @@
     font-stretch: 92%;
     font-weight: 600;
   }
+  /* Why it waits is read whole: it wraps where the name is cut off. */
   .ov-wait > span {
     color: var(--muted);
     font-size: 12.5px;
+    overflow-wrap: anywhere;
+    white-space: normal;
   }
   .ov-job > strong {
     font-weight: 650;

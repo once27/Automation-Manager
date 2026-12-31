@@ -123,12 +123,24 @@ export default async function OverviewPage({ searchParams }: PageProps<"/">) {
     silent,
     seen: beat.valid ? beat.text : null,
     beat: heard,
+    stale: beat.stale,
     active_jobs: worker.active_jobs,
   }));
+  // With the counts every queued job is in one of the reasons. An API without them gives only the jobs listed here.
+  const queue = jobs
+    ? { reasons: jobs.queued_by_reason, readOnly: null }
+    : {
+        reasons: [...new Set(queued.data.items.map((job) => job.scheduling_reason))].map((reason) => ({
+          reason,
+          count: queued.data.items.filter((job) => job.scheduling_reason === reason).length,
+        })),
+        readOnly: queued.data.items.length >= QUEUE_SHOWN ? queued.data.items.length : null,
+      };
   const everything = needsALook({
     workers: listed,
     online: capped ? null : fleet.some(({ worker }) => isOnline(worker.status)),
     waiting: jobs ? jobs.by_status.QUEUED : queued.data.items.length > 0 ? null : 0,
+    queue,
     lastHour: jobs && jobs.last_hour,
     sessions: sessions.ok ? sessions.data.items : [],
     // The oldest worker stays the first of the list. Without one, a workflow of the tenant's jobs stands in.
@@ -244,7 +256,7 @@ export default async function OverviewPage({ searchParams }: PageProps<"/">) {
                 <path d="M4 12.5l5.5 5.5L20 6.5" />
               </svg>
               <p data-testid="looked-at">
-                {`Checked: workers that have gone quiet or report an error, jobs that wait while no worker is online, ${sessions.ok ? "saved logins that need a reset, " : ""}and the failures of the last hour. A worker that goes offline is listed on this page for 24 hours but not counted: it may have been stopped on purpose.`}
+                {`Checked: workers that have gone quiet or report an error, whether any worker is online, queued jobs that the scheduler found no worker for, ${sessions.ok ? "saved logins that need a reset, " : ""}and the failures of the last hour. A worker that goes offline is listed on this page for 24 hours but not counted: it may have been stopped on purpose.`}
               </p>
             </div>
           ) : null}

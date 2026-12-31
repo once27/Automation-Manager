@@ -10,9 +10,11 @@ export const ASIDE_MOST = 40;
 export const ASIDE_MAX_BYTES = 1024;
 
 /** One trouble. `w`: a quiet worker, `e`: one with an error, `o`: none is online, `f`: failures, `t`: only
- * time-outs, `s`: a saved login. */
+ * time-outs, `s`: a saved login. Queued jobs that no worker can run, by their reason: `n`: none is connected, `c`: none
+ * fits, `a`: none has the workflow, `m`: nor its registered code, `k`: nor its secrets, `r`: the requirements cannot be
+ * used, `d`: the workflow is turned off. */
 export type Trouble = {
-  kind: "w" | "e" | "o" | "f" | "t" | "s";
+  kind: "w" | "e" | "o" | "f" | "t" | "s" | "n" | "c" | "a" | "m" | "k" | "r" | "d";
   /** The worker or the login. For a trouble of the whole tenant its mark (`tenantMark`), or nothing if that is not known. */
   id: string;
   /** When it began, or the full hour (since 1970) for a trouble without a time of its own. */

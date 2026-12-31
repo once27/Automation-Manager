@@ -40,8 +40,16 @@ type SeenWorker = {
   seen: string | null;
   /** The same time in milliseconds. */
   beat: number | null;
+  /** Whether its last heartbeat is too old to show that it runs. */
+  stale?: boolean;
   active_jobs: number | null;
 };
+
+/**
+ * How many queued jobs wait for each reason of the scheduler. `readOnly` is null when all queued jobs are counted, else
+ * how many of the oldest were read.
+ */
+export type QueueReasons = { reasons: ReadonlyArray<{ reason: string | null; count: number }>; readOnly: number | null };
 
 export type LookInput = {
   workers: SeenWorker[];
@@ -49,6 +57,8 @@ export type LookInput = {
   online: boolean | null;
   /** How many jobs wait, or null when only that some do is known. */
   waiting: number | null;
+  /** Why they wait, where that is known. */
+  queue?: QueueReasons;
   /** Null when the API cannot count jobs. */
   lastHour: EndedJobs | null;
   /** The browser sessions, or none when they cannot be read. */
@@ -67,8 +77,25 @@ const AT_THE_HOUR = "It comes back at the next full hour (UTC) if it is still so
 const HOURLY = `${AT_THE_HOUR}.`;
 const HOURLY_OR_WORSE = `${AT_THE_HOUR}, or earlier when there are clearly more jobs: at least twice as many, and at least three more.`;
 
+type Stuck = { kind: Trouble["kind"]; one: string; many: string; next: string; href: string; action: string };
+const WORKERS = { href: "/workers", action: "See the workers" };
+
+/**
+ * The reasons of the scheduler that do not pass by themselves when a job ends. The others (no free capacity, a job
+ * limit, a session in use) do, so they are no trouble.
+ */
+const STUCK: Record<string, Stuck> = {
+  NO_WORKER_ONLINE: { ...WORKERS, kind: "n", one: "no worker is connected to take it", many: "no worker is connected to take them", next: "Check that a worker runs and can reach the API." },
+  NO_COMPATIBLE_WORKER: { ...WORKERS, kind: "c", one: "none fits what it asks for", many: "none fits what they ask for", next: "A job can ask for a browser, pool or region. Add a worker that fits, or cancel and submit again with other requirements." },
+  WORKFLOW_NOT_ADVERTISED: { ...WORKERS, kind: "a", one: "none has its workflow", many: "none has their workflow", next: "Update a worker so that it offers the workflow, or cancel." },
+  WORKFLOW_CHECKSUM_MISMATCH: { ...WORKERS, kind: "m", one: "none has the registered code of its workflow", many: "none has the registered code of their workflow", next: "Update the workers so that their workflow code is the registered one." },
+  SECRET_NOT_AVAILABLE: { ...WORKERS, kind: "k", one: "none has the secrets it names", many: "none has the secrets they name", next: "Give a worker with the workflow the secrets that are named, or cancel." },
+  REQUIREMENTS_UNSUPPORTED: { kind: "r", one: "its requirements cannot be used", many: "their requirements cannot be used", next: "Cancel and submit again.", href: "/jobs?status=QUEUED", action: "See waiting jobs" },
+  WORKFLOW_DISABLED: { kind: "d", one: "its workflow is turned off", many: "their workflow is turned off", next: "Have the workflow enabled again, or cancel.", href: "/workflows", action: "See workflows" },
+};
+
 /** Everything that needs somebody, the most serious first: red before amber. */
-export function needsALook({ workers, online, waiting, lastHour, sessions, tenant, now, ago }: LookInput): Look[] {
+export function needsALook({ workers, online, waiting, queue, lastHour, sessions, tenant, now, ago }: LookInput): Look[] {
   const looks: Look[] = [];
   // A trouble without a time of its own is another one in the next full hour.
   const hour = Math.floor(now / HOUR);
@@ -83,6 +110,50 @@ export function needsALook({ workers, online, waiting, lastHour, sessions, tenan
       worker: null,
       trouble: { kind: "o", id: tenant ?? "", since: hour, size: waiting },
       back: waiting === null ? HOURLY : HOURLY_OR_WORSE,
+    });
+  }
+  // A fleet that was stopped on purpose stays set aside until a worker has beaten once more: its trouble is named after
+  // the last heartbeat. While one still beats that time moves, so then it is named after the hour.
+  if (online === false && waiting === 0 && workers.length > 0) {
+    const beating = workers.some(({ status, stale }) => status !== "OFFLINE" && stale === false);
+    const last = Math.max(...workers.map(({ beat }) => beat ?? 0));
+    const stopped = !beating && last > 0;
+    looks.push({
+      kind: "worker",
+      tone: "warn",
+      what: "No worker is online",
+      detail: "Nothing waits now; a job submitted now would wait. If the workers were stopped on purpose, set this aside.",
+      ...WORKERS,
+      worker: null,
+      trouble: { kind: "o", id: tenant ?? "", since: stopped ? last : hour, size: null },
+      back: stopped ? "It comes back when a worker has been online again and none is once more." : HOURLY,
+    });
+  }
+  let unchecked = queue?.reasons.find(({ reason }) => reason === null)?.count ?? 0;
+  for (const { reason, count } of queue?.reasons ?? []) {
+    if (reason === null || !Object.hasOwn(STUCK, reason)) continue;
+    // The entry about the whole fleet has said it.
+    if (reason === "NO_WORKER_ONLINE" && online === false) continue;
+    const { kind, one, many, next, href, action } = STUCK[reason];
+    const readOnly = queue?.readOnly ?? null;
+    const jobs = `${readOnly === null ? "" : "at least "}${count.toLocaleString("en-US")} queued ${count === 1 ? "job" : "jobs"}`;
+    const rest =
+      readOnly !== null
+        ? ` Only the ${readOnly} oldest queued jobs were read.`
+        : unchecked > 0
+          ? ` ${unchecked.toLocaleString("en-US")} more queued ${unchecked === 1 ? "job has" : "jobs have"} not been checked yet.`
+          : "";
+    unchecked = 0;
+    looks.push({
+      kind: "jobs",
+      tone: "bad",
+      what: `No worker can run ${jobs}: ${count === 1 ? one : many}`,
+      detail: `${next}${rest}`,
+      href,
+      action,
+      worker: null,
+      trouble: { kind, id: tenant ?? "", since: hour, size: readOnly === null ? count : null },
+      back: readOnly === null ? HOURLY_OR_WORSE : HOURLY,
     });
   }
   for (const { id, name, href, status, silent, seen, beat, active_jobs: active } of workers) {
@@ -149,7 +220,9 @@ export function needsALook({ workers, online, waiting, lastHour, sessions, tenan
  */
 export function inFront(looks: ReadonlyArray<Look>, size = FIRST_LOOKS): Look[] {
   const kinds = new Set<string>();
-  const firstOfKind = looks.filter(({ trouble: { kind } }) => !kinds.has(kind) && kinds.add(kind));
+  // The reasons why no worker can run a job are one kind of trouble here, however many there are.
+  const family = (kind: string) => ("ncamkrd".includes(kind) ? "n" : kind);
+  const firstOfKind = looks.filter(({ trouble: { kind } }) => !kinds.has(family(kind)) && kinds.add(family(kind)));
   const front = new Set([...new Set([...firstOfKind, ...looks])].slice(0, size));
   return [...looks.filter((look) => front.has(look)), ...looks.filter((look) => !front.has(look))];
 }
