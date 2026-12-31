@@ -50,6 +50,7 @@ async function askRaw(base, lines) {
 function assertHeaders(response, what) {
   assert.equal(response.headers["content-security-policy"], "frame-ancestors 'none'", what);
   assert.equal(response.headers["referrer-policy"], "same-origin", what);
+  assert.equal(response.headers["x-content-type-options"], "nosniff", what);
 }
 
 /** The request was refused with the text of proxy.ts, and nobody asked the API anything. */

@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager, suppress
 from functools import partial
 from uuid import uuid4
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from sqlalchemy.orm import Session, sessionmaker
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -47,6 +47,7 @@ from browserfleet_api.login.config import load_login_settings
 from browserfleet_api.login.provider import ProviderClient
 from browserfleet_api.login.router import router as login_router
 from browserfleet_api.login.sessions import LoginRuntime, delete_ended_sessions
+from browserfleet_api.readiness import Readiness
 from browserfleet_api.request_id import RequestIdMiddleware, configure_request_logging
 from browserfleet_api.sessions.cleanup import SessionCleanUpThread
 from browserfleet_api.sessions.keys import (
@@ -160,7 +161,8 @@ async def lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
     login_settings = load_login_settings()
     # A key file that is named and cannot be used; without one, sessions are off.
     session_keys = load_key_provider()
-    engine = create_engine(get_database_url())
+    database_url = get_database_url()
+    engine = create_engine(database_url)
     try:
         start_tracing("api")
         await asyncio.to_thread(verify_schema_is_current, engine)
@@ -177,6 +179,7 @@ async def lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
         engine.dispose()
         raise
     application.state.session_factory = create_session_factory(engine)
+    application.state.readiness = Readiness(database_url)
     application.state.login = (
         None
         if login_settings is None
@@ -270,6 +273,7 @@ async def lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
         await application.state.screenshot_checks.close()
         await application.state.job_artifacts.close()
         engine.dispose()
+        application.state.readiness.close()
         await asyncio.to_thread(stop_tracing)
 
 
@@ -305,4 +309,15 @@ app.include_router(login_router)
 @app.get("/health", tags=["health"])
 async def health() -> dict[str, str]:
     """Report that the API process is responding."""
+    return {"status": "ok"}
+
+
+@app.get("/ready", tags=["health"])
+async def ready(request: Request) -> dict[str, str]:
+    """Report whether the API can also reach its database. No key is needed."""
+    if not await request.app.state.readiness.check():
+        # One answer for every cause: this route is open to anybody.
+        raise APIError(
+            status_code=503, code="NOT_READY", message="The API is not ready."
+        )
     return {"status": "ok"}

@@ -18,7 +18,7 @@ const nextConfig: NextConfig = {
   // the checked-in tsconfig.json is never rewritten. Unset in normal use.
   typescript: process.env.DASHBOARD_TSCONFIG ? { tsconfigPath: process.env.DASHBOARD_TSCONFIG } : {},
   // On pages and files, also when proxy.ts refuses the request. No other site may show the dashboard in a frame, and links
-  // to other sites do not tell them which job was open. Next itself sends `Cache-Control: no-store` for pages
+  // to other sites do not tell them which job was open. No browser may guess another type than the answer states. Next itself sends `Cache-Control: no-store` for pages
   // rendered per request.
   headers: async () => [
     {
@@ -26,6 +26,7 @@ const nextConfig: NextConfig = {
       headers: [
         { key: "Content-Security-Policy", value: "frame-ancestors 'none'" },
         { key: "Referrer-Policy", value: "same-origin" },
+        { key: "X-Content-Type-Options", value: "nosniff" },
       ],
     },
     // A job's files come from other web sites and must never run here. Later entries win over earlier ones, and

@@ -20,6 +20,16 @@ ssl_session_cache shared:tls:10m;
 # a recreated container is found and one that is down does not stop nginx.
 resolver 127.0.0.11 valid=10s ipv6=off;
 
+# On every answer of the three servers, also errors ("always"). An add_header inside a
+# server or location would replace both there: repeat them if one is ever needed.
+# HSTS holds for the whole host name, every port, in any browser that trusted the
+# certificate once, so: one day, and no includeSubDomains or preload.
+add_header X-Content-Type-Options "nosniff" always;
+add_header Strict-Transport-Security "max-age=86400" always;
+# The upstreams' own are dropped. MinIO's HSTS covers every subdomain for a year.
+proxy_hide_header X-Content-Type-Options;
+proxy_hide_header Strict-Transport-Security;
+
 map $http_upgrade $connection_upgrade {
     default upgrade;
     ''      '';
