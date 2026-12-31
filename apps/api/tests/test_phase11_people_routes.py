@@ -104,6 +104,7 @@ KEYS_ONLY = {
 # No key is asked for, or not one alone. Everything else needs a decision above.
 OTHER = {
     "GET /health",
+    "GET /ready",
     "GET /openapi.json",
     "GET /docs",
     "GET /docs/oauth2-redirect",
