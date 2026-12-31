@@ -4,10 +4,10 @@
 import assert from "node:assert/strict";
 import { after, before, beforeEach, describe, test } from "node:test";
 import { NOT_KNOWN, createSender, movedOn, readAnswer } from "../app/lib/actions.ts";
-import { deadlinePassed, jobConflict, jobDone, jobMovedOn, jobOffers, lastRunUnknown, parseJobChange } from "../app/lib/job-actions.ts";
+import { deadlinePassed, jobConflict, jobDone, jobMovedOn, jobOffers, lastRunUnknown, parseJobChange, ranWorkflowLast, runFinished } from "../app/lib/job-actions.ts";
 import { JOB_STATES } from "../app/lib/types.ts";
 import { startDashboard } from "./support/dashboard.mjs";
-import { API_KEY, JOB_ID, MISSING_ID, attempt, event, jobDetail, makeHandler, startFakeApi } from "./support/fake-api.mjs";
+import { API_KEY, JOB_ID, MISSING_ID, attempt, event, jobDetail, makeHandler, startFakeApi, workflow, workflowVersion } from "./support/fake-api.mjs";
 import { ask, askWhenUp } from "./support/hosts.mjs";
 import { testid, visibleText } from "./support/html.mjs";
 import { contract, openBrowser, startLoginApi } from "./support/login-api.mjs";
@@ -64,6 +64,34 @@ test("a retry after an unknown outcome has a box to tick, and any other one can 
   assert.match(plain.followUp.told[0], /^Nothing was changed yet/);
   assert.deepEqual(plain.followUp.body, { ...retry, confirmed: true });
   assert.equal(movedOn(plain.followUp, [plain]), false, "it is about the same job as the button");
+});
+
+test("a retry after a run that finished its work says that it repeats it", () => {
+  const run = (id, status) => attempt({ id, status, outcome_unknown: false });
+  assert.equal(runFinished([run("a", "SUCCEEDED"), run("b", "FAILED")]), true);
+  assert.equal(runFinished([run("a", "FAILED")]), false);
+  assert.equal(runFinished(null), false, "not known here: the API finds it out");
+
+  const [again] = jobOffers({ id: JOB_ID, status: "FAILED", version: 4 }, false, "finished");
+  assert.match(again.question, /already finished its work\?$/);
+  assert.match(again.told[0], /so a retry repeats it/);
+  assert.match(again.tick, /already done/);
+  assert.deepEqual([again.body, again.bad, again.followUp], [{ ...retry, confirmed: true }, true, undefined]);
+});
+
+test("a retry after a workflow that ran and failed says that the action may have happened", () => {
+  const run = (id, error_code) => attempt({ id, status: "FAILED", error_code, outcome_unknown: false });
+  const started = (...ids) => ids.map((attempt_id) => event({ event_type: "job.started", attempt_id }));
+  for (const code of ["WORKFLOW_ERROR", "RESULT_TOO_LARGE", "RESULT_NOT_SERIALIZABLE"]) assert.equal(ranWorkflowLast([run("a", code)], started("a")), true, code);
+  assert.equal(ranWorkflowLast([run("a", "WORKFLOW_ERROR"), run("b", "WORKER_LOST")], started("a", "b")), false);
+  assert.equal(ranWorkflowLast([run("a", "WORKFLOW_ERROR")], started()), false, "never granted");
+  assert.equal(ranWorkflowLast(null, null), false);
+
+  const [acted] = jobOffers({ id: JOB_ID, status: "FAILED", version: 4 }, false, "acted");
+  assert.match(acted.question, /may already have happened\?$/);
+  assert.match(acted.told[0], /may already have happened/);
+  assert.match(acted.tick, /may run again/);
+  assert.deepEqual([acted.body, acted.bad, acted.followUp], [{ ...retry, confirmed: true }, true, undefined]);
 });
 
 test("a question is outdated as soon as the job has another version", () => {
@@ -219,6 +247,18 @@ describe("the route, with login", TIMEOUT, () => {
     const lost = attempt({ status: "LOST", outcome_unknown: true });
     Object.assign(data(), { attempts: [lost], events: [event({ event_type: "job.started", attempt_id: lost.id })] });
     assert.match(firstQuestion(await page()), /although it is not known what the last run did/);
+
+    // A workflow that ran and failed: the box is asked for unless the version is safe to repeat.
+    const failed = attempt({ status: "FAILED", error_code: "WORKFLOW_ERROR" });
+    Object.assign(data(), { attempts: [failed], events: [event({ event_type: "job.started", attempt_id: failed.id })] });
+    data().workflows = [workflow({ id: data().jobDetail.workflow_family_id })];
+    data().versions = [workflowVersion({ retry_safe: false })];
+    assert.match(firstQuestion(await page()), /although its action may already have happened/);
+    data().versions = [workflowVersion({ retry_safe: true })];
+    assert.equal(firstQuestion(await page()), "Run this job again?");
+
+    data().attempts = [attempt({ status: "SUCCEEDED" })];
+    assert.match(firstQuestion(await page()), /although an earlier run already finished its work/);
   });
 
   test("a retry that the deadline rules out is not offered, and the page says why", async () => {
@@ -324,7 +364,7 @@ describe("the route, with login", TIMEOUT, () => {
     for (const [code, change, words] of [
       ["WORKFLOW_DISABLED", retry, /workflow is disabled/],
       ["DEADLINE_PASSED", retry, /deadline has passed.*Submit a new job/],
-      ["OUTCOME_UNKNOWN", retry, /not known what the last run did/],
+      ["OUTCOME_UNKNOWN", retry, /may already have been done/],
       ["RETRY_LIMIT_REACHED", retry, /highest number there is/],
       ["INVALID_JOB_TRANSITION", retry, /Only a job that failed or ran out of time/],
       ["JOB_TERMINAL", cancel, /cannot be cancelled/],

@@ -1118,6 +1118,25 @@ test("a lost worker: no duration is made up, and a late answer is told beside th
   assert.doesNotMatch(leadOf(silent), /\bran\b/);
 });
 
+test("a run that finished its work late is told after a retry too, whatever came of it", () => {
+  const first = { ...att("a0", 1, 1, 2, "WORKER_LOST"), status: "SUCCEEDED", outcome_unknown: false };
+  const retried = (ending, fields) => {
+    const input = run(ending, fields);
+    return { ...input, maxAttempts: 2, attempts: [first, { ...input.attempts[0], attempt_number: 2 }] };
+  };
+  const good = leadOf(tellStory(retried("job.completed", { status: "SUCCEEDED" })));
+  assert.match(good, /An earlier run had already finished its work, as its worker reported later\. So the work was done more than once\./);
+  const bad = leadOf(tellStory(retried("job.failed", { status: "FAILED", code: "WORKFLOW_ERROR" })));
+  assert.match(bad, /An earlier run had already finished its work, as its worker reported later\. A retry repeats it\./);
+  const going = leadOf(tellStory({ ...retried("job.completed", { status: "SUCCEEDED" }), status: "QUEUED" }));
+  assert.match(going, /An earlier run had already finished its work/);
+  assert.doesNotMatch(going, /more than once|A retry/);
+  assert.doesNotMatch(leadOf(tellStory(run("job.completed", { status: "SUCCEEDED" }))), /earlier run/);
+
+  const lost = { status: "FAILED", code: "WORKER_LOST", closing: { error_code: "WORKER_LOST" }, attempt: { status: "SUCCEEDED" } };
+  assert.match(leadOf(tellStory(run("job.failed", { ...lost, code: null }))), /The job itself stays failed\. A retry repeats the work\./);
+});
+
 test("a lost run that its worker hands back later never began, and is not back in the queue", () => {
   const attempt = { status: "REJECTED", started_at: null };
   const handedBack = { code: "DISPATCH_REJECTED", message: "no grant arrived", progress: false, closing: { error_code: "WORKER_LOST" }, attempt };

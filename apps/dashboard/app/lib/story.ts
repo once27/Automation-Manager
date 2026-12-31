@@ -415,6 +415,13 @@ export function tellStory({ status, maxAttempts, attempts, allAttempts, events, 
   if (status === "SUCCEEDED" && ran && number !== null) {
     say(number === 1 ? "It worked on the first attempt." : `It worked on attempt ${number}.`);
   }
+  // Another run than the one told above succeeded late. A job that succeeded needs its own run known to say so.
+  if ((status !== "SUCCEEDED" || attempt !== undefined) && known.some((item) => item.id !== attemptId && item.status === "SUCCEEDED")) {
+    // Not twice: the run before may have been told so already.
+    if (!(ranBefore && earlier.at(-1)?.status === "SUCCEEDED")) say("An earlier run had already finished its work, as its worker reported later.");
+    if (status === "SUCCEEDED") say("So the work was done more than once.");
+    else if (failed) say("A retry repeats it.");
+  }
   if (failed && ran && maxAttempts === 1) say("This was its only allowed run.");
   else if (failed && ran && runs !== null && runs > 0 && maxAttempts !== null) {
     say(`${runs} of ${maxAttempts} allowed runs ${runs === 1 ? "is" : "are"} used.`);
@@ -427,6 +434,7 @@ export function tellStory({ status, maxAttempts, attempts, allAttempts, events, 
     if (attempt.status === "SUCCEEDED") {
       const still = ended ? `stays ${status === "CANCELLED" ? "cancelled" : "failed"}` : "still waits to be tried again";
       say(`The worker reported later that this run had finished its work. The job itself ${still}.`);
+      if (failed) say("A retry repeats the work.");
     } else if (attempt.status === "REJECTED") say("The worker reported later that it never began.");
     else if (!blank(attempt.error_code)) say(`The worker answered later: ${sentence(attempt.error_code!, message).told}`);
   }

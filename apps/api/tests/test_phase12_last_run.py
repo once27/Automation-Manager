@@ -257,7 +257,7 @@ def test_a_manual_retry_hides_the_old_run_until_the_new_one_ends(
     _fail(factory, job_id, timedelta(seconds=3))
 
     response = client.post(
-        f"/api/v1/jobs/{job_id}/retry",
+        f"/api/v1/jobs/{job_id}/retry?confirm_unknown_outcome=true",
         headers={**AUTH, "If-Match": f'"{_job(factory, job_id).version}"'},
     )
     assert response.status_code == 202, response.text

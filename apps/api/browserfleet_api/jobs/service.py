@@ -1749,8 +1749,10 @@ def retry_failed_job(
 ) -> Job:
     """Requeue a failed or timed-out job once per current version, keeping history.
 
-    If what its last run did is not known, running it again may do it twice, so the
-    caller has to say so.
+    If its work may already have been done, running it again may do it twice, so the
+    caller has to say so: a run that was declared lost finished after all, what the
+    last run did is not known, or its workflow ran and the version is not
+    ``retry_safe``.
     """
     _require_transaction(session)
     job = _get_job(session, tenant_id=tenant_id, job_id=job_id)
@@ -1776,8 +1778,10 @@ def retry_failed_job(
     if left is not None and left <= 0:
         raise DeadlinePassedError("The job's deadline has passed.")
     # Under the job lock, which a late report also takes before it settles this.
-    if not confirm_unknown_outcome and _last_run_outcome_unknown(session, job):
-        raise OutcomeUnknownError("The outcome of the job's last run is not known.")
+    if not confirm_unknown_outcome and (
+        _a_run_succeeded(session, job) or _last_run_may_have_acted(session, job)
+    ):
+        raise OutcomeUnknownError("The job's work may already have been done.")
 
     new_max_attempts = job.max_attempts + 1
     if new_max_attempts > 2_147_483_647:
@@ -1818,10 +1822,34 @@ def _require_usable_session(session: Session, job: Job) -> None:
         raise SessionUnavailableError("The job's session cannot be used.")
 
 
-def _last_run_outcome_unknown(session: Session, job: Job) -> bool:
+def _a_run_succeeded(session: Session, job: Job) -> bool:
+    """For a job that failed: true only if a lost run reported success afterwards.
+
+    Any such run counts, not only the latest: what it did stays done.
+    """
+    found = session.scalar(
+        select(JobAttempt.id)
+        .where(
+            JobAttempt.tenant_id == job.tenant_id,
+            JobAttempt.job_id == job.id,
+            JobAttempt.status == "SUCCEEDED",
+            _was_granted(),
+        )
+        .limit(1)
+    )
+    return found is not None
+
+
+# Failures of a workflow that ran: what it did to a website by then stays done.
+_ACTED_CODES = frozenset(
+    {"WORKFLOW_ERROR", "RESULT_TOO_LARGE", "RESULT_NOT_SERIALIZABLE"}
+)
+
+
+def _last_run_may_have_acted(session: Session, job: Job) -> bool:
     """Of the latest granted attempt that was not put back unrun (rejected)."""
-    unknown = session.scalar(
-        select(JobAttempt.outcome_unknown)
+    last = session.execute(
+        select(JobAttempt.outcome_unknown, JobAttempt.error_code)
         .where(
             JobAttempt.tenant_id == job.tenant_id,
             JobAttempt.job_id == job.id,
@@ -1830,8 +1858,19 @@ def _last_run_outcome_unknown(session: Session, job: Job) -> bool:
         )
         .order_by(JobAttempt.attempt_number.desc())
         .limit(1)
+    ).first()
+    if last is None:
+        return False
+    if last.outcome_unknown:
+        return True
+    if last.error_code not in _ACTED_CODES:
+        return False
+    retry_safe = session.scalar(
+        select(Workflow.retry_safe).where(
+            Workflow.tenant_id == job.tenant_id, Workflow.id == job.workflow_id
+        )
     )
-    return unknown is True
+    return retry_safe is not True
 
 
 def _apply_transition(
