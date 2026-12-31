@@ -9,7 +9,7 @@ so every field is read defensively: a missing or malformed one makes the worker
 ineligible for the rule that needs it, and never raises.
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Hashable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -281,16 +281,56 @@ def _rank_key(worker: WorkerView) -> tuple[float, datetime, str]:
     return (-round(score, 6), when, str(worker.id))
 
 
+def _takes_jobs(worker: WorkerView) -> bool:
+    return (
+        worker.status in _SCHEDULABLE_STATUSES
+        and worker.connected
+        and worker.lease_valid
+        and worker.leases
+    )
+
+
+def matching_profile(worker: WorkerView) -> Hashable | None:
+    """What of a worker decides which jobs it could ever take; ``None`` if it takes
+    none now. How busy it is does not count.
+    """
+    if not _takes_jobs(worker):
+        return None
+    pool = worker.pool
+    return (
+        worker.tenant_id,
+        worker.platform,
+        worker.environment,
+        worker.browsers,
+        worker.modes,
+        worker.session_modes,
+        worker.tags,
+        worker.memory_mb,
+        worker.workflows,
+        worker.region,
+        None if pool is None else (pool.id, pool.name, pool.labels),
+        frozenset(worker.checksums.items()),
+        worker.sessions,
+        worker.secret_names,
+    )
+
+
+def has_room(workers: Sequence[WorkerView]) -> bool:
+    """Whether any of these workers could be given some job now."""
+    return any(
+        _takes_jobs(worker)
+        and worker.free > 0
+        and (worker.pool is None or not worker.pool.full)
+        for worker in workers
+    )
+
+
 def match_workers(needs: JobNeeds, workers: Sequence[WorkerView]) -> Match:
     """Filter in stages; the reason is the first one that left nothing."""
     left = [
         worker
         for worker in workers
-        if worker.tenant_id == needs.tenant_id
-        and worker.status in _SCHEDULABLE_STATUSES
-        and worker.connected
-        and worker.lease_valid
-        and worker.leases
+        if worker.tenant_id == needs.tenant_id and _takes_jobs(worker)
     ]
     if not left:
         return Match((), NO_WORKER_ONLINE)

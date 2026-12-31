@@ -25,9 +25,11 @@ from browserfleet_api.db.session import create_engine, create_session_factory
 from browserfleet_api.scheduler import dispatch as scheduler_dispatch
 from browserfleet_api.scheduler.dispatch import CANDIDATE_LIMIT, Candidate, Outcome
 from browserfleet_api.scheduler.eligibility import (
+    NO_COMPATIBLE_WORKER,
     NO_FREE_CAPACITY,
     NO_WORKER_ONLINE,
     TENANT_LIMIT_REACHED,
+    WORKFLOW_DISABLED,
     WORKFLOW_NOT_ADVERTISED,
 )
 from browserfleet_api.workers.protocol import HeartbeatPayload
@@ -286,6 +288,207 @@ def test_a_large_backlog_does_not_starve_another_tenant(factory: Factory) -> Non
     assert run_dispatch_pass(factory) == 1
 
     assert _job(factory, job_id).status == "DISPATCHED"
+
+
+def _reasons(factory: Factory) -> dict[str | None, int]:
+    with factory() as session:
+        rows = session.execute(
+            select(Job.scheduling_reason, func.count())
+            .where(Job.status == "QUEUED")
+            .group_by(Job.scheduling_reason)
+        ).all()
+    return {row[0]: row[1] for row in rows}
+
+
+WINDOWS = {"platforms": ["windows"]}
+TAGGED = {"workflow_tags": ["gpu"]}
+
+
+def test_jobs_no_worker_can_run_do_not_hide_their_tenants_other_jobs(
+    factory: Factory,
+) -> None:
+    """More of them than a pass reads, all ahead by priority and age."""
+    tenant_id, _, [job_id] = _fleet(factory, jobs=1)
+    with factory.begin() as session:
+        _backlog(
+            session,
+            session.get_one(Tenant, tenant_id),
+            session.scalars(select(Workflow)).one(),
+            CANDIDATE_LIMIT + 100,
+            requirements=WINDOWS,
+            priority=100,
+            created_at=datetime.now(UTC) - timedelta(days=1),
+        )
+
+    assert run_dispatch_pass(factory) == 1
+
+    assert _job(factory, job_id).status == "DISPATCHED"
+    # They stay queued, and also the ones deeper than a pass reads say why.
+    assert _reasons(factory) == {NO_COMPATIBLE_WORKER: CANDIDATE_LIMIT + 100}
+
+
+def test_jobs_no_worker_can_run_say_why_even_when_no_worker_is_free(
+    factory: Factory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The dashboard counts them by that reason, also those deeper than a read."""
+    monkeypatch.setattr(scheduler_dispatch, "CANDIDATE_LIMIT", 5)
+    with factory.begin() as session:
+        tenant = make_tenant(session)
+        _, workflow = make_workflow(session, tenant)
+        make_worker(session, tenant, status="OFFLINE")
+        _backlog(session, tenant, workflow, 12)
+
+    for _ in range(3):  # reasons are written some at a time
+        assert run_dispatch_pass(factory) == 0
+
+    assert _reasons(factory) == {NO_WORKER_ONLINE: 12}
+
+
+def test_reasons_that_no_longer_hold_are_cleared_also_deeper_than_a_read(
+    factory: Factory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The dashboard says "no worker can run" for as long as such a reason stays."""
+    monkeypatch.setattr(scheduler_dispatch, "CANDIDATE_LIMIT", 5)
+    with factory.begin() as session:
+        tenant = make_tenant(session)
+        _, workflow = make_workflow(session, tenant)
+        _backlog(session, tenant, workflow, 17)
+    state = scheduler_dispatch.DispatchState()
+    for _ in range(5):
+        assert run_dispatch_pass(factory, state) == 0
+    assert _reasons(factory) == {NO_WORKER_ONLINE: 17}
+
+    with factory.begin() as session:
+        make_worker(session, session.scalars(select(Tenant)).one())
+    for _ in range(6):
+        run_dispatch_pass(factory, state)
+
+    left = _reasons(factory)
+    assert set(left) <= {None, NO_FREE_CAPACITY}, left
+    assert sum(left.values()) == 15  # the worker has two slots
+    assert state.clearing is None  # done: later passes do not scan for it
+
+
+def test_workflow_disabled_is_cleared_deeper_than_a_read_once_enabled(
+    factory: Factory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(scheduler_dispatch, "CANDIDATE_LIMIT", 5)
+    with factory.begin() as session:
+        tenant = make_tenant(session)
+        _, workflow = make_workflow(session, tenant)
+        make_worker(session, tenant)
+        workflow.enabled = False
+        _backlog(session, tenant, workflow, 17)
+    state = scheduler_dispatch.DispatchState()
+    for _ in range(5):
+        assert run_dispatch_pass(factory, state) == 0
+    assert _reasons(factory) == {WORKFLOW_DISABLED: 17}
+
+    with factory.begin() as session:
+        session.scalars(select(Workflow)).one().enabled = True
+    for _ in range(6):
+        run_dispatch_pass(factory, state)
+
+    left = _reasons(factory)
+    assert set(left) <= {None, NO_FREE_CAPACITY}, left
+    assert state.clearing is None
+
+
+def test_a_pass_stops_reading_when_the_kinds_do_not_end(
+    factory: Factory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(scheduler_dispatch, "CANDIDATE_LIMIT", 2)
+    monkeypatch.setattr(scheduler_dispatch, "MAX_READS", 3)
+    tenant_id, _, [job_id] = _fleet(factory, jobs=1)
+    with factory.begin() as session:
+        tenant = session.get_one(Tenant, tenant_id)
+        workflow = session.scalars(select(Workflow)).one()
+        for number in range(10):
+            needs = {"min_memory_mb": 100_000 + number}
+            make_job(session, tenant, workflow, requirements=needs, priority=1)
+    real = scheduler_dispatch._load_candidates
+    reads: list[int] = []
+
+    def counting(*args: Any) -> list[Candidate]:
+        reads.append(1)
+        return real(*args)
+
+    monkeypatch.setattr(scheduler_dispatch, "_load_candidates", counting)
+
+    assert run_dispatch_pass(factory) == 0
+
+    assert len(reads) == 3
+    assert _job(factory, job_id).status == "QUEUED"
+
+
+def test_looking_past_keeps_priority_order_and_takes_back_what_can_run(
+    factory: Factory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Several kinds of job that cannot go, each more than a read, and a busy worker's."""
+    monkeypatch.setattr(scheduler_dispatch, "CANDIDATE_LIMIT", 5)
+    monkeypatch.setattr(scheduler_dispatch, "PLACE_LIMIT", 1)
+    with factory.begin() as session:
+        tenant = make_tenant(session)
+        _, workflow = make_workflow(session, tenant)
+        make_worker(session, tenant, max_concurrency=10)
+        full = make_worker(session, tenant, platform="windows", max_concurrency=1)
+        held = make_job(session, tenant, workflow, requirements=WINDOWS).id
+        full_id = full.id
+    assert assign(factory, held, full_id) is Outcome.PLACED
+    with factory.begin() as session:
+        tenant = session.scalars(select(Tenant)).one()
+        workflow = session.scalars(select(Workflow)).one()
+        _backlog(session, tenant, workflow, 12, requirements=WINDOWS, priority=9)
+        _backlog(session, tenant, workflow, 12, requirements=TAGGED, priority=8)
+        low = make_job(session, tenant, workflow, priority=1).id
+        high = make_job(session, tenant, workflow, priority=2).id
+    state = scheduler_dispatch.DispatchState()
+
+    assert run_dispatch_pass(factory, state) == 1
+    assert _job(factory, high).status == "DISPATCHED"
+    assert _job(factory, low).status == "QUEUED"
+    assert set(_reasons(factory)) >= {NO_FREE_CAPACITY, NO_COMPATIBLE_WORKER}
+
+    # A worker for the tagged jobs arrives: they go before the older low priority one.
+    with factory.begin() as session:
+        make_worker(
+            session,
+            session.scalars(select(Tenant)).one(),
+            capabilities=full_capabilities(workflow_tags=["gpu"]),
+        )
+    assert run_dispatch_pass(factory, state) == 1
+    assert _job(factory, low).status == "QUEUED"
+    with factory() as session:
+        placed = session.scalars(
+            select(Job.priority).where(Job.status == "DISPATCHED")
+        ).all()
+    assert sorted(placed) == [0, 2, 8]
+
+
+def test_more_tenants_with_unrunnable_jobs_than_a_pass_reads(
+    factory: Factory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(scheduler_dispatch, "CANDIDATE_LIMIT", 3)
+    with factory.begin() as session:
+        for _ in range(8):
+            tenant = make_tenant(session)
+            _, workflow = make_workflow(session, tenant)
+            make_worker(session, tenant)
+            _backlog(
+                session,
+                tenant,
+                workflow,
+                1,
+                requirements=WINDOWS,
+                created_at=datetime.now(UTC) - timedelta(days=1),
+            )
+    _, _, [job_id] = _fleet(factory, jobs=1)
+
+    assert run_dispatch_pass(factory) == 1
+
+    assert _job(factory, job_id).status == "DISPATCHED"
+    assert run_dispatch_pass(factory) == 0  # reasons are written some at a time
+    assert _reasons(factory) == {NO_COMPATIBLE_WORKER: 8}
 
 
 def test_stalled_tenants_do_not_cap_the_running_jobs_of_another(
