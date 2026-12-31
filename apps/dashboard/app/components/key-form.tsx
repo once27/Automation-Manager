@@ -127,7 +127,7 @@ export function KeyForm({ may, offered }: Readonly<{ may: boolean; offered: stri
       <Wrong lines={wrong} />
       <Outcome answer={answer} />
       <div className="answers">
-        <Button type="submit" aria-disabled={sending}>
+        <Button type="submit" kind="main" aria-disabled={sending}>
           {sending ? "Being sent" : "Make the key"}
         </Button>
       </div>
@@ -161,7 +161,7 @@ function NewSecret({ secret, onStored }: Readonly<{ secret: string; onStored: ()
         </p>
       ) : null}
       <div className="answers">
-        <Button onClick={() => void copy()}>Copy the key</Button>
+        <Button kind="main" onClick={() => void copy()}>Copy the key</Button>
         <Button onClick={onStored}>I have stored it, hide it</Button>
       </div>
     </div>

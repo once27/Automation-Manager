@@ -17,12 +17,14 @@ import { h1Count, testid, testids, titleOf, visibleText } from "./support/html.m
 const handler = makeHandler();
 const DETAIL = `/workflows/${WORKFLOW_ID}`;
 let failure = null; // the response every workflow request gets instead of data
+let detailFails = false; // only the requests for one workflow fail
 let api;
 let dashboard;
 
 test.before(async () => {
   api = await startFakeApi((url, request) => {
     if (failure && url.pathname.startsWith("/api/v1/workflows")) return failure;
+    if (detailFails && url.pathname.startsWith("/api/v1/workflows/")) return envelope(500, "INTERNAL_ERROR");
     return handler(url, request);
   });
   dashboard = await startDashboard({
@@ -38,6 +40,7 @@ test.after(async () => {
 
 test.beforeEach(() => {
   failure = null;
+  detailFails = false;
   handler.data.workflows = [workflow()];
   handler.data.versions = [workflowVersion()];
 });
@@ -45,7 +48,7 @@ test.beforeEach(() => {
 const workflows = (count) => many(count, ({ id, index }) => workflow({ id, name: `flow-${index}` }));
 const link = (html, text) => new RegExp(`<a[^>]*href="([^"]*)"[^>]*>${text}</a>`).exec(html)?.[1]?.replaceAll("&amp;", "&");
 
-test("the workflows list shows name, state, created time and a link to the jobs, with one request", { timeout: 90_000 }, async () => {
+test("the workflows list shows name, state, created time, its newest version and a link to the jobs", { timeout: 90_000 }, async () => {
   const before = api.state.requests.length;
   const { status, body } = await dashboard.get("/workflows");
   assert.equal(status, 200);
@@ -56,16 +59,36 @@ test("the workflows list shows name, state, created time and a link to the jobs,
   assert.match(body, /aria-label="View jobs of example\.page_title"/, "the links of two rows can be told apart");
   assert.deepEqual(
     api.state.requests.slice(before).map((request) => request.path + request.search),
-    ["/api/v1/workflows?limit=51&offset=0"],
-    "one extra row detects a real next page, and there is no call per row",
+    ["/api/v1/workflows?limit=51&offset=0", `/api/v1/workflows/${WORKFLOW_ID}`],
+    "one extra row detects a real next page, and a short list asks once for the versions of each",
   );
   assert.equal(h1Count(body), 1);
   assert.match(body, /<h1[^>]*>Workflows<\/h1>/);
   assert.equal(titleOf(body), "Workflows | BrowserFleet");
-  assert.match(body, /<caption>Workflows<\/caption>/);
-  assert.match(body, /<th scope="col">Created<\/th>/);
+  assert.equal(testid(body, "flow-version"), "1.0.0");
+  assert.equal(testid(body, "flow-repeat"), "Not safe to repeat: the job ends, and a person decides.");
   assert.match(body, /<a(?=[^>]*aria-current="page")[^>]*>Workflows<\/a>/);
   assert.doesNotMatch(visibleText(body), /(oldest|newest) first/i, "the API orders by id");
+});
+
+test("the versions are asked for only while the whole list is short, and one that cannot be read is said", async () => {
+  const asked = async (count) => {
+    handler.data.workflows = workflows(count);
+    const before = api.state.requests.length;
+    const { body } = await dashboard.get("/workflows");
+    return { body, calls: api.state.requests.length - before };
+  };
+  assert.equal((await asked(12)).calls, 13);
+  const { body, calls } = await asked(13);
+  assert.equal(calls, 1);
+  assert.equal(testid(body, "flow-version"), undefined);
+  assert.match(visibleText(body), /Open a workflow to see its versions/);
+
+  handler.data.workflows = [workflow()];
+  detailFails = true;
+  const unread = (await dashboard.get("/workflows")).body;
+  assert.match(visibleText(unread), /Its versions could not be read/);
+  assert.equal(testid(unread, "workflow-enabled"), "Enabled", "the rest of the row stays");
 });
 
 test("paging: exactly 50 rows has no next page, 51 rows has one and shows 50", async () => {
@@ -96,7 +119,7 @@ test("an offset past the end does not claim there are no workflows, and junk is 
   assert.equal(link(body, "Previous"), "/workflows?offset=70");
   for (const junk of ["-3", "1e3", "x", "1&offset=2"]) {
     await dashboard.get(`/workflows?offset=${junk}`);
-    assert.equal(api.state.requests.at(-1).search, "?limit=51&offset=0", junk);
+    assert.equal(api.state.requests.findLast(({ path }) => path === "/api/v1/workflows").search, "?limit=51&offset=0", junk);
   }
 });
 
@@ -105,6 +128,7 @@ test("an empty list says so", async () => {
   const { status, body } = await dashboard.get("/workflows");
   assert.equal(status, 200);
   assert.match(body, /No workflows are registered/);
+  assert.match(testid(body, "no-workflows") ?? "", /“workflow:write”.*POST \/api\/v1\/workflows/);
 });
 
 test("disabled is said in words, and an unknown state is a placeholder, not disabled", async () => {
@@ -159,6 +183,7 @@ test("the detail shows the family and its versions, with one request", { timeout
   assert.deepEqual(testids(body, "version-retry-safe"), ["No", "Yes"]);
   assert.match(body, /2026-12-16 08:30:00 UTC/);
   assert.equal(testid(body, "workflow-disabled-note"), undefined);
+  assert.equal(testid(body, "workflow-answer"), "New jobs can use it");
 });
 
 test("each version says who may see its results", async () => {

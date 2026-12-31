@@ -32,6 +32,7 @@ import type {
 } from "./types";
 import type { Placement, UsageBucket, UsageHistory, WorkerDetail } from "./types";
 import type { TenantSettings } from "./types";
+import type { Timeline, TimelineRun } from "./types";
 
 type Raw = Record<string, unknown>;
 
@@ -428,4 +429,30 @@ export function parseTenantSettings(value: unknown): TenantSettings | undefined 
   if ((source === "tenant" && days === null) || (source === "forever" && days !== null)) return undefined;
   if (typeof allowed !== "boolean" || !fromOne(traceDays)) return undefined;
   return { max_concurrent_jobs: limit, artifact_retention: { days, source }, traces: { allowed, max_days: traceDays } };
+}
+
+/** A run has no id of its own: its job and its number name it. A time that cannot be read is no time. */
+function parseTimelineRun(value: unknown): TimelineRun | undefined {
+  if (!isRecord(value) || typeof value.job_id !== "string") return undefined;
+  const at = (time: unknown) => (isTimestamp(time) ? time : null);
+  return {
+    job_id: value.job_id,
+    attempt_number: num(value.attempt_number),
+    worker_id: text(value.worker_id),
+    workflow_name: text(value.workflow_name),
+    job_status: text(value.job_status),
+    status: text(value.status),
+    error_code: text(value.error_code),
+    started_at: at(value.started_at),
+    finished_at: at(value.finished_at),
+    delivered_at: at(value.delivered_at),
+  };
+}
+const parseTimelineRuns = page(parseTimelineRun);
+
+/** The timeline. Without its own time nothing can be placed, and whether runs are missing has to be said. */
+export function parseTimeline(value: unknown): Timeline | undefined {
+  const runs = parseTimelineRuns(value);
+  if (!runs || !isRecord(value) || !isTimestamp(value.as_of) || typeof value.truncated !== "boolean") return undefined;
+  return { as_of: Date.parse(value.as_of), truncated: value.truncated, items: runs.items };
 }

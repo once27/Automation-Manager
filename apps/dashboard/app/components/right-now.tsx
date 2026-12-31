@@ -1,7 +1,6 @@
 import Link from "next/link";
 import { isUuid, relative, secondsSince, whole } from "../lib/format";
 import type { JobStats, JobSummary } from "../lib/types";
-import { Card } from "./ui/card";
 
 /** When the oldest waiting job was submitted. Not how long it waited: it may have run before, or been on a worker. */
 function Oldest({ job, now }: Readonly<{ job: JobSummary; now: number }>) {
@@ -29,7 +28,7 @@ export function RightNow({
   now: number;
 }>) {
   return (
-    <Card>
+    <section className="ov-part">
       <div className="head">
         <h2>Right now</h2>
         <span className="muted">jobs that have not ended</span>
@@ -80,7 +79,6 @@ export function RightNow({
         </>
       ) : (
         <>
-          <p className="warn">This API version cannot count jobs. Upgrade the API.</p>
           <p>
             {oldest ? (
               <>
@@ -92,6 +90,6 @@ export function RightNow({
           </p>
         </>
       )}
-    </Card>
+    </section>
   );
 }

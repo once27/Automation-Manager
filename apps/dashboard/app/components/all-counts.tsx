@@ -27,7 +27,7 @@ function Count({ name, testid, value }: Readonly<{ name: string; testid: string;
 export function AllCounts({ jobs, workers }: Readonly<{ jobs: JobStats | null; workers: WorkerCounts }>) {
   const workerCount = (count: number) => (workers.capped ? `${count}+` : String(count));
   return (
-    <details className="tech min-w-0 rounded-2xl border border-line bg-card p-5 shadow-card">
+    <details className="tech ov-part">
       <summary>All counts</summary>
       <div className="mt-4">
         {jobs ? (

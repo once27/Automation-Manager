@@ -100,6 +100,8 @@ describe("login on this machine", TIMEOUT, () => {
     assert.match(body, /acme\.only/);
     assert.match(body, /action="\/auth\/start\?tenant=globex"/);
     assert.match(body, /action="\/auth\/logout"/);
+    const menu = /popoverTarget="([^"]+)"/i.exec(body)?.[1];
+    assert.match(body, new RegExp(`id="${menu}"[^>]* popover="auto"`), "the button opens the menu, without a script of ours");
   });
 
   test("each person's calls carry only that person's session", async () => {

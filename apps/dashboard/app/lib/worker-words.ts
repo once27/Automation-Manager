@@ -7,12 +7,8 @@ import type { Placement, WorkerDetail } from "./types";
 
 type Heard = { text: string; valid: boolean };
 
-function jobs(count: number): string {
-  return count === 1 ? "1 job" : `${count} jobs`;
-}
-
 /**
- * The answer to "Can it take a job now?" and a sentence on why. The API decides, with the scheduler's own rule;
+ * Whether it can take a job now, as a headline, and a sentence on why. The API decides, with the scheduler's own rule;
  * its reason only selects a text here and is never shown itself.
  */
 export function placementAnswer(
@@ -22,29 +18,28 @@ export function placementAnswer(
   const limit = placement.job_limit;
   if (placement.can_take_jobs) {
     const free = limit === null || active === null ? 0 : limit - active;
-    const suffix = headlessOnly ? ", headless only" : "";
-    // A count that leaves no slot was read at another moment than the answer, so no number is given.
-    const more = free < 1 ? "" : active === 0 ? `, ${jobs(free)}` : `, ${free} more ${free === 1 ? "job" : "jobs"}`;
+    // A count that leaves no browser free was read at another moment than the answer, so no number is given.
+    const more = free < 1 ? "jobs" : `${free}${active === 0 ? "" : " more"} ${free === 1 ? "job" : "jobs"}`;
     return {
-      answer: `Yes${more}${suffix}.`,
+      answer: `It can take ${more}${headlessOnly ? ", headless only" : ""}.`,
       why: headlessOnly
-        ? "It is connected and has free slots. It offers no visible browser window at the moment."
-        : "It is connected and has free slots. A job is placed here if it needs only what this worker offers.",
+        ? "It is connected and has a free browser. It offers no visible browser window at the moment."
+        : "It is connected and has a free browser. A job is placed here if it needs only what this worker offers.",
     };
   }
   switch (placement.reason) {
     case "DISABLED":
-      return { answer: "No. It was disabled.", why: "It cannot connect until it is enabled again." };
+      return { answer: "It cannot take jobs. It was disabled.", why: "It cannot connect until it is enabled again." };
     case "DRAINING":
       return {
-        answer: "No. It was told to drain.",
+        answer: "It takes no new jobs. It was told to drain.",
         why:
           active === 0
             ? "It takes no new job, also after a restart, until it is enabled again."
             : `It finishes the ${active === 1 ? "job" : "jobs"} it has and takes no new one, also after a restart, until it is enabled again.`,
       };
     case "ERROR":
-      return { answer: "No. It reported an error.", why: "Its own log says which." };
+      return { answer: "It cannot take jobs. It reported an error.", why: "Its own log says which." };
     case "NOT_CONNECTED": {
       const last = heard.valid
         ? `It was last heard from ${heard.text}. `
@@ -52,39 +47,64 @@ export function placementAnswer(
           ? "It has not been heard from yet. "
           : "";
       return {
-        answer: "No. It is not connected.",
+        answer: "It cannot take jobs. It is not connected.",
         why: `${last}Check that the worker is running and can reach the API; its own log says why it stopped.`,
       };
     }
     case "UNSUPPORTED_VERSION":
-      return { answer: "No. Its version is too old to be given jobs.", why: "Update the worker." };
+      return { answer: "It cannot take jobs. Its version is too old.", why: "Update the worker." };
     case "OFFERS_NOTHING":
       return {
-        answer: "No. It offers no browser, mode, session type or workflow now.",
+        answer: "It cannot take jobs. It offers no browser, mode, session type or workflow now.",
         why: "On Windows: headed jobs are withdrawn while the desktop is locked or nobody is signed in.",
       };
     case "FULL":
       return {
         answer:
           limit === null || limit < 1
-            ? "Not now. All its slots are in use."
+            ? "It is full right now. All its browsers are busy."
             : limit === 1
-              ? "Not now. Its only slot is in use."
-              : `Not now. All ${limit} slots are in use.`,
+              ? "It is full right now. Its only browser is busy."
+              : `It is full right now. All ${limit} browsers are busy.`,
         why: `It takes the next job as soon as ${limit === 1 ? "its job" : "one of these"} ends. Nothing needs to be done.`,
       };
     case "POOL_FULL":
       return {
-        answer: "Not now. Its pool already runs as many jobs as it may.",
+        answer: "It takes no job right now. Its pool already runs as many jobs as it may.",
         why: "The next job can start when one of them ends.",
       };
     case "TENANT_LIMIT_REACHED":
       return {
-        answer: "Not now. Your organization already runs as many jobs as it may.",
+        answer: "It takes no job right now. Your organization already runs as many jobs as it may.",
         why: "The next job can start when one of them ends.",
       };
     default:
-      return { answer: "No.", why: "The API gives a reason this dashboard does not know. Upgrade the dashboard." };
+      return { answer: "It cannot take jobs.", why: "The API gives a reason this dashboard does not know. Upgrade the dashboard." };
+  }
+}
+
+/**
+ * What stands in the window of a browser without a job. "Free" needs both: the worker answers, and the scheduler would
+ * use it (`placement`, null from an older API). The words are those of the headline above, which has the whole reason.
+ */
+export function emptyBrowser(
+  { open, answers, silent }: { open: boolean; answers: boolean; silent: boolean },
+  placement: Placement | null,
+): { free: boolean; word: string } {
+  const not = (word: string) => ({ free: false, word });
+  if (!answers) return not(silent ? "No signal" : "Off");
+  if (placement === null || placement.can_take_jobs) return open ? { free: true, word: "Free" } : not("Takes no new job");
+  switch (placement.reason) {
+    case "DRAINING":
+      return not("Takes no new job");
+    case "NOT_CONNECTED":
+      return not("Not connected");
+    case "FULL":
+    case "POOL_FULL":
+    case "TENANT_LIMIT_REACHED":
+      return not("Takes no job right now");
+    default:
+      return not("Cannot take jobs");
   }
 }
 
@@ -191,6 +211,17 @@ export function offersOf(capabilities: Record<string, unknown>): Offers {
     tags: listed(capabilities.workflow_tags, isTextList),
     workflows: typeof refs === "string" ? refs : [...versions].map(([name, found]) => ({ name, versions: found })),
   };
+}
+
+/** Why there is no list, or null when there is one with something in it. */
+export function noList(list: Listed<unknown>): string | null {
+  if (list === "missing") return "not reported";
+  if (list === "unreadable") return "not readable, see “Also reported”";
+  return list.length === 0 ? "none now" : null;
+}
+
+export function listText(list: Listed<string>): string {
+  return noList(list) ?? (list as string[]).join(", ");
 }
 
 /** A Windows worker that offers no headed mode now. It may be set up for it: it sends only what it offers. */

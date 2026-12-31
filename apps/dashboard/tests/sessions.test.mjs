@@ -26,11 +26,12 @@ test("every state of the API has a word and an explanation", () => {
     assert.doesNotMatch(stateExplained(parseBrowserSession(browserSession({ status }))), /does not know/, status);
   }
   assert.equal(sessionState("__proto__").word, "Unknown");
+  assert.equal(sessionState("needs_reset").tone, "warn", "amber, as a job that ran out of time: red is for what failed");
 });
 
 test("every way a run can end for the session is a sentence", () => {
   const source = readFileSync(new URL("../../api/browserfleet_api/sessions/leases.py", import.meta.url), "utf8");
-  const outcomes = [...source.match(/class LeaseOutcome\(StrEnum\):([\s\S]*?)\n\ndef /)[1].matchAll(/= "([a-z_]+)"/g)].map((match) => match[1]);
+  const outcomes = [...source.match(/class LeaseOutcome\(StrEnum\):([\s\S]*?)\r?\n\r?\ndef /)[1].matchAll(/= "([a-z_]+)"/g)].map((match) => match[1]);
   assert(outcomes.includes("saved") && outcomes.includes("lost"), "the outcomes are found");
   for (const outcome of outcomes) assert.doesNotMatch(runOutcome(sessionRun({ outcome })), /does not know/, outcome);
 
@@ -125,8 +126,35 @@ describe("the pages and the route, with login", TIMEOUT, () => {
     const { status, body } = await browser.get("/sessions");
     assert.equal(status, 200);
     assert.match(testid(body, "what-a-session-is"), /saved login/);
-    assert.deepEqual(testids(body, "session-name"), ["portal-login", "old"]);
-    assert.deepEqual(testids(body, "session-state"), ["Ready", "Needs reset"]);
+    assert.deepEqual(testids(body, "session-name"), ["old", "portal-login"], "the one that needs somebody is first");
+    assert.deepEqual(testids(body, "session-state"), ["Needs reset", "Ready"]);
+    assert.match(body, /class="state-word state-warn" data-testid="session-state"/);
+    assert.match(visibleText(body), /old has to be reset before a job can use it\./);
+    assert.match(testid(body, "session-websites"), /^portal\.example\.com$/);
+    assert.equal((body.match(/data-action="reset"/g) ?? []).length, 2, "an administrator has the buttons in the list too");
+    assert.equal(testid(body, "look-only"), undefined);
+  });
+
+  test("the list has no buttons for others, and asks for the sessions once", async () => {
+    await open("ada");
+    const { body } = await browser.get("/sessions");
+    assert.doesNotMatch(body, /data-action=/);
+    assert.match(testid(body, "look-only"), /^Only administrators reset and revoke sessions\. Your role is operator\.$/);
+    const asked = api.state.requests.map(({ path }) => path).filter((path) => path.startsWith("/api/v1/sessions"));
+    assert.deepEqual(asked, ["/api/v1/sessions"], "no call for each row");
+  });
+
+  test("the answers of the list stay above it, also when it cannot be read", async () => {
+    // As with the keys: that the browser then keeps the answer is React's part.
+    const place = async () => testids((await browser.get("/sessions")).body, "session-answers").length;
+    assert.equal(await place(), 1);
+    api.state.fail.data = () => ({ status: 500, body: {} });
+    assert.equal(await place(), 1);
+    // Not knowing the person is no change of a session: an open question must not say so.
+    api.state.fail = { session: () => ({ status: 500, body: {} }) };
+    const { body } = await browser.get("/sessions", { dest: "empty", headers: { RSC: "1" } });
+    assert.match(body, /"offers":null/);
+    assert.doesNotMatch(body, /"offers":\[/);
   });
 
   test("the list gives the end that comes first, and none for a session that has ended", async () => {
@@ -151,7 +179,10 @@ describe("the pages and the route, with login", TIMEOUT, () => {
     const { status, body } = await browser.get(PAGE);
     assert.equal(status, 200);
     assert.equal(testid(body, "session-state"), "Ready");
+    assert.equal(testid(body, "session-answer"), "Jobs can use it");
     assert.equal(testid(body, "session-version"), "version 3");
+    assert.match(testid(body, "session-ends"), /^Ends 2027-01-05 09:00:00 UTC, if not used before then$/);
+    assert.match(testid(body, "runs-say"), /^After its only run so far the login was saved/);
     assert.equal(testid(body, "run-outcome"), "Saved a new state (version 3).");
     assert.match(visibleText(body), /https:\/\/portal\.example\.com/);
     assert.match(body, /data-action="reset"/);

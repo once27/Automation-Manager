@@ -1,0 +1,786 @@
+/* Forms, keys, sessions, workflows, settings, the account menu and the login page. */
+@layer components {
+  /* Forms, and the one time a new API key is shown */
+  .form {
+    display: grid;
+    gap: 14px;
+    max-width: 44rem;
+    margin-top: 12px;
+  }
+  .form [aria-disabled="true"] {
+    opacity: 0.6;
+    cursor: default;
+  }
+  .field {
+    display: grid;
+    gap: 4px;
+  }
+  .field > label,
+  .choices > legend {
+    font-weight: 600;
+  }
+  .field > :is(input, textarea, select) {
+    width: 100%;
+    padding: 7px 10px;
+    border: 1px solid var(--control);
+    border-radius: 8px;
+    background: var(--card);
+    color: var(--fg);
+  }
+  .field > .note {
+    margin: 0;
+  }
+  .choices {
+    display: grid;
+    gap: 6px;
+  }
+  .choices > legend {
+    margin-bottom: 6px;
+  }
+  .secret {
+    display: block;
+    padding: 10px 12px;
+    font-size: 14px;
+    overflow-wrap: anywhere;
+    user-select: all;
+  }
+
+  /* A state: a word, with a dot in its colour */
+  .state-word {
+    color: var(--muted);
+    font-weight: 650;
+  }
+  .state-word::before {
+    content: "";
+    display: inline-block;
+    width: 8px;
+    height: 8px;
+    margin-right: 8px;
+    border-radius: 50%;
+    background: currentColor;
+    vertical-align: 1px;
+  }
+  .state-info {
+    color: var(--info);
+  }
+  .state-good {
+    color: var(--ok);
+  }
+  .state-warn {
+    color: var(--warn);
+  }
+  .state-warn::before {
+    border-radius: 0;
+    clip-path: polygon(50% 0, 100% 100%, 0 100%);
+  }
+  .state-unknown::before {
+    border: 1.5px solid currentColor;
+    background: transparent;
+  }
+
+  /* A full-width row for each saved login and each workflow, and the top of their own pages */
+  .entry-list {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+  .entry-list > .actions {
+    margin: 0;
+    padding: 4px 24px 12px;
+  }
+  .entry-row,
+  .entry-hero {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 18px 40px;
+  }
+  .entry-row {
+    padding: 22px 24px;
+    border-top: 1px solid var(--line);
+    background: var(--card);
+  }
+  .entry-row:last-child {
+    border-bottom: 1px solid var(--line);
+  }
+  .entry-row > .actions {
+    margin: 0;
+    justify-content: flex-end;
+  }
+  .entry-main {
+    flex: 1.3 1 270px;
+    min-width: 0;
+  }
+  .entry-main p {
+    margin: 4px 0 0;
+  }
+  .entry-name {
+    font-size: 25px;
+    font-weight: 650;
+    font-stretch: 112%;
+    line-height: 1.1;
+    letter-spacing: -0.022em;
+    overflow-wrap: anywhere;
+  }
+  .entry-name a {
+    color: var(--fg);
+  }
+  .entry-state {
+    font-size: 16px;
+  }
+  .entry-say {
+    color: var(--muted);
+  }
+  .entry-part {
+    display: grid;
+    gap: 9px;
+    flex: 1 1 220px;
+    min-width: 0;
+  }
+  .entry-part dd {
+    font-size: 15px;
+    font-weight: 600;
+  }
+  .entry-over .entry-name {
+    font-size: 19px;
+  }
+  .entry-over .entry-name a,
+  .entry-over dd {
+    color: var(--muted);
+  }
+  .entry-over > .tile {
+    opacity: 0.55;
+  }
+  .entry-foot {
+    margin: 0;
+    padding: 16px 24px;
+    color: var(--muted);
+  }
+  .entry-foot p {
+    max-width: 125ch;
+    margin: 0 0 6px;
+  }
+  .entry-none {
+    padding-block: 48px;
+  }
+  .entry-none p {
+    max-width: 75ch;
+    font-size: 16px;
+  }
+  .entry-crumbs {
+    margin: 0;
+    padding: 14px 24px 12px;
+  }
+  .entry-crumbs + .page-head {
+    padding-top: 0;
+  }
+  .entry-hero {
+    padding-block: 30px;
+  }
+  .entry-hero + .split {
+    border-top: 1px solid var(--line);
+  }
+  .entry-hero + .split > .pane {
+    border-top: 0;
+  }
+  .entry-hero h1 {
+    font-size: 34px;
+  }
+  .entry-hero > .tile {
+    align-self: flex-start;
+  }
+  .entry-hero > .entry-main {
+    flex: 1.6 1 420px;
+  }
+  .entry-answer {
+    font-size: 23px;
+    font-weight: 600;
+    line-height: 1.25;
+    letter-spacing: -0.012em;
+  }
+  .entry-why {
+    max-width: 75ch;
+    font-size: 15px;
+  }
+  .entry-title {
+    margin-bottom: 14px;
+    font-size: 21px;
+    font-weight: 650;
+    font-stretch: 112%;
+    letter-spacing: -0.02em;
+  }
+  .entry-facts > div {
+    display: grid;
+    grid-template-columns: minmax(0, 9rem) minmax(0, 1fr);
+    gap: 2px 18px;
+    padding: 10px 0;
+    border-top: 1px solid var(--line);
+  }
+  .entry-facts dd {
+    font-weight: 600;
+  }
+  .entry-facts .sub {
+    font-weight: 450;
+    white-space: normal;
+  }
+  .entry-what {
+    margin-top: 20px;
+  }
+  /* A table that is the pane, not a box in it */
+  .entry-table > .table-wrap {
+    max-height: none;
+    margin-inline: -12px;
+    border: 0;
+    border-radius: 0;
+  }
+  .entry-table td > a,
+  .state-word {
+    white-space: nowrap;
+  }
+  .entry-table caption {
+    padding-inline: 12px;
+  }
+
+  /* Sessions */
+  .session-broken {
+    background: var(--warn-bg);
+    box-shadow: inset 6px 0 0 var(--late), inset 7px 0 0 var(--late-edge);
+  }
+  .session-broken .entry-say {
+    color: var(--fg);
+  }
+  .session-broken a {
+    color: var(--fg);
+  }
+  .session-broken .entry-say a,
+  .session-broken p > a {
+    text-decoration: underline;
+  }
+  .session-life {
+    flex: 2.2 1 320px;
+    min-width: 0;
+  }
+  .session-life p {
+    margin: 0;
+  }
+  .session-left {
+    font-size: 21px;
+    font-weight: 650;
+    font-stretch: 112%;
+    letter-spacing: -0.02em;
+  }
+  .session-soon {
+    color: var(--warn);
+  }
+  .session-bar {
+    height: 20px;
+    margin: 10px 0 7px;
+    overflow: hidden;
+    border-radius: 6px;
+    background: var(--soft);
+  }
+  .session-broken .session-bar {
+    background: var(--card);
+  }
+  .session-bar i {
+    display: block;
+    height: 100%;
+    border-right: 3px solid var(--fg);
+    border-radius: 6px 0 0 6px;
+    background: var(--done);
+    box-shadow: inset 0 0 0 1px var(--done-edge);
+  }
+  .session-ends {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 2px 18px;
+    color: var(--muted);
+    font-size: 13px;
+  }
+  .entry-over .session-left {
+    color: var(--muted);
+    font-size: 15px;
+  }
+  .session-strip {
+    display: flex;
+    gap: 5px;
+    height: 44px;
+  }
+  .session-strip i {
+    flex: 1;
+    max-width: 30px;
+    border-radius: 4px;
+  }
+  .session-strip-say {
+    margin: 10px 0 18px;
+  }
+  .run-kept {
+    background: var(--done);
+    box-shadow: inset 0 0 0 1px var(--done-edge);
+  }
+  .run-now {
+    background: var(--accent);
+  }
+  .run-lost {
+    background: var(--late);
+    box-shadow: inset 0 0 0 1px var(--late-edge);
+  }
+  .run-bad {
+    background: var(--danger);
+  }
+  .run-other {
+    border: 1px dashed var(--control);
+  }
+
+  /* Workflows */
+  .flow-version {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 14px 40px;
+    flex: 3 1 420px;
+    min-width: 0;
+  }
+  .flow-version > div {
+    flex: 1 1 170px;
+    min-width: 0;
+  }
+  .flow-version dd {
+    font-size: 15px;
+    font-weight: 600;
+  }
+  .flow-version .sub {
+    font-weight: 450;
+  }
+  .flow-number {
+    font-size: 21px;
+    font-weight: 650;
+    font-stretch: 112%;
+    letter-spacing: -0.02em;
+  }
+  .flow-row .entry-name {
+    font-size: 22px;
+  }
+  .flow-jobs {
+    flex: none;
+  }
+
+  /* Settings */
+  .settings-page,
+  .keys-page {
+    flex: 1;
+    display: flex;
+    flex-wrap: wrap;
+    border-top: 1px solid var(--line);
+    background: var(--card);
+  }
+  .settings-page > .settings-group {
+    flex: 1.7 1 620px;
+  }
+  .settings-side {
+    display: flex;
+    flex: 1 1 380px;
+    flex-direction: column;
+    min-width: 0;
+    border-left: 1px solid var(--line);
+  }
+  .settings-group {
+    min-width: 0;
+    padding: 24px 24px 30px;
+  }
+  .settings-side > * + * {
+    border-top: 1px solid var(--line);
+  }
+  .settings-group > h2,
+  .keys-page > section > h2 {
+    font-size: 22px;
+    font-weight: 650;
+    font-stretch: 112%;
+    letter-spacing: -0.02em;
+  }
+  .settings-group > p {
+    max-width: 70ch;
+  }
+  .settings-group > p + a {
+    margin-top: 8px;
+  }
+  .settings-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 4px 28px;
+    padding: 20px 0;
+    border-bottom: 1px solid var(--line);
+  }
+  .settings-row:last-child {
+    border-bottom: 0;
+  }
+  .settings-row h3 {
+    align-self: center;
+    font-size: 16px;
+    font-weight: 600;
+  }
+  .settings-value {
+    grid-column: 2;
+    grid-row: 1 / 3;
+    align-self: center;
+    max-width: 14rem;
+    margin: 0;
+    font-size: 25px;
+    font-weight: 650;
+    font-stretch: 112%;
+    line-height: 1.12;
+    letter-spacing: -0.022em;
+    text-align: right;
+  }
+  .settings-unknown {
+    color: var(--muted);
+    font-size: 16px;
+    letter-spacing: 0;
+  }
+  .settings-words {
+    max-width: 78ch;
+  }
+  .settings-words p {
+    margin: 3px 0 0;
+  }
+  .settings-rights {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(230px, 100%), 1fr));
+    gap: 0 24px;
+    margin: 12px 0;
+  }
+  .settings-rights li {
+    padding: 7px 0;
+    border-top: 1px solid var(--line);
+  }
+
+  /* API keys */
+  .keys-make {
+    flex: 1 1 380px;
+    min-width: 0;
+    padding: 24px 24px 34px;
+  }
+  .keys-list {
+    flex: 2.6 1 620px;
+    min-width: 0;
+    padding: 24px 24px 34px;
+    border-left: 1px solid var(--line);
+  }
+  .keys-list > .actions {
+    margin: 0 0 14px;
+  }
+  .keys {
+    margin-top: 10px;
+  }
+  .keys > li {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 36px;
+    padding: 16px 0;
+    border-top: 1px solid var(--line);
+    overflow-wrap: anywhere;
+  }
+  .keys > li > div:first-child {
+    flex: 1 1 210px;
+    min-width: 0;
+  }
+  .keys p {
+    margin: 3px 0 0;
+  }
+  .keys > li > .actions {
+    margin: 0;
+  }
+  .keys-name {
+    font-size: 17px;
+    font-weight: 650;
+    letter-spacing: -0.01em;
+  }
+  .keys-can {
+    flex: 2.4 1 340px;
+    min-width: 0;
+  }
+  .keys-over :is(.keys-name, p) {
+    color: var(--muted);
+  }
+
+  /* Who is logged in, in the top bar */
+  .account-open {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 2px 9px;
+    border-radius: 8px;
+    text-align: left;
+  }
+  .account-open:hover {
+    background: var(--soft);
+  }
+  .account-arrow {
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.6;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+  .account-menu {
+    inset: auto;
+    top: 58px;
+    right: 20px;
+    width: 280px;
+    max-width: calc(100vw / var(--z) - 28px);
+    max-height: 70vh;
+    padding: 16px;
+    overflow-y: auto;
+    border: 0;
+    border-radius: 14px;
+    background: var(--card);
+    color: var(--fg);
+    font-size: 14px;
+    box-shadow: var(--shadow);
+  }
+  .account-menu:popover-open {
+    display: grid;
+    gap: 14px;
+  }
+  .account-full {
+    display: grid;
+    margin: 0;
+    overflow-wrap: anywhere;
+  }
+  .account-tenants {
+    display: grid;
+    gap: 2px;
+    padding-top: 12px;
+    border-top: 1px solid var(--line);
+  }
+  .account-tenants p {
+    margin: 0 0 4px;
+  }
+  .account-tenant {
+    width: calc(100% + 20px);
+    margin-inline: -10px;
+    padding: 7px 10px;
+    border-radius: 8px;
+    font-weight: 600;
+    text-align: left;
+    overflow-wrap: anywhere;
+  }
+  .account-tenant:hover {
+    background: var(--soft);
+  }
+
+  /* The login page */
+  .login {
+    flex: 1;
+    display: flex;
+  }
+  .login-art {
+    position: relative;
+    flex: 1.35;
+    overflow: hidden;
+    background: var(--floor);
+  }
+  .login-window {
+    position: absolute;
+    width: 54%;
+    aspect-ratio: 16 / 10.5;
+    border-radius: 16px;
+    background: var(--card);
+    box-shadow: var(--shadow);
+  }
+  .login-back {
+    top: 14%;
+    left: 34%;
+    opacity: 0.45;
+  }
+  .login-middle {
+    top: 23%;
+    left: 24%;
+    opacity: 0.72;
+  }
+  .login-front {
+    top: 33%;
+    left: 13%;
+    display: grid;
+    align-content: start;
+    gap: 3.2%;
+    padding: 4.5% 5%;
+  }
+  .login-front i {
+    display: block;
+    height: 12px;
+    border-radius: 6px;
+    background: var(--soft);
+  }
+  .login-front .login-bar {
+    width: 100%;
+    height: 26px;
+    margin-bottom: 12px;
+    border-radius: 8px;
+  }
+  .login-front .login-line {
+    width: 46%;
+    background: var(--hatch);
+  }
+  .login-front .login-short {
+    width: 30%;
+  }
+  .login-front .login-field {
+    width: 62%;
+    height: 32px;
+    border-radius: 8px;
+  }
+  .login-front .login-button {
+    width: 24%;
+    height: 32px;
+    border-radius: 8px;
+    background: var(--accent);
+  }
+  .login-panel {
+    flex: 1;
+    display: grid;
+    place-items: center;
+    min-width: 0;
+    padding: 40px 48px;
+    border-left: 1px solid var(--line);
+    background: var(--card);
+  }
+  .login-form {
+    display: grid;
+    gap: 20px;
+    width: 100%;
+    max-width: 24rem;
+  }
+  .login-form h1 {
+    font-size: 44px;
+  }
+  .login-form p {
+    margin: 0;
+  }
+  .login-problem {
+    display: grid;
+    gap: 8px;
+    padding: 14px 16px;
+    border-radius: 12px;
+    background: var(--bad-bg);
+    overflow-wrap: anywhere;
+  }
+  .login-notice {
+    padding: 14px 16px;
+    border-radius: 12px;
+    background: var(--soft);
+  }
+
+  /* With room: the same columns in every row, and rows that fill the window while there are few */
+  @media (min-width: 1200px) {
+    .session-row,
+    .flow-row {
+      display: grid;
+    }
+    .session-row {
+      grid-template-columns: 72px minmax(0, 1.25fr) minmax(0, 1fr) minmax(0, 1.9fr) 164px;
+    }
+    .flow-row {
+      grid-template-columns: 72px minmax(0, 1fr) minmax(0, 3fr) auto;
+    }
+    .keys > li {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 2.4fr) 84px;
+    }
+    .keys > li:has(.question) > .actions {
+      grid-column: 1 / -1;
+    }
+    .session-row:has(.question) > .actions {
+      grid-column: 2 / -1;
+      justify-content: flex-start;
+    }
+    .entry-rows:not(:has(> :nth-child(8))) > .entry-row:not(.entry-over) {
+      min-height: 184px;
+    }
+  }
+  @media (max-width: 58rem) {
+    .settings-side,
+    .keys-list {
+      border-top: 1px solid var(--line);
+      border-left: 0;
+    }
+    .login-art {
+      display: none;
+    }
+    .login-panel {
+      border-left: 0;
+    }
+  }
+  @media (max-width: 40rem) {
+    .entry-row {
+      gap: 14px 16px;
+      padding: 18px 14px;
+    }
+    .entry-row > .tile,
+    .entry-hero > .tile {
+      width: 48px;
+      height: 48px;
+      font-size: 21px;
+    }
+    .entry-row > .entry-main {
+      flex-basis: 200px;
+    }
+    .entry-foot,
+    .entry-crumbs {
+      padding-inline: 14px;
+    }
+    .entry-hero h1 {
+      font-size: 26px;
+    }
+    .entry-hero > .entry-main {
+      flex-basis: 100%;
+    }
+    .settings-group,
+    .keys-make,
+    .keys-list {
+      padding: 20px 14px 24px;
+    }
+    .settings-value:not(.settings-unknown) {
+      font-size: 20px;
+    }
+    .account-menu {
+      top: 14px;
+      right: 14px;
+    }
+    .login-panel {
+      padding: 28px 18px;
+    }
+  }
+}
+
+/* Outside the layers, because a button's own classes win over everything in them: the one thing to do stands out. */
+.session-broken [data-action="reset"] {
+  border-color: var(--late-edge);
+  background: var(--late);
+  color: var(--on-late);
+}
+.entry-row > .actions:not(:has(.question)) > button {
+  min-width: 72px;
+}
+
+/* Forced colours drop backgrounds: these shapes say something, so they are drawn in system colours. */
+@media (forced-colors: active) {
+  .state-word::before,
+  .session-bar i,
+  .run-kept,
+  .run-now {
+    forced-color-adjust: none;
+    background: CanvasText;
+    box-shadow: none;
+  }
+  .session-bar,
+  .session-strip i {
+    border: 1px solid CanvasText;
+  }
+  .session-broken {
+    outline: 3px solid CanvasText;
+    outline-offset: -3px;
+  }
+}

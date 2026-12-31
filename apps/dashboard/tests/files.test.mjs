@@ -193,8 +193,10 @@ test("the log page shows the lines as text", async () => {
   assert.equal(linksAsked(), 1, "one opening, one link");
 });
 
-test("showing a job page, again and again, asks for no link", async () => {
-  for (const rsc of [false, true, true]) assert.equal((await dashboard.get(`/jobs/${JOB_ID}`, { rsc })).status, 200);
+test("showing a job page or a chosen job, again and again, asks for no link", async () => {
+  for (const page of [`/jobs/${JOB_ID}`, "/jobs", `/jobs?job=${JOB_ID}`]) {
+    for (const rsc of [false, true, true]) assert.equal((await dashboard.get(page, { rsc })).status, 200, page);
+  }
   assert.equal(linksAsked(), 0);
 });
 

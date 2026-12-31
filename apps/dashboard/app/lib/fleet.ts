@@ -1,9 +1,11 @@
 // Ordering, caps and counts for the overview's fleet and waiting reasons. No runtime imports, so tests can
 // load this file directly; whether a heartbeat is stale is decided by the caller and passed in.
 
-/** The most worker cards on the overview, and the most slot boxes on one. */
-export const FLEET_CARD_CAP = 24;
+/** The most workers drawn on the overview, and the most slot boxes on one. */
+export const FLEET_CARD_CAP = 48;
 export const SLOT_CAP = 8;
+/** With more workers than this the overview draws them small. */
+export const DENSE_FROM = 13;
 
 /**
  * The slot boxes to draw. None when the maximum is unknown, not positive or above the cap: eight boxes out of

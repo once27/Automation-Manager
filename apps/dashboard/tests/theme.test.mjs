@@ -10,7 +10,10 @@ import { appDirectory } from "./support/dashboard.mjs";
 
 const appRoot = join(appDirectory, "app");
 const stripComments = (text) => text.replace(/\/\*[\s\S]*?\*\//g, "");
+// globals.css holds the tokens; the rules of the pages are in styles/, which only globals.css imports.
+const STYLES = ["frame", "overview", "jobs", "workers", "settings"];
 const css = stripComments(readFileSync(join(appRoot, "globals.css"), "utf8"));
+const rules = STYLES.map((name) => stripComments(readFileSync(join(appRoot, `styles/${name}.css`), "utf8"))).join("\n");
 
 /** The body of the first rule whose selector (or at-rule prelude) is exactly `selector`. */
 function block(text, selector) {
@@ -45,10 +48,9 @@ const darkBySystem = declarations(block(block(css, "@media (prefers-color-scheme
 const darkByButton = declarations(block(css, DARK_CHOSEN));
 
 function channels(hex) {
-  const match = /^#([0-9a-f]{6})([0-9a-f]{2})?$/i.exec(hex ?? "");
-  assert(match, `not a 6 or 8 digit hex colour: ${hex}`);
-  const rgb = [0, 2, 4].map((at) => parseInt(match[1].slice(at, at + 2), 16));
-  return { rgb, alpha: match[2] ? parseInt(match[2], 16) / 255 : 1 };
+  const match = /^#([0-9a-f]{6})$/i.exec(hex ?? "");
+  assert(match, `not a 6 digit hex colour: ${hex}`);
+  return [0, 2, 4].map((at) => parseInt(match[1].slice(at, at + 2), 16));
 }
 
 const linear = (value) => {
@@ -60,13 +62,7 @@ function contrast(a, b) {
   const [high, low] = [luminance(a), luminance(b)].sort((x, y) => y - x);
   return (high + 0.05) / (low + 0.05);
 }
-const colour = (tokens, name) => channels(tokens[`--${name}`]).rgb;
-/** A translucent token painted over an opaque one. */
-function over(tokens, top, bottom) {
-  const { rgb, alpha } = channels(tokens[`--${top}`]);
-  return rgb.map((value, index) => value * alpha + colour(tokens, bottom)[index] * (1 - alpha));
-}
-
+const colour = (tokens, name) => channels(tokens[`--${name}`]);
 test("the two dark blocks are identical and define the same tokens as the light one", () => {
   assert.deepEqual(darkByButton, darkBySystem);
   assert.deepEqual(Object.keys(darkByButton).sort(), Object.keys(light).sort());
@@ -75,29 +71,33 @@ test("the two dark blocks are identical and define the same tokens as the light 
 });
 
 const TEXT = [
-  ...["bg", "card", "soft"].flatMap((on) => [["fg", on], ["muted", on]]),
-  ["accent", "bg"],
-  ["accent", "card"],
-  ["ok", "ok-bg"],
-  ["info", "info-bg"],
-  ["warn", "warn-bg"],
-  ["bad", "bad-bg"],
-  ...["ok", "info", "warn", "bad"].map((tone) => [tone, "card"]),
+  ...["bg", "card", "soft", "floor", "selected"].flatMap((on) => [["fg", on], ["muted", on]]),
+  ...["bg", "card", "floor", "selected"].map((on) => ["accent", on]),
+  ...["ok", "info", "warn", "bad"].flatMap((tone) => [[tone, `${tone}-bg`], [tone, "card"], [tone, "bg"], [tone, "floor"]]),
   ["fg", "bad-bg"],
   ["muted", "bad-bg"],
   ["fg", "ok-bg"],
   ["muted", "ok-bg"],
+  ["fg", "warn-bg"],
+  ["muted", "warn-bg"],
   ["on-accent", "accent"],
-  ["on-accent", "bad"],
+  ["on-ink", "ink"],
+  ["done-fg", "done"],
+  ["on-danger", "danger"],
+  ["on-late", "late"],
+  ...[1, 2, 3, 4, 5, 6].map((tile) => ["on-tile", `tile-${tile}`]),
 ];
-// Large heading text and graphics that carry meaning: borders of controls, slot fills, chart marks.
+// Graphics that carry meaning: borders of controls, slot fills, chart marks.
 const GRAPHICS = [
-  ["accent-2", "bg"],
   ["control", "bg"],
   ["control", "card"],
   ["accent", "soft"],
-  ["accent-2", "card"],
+  ["danger", "bg"],
+  ["danger", "card"],
   ["bad", "soft"],
+  // The edge of the blocks and bars whose own fill is too pale beside the page.
+  ...["bg", "floor", "card", "soft", "selected"].flatMap((on) => [["done-edge", on], ["late-edge", on]]),
+  ["late-edge", "warn-bg"],
 ];
 
 for (const [theme, tokens] of [["light", light], ["dark", darkByButton]]) {
@@ -109,56 +109,23 @@ for (const [theme, tokens] of [["light", light], ["dark", darkByButton]]) {
       }
     }
   });
-
-  test(`${theme}: text stays readable over the strongest point of the page glows`, () => {
-    for (const glow of ["glow-a", "glow-b"]) {
-      const ground = over(tokens, glow, "bg");
-      for (const ink of ["fg", "muted"]) {
-        const ratio = contrast(colour(tokens, ink), ground);
-        assert(ratio >= 4.5, `${theme} ${ink} on ${glow} is ${ratio.toFixed(2)}`);
-      }
-    }
-  });
 }
-
-// The darkest point text can sit on: a glow at full strength with a horizontal and a vertical grid line under it.
-test("light: muted text stays readable where the grid lines cross under a glow", () => {
-  const [line, ...rest] = [channels(light["--grid"]), colour(light, "bg")];
-  const cross = [1, 2].reduce((ground) => line.rgb.map((v, i) => v * line.alpha + ground[i] * (1 - line.alpha)), rest[0]);
-  for (const glow of ["glow-a", "glow-b"]) {
-    const { rgb, alpha } = channels(light[`--${glow}`]);
-    const ground = rgb.map((v, i) => v * alpha + cross[i] * (1 - alpha));
-    const ratio = contrast(colour(light, "muted"), ground);
-    assert(ratio >= 4.5, `muted over ${glow} and grid is ${ratio.toFixed(2)}`);
-  }
-});
 
 test("each part of the bar of finished jobs has a fill or an edge of at least 3:1 on the card", () => {
   const drawnBy = { "bar-ok": ["background", "ok"], "bar-bad": ["background", "bad"], "bar-late": ["border", "warn"] };
   for (const [name, [property, token]] of Object.entries(drawnBy)) {
-    assert.match(declarations(block(css, `.${name}`))[property], new RegExp(`var\\(--${token}\\)$`), name);
+    assert.match(declarations(block(rules, `.${name}`))[property], new RegExp(`var\\(--${token}\\)$`), name);
     for (const tokens of [light, darkByButton]) assert(contrast(colour(tokens, token), colour(tokens, "card")) >= 3, name);
   }
 });
 
-// Over the stacked glows and grid lines the breadcrumb measured under 4.5:1 in Chromium (light theme), so it
-// sits on the plain page colour, where the pairs checked above apply.
-test("the breadcrumbs are backed by the plain page colour", () => {
-  assert.equal(declarations(block(css, ".crumbs")).background, "var(--bg)");
-  for (const page of ["jobs/[id]/page.tsx", "workers/[id]/page.tsx", "pools/[id]/page.tsx", "sessions/[id]/page.tsx", "settings/keys/page.tsx"]) {
-    assert.match(readFileSync(join(appRoot, page), "utf8"), /<p className="eyebrow crumbs">\s*<Link/, page);
+test("a pale fill of the jobs and sessions pages always has its edge", () => {
+  for (const name of ["jobs", "settings"]) {
+    const text = stripComments(readFileSync(join(appRoot, `styles/${name}.css`), "utf8"));
+    const filled = [...text.matchAll(/([^{}]+)\{([^{}]*background: var\(--(done|late)\)[^{}]*)\}/g)];
+    assert(filled.length > 0, name);
+    for (const [, selector, body, fill] of filled) assert(body.includes(`var(--${fill}-edge)`), `${name}: ${selector.trim()}`);
   }
-});
-
-test("the ratios are the ones the plan recorded from the approved mockup", () => {
-  const both = (ink, ground) =>
-    [light, darkByButton].map((tokens) => contrast(colour(tokens, ink), colour(tokens, ground)).toFixed(2));
-  assert.deepEqual(both("fg", "bg"), ["17.66", "17.48"]);
-  assert.deepEqual(both("muted", "card"), ["7.15", "7.14"]);
-  assert.deepEqual(both("accent", "card"), ["5.39", "6.96"]);
-  assert.deepEqual(both("ok", "ok-bg"), ["4.76", "8.75"]);
-  assert.deepEqual(both("warn", "warn-bg"), ["4.94", "8.68"]);
-  assert.deepEqual(both("on-accent", "bad"), ["6.53", "8.26"]);
 });
 
 function sourceFiles(directory) {
@@ -177,17 +144,27 @@ test("colour values are written only in the token blocks", () => {
     assert(outside.includes(body));
     outside = outside.replace(body, "");
   }
-  assert.doesNotMatch(outside, COLOUR_LITERAL, "globals.css");
+  assert.doesNotMatch(outside.replace(/unicode-range:[^;]*;/g, ""), COLOUR_LITERAL, "globals.css");
+  assert.doesNotMatch(rules, COLOUR_LITERAL, "styles");
   for (const file of sourceFiles(appRoot).filter((path) => !path.endsWith(".css"))) {
     assert.doesNotMatch(stripComments(readFileSync(file, "utf8")), COLOUR_LITERAL, relative(appRoot, file));
   }
 });
 
-test("the stylesheet imports only Tailwind, has no default palette and loads nothing", () => {
-  assert.deepEqual(css.match(/@import[^;]*;/g), ['@import "tailwindcss" source(".");']);
-  assert.doesNotMatch(css, /url\(|@font-face/i);
+test("the stylesheets import only Tailwind and each other, have no default palette and load only the bundled font", () => {
+  assert.deepEqual(css.match(/@import[^;]*;/g), [
+    '@import "tailwindcss" source(".");',
+    ...STYLES.map((name) => `@import "./styles/${name}.css";`),
+  ]);
+  const fonts = ["latin-ext", "latin"].map((set) => `fonts/mona-sans-${set}-wdth-normal.woff2`);
+  assert.deepEqual(css.match(/url\([^)]*\)/g), fonts.map((font) => `url("./${font}")`));
+  for (const file of [...fonts, "fonts/OFL.txt"]) assert(statSync(join(appRoot, file)).size > 0, file);
+  assert.doesNotMatch(rules, /@import|url\(|@font-face/i);
   assert.match(css, /--color-\*:\s*initial/);
-  assert.deepEqual(sourceFiles(appRoot).filter((path) => path.endsWith(".css")), [join(appRoot, "globals.css")]);
+  assert.deepEqual(
+    sourceFiles(appRoot).filter((path) => path.endsWith(".css")).sort(),
+    [join(appRoot, "globals.css"), ...STYLES.map((name) => join(appRoot, `styles/${name}.css`))].sort(),
+  );
   for (const file of sourceFiles(appRoot)) {
     assert.doesNotMatch(readFileSync(file, "utf8"), /next\/font|https:\/\/fonts\./, relative(appRoot, file));
   }

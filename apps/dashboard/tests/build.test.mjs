@@ -16,7 +16,7 @@ const DIST_DIR = ".next-build-check";
 // throwaway file (which extends the real one) so the checked-in tsconfig.json is never rewritten, even if the
 // test run is killed. It is git-ignored.
 const BUILD_TSCONFIG = "tsconfig.build-check.json";
-const ROUTES = ["/", "/jobs", "/jobs/[id]", "/jobs/[id]/files/[artifact]", "/jobs/[id]/log/[artifact]", "/jobs/[id]/result", "/workers", "/workers/[id]", "/pools", "/pools/new", "/pools/[id]", "/workflows", "/workflows/[id]", "/settings", "/settings/keys", "/sessions", "/sessions/[id]", "/login", "/auth/start", "/auth/callback", "/auth/logout", "/actions/workers/[id]", "/actions/jobs/[id]", "/actions/pools", "/actions/pools/[id]", "/actions/pools/[id]/workers", "/actions/keys", "/actions/keys/[id]", "/actions/sessions/[id]"];
+const ROUTES = ["/", "/jobs", "/jobs/[id]", "/jobs/[id]/files/[artifact]", "/jobs/[id]/log/[artifact]", "/jobs/[id]/result", "/workers", "/workers/[id]", "/pools", "/pools/new", "/pools/[id]", "/workflows", "/workflows/[id]", "/settings", "/settings/keys", "/sessions", "/sessions/[id]", "/login", "/auth/start", "/auth/callback", "/auth/logout", "/actions/workers/[id]", "/actions/jobs/[id]", "/actions/pools", "/actions/pools/[id]", "/actions/pools/[id]/workers", "/actions/keys", "/actions/keys/[id]", "/actions/sessions/[id]", "/actions/aside"];
 
 function files(directory) {
   const found = [];
@@ -146,11 +146,15 @@ test("a production build makes no API calls, bundles no key and renders every ro
       );
     }
 
-    // The built stylesheet loads nothing from anywhere. Comments are removed first: Tailwind's licence has a URL.
+    // The built stylesheet loads nothing but its own font, from the dashboard itself. Comments are removed first: Tailwind's licence has a URL.
     const sheets = files(join(appDirectory, DIST_DIR, "static")).filter((file) => file.endsWith(".css"));
     assert(sheets.length > 0, "a stylesheet is built");
     const css = sheets.map((file) => readFileSync(file, "utf8")).join("\n").replace(/\/\*[\s\S]*?\*\//g, "");
-    assert.doesNotMatch(css, /url\(\s*["']?(https?:)?\/\/|@import|@font-face/i);
+    assert.doesNotMatch(css, /url\(\s*["']?(https?:)?\/\/|@import/i);
+    const loaded = [...css.matchAll(/url\(\s*["']?([^"')]*)["']?\s*\)/gi)].map(([, address]) => address);
+    assert(loaded.length > 0, "the bundled font is found");
+    for (const address of loaded) assert.match(address, /^(?:\.\.|\/_next\/static)\/media\/mona-sans-[\w.-]+\.woff2$/);
+    for (const [face] of css.matchAll(/@font-face\s*\{[^}]*\}/gi)) assert.match(face, /font-family:\s*["']?Mona Sans Variable/i);
 
     // Dynamic routes are read from the build manifests, not from the console table, whose glyphs and layout
     // vary with the terminal, locale and CI. A route that is prerendered appears in prerender-manifest.json;

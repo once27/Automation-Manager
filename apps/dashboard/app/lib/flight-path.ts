@@ -7,7 +7,7 @@
 /** The most attempt lanes drawn; the attempts table has all of them. */
 export const LANE_CAP = 10;
 
-export type SegmentKind = "wait" | "handoff" | "lost" | "run" | "done" | "fail" | "stopped";
+export type SegmentKind = "wait" | "handoff" | "lost" | "run" | "done" | "fail" | "late" | "stopped";
 /** `left` and `width` are percentages of the timeline, always finite and within 0 to 100. */
 export type Segment = { kind: SegmentKind; left: number; width: number; seconds: number };
 export type Lane = {
@@ -117,8 +117,10 @@ export function flightPath(
     let segments: Array<Segment | null>;
     if (begun) {
       const status = closing ? toStatus(closing) : null;
+      // A run that ran out of time and is tried again is told only by its attempt: the job waits.
+      const late = status === "TIMED_OUT" || (status === "RETRY_PENDING" && attempt?.status === "TIMED_OUT");
       const kind: SegmentKind =
-        status === "SUCCEEDED" ? "done" : status === "FAILED" || status === "TIMED_OUT" || status === "RETRY_PENDING" ? "fail" : closing ? "stopped" : "run";
+        status === "SUCCEEDED" ? "done" : late ? "late" : status === "FAILED" || status === "RETRY_PENDING" ? "fail" : closing ? "stopped" : "run";
       const began = time(begun.created_at);
       segments = [segment("handoff", dispatched, began), segment(kind, began, closedAt)];
     } else {
@@ -144,6 +146,81 @@ export function flightPath(
     start,
     end,
   };
+}
+
+/**
+ * `held` is time in which the job neither waited for a worker nor was with one: it waited to be tried again. `browser`
+ * is the start of a run until its worker said that the workflow runs, or at least that the browser is ready.
+ */
+export type StripKind = "wait" | "handoff" | "lost" | "held" | "browser" | "run";
+export type StripPart = {
+  kind: StripKind;
+  /** Percent of the strip. All parts together are the whole strip. */
+  width: number;
+  seconds: number;
+  attempt: number | null;
+  /** How a run ended, on its last part. */
+  end: "good" | "bad" | "late" | "stopped" | null;
+  /** It goes on now. */
+  open: boolean;
+  /** For a run in one part: how long it took on its worker's clock, if that is known. */
+  ran: number | null;
+  /** A run whose start of the browser is a part of its own. */
+  split: boolean;
+};
+
+const ENDS: Partial<Record<SegmentKind, StripPart["end"]>> = { done: "good", fail: "bad", late: "late", stopped: "stopped" };
+// Two events of one step are written a moment apart. That is no part of its own.
+const GAP = 0.05;
+
+/** The whole job as one strip without holes, in the order of time. */
+export function runStrip(path: FlightPath, events: ReadonlyArray<EventTimes>, jobStatus: string | null): StripPart[] {
+  const total = Math.max(1, path.end - path.start);
+  type Piece = Omit<StripPart, "width" | "seconds" | "open"> & { from: number; to: number; seconds: number };
+  const pieces: Piece[] = [];
+  const none = { attempt: null, end: null, ran: null, split: false };
+  for (const { left, width, seconds } of path.queue) pieces.push({ ...none, kind: "wait", from: left, to: left + width, seconds });
+  for (const lane of path.lanes) {
+    const own = { ...none, attempt: lane.number };
+    for (const { kind, left, width, seconds } of lane.segments) {
+      const to = left + width;
+      if (kind === "handoff" || kind === "lost" || kind === "wait") {
+        pieces.push({ ...own, kind, from: left, to, seconds });
+        continue;
+      }
+      const end = ENDS[kind] ?? null;
+      const said = (text: string) =>
+        events.find((event) => event.attempt_id === lane.id && event.event_type === "job.progress" && event.payload.message === text);
+      const ready = time((said("running workflow") ?? said("browser ready"))?.created_at ?? null);
+      const at = ready === null ? null : ((ready - path.start) / total) * 100;
+      if (at === null || at <= left || at >= to) {
+        pieces.push({ ...own, kind: "run", from: left, to, seconds, end, ran: lane.ran });
+        continue;
+      }
+      const first = Math.round((((at - left) / 100) * total) / 1000);
+      pieces.push({ ...own, kind: "browser", from: left, to: at, seconds: first, split: true });
+      pieces.push({ ...own, kind: "run", from: at, to, seconds: Math.round((((to - at) / 100) * total) / 1000), end, split: true });
+    }
+  }
+  pieces.sort((a, b) => a.from - b.from || a.to - b.to);
+
+  const parts: StripPart[] = [];
+  let reached = 0;
+  const hold = (to: number) => {
+    const seconds = Math.round((((to - reached) / 100) * total) / 1000);
+    parts.push({ ...none, kind: "held", width: to - reached, seconds, open: false });
+    reached = to;
+  };
+  for (const { from, to, ...piece } of pieces) {
+    if (from - reached > GAP) hold(from);
+    const width = Math.max(0, to - reached);
+    parts.push({ ...piece, width, open: false });
+    reached = Math.max(reached, to);
+  }
+  if (100 - reached > GAP) hold(100);
+  const last = parts.at(-1);
+  if (last && (jobStatus === null || !TERMINAL.includes(jobStatus))) last.open = true;
+  return parts;
 }
 
 /** Seconds from submission to the event that finished the job, when both are known. */

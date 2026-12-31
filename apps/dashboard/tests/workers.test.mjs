@@ -62,19 +62,17 @@ test("the workers list shows status, platform, environment, capacity and heartbe
   const { status, body } = await dashboard.get("/workers");
   assert.equal(status, 200);
   assert.match(body, /worker-one/);
-  assert.equal(testid(body, "worker-status"), "ONLINE");
-  assert.equal(testid(body, "worker-platform"), "linux");
-  assert.equal(testid(body, "worker-environment"), "docker");
-  assert.equal(testid(body, "worker-capacity"), "1 / 2");
+  assert.equal(testid(body, "worker-status"), "Online");
+  assert.equal(testid(body, "worker-kind"), "Linux, in a container");
+  assert.equal(testid(body, "worker-capacity"), "1 of 2");
   assert.match(testid(body, "worker-heartbeat") ?? "", /^\d+ s ago$/);
   assert.equal(testid(body, "worker-heartbeat-stale"), undefined);
   assert.match(body, new RegExp(`href="/workers/${WORKER_ID}"`));
-  assert.equal(api.state.requests.at(-1).search, "?limit=1000");
+  assert(api.state.requests.some(({ path, search }) => path + search === "/api/v1/workers?limit=1000"));
   assert.equal(h1Count(body), 1);
   assert.equal(titleOf(body), "Workers | BrowserFleet");
-  assert.match(body, /<caption>Workers<\/caption>/);
-  assert.match(body, /<th scope="col">Last heartbeat<\/th>/);
-  assert.match(body, /class="table-wrap"/);
+  assert.match(visibleText(body), /The only worker answers\. It has 1 job now\./);
+  assert.match(visibleText(body), /1 of 2 browsers busy/);
 });
 
 test("a recent heartbeat is fresh and an old one is marked stale", async () => {
@@ -83,8 +81,27 @@ test("a recent heartbeat is fresh and an old one is marked stale", async () => {
     worker({ id: "old", name: "old", last_heartbeat_at: secondsAgo(120) }),
   ];
   const { body } = await dashboard.get("/workers");
-  assert.deepEqual(testids(body, "worker-heartbeat-stale"), ["stale"], "only the 120 s heartbeat is stale");
+  assert.deepEqual(testids(body, "worker-heartbeat-stale"), ["overdue"], "only the 120 s heartbeat is stale");
   assert.match(testids(body, "worker-heartbeat")[1], /^(1[12]\d) s ago$|^2 min ago$/);
+});
+
+test("the time of the last heartbeat in UTC is there for screen readers, once", async () => {
+  handler.data.workers = [
+    worker({ id: "a", last_heartbeat_at: "2026-12-15T10:00:00Z", status: "OFFLINE" }),
+    worker({ id: "b", last_heartbeat_at: null, status: "REGISTERING" }),
+    worker({ id: "c", last_heartbeat_at: "garbage" }),
+  ];
+  let { body } = await dashboard.get("/workers");
+  assert.deepEqual(testids(body, "worker-heartbeat-utc"), [", 2026-12-15 10:00:00 UTC"]);
+  assert.match(body, /<span class="visually-hidden" data-testid="worker-heartbeat-utc">/);
+  assert.equal((markupOf(body).match(/2026-12-15 10:00:00 UTC/g) ?? []).length, 1, "not in a title as well");
+
+  // On its own page it stands there for everybody.
+  handler.data.workers = [worker({ last_heartbeat_at: "2026-12-15T10:00:00Z", status: "OFFLINE" })];
+  handler.data.activeJobs = {};
+  ({ body } = await dashboard.get(`/workers/${WORKER_ID}`));
+  assert.equal(testid(body, "worker-heartbeat-utc"), undefined);
+  assert.equal((markupOf(body).match(/2026-12-15 10:00:00 UTC/g) ?? []).length, 1);
 });
 
 test("a never-heartbeated worker says never once and is not marked stale", async () => {
@@ -99,7 +116,7 @@ test("an unparsable heartbeat says invalid date, not never", async () => {
   handler.data.workers = [worker({ last_heartbeat_at: "yesterday-ish" })];
   const { body } = await dashboard.get("/workers");
   assert.equal(testid(body, "worker-heartbeat"), "invalid date");
-  assert.equal(testid(body, "worker-heartbeat-stale"), "stale");
+  assert.equal(testid(body, "worker-heartbeat-stale"), "not readable");
   assert.doesNotMatch(visibleText(body), /never/);
 });
 
@@ -109,10 +126,10 @@ test("unknown statuses and null fields render as plain text and placeholders", a
   ];
   const { status, body } = await dashboard.get("/workers");
   assert.equal(status, 200);
-  assert.equal(testid(body, "worker-status"), "BRAND_NEW");
+  assert.equal(testid(body, "worker-status"), "Other / unknown", "the word the overview uses");
   assert.equal(testid(body, "worker-platform"), "—");
-  assert.equal(testid(body, "worker-capacity"), "— / —");
-  assert.match(body, /href="\/workers\/n1">n1<\/a>/, "a worker without a name is shown by its id");
+  assert.equal(testid(body, "worker-capacity"), "— of —");
+  assert.match(body, /href="\/workers\/n1"[^>]*>n1<\/a>/, "a worker without a name is shown by its id");
   const text = visibleText(body);
   assert.doesNotMatch(text, /\bnull\b/);
   assert.doesNotMatch(text, /\[object Object\]/);
@@ -122,6 +139,8 @@ test("an empty worker list says so", async () => {
   handler.data.workers = [];
   const { body } = await dashboard.get("/workers");
   assert.match(body, /No workers are registered/);
+  assert.match(visibleText(body), /registers a worker with the provision-worker command and then starts it/);
+  assert.equal(paneOf(body), undefined);
 });
 
 test("the worker detail shows capabilities, versions and one heartbeat description", async () => {
@@ -235,12 +254,9 @@ test("the worker detail lists the jobs the worker holds now, each linking to its
   assert.equal(status, 200);
   assert.deepEqual(jobRequests(before), [ACTIVE_JOBS_REQUEST]);
   assert.deepEqual(linkedJobs(body), [JOB_ID, cancelling, unnamed], "a job on another worker is not listed");
+  assert.equal((body.match(/title="[0-9a-f-]{36}" href="\/jobs\//g) ?? []).length, 3, "the whole id is there too");
   assert.deepEqual(testids(body, "job-status"), ["Running", "Stopping", "Sent to worker"]);
-  assert.match(body, /<caption>Jobs it holds now<\/caption>/);
-  assert.deepEqual(
-    [...body.matchAll(/<th scope="col">([^<]*)<\/th>/g)].map((match) => match[1]),
-    ["Job", "Workflow", "Status", "Attempts", "Created", "Updated"],
-  );
+  assert.match(visibleText(body), /Jobs it holds now .* Attempt 1 \/ 3 Created .* Updated /);
   assert.equal((body.match(new RegExp(`href="/jobs\\?workflow_id=${WORKFLOW_ID}"`, "g")) ?? []).length, 2);
   assert.match(visibleText(body), /2 \/ 3/);
   assert.match(visibleText(body), /2026-12-15 10:00:05/);
@@ -297,7 +313,7 @@ test("a failed jobs request is reported in its card and leaves the rest of the p
     const { status, body } = await dashboard.get(`/workers/${WORKER_ID}`);
     assert.equal(status, 200, kind);
     assert.deepEqual(testids(body, "problem-kind"), [kind]);
-    assert.match(visibleText(body), new RegExp(`Jobs it holds now ${kind} `), "the problem is under the card's heading");
+    assert.match(visibleText(body), new RegExp(`Jobs it holds now ${kind} `), "the problem is under its heading");
     assert.match(body, /<h1[^>]*>worker-one<\/h1>/, kind);
     assert.match(body, /chromium/, kind);
     assert.doesNotMatch(visibleText(body), /No jobs\./, kind);
@@ -377,7 +393,7 @@ test("a blank or whitespace-only worker name falls back to the id in the list an
   for (const name of ["", "   "]) {
     handler.data.workers = [worker({ id: WORKER_ID, name })];
     let { body } = await dashboard.get("/workers");
-    assert.match(body, new RegExp(`href="/workers/${WORKER_ID}">${WORKER_ID}</a>`), `list, name ${JSON.stringify(name)}`);
+    assert.match(body, new RegExp(`href="/workers/${WORKER_ID}"[^>]*>${WORKER_ID}</a>`), `list, name ${JSON.stringify(name)}`);
     ({ body } = await dashboard.get(`/workers/${WORKER_ID}`));
     assert.match(body, new RegExp(`<h1[^>]*>${WORKER_ID}</h1>`), `detail, name ${JSON.stringify(name)}`);
   }
@@ -388,10 +404,10 @@ test("a missing value has a text alternative for screen readers", async () => {
   const { body } = await dashboard.get("/workers");
   assert.match(body, /<span aria-hidden="true">—<\/span><span class="visually-hidden">not available<\/span>/);
   assert.equal(testid(body, "worker-platform"), "—");
-  assert.equal(testid(body, "worker-capacity"), "1 / —");
+  assert.equal(testid(body, "worker-capacity"), "1 of —");
 });
 
-test("each heartbeat has a shape for its state, and stale is drawn quietly on a worker that is off", async () => {
+test("each heartbeat has a shape for its state, and an old one is no alarm on a worker that is off", async () => {
   handler.data.workers = [
     worker({ id: "a", name: "a" }),
     worker({ id: "b", name: "b", last_heartbeat_at: secondsAgo(300) }),
@@ -413,24 +429,137 @@ test("each heartbeat has a shape for its state, and stale is drawn quietly on a 
     "silent",
     "stale",
   ]);
-  // Quiet only for the two states that mean the worker is off, and for a draining one without jobs.
-  assert.deepEqual(
-    [...body.matchAll(/<strong class="warn( quietly)?"/g)].map((match) => match[1] ?? ""),
-    ["", " quietly", " quietly", "", "", " quietly"],
-  );
+  // No mark for the two states that mean the worker is off, and for a draining one without jobs.
+  const marked = body.split('class="worker-row"').slice(1).map((row) => row.includes('data-testid="worker-heartbeat-stale"'));
+  assert.deepEqual(marked, [false, true, false, false, false, true, true, false]);
 });
 
-test("slots are drawn beside the capacity text, on the list and the detail page", async () => {
-  handler.data.workers = [worker({ max_concurrency: 4, active_jobs: 1 })];
-  for (const page of ["/workers", `/workers/${WORKER_ID}`]) {
-    const { body } = await dashboard.get(page);
-    assert.equal(testid(body, "worker-capacity"), page === "/workers" ? "1 / 4" : "1 of 4", page);
-    assert.equal((body.match(/class="slot busy"/g) ?? []).length, 1, page);
-    assert.equal((body.match(/class="slot"/g) ?? []).length, 3, page);
+test("a silent worker is called what the overview calls it, and one that is not known is not echoed", async () => {
+  const old = { last_heartbeat_at: secondsAgo(300) };
+  handler.data.workers = [
+    worker({ id: "a", status: "ONLINE", ...old }),
+    worker({ id: "b", status: "BUSY", ...old }),
+    worker({ id: "c", status: "DRAINING", ...old }),
+    worker({ id: "d", status: "OFFLINE", ...old }),
+  ];
+  const { body } = await dashboard.get("/workers");
+  assert.deepEqual(testids(body, "worker-status"), ["Quiet", "Quiet", "Draining", "Offline"]);
+  assert.equal((body.match(/data-tone="warn" data-shape="sharp"/g) ?? []).length, 3, "a shape besides the colour");
+
+  handler.data.workers = [worker({ ...old })];
+  const page = (await dashboard.get(`/workers/${WORKER_ID}`)).body;
+  assert.equal(testid(page, "worker-status"), "Quiet");
+  assert.equal(testid(page, "worker-status-raw"), "ONLINE", "what the API says stands under the technical details");
+});
+
+const paneOf = (body) => /<aside[^>]*aria-label="Selected worker"[\s\S]*?<\/aside>/.exec(body)?.[0];
+const paths = (from) => api.state.requests.slice(from).map(({ path, search }) => path + search);
+const LIST_REQUEST = "/api/v1/workers?limit=1000";
+
+test("the pane shows the worker that was picked, and only that one is asked for more", async () => {
+  handler.data.workers = [worker(), worker({ id: MISSING_ID, name: "second", pool_id: POOL_ID }), ...many(60, ({ id }) => worker({ id }))];
+  let before = api.state.requests.length;
+  let { body } = await dashboard.get(`/workers?worker=${MISSING_ID.toUpperCase()}`);
+  assert.deepEqual(
+    paths(before).sort(),
+    [LIST_REQUEST, `/api/v1/workers/${MISSING_ID}`, `/api/v1/workers/${MISSING_ID}/usage-history`, `/api/v1/worker-pools/${POOL_ID}`].sort(),
+  );
+  assert.match(paneOf(body), /second/);
+  assert.equal(testid(paneOf(body), "worker-answer"), "It can take 1 more job.");
+  assert.equal(testid(paneOf(body), "pane-pool"), "pool-one");
+  assert.equal(testids(paneOf(body), "chart-says").length, 3);
+  assert.equal(testid(paneOf(body), "pane-more"), undefined);
+  assert.equal((body.match(/aria-current="true"/g) ?? []).length, 1);
+  assert.match(body, /class="workers dense"/, "a line for each of so many");
+
+  // Nothing was picked, or not a worker's id: the first in the list, which does not change by itself. The page asks
+  // again every few seconds, so for this one only the answer to "can it take a job" is asked for.
+  handler.data.workers[0] = worker({ pool_id: POOL_ID });
+  for (const query of ["", "?worker=", "?worker=..%2Fjobs", `?worker=${MISSING_ID}&worker=${MISSING_ID}`]) {
+    before = api.state.requests.length;
+    ({ body } = await dashboard.get(`/workers${query}`));
+    assert.deepEqual(paths(before).sort(), [LIST_REQUEST, `/api/v1/workers/${WORKER_ID}`].sort(), query);
+    const pane = paneOf(body);
+    assert.match(pane, /worker-one/, query);
+    assert.equal(testid(pane, "worker-answer"), "It can take 1 more job.", query);
+    assert.deepEqual([testid(pane, "chart-says"), testid(pane, "pane-pool")], [undefined, undefined], query);
+    assert.match(visibleText(pane), /This is the first worker in the list\. Choose it to see its pool and its last 24 hours\./);
+    assert.match(pane, new RegExp(`href="/workers\\?worker=${WORKER_ID}"[^>]*>Choose it</a>`), query);
   }
 });
 
-test("a hostile status gets the unknown pill and reaches no class or link", async () => {
+test("each row has a link to the pane and one to the worker's page", async () => {
+  const { body } = await dashboard.get("/workers");
+  assert.match(body, new RegExp(`<a[^>]*class="worker-pick"[^>]*href="/workers\\?worker=${WORKER_ID}"`));
+  assert.match(body, new RegExp(`<a[^>]*class="worker-open narrow"[^>]*href="/workers/${WORKER_ID}"`));
+  assert.doesNotMatch(body, /class="workers dense"/);
+});
+
+test("a picked worker that is gone or cannot be read says so, and the list stays", async () => {
+  let { status, body } = await dashboard.get(`/workers?worker=${MISSING_ID}`);
+  assert.equal(status, 200);
+  assert.match(testid(body, "worker-gone"), /not here any more/);
+  assert.deepEqual(testids(body, "worker-name"), ["worker-one"]);
+  assert.equal(testid(body, "problem-kind"), undefined);
+
+  handler.data.usageHistory = envelope(500, "INTERNAL_ERROR", "req-500");
+  ({ body } = await dashboard.get(`/workers?worker=${WORKER_ID}`));
+  assert.deepEqual(testids(body, "problem-kind"), ["server"]);
+  assert.match(testid(body, "worker-answer"), /^It can take/);
+  assert.deepEqual(testids(body, "worker-name"), ["worker-one"]);
+});
+
+test("the workers in trouble are named at the top, and lead to their pages", async () => {
+  const [a, b, c] = many(3, ({ id }) => id);
+  handler.data.workers = [
+    worker(),
+    worker({ id: a, name: "lost", last_heartbeat_at: secondsAgo(300) }),
+    worker({ id: b, name: "broken", status: "ERROR" }),
+    worker({ id: c, name: "third", last_heartbeat_at: secondsAgo(300) }),
+    worker({ id: MISSING_ID, name: "off", status: "OFFLINE", last_heartbeat_at: secondsAgo(300) }),
+  ];
+  const { body } = await dashboard.get("/workers");
+  assert.deepEqual(testids(body, "worker-trouble"), ["lost has gone quiet", "broken reports an error"]);
+  assert.match(visibleText(body), /and 1 more/);
+  assert.match(body, new RegExp(`class="worker-trouble"[^>]*href="/workers/${a}"`));
+  // The same colours as in the rows: amber for a quiet one, red for one that reports an error.
+  assert.deepEqual([...body.matchAll(/class="worker-trouble" data-tone="([a-z]+)"/g)].map(([, tone]) => tone), ["warn", "danger"]);
+  assert.deepEqual([...body.matchAll(/class="worker-state" data-tone="([a-z]+)"/g)].map(([, tone]) => tone), ["success", "warn", "danger", "warn", "neutral"]);
+});
+
+test("browsers are drawn beside the capacity text, on the list and the detail page", async () => {
+  handler.data.workers = [worker({ max_concurrency: 4, active_jobs: 1 })];
+  for (const page of ["/workers", `/workers/${WORKER_ID}`]) {
+    const { body } = await dashboard.get(page);
+    assert.equal(testid(body, "worker-capacity"), "1 of 4", page);
+    const [busy, free] = page === "/workers" ? [/class="browser busy"/g, /class="browser"/g] : [/class="job-window"/g, /class="job-window empty"/g];
+    assert.equal((body.match(busy) ?? []).length, 1, page);
+    assert.equal((body.match(free) ?? []).length, 3, page);
+  }
+});
+
+test("the worker's page draws the browsers the scheduler counts, and calls none free that gets no job", async () => {
+  // It offers less than it was registered for. An older API does not say the limit, so it is worked out.
+  handler.data.workers = [worker({ max_concurrency: 4, active_jobs: 1, capabilities: { max_concurrency: 3 } })];
+  handler.data.placement = null;
+  let body = await detail();
+  assert.equal(testid(body, "worker-capacity"), "1 of 3");
+  assert.equal(testid(body, "worker-slots"), "3 (registered for 4)");
+  assert.deepEqual(testids(body, "empty-browser"), ["Free", "Free"]);
+
+  handler.data.placement = { can_take_jobs: false, reason: "POOL_FULL", job_limit: 3 };
+  body = await detail();
+  assert.deepEqual(testids(body, "empty-browser"), ["Takes no job right now", "Takes no job right now"]);
+  assert.equal((body.match(/class="job-window empty off"/g) ?? []).length, 2);
+  assert.doesNotMatch(body, /class="job-window empty"/);
+
+  // The list has no such answer, so it draws what it knows: two browsers without a job, and does not call them free.
+  ({ body } = await dashboard.get("/workers"));
+  assert.equal(testid(body, "worker-capacity"), "1 of 3");
+  assert.doesNotMatch(visibleText(body), /\bfree\b/i);
+});
+
+test("a hostile status gets the unknown mark and reaches no class or link", async () => {
   const hostile = '"><img src=x onerror=alert(1)>';
   handler.data.workers = [worker({ status: hostile, platform: hostile })];
   for (const page of ["/workers", `/workers/${WORKER_ID}`]) {
@@ -438,7 +567,7 @@ test("a hostile status gets the unknown pill and reaches no class or link", asyn
     const markup = body.replace(/<script[\s\S]*?<\/script>/g, "");
     assert.equal(markup.includes("<img"), false, page);
     assert.doesNotMatch(markup, /(class|style|href)="[^"]*onerror/, page);
-    assert.match(markup, /class="[^"]*border-dashed[^"]*"[^>]*data-testid="worker-status"/, page);
+    assert.match(markup, /data-tone="unknown"[^>]*><span data-testid="worker-status">Other \/ unknown</, page);
   }
 });
 
@@ -506,7 +635,7 @@ test("a connected worker that sends no readings is not said to send no reports",
   assert.doesNotMatch(body, /<svg[^>]*role="img"/);
   assert.equal(testid(body, "load-title"), "How busy the machine is now");
   assert.equal(testid(body, "load-cpu"), "not reported");
-  assert.match(visibleText(body), /Last heard from \d+ s ago\./);
+  assert.match(visibleText(body), /Last heard from seen \d+ s ago/);
 });
 
 test("a history that cannot be read is reported in its card and leaves the rest of the page", async () => {
@@ -520,9 +649,9 @@ test("a history that cannot be read is reported in its card and leaves the rest 
     handler.data.usageHistory = answer;
     const body = await detail();
     assert.deepEqual(testids(body, "problem-kind"), [kind]);
-    assert.match(visibleText(body), new RegExp(`Last 24 hours ${kind} `), "the problem is under the card's heading");
+    assert.match(visibleText(body), new RegExp(`Last 24 hours ${kind} `), "the problem is under its heading");
     assert.equal(testid(body, "history-unsupported"), undefined, kind);
-    assert.match(testid(body, "worker-answer"), /^Yes/, kind);
+    assert.match(testid(body, "worker-answer"), /^It can take/, kind);
     assert.deepEqual(linkedJobs(body), [JOB_ID], kind);
   }
 });
@@ -541,30 +670,32 @@ test("an older API without the history or the answer gets a sentence for each, a
   );
   assert.equal(testid(body, "worker-answer"), undefined);
   assert.equal(testid(body, "problem-kind"), undefined);
-  assert.equal(testid(body, "worker-status"), "ONLINE");
+  assert.equal(testid(body, "worker-status"), "Online");
   assert.equal(testid(body, "worker-capacity"), "1 of 2");
 });
 
 test("the page says whether the worker can take a job, and why not", async () => {
   handler.data.workers = [worker({ max_concurrency: 8, active_jobs: 1 })];
   let body = await detail();
-  assert.equal(testid(body, "worker-answer"), "Yes, 7 more jobs.");
+  assert.equal(testid(body, "worker-answer"), "It can take 7 more jobs.");
   const answers = {
-    DISABLED: "No. It was disabled.",
-    DRAINING: "No. It was told to drain.",
-    ERROR: "No. It reported an error.",
-    NOT_CONNECTED: "No. It is not connected.",
-    UNSUPPORTED_VERSION: "No. Its version is too old to be given jobs.",
-    OFFERS_NOTHING: "No. It offers no browser, mode, session type or workflow now.",
-    FULL: "Not now. All 4 slots are in use.",
-    POOL_FULL: "Not now. Its pool already runs as many jobs as it may.",
-    TENANT_LIMIT_REACHED: "Not now. Your organization already runs as many jobs as it may.",
+    DISABLED: "It cannot take jobs. It was disabled.",
+    DRAINING: "It takes no new jobs. It was told to drain.",
+    ERROR: "It cannot take jobs. It reported an error.",
+    NOT_CONNECTED: "It cannot take jobs. It is not connected.",
+    UNSUPPORTED_VERSION: "It cannot take jobs. Its version is too old.",
+    OFFERS_NOTHING: "It cannot take jobs. It offers no browser, mode, session type or workflow now.",
+    FULL: "It is full right now. All 4 browsers are busy.",
+    POOL_FULL: "It takes no job right now. Its pool already runs as many jobs as it may.",
+    TENANT_LIMIT_REACHED: "It takes no job right now. Your organization already runs as many jobs as it may.",
   };
   for (const [reason, answer] of Object.entries(answers)) {
     handler.data.placement = { can_take_jobs: false, reason, job_limit: 4 };
     body = await detail();
     assert.equal(testid(body, "worker-answer"), answer, reason);
     assert(testid(body, "worker-why"), reason);
+    assert.equal(testids(body, "empty-browser").length, 3, reason);
+    assert.equal(testids(body, "empty-browser").includes("Free"), false, reason);
     assert.equal(markupOf(body).includes(reason), false, `${reason} itself is not shown`);
   }
   // The scheduler's limit is the one that counts; the registered one is named beside it.
@@ -575,7 +706,7 @@ test("the page says whether the worker can take a job, and why not", async () =>
 test("a reason the dashboard does not know is not echoed", async () => {
   handler.data.placement = { can_take_jobs: false, reason: "BRAND_NEW_REASON", job_limit: 4 };
   const body = await detail();
-  assert.equal(testid(body, "worker-answer"), "No.");
+  assert.equal(testid(body, "worker-answer"), "It cannot take jobs.");
   assert.match(testid(body, "worker-why"), /Upgrade the dashboard/);
   assert.equal(markupOf(body).includes("BRAND_NEW_REASON"), false);
 });
@@ -603,11 +734,11 @@ test("a drained worker that was stopped is no alarm on its page, unless it still
   handler.data.workers = drained(0);
   const stopped = await detail();
   assert.equal(mark(stopped), "stale");
-  assert.match(stopped, /class="warn quietly"> stale</);
+  assert.equal(testid(stopped, "worker-heartbeat-stale"), undefined);
   handler.data.workers = drained(1);
   const holding = await detail();
   assert.equal(mark(holding), "silent");
-  assert.match(holding, /class="warn"> stale</);
+  assert.equal(testid(holding, "worker-heartbeat-stale"), "overdue");
 });
 
 test("what the worker offers is in words, and what the page does not know is shown as sent", async () => {
@@ -658,7 +789,7 @@ test("a Windows worker without headed mode says why that can be", async () => {
     }),
   ];
   const body = await detail();
-  assert.equal(testid(body, "worker-answer"), "Yes, 1 job, headless only.");
+  assert.equal(testid(body, "worker-answer"), "It can take 1 job, headless only.");
   assert.match(testid(body, "offers-no-headed"), /desktop is locked/);
 });
 

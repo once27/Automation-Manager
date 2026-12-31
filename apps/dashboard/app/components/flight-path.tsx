@@ -1,91 +1,62 @@
-import { Fragment } from "react";
-import type { FlightPath, Lane, Segment } from "../lib/flight-path";
-import { formatDuration, formatUtc } from "../lib/format";
-import { WorkerName, type WorkerNames } from "./worker-name";
+import type { FlightPath, StripKind, StripPart } from "../lib/flight-path";
+import { formatDuration, formatUtc, shortDuration } from "../lib/format";
+import { cn } from "../lib/utils";
 
-// A label is written inside a segment only when the segment is at least this share of the timeline.
-const WAIT_LABEL = 12;
-const RAN_LABEL = 15;
-const LONG_LABEL = 25;
+// Words are written inside a part only when it is at least this share of the strip; the title always has them.
+const LABEL = 11;
 
-function laneText(lane: Lane, segment: Segment): string {
-  if (segment.kind === "lost") return "never started";
-  if (segment.kind === "handoff") return "waiting to start";
-  if (segment.kind === "run") return "running";
-  return lane.ran === null ? "ran, for how long is not known" : `ran ${formatDuration(lane.ran)}`;
+const CLASSES: Record<StripKind, string> = {
+  wait: "seg wait",
+  handoff: "seg handoff",
+  lost: "seg lost",
+  held: "seg wait",
+  browser: "seg handoff",
+  run: "seg run",
+};
+
+function partText({ kind, seconds, open, ran, split }: StripPart, earlier: boolean): string {
+  const time = shortDuration(seconds);
+  if (kind === "wait") return open ? `waiting for ${time}` : `waited ${time}`;
+  if (kind === "handoff") return open ? "waiting to start" : `handed over in ${time}`;
+  if (kind === "lost") return `never started, ${time}`;
+  if (kind === "held") return earlier ? "earlier attempts" : open ? `waiting to be tried again, ${time}` : `not running for ${time}`;
+  if (kind === "browser") return `browser started in ${time}`;
+  if (open) return `running for ${time}`;
+  if (split) return `workflow ran ${time}`;
+  return ran === null ? "ran, for how long is not known" : `ran ${formatDuration(ran)}`;
 }
 
-function Bar({
-  segment,
-  text,
-  inside,
-  title = text,
-}: Readonly<{ segment: Segment; text: string; inside: boolean; title?: string }>) {
-  return (
-    <div className={`seg ${segment.kind}`} style={{ left: `${segment.left}%`, width: `${segment.width}%` }} title={title}>
-      {inside ? <span>{text}</span> : null}
-    </div>
-  );
-}
-
-/** "10:00:00", with the date in front when the timeline spans more than one day. */
+/** "10:00:00", with the date in front when the strip spans more than one day. */
 function axisTime(value: number, dated: boolean): string {
   const text = formatUtc(new Date(value).toISOString()) ?? "";
   return text.slice(dated ? 0 : 11, 19);
 }
 
-/** The waiting lane and one lane per attempt, on one time axis. The attempts table is the same in text. */
-export function FlightChart({ path, names }: Readonly<{ path: FlightPath; names: WorkerNames }>) {
+/** The job from its first event to its last, or to now, on one strip. The attempts table is the same in text. */
+export function RunStrip({ path, parts, over }: Readonly<{ path: FlightPath; parts: StripPart[]; over: string | null }>) {
   const dated = new Date(path.start).toISOString().slice(0, 10) !== new Date(path.end).toISOString().slice(0, 10);
+  const several = path.lanes.length + path.hiddenLanes > 1;
   return (
     <>
-      <div className="track">
-        <span className="muted">Waiting</span>
-        <div className="lane">
-          {path.queue.map((segment, index) => (
-            <Bar
-              key={index}
-              segment={segment}
-              text={formatDuration(segment.seconds)}
-              title={`waited ${formatDuration(segment.seconds)}`}
-              inside={segment.width >= WAIT_LABEL}
-            />
-          ))}
-        </div>
-        {path.lanes.map((lane) => {
-          // The last segment is the one that says what happened to the attempt.
-          const main = lane.segments.at(-1);
-          const inside = main !== undefined && main.width >= (main.kind === "lost" || lane.ran === null ? LONG_LABEL : RAN_LABEL);
+      <ol className="strip" data-testid="strip">
+        {parts.map((part, index) => {
+          const text = partText(part, path.hiddenLanes > 0);
+          const whole = several && part.attempt !== null ? `attempt ${part.attempt}: ${text}` : text;
           return (
-            <Fragment key={lane.id}>
-              <span>
-                {lane.number === null ? "Attempt" : `Attempt ${lane.number}`}
-                {lane.workerId !== null ? (
-                  <span className="sub">
-                    on <WorkerName id={lane.workerId} names={names} />
-                  </span>
-                ) : null}
-              </span>
-              <div className="lane">
-                {lane.segments.map((segment) => (
-                  <Bar
-                    key={segment.kind}
-                    segment={segment}
-                    text={segment === main ? laneText(lane, segment) : "waiting to start"}
-                    inside={segment === main && inside}
-                  />
-                ))}
-              </div>
-              {main && !inside ? <span className="lane-note">{laneText(lane, main)}</span> : null}
-            </Fragment>
+            <li
+              key={index}
+              className={cn(CLASSES[part.kind], part.open && "open", part.end && `end-${part.end}`)}
+              style={{ width: `${part.width}%` }}
+              title={whole}
+            >
+              <span className={part.width >= LABEL ? undefined : "visually-hidden"}>{whole}</span>
+            </li>
           );
         })}
-        <span aria-hidden="true" />
-        <div className="axis">
-          <span>{axisTime(path.start, dated)}</span>
-          <span>{axisTime((path.start + path.end) / 2, dated)}</span>
-          <span>{axisTime(path.end, dated)} UTC</span>
-        </div>
+      </ol>
+      <div className="axis">
+        <span>{`${axisTime(path.start, dated)} submitted`}</span>
+        <span>{`${axisTime(path.end, dated)} UTC, ${over ?? "now"}`}</span>
       </div>
       {path.hiddenLanes > 0 ? (
         <p className="note">{`Only the last ${path.lanes.length} attempts are drawn; the attempts table under “Technical details” has all of them.`}</p>

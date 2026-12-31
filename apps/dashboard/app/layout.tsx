@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import Link from "next/link";
 import type { ReactNode } from "react";
 import { Account } from "./components/account";
 import { MainNav } from "./components/main-nav";
@@ -24,35 +25,27 @@ export default function RootLayout({ children }: Readonly<{ children: ReactNode 
       </head>
       <body>
         <header className="top">
-          <div className="wrap">
-            <span className="brand">
-              <span className="mark">
-                <svg
-                  width="18"
-                  height="18"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="2.2"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  aria-hidden="true"
-                >
-                  <path d="M3 11l18-8-8 18-2-8z" />
-                </svg>
-              </span>
-              BrowserFleet
+          <Link className="brand" href="/">
+            <svg width="26" height="22" viewBox="0 0 26 22" aria-hidden="true">
+              <rect className="fill-control opacity-55" x="8" y="1" width="17" height="12" rx="2.6" />
+              <rect className="fill-control" x="4.5" y="4.5" width="17" height="12" rx="2.6" />
+              <rect className="fill-ink" x="1" y="8.5" width="17" height="12.5" rx="2.6" />
+              <rect className="fill-card" x="3.4" y="11" width="12.2" height="1.7" rx="0.85" />
+            </svg>
+            BrowserFleet
+          </Link>
+          <MainNav />
+          <span className="top-right">
+            <span className="ticks">
+              <span className="live" aria-hidden="true" />
+              Refreshes every 5 s
             </span>
-            <MainNav />
-            <span className="top-right">
-              <span className="ticks">Refreshes every 5 s</span>
-              <Account />
-              <ThemeToggle />
-            </span>
-          </div>
+            <Account />
+            <ThemeToggle />
+          </span>
         </header>
         <AutoRefresh />
-        <main className="wrap">{children}</main>
+        <main>{children}</main>
       </body>
     </html>
   );

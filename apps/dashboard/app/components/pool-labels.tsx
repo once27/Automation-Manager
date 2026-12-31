@@ -12,7 +12,7 @@ export function PoolLabels({ labels }: Readonly<{ labels: Record<string, unknown
     );
   }
   return (
-    <ul className="max-w-xs wrap-break-word">
+    <ul className="wrap-anywhere">
       {entries.map(([key, value]) => (
         <li key={key} data-testid="pool-label">
           {key}=<Value value={labelValue(value)} />

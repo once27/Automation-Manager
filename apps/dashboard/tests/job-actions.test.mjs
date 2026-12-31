@@ -199,6 +199,17 @@ describe("the route, with login", TIMEOUT, () => {
     assert.equal(testid((await browser.get(`/jobs/${JOB_ID}`)).body, "look-only"), undefined, "nobody has a button there");
   });
 
+  test("beside the list only a chosen job has buttons, and they keep their place when it cannot be read", async () => {
+    seen({ status: "RUNNING" });
+    const actions = (body) => [...body.matchAll(/data-action="([a-z]+)"/g)].map(([, id]) => id);
+    assert.deepEqual(actions((await browser.get("/jobs")).body), []);
+    assert.deepEqual(actions((await browser.get(`/jobs?job=${JOB_ID}`)).body), ["cancel"]);
+    api.state.fail.data = (url) => (url.pathname === API_PATH ? { status: 500, body: {} } : undefined);
+    const { body } = await browser.get(`/jobs?job=${JOB_ID}`);
+    assert(body.includes('<div class="actions" tabindex="-1">'));
+    assert.deepEqual(actions(body), []);
+  });
+
   test("the page asks for the tick when it knows that the outcome is unknown", async () => {
     const page = async () => (await browser.get(`/jobs/${JOB_ID}`, { dest: "empty", headers: { RSC: "1" } })).body;
     // The first question of the offers; the follow-up holds the same words further inside.

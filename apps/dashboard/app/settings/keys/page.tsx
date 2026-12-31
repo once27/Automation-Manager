@@ -3,8 +3,9 @@ import Link from "next/link";
 import { KeyActions, KeyAnswers } from "../../components/key-answers";
 import { KeyForm } from "../../components/key-form";
 import { KEYS_NEED_LOGIN } from "../../components/keys-card";
+import { PageHead } from "../../components/page-head";
 import { ProblemPanel } from "../../components/problem";
-import { Card } from "../../components/ui/card";
+import { StateWord } from "../../components/state-word";
 import { Value } from "../../components/value";
 import { apiGet, type ApiResult } from "../../lib/api";
 import { currentTimeMs, formatUtc, isUuid, label, relative, secondsSince, whole } from "../../lib/format";
@@ -43,28 +44,38 @@ export default async function KeysPage() {
   // in which the API does not answer.
   return (
     <>
-      <p className="eyebrow crumbs">
+      <p className="crumbs entry-crumbs">
         <Link href="/settings">Settings</Link> / API keys
       </p>
-      <h1>API keys</h1>
-      {mode.kind === "key" ? <p data-testid="keys-need-login">{KEYS_NEED_LOGIN}</p> : null}
-      {mode.kind === "misconfigured" ? <ProblemPanel problem={{ kind: "config", message: mode.message }} /> : null}
+      <PageHead title="API keys" say="Programs use a key to talk to the BrowserFleet API." />
+      {mode.kind === "key" ? (
+        <div className="page">
+          <p data-testid="keys-need-login">{KEYS_NEED_LOGIN}</p>
+        </div>
+      ) : null}
+      {mode.kind === "misconfigured" ? (
+        <div className="page">
+          <ProblemPanel problem={{ kind: "config", message: mode.message }} />
+        </div>
+      ) : null}
       {mode.kind === "oidc" ? (
-        <div className="stack">
-          <Card>
+        <div className="keys-page">
+          <section className="keys-make">
             <h2>Make a key</h2>
             <p className="muted">
-              Programs use a key to talk to the BrowserFleet API. A key belongs to the tenant: it goes on working when you log
-              out, and also when you lose your access, until it ends or somebody revokes it.
+              A key belongs to the tenant: it goes on working when you log out, and also when you lose your access, until it
+              ends or somebody revokes it.
             </p>
             <KeyForm may={held.includes("key:write")} offered={givable(held)} />
             {person !== null && !held.includes("key:write") ? (
               <p data-testid="look-only">{`Only administrators make and revoke keys. Your role is ${person.role}.`}</p>
             ) : null}
-          </Card>
-          <KeyAnswers>
-            {keys === null ? null : keys.ok ? <KeyList keys={keys.data} held={person === null ? null : held} /> : <ProblemPanel problem={keys.problem} />}
-          </KeyAnswers>
+          </section>
+          <section className="keys-list">
+            <KeyAnswers>
+              {keys === null ? null : keys.ok ? <KeyList keys={keys.data} held={person === null ? null : held} /> : <ProblemPanel problem={keys.problem} />}
+            </KeyAnswers>
+          </section>
         </div>
       ) : null}
     </>
@@ -76,7 +87,7 @@ function KeyList({ keys: { items, cut }, held }: Readonly<{ keys: Keys; held: st
   const now = currentTimeMs();
   const ordered = orderKeys(items);
   return (
-    <Card>
+    <>
       <h2>{`Keys of this tenant (${whole(items.length)}${cut ? "+" : ""})`}</h2>
       {cut || ordered.length > SHOWN ? (
         <p className="note" data-testid="keys-cut">
@@ -94,7 +105,7 @@ function KeyList({ keys: { items, cut }, held }: Readonly<{ keys: Keys; held: st
           ))}
         </ul>
       )}
-    </Card>
+    </>
   );
 }
 
@@ -103,28 +114,37 @@ function OneKey({ row, held, now }: Readonly<{ row: ApiKeyRow; held: string[] | 
   const seconds = secondsSince(row.last_used_at, now);
   const used = row.last_used_at === null ? "Never used" : seconds === null ? "Last use not known" : `Last used ${relative(seconds)}`;
   const ends = row.ends_unknown ? "Its end is not known" : row.expires_at === null ? "Has no end" : `End: ${formatUtc(row.expires_at)}`;
+  const tone = row.status === "active" ? "success" : row.status === "expired" || row.status === "revoked" ? "neutral" : "unknown";
   return (
-    <li>
-      <b data-testid="key-name">{label(row.name, row.id)}</b>{" "}
-      <span className="muted">
-        (<span data-testid="key-state"><Value value={keyState(row.status)} /></span>)
-      </span>
-      <span className="sub">
-        Starts with <code data-testid="key-prefix"><Value value={row.key_prefix} /></code>
-      </span>
-      <span className="sub" data-testid="key-scopes">
-        {row.scopes === null
-          ? "What it may do could not be read."
-          : `May ${row.scopes.length === 0 ? "do nothing" : row.scopes.map(scopeWords).join("; ")}.`}
-      </span>
-      <span className="sub" data-testid="key-times">
-        {`Made: ${formatUtc(row.created_at) ?? "not known"}. ${used}. ${ends}.`}
-      </span>
-      {revoking === "command line" ? (
-        <span className="sub" data-testid="key-command-line">
-          It can do more than your role, or that could not be read. It is for the command line: revoke-api-key ends it.
-        </span>
-      ) : null}
+    <li className={tone === "neutral" ? "keys-over" : undefined}>
+      <div>
+        <h3 className="keys-name" data-testid="key-name">
+          {label(row.name, row.id)}
+        </h3>
+        <p>
+          <StateWord tone={tone} testid="key-state">
+            <Value value={keyState(row.status)} />
+          </StateWord>
+        </p>
+        <p className="note">
+          Starts with <code data-testid="key-prefix"><Value value={row.key_prefix} /></code>
+        </p>
+      </div>
+      <div className="keys-can">
+        <p data-testid="key-scopes">
+          {row.scopes === null
+            ? "What it may do could not be read."
+            : `May ${row.scopes.length === 0 ? "do nothing" : row.scopes.map(scopeWords).join("; ")}.`}
+        </p>
+        <p className="note" data-testid="key-times">
+          {`Made: ${formatUtc(row.created_at) ?? "not known"}. ${used}. ${ends}.`}
+        </p>
+        {revoking === "command line" ? (
+          <p className="note" data-testid="key-command-line">
+            It can do more than your role, or that could not be read. It is for the command line: revoke-api-key ends it.
+          </p>
+        ) : null}
+      </div>
       {/* Also without a button, so that an open question stays. The answer is shown above the list: a revoked key can
           fall behind those shown. Null while the person is not known: that does not mean that the key has changed. */}
       <KeyActions

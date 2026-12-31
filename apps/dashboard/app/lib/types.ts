@@ -274,3 +274,22 @@ export type TenantSettings = {
   /** Whether jobs may record traces, and how many days a new one is kept. */
   traces: { allowed: boolean; max_days: number };
 };
+
+/** One run of a job on a worker, as the timeline draws it. `error_code` can be a worker's own text: it only selects words. */
+export type TimelineRun = {
+  job_id: string;
+  attempt_number: number | null;
+  worker_id: string | null;
+  workflow_name: string | null;
+  /** The job as it is now, which a later run may have decided. */
+  job_status: string | null;
+  status: string | null;
+  error_code: string | null;
+  // The worker's clock. The hand-over is the database's.
+  started_at: string | null;
+  finished_at: string | null;
+  delivered_at: string | null;
+};
+
+/** The runs that go on, or ended lately. `truncated`: there were more, and those that started first are missing. */
+export type Timeline = { as_of: number; truncated: boolean; items: TimelineRun[] };

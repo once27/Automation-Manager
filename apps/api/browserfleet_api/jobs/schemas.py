@@ -330,6 +330,39 @@ class JobStatsResponse(BaseModel):
         return _utc_string(value)
 
 
+class JobTimelineRun(BaseModel):
+    """One attempt of a job, by the worker that had it."""
+
+    job_id: UUID
+    attempt_number: int
+    worker_id: UUID | None
+    workflow_name: str
+    # The job as it is now, which a later attempt may have decided.
+    job_status: JobState
+    status: str
+    error_code: str | None
+    # On the worker's clock. Null: it has not begun, or its start never arrived.
+    started_at: datetime | None
+    finished_at: datetime | None
+    delivered_at: datetime | None
+
+    @field_serializer("started_at", "finished_at", "delivered_at", when_used="json")
+    def serialize_timestamps(self, value: datetime | None) -> str | None:
+        return None if value is None else _utc_string(value)
+
+
+class JobTimelineResponse(BaseModel):
+    as_of: datetime
+    since: datetime
+    # There were more than ``limit``; these are the newest.
+    truncated: bool
+    items: list[JobTimelineRun]
+
+    @field_serializer("as_of", "since", when_used="json")
+    def serialize_timestamps(self, value: datetime) -> str:
+        return _utc_string(value)
+
+
 class JobDetailResponse(JobSummary):
     execution: dict[str, Any]
     requirements: dict[str, Any]

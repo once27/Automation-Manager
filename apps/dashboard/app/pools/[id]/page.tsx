@@ -2,22 +2,22 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { cache } from "react";
-import { DataTable } from "../../components/data-table";
 import { ChangePool } from "../../components/pool-form";
 import { PoolLabels } from "../../components/pool-labels";
 import { ProblemPanel } from "../../components/problem";
-import { StatusPill } from "../../components/status";
 import { Time } from "../../components/time";
-import { Card } from "../../components/ui/card";
-import { Ratio, Value } from "../../components/value";
+import { Value } from "../../components/value";
 import { WorkerMove } from "../../components/worker-move";
+import { WorkerRows } from "../../components/worker-rows";
 import { apiGet, type ApiResult } from "../../lib/api";
+import { poolSay } from "../../lib/fleet-say";
 import { currentTimeMs, isMissing, isUuid, label, shortId } from "../../lib/format";
 import { parsePool, parsePoolPage, parseWorkerPage } from "../../lib/guards";
-import { storedPool, takesOut, type Movable } from "../../lib/pool-form";
-import { atLeast, poolUse } from "../../lib/pools";
+import { storedPool, type Movable } from "../../lib/pool-form";
+import { atLeast, inPool, poolUse } from "../../lib/pools";
 import { reader } from "../../lib/session";
 import type { Page, Worker, WorkerPool } from "../../lib/types";
+import { viewOf, type WorkerView } from "../../lib/worker-view";
 
 const LIMIT = 1000;
 
@@ -43,23 +43,39 @@ export default async function PoolPage({ params }: PageProps<"/pools/[id]">) {
   const login = mode.kind === "oidc";
   const may = person !== null && person.scopes.includes("pool:write");
   const stored = pool.ok ? storedPool(pool.data, pool.etag) : null;
+  const items = workers.ok ? workers.data.items : [];
+  const capped = items.length >= LIMIT;
+  const now = currentTimeMs();
+  const views = inPool(items, id, ({ pool_id }) => pool_id).map((worker) => viewOf(worker, now));
+  const said = pool.ok && workers.ok ? poolSay(pool.data.max_concurrency, views, capped) : null;
   // One tree for every case, with the forms at the same place: otherwise React would forget what somebody has typed
   // just when the pool, the workers or the person cannot be read.
   return (
     <>
-      <p className="eyebrow crumbs">
-        <Link href="/pools">Pools</Link> / {shortId(id)}
-      </p>
-      <h1>{pool.ok ? label(pool.data.name, id) : `Pool ${id}`}</h1>
-      {login ? <ChangePool key={id} id={id} now={stored} may={may} /> : null}
-      <Notes login={login} role={may ? null : (person?.role ?? null)} fixed={may && pool.ok && stored === null} />
-      <div className="stack">
-        {pool.ok ? <Facts pool={pool.data} workers={workers} /> : <ProblemPanel problem={pool.problem} />}
-        <Card>
-          <h2>Its workers</h2>
-          <PoolWorkers id={id} workers={workers} />
-          {login ? <WorkerMove key={id} pool={id} workers={may && workers.ok ? await movable(workers.data.items) : null} may={may} /> : null}
-        </Card>
+      <div className="page-head">
+        <p className="crumbs worker-crumbs">
+          <Link href="/pools">Pools</Link> / {shortId(id)}
+        </p>
+        <h1>{pool.ok ? label(pool.data.name, id) : `Pool ${id}`}</h1>
+        {said ? (
+          <p className={said.trouble ? "say warn" : "say"} data-testid="pool-say">
+            {said.text}
+          </p>
+        ) : null}
+      </div>
+      <div className="split">
+        <section aria-label="Its workers">
+          <PoolWorkers workers={workers} views={views} />
+        </section>
+        <aside aria-label="About this pool">
+          {pool.ok ? <Facts pool={pool.data} views={workers.ok ? views : null} capped={capped} now={now} /> : <ProblemPanel problem={pool.problem} />}
+          {login ? <ChangePool key={id} id={id} now={stored} may={may} /> : null}
+          <Notes login={login} role={may ? null : (person?.role ?? null)} fixed={may && pool.ok && stored === null} />
+          {/* A parent of its own: the two forms have the same key. */}
+          <div>
+            {login ? <WorkerMove key={id} pool={id} workers={may && workers.ok ? await movable(items) : null} may={may} /> : null}
+          </div>
+        </aside>
       </div>
     </>
   );
@@ -91,77 +107,60 @@ async function movable(workers: Worker[]): Promise<Movable[]> {
     }));
 }
 
-function Facts({ pool, workers }: Readonly<{ pool: WorkerPool; workers: ApiResult<Page<Worker>> }>) {
-  const use = workers.ok ? (poolUse(workers.data.items).pools.get(pool.id.toLowerCase()) ?? { workers: 0, running: 0 }) : null;
-  const capped = workers.ok && workers.data.items.length >= LIMIT;
+function Facts({
+  pool,
+  views,
+  capped,
+  now,
+}: Readonly<{ pool: WorkerPool; views: WorkerView[] | null; capped: boolean; now: number }>) {
+  const use = views && (poolUse(views.map(({ worker }) => worker)).pools.get(pool.id.toLowerCase()) ?? { workers: 0, running: 0 });
   return (
-    <Card>
-      <h2 className="mb-3">About this pool</h2>
-      <dl className="facts">
-        <div>
-          <dt>Description</dt>
-          <dd className="whitespace-pre-wrap" data-testid="pool-description">
-            {isMissing(pool.description) ? "none" : pool.description}
-          </dd>
-        </div>
-        <div>
-          <dt>Labels</dt>
-          <dd>
-            <PoolLabels labels={pool.labels} />
-          </dd>
-        </div>
-        <div>
-          <dt>Jobs now / at most</dt>
-          <dd data-testid="pool-running">
-            <Value value={use && atLeast(use.running, capped)} /> / <Value value={pool.max_concurrency} />
-          </dd>
-        </div>
-        <div>
-          <dt>Made</dt>
-          <dd>
-            <Time value={pool.created_at} now={currentTimeMs()} />
-          </dd>
-        </div>
+    <>
+      <h2 className="worker-title">About this pool</h2>
+      <dl className="worker-facts">
+        <dt>Description</dt>
+        <dd className="whitespace-pre-wrap" data-testid="pool-description">
+          {isMissing(pool.description) ? "none" : pool.description}
+        </dd>
+        <dt>Labels</dt>
+        <dd>
+          <PoolLabels labels={pool.labels} />
+        </dd>
+        <dt>Jobs now</dt>
+        <dd data-testid="pool-running">
+          <Value value={use && atLeast(use.running, capped)} /> of at most <Value value={pool.max_concurrency} />
+        </dd>
+        <dt>Made</dt>
+        <dd>
+          <Time value={pool.created_at} now={now} />
+        </dd>
       </dl>
-    </Card>
+    </>
   );
 }
 
-function PoolWorkers({ id, workers }: Readonly<{ id: string; workers: ApiResult<Page<Worker>> }>) {
-  if (!workers.ok) return <ProblemPanel problem={workers.problem} />;
-  const { items } = workers.data;
-  const inside = items.filter(({ pool_id }) => takesOut(pool_id, id));
+function PoolWorkers({ workers, views }: Readonly<{ workers: ApiResult<Page<Worker>>; views: WorkerView[] }>) {
+  if (!workers.ok) {
+    return (
+      <div className="page">
+        <ProblemPanel problem={workers.problem} />
+      </div>
+    );
+  }
+  const capped = workers.data.items.length >= LIMIT;
   return (
     <>
-      {inside.length === 0 ? (
-        <p data-testid="pool-empty">
-          {items.length >= LIMIT
+      {views.length === 0 ? (
+        <p className="pane pool-tip" data-testid="pool-empty">
+          {capped
             ? "None of the workers looked at is in this pool."
             : "No worker is in this pool, so jobs that ask for it wait."}
         </p>
       ) : (
-        <DataTable caption="Workers in this pool" columns={["Name", "Status", "Active / max jobs"]}>
-          {inside.map((worker) => (
-            <tr key={worker.id}>
-              <td>
-                <div className="max-w-xs wrap-break-word">
-                  <Link href={`/workers/${worker.id}`} data-testid="pool-worker">
-                    {label(worker.name, worker.id)}
-                  </Link>
-                </div>
-              </td>
-              <td>
-                <StatusPill status={worker.status} kind="worker" testid="pool-worker-status" />
-              </td>
-              <td>
-                <Ratio left={worker.active_jobs} right={worker.max_concurrency} />
-              </td>
-            </tr>
-          ))}
-        </DataTable>
+        <WorkerRows views={views} />
       )}
-      {items.length >= LIMIT ? (
-        <p className="note" data-testid="workers-cut">{`Only the first ${LIMIT} workers of the tenant are looked at here.`}</p>
+      {capped ? (
+        <p className="pane pool-foot" data-testid="workers-cut">{`Only the first ${LIMIT} workers of the tenant are looked at here.`}</p>
       ) : null}
     </>
   );

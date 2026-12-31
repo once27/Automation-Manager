@@ -1,0 +1,618 @@
+/* What every page is made of: the page frame, the top bar, text, buttons, tables, notices. */
+@layer base {
+  :root {
+    --z: 1;
+  }
+  @media (min-width: 1700px) {
+    :root {
+      --z: 1.12;
+    }
+  }
+  @media (min-width: 2200px) {
+    :root {
+      --z: 1.3;
+    }
+  }
+  /* A large window shows everything larger, not only wider. Inside, 100vh is `calc(100vh / var(--z))`. */
+  body {
+    zoom: var(--z);
+    display: flex;
+    flex-direction: column;
+    min-height: calc(100vh / var(--z));
+    background: var(--bg);
+    color: var(--fg);
+    font: 450 14px/1.45 var(--font-sans);
+    font-variant-numeric: tabular-nums;
+  }
+  h1 {
+    font-size: 28px;
+    font-weight: 650;
+    font-stretch: 112%;
+    line-height: 1.1;
+    letter-spacing: -0.022em;
+    overflow-wrap: anywhere;
+  }
+  h2 {
+    font-size: 15px;
+    font-weight: 650;
+  }
+  p {
+    margin: 0.5rem 0;
+  }
+  a {
+    color: var(--accent);
+  }
+  a:hover,
+  p a {
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
+  :is(a, button, input, select, textarea, summary, [tabindex]):focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  button,
+  summary {
+    cursor: pointer;
+  }
+  pre {
+    margin: 0;
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  dt {
+    color: var(--muted);
+    font-size: 13px;
+  }
+  dd {
+    overflow-wrap: anywhere;
+  }
+}
+
+@layer components {
+  .visually-hidden {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    padding: 0;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
+  }
+
+  /* Top bar */
+  .top {
+    position: sticky;
+    top: 0;
+    z-index: 20;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 14px;
+    padding: 9px 20px;
+    border-bottom: 1px solid var(--line);
+    background: var(--card);
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-right: 12px;
+    color: var(--fg);
+    font-size: 15.5px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+  }
+  .brand:hover {
+    text-decoration: none;
+  }
+  .mainnav {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 2px;
+  }
+  .mainnav a {
+    display: inline-flex;
+    align-items: center;
+    height: 32px;
+    padding: 0 13px;
+    border-radius: 8px;
+    color: var(--muted);
+    font-weight: 550;
+    text-decoration: none;
+  }
+  .mainnav a:hover {
+    color: var(--fg);
+  }
+  .mainnav a[aria-current="page"] {
+    background: var(--soft);
+    color: var(--fg);
+  }
+  .top-right {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 14px;
+    margin-left: auto;
+    color: var(--muted);
+    font-size: 13px;
+  }
+  /* The page asks the API again every 5 s. */
+  .ticks {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .live {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--ok);
+    animation: beat 2.4s ease-in-out infinite;
+  }
+  .account {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 12px;
+  }
+  .who {
+    max-width: 14rem;
+    line-height: 1.3;
+  }
+  .who .name:first-child {
+    color: var(--fg);
+    font-weight: 600;
+  }
+  /* The login page: nothing to navigate or refresh yet. */
+  .top:has(~ main .login) :is(.mainnav, .ticks),
+  /* A page that does not refresh does not say that it does. */
+  .top:has(~ main .still) .ticks {
+    display: none;
+  }
+
+  /* Page frame. Panes reach the edges of the window; `page` gives the side margin where there is no pane. */
+  main {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+  .page {
+    padding: 0 24px 28px;
+  }
+  .page-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 18px;
+    padding: 20px 24px 14px;
+  }
+  .page-head > .say {
+    margin: 0;
+    color: var(--muted);
+    font-size: 16px;
+  }
+  .page-head > .end {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-left: auto;
+  }
+  .pane {
+    min-width: 0;
+    padding: 20px 24px;
+    border-top: 1px solid var(--line);
+    background: var(--card);
+  }
+  .floor {
+    background: var(--floor);
+  }
+  /* A wide part and a narrow one beside it, under each other when there is no room. */
+  .split {
+    flex: 1;
+    display: flex;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+  .split > :first-child {
+    flex: 999 1 700px;
+    min-width: 0;
+  }
+  .split > aside {
+    flex: 1 1 420px;
+    min-width: 0;
+    padding: 26px 30px;
+    border-left: 1px solid var(--line);
+    background: var(--card);
+  }
+  .stack {
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+    margin-top: 18px;
+  }
+  .stack > * {
+    min-width: 0;
+  }
+  .two {
+    display: grid;
+    grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+    align-items: start;
+    gap: 18px;
+  }
+
+  /* One of several choices */
+  .filters {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 1px;
+    width: fit-content;
+    max-width: 100%;
+    padding: 2px;
+    border-radius: 9px;
+    background: var(--soft);
+  }
+  .filters a {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 28px;
+    padding: 0 12px;
+    border: 1px solid transparent;
+    border-radius: 7px;
+    color: var(--muted);
+    font-weight: 550;
+    text-decoration: none;
+    white-space: nowrap;
+  }
+  .filters a:hover {
+    color: var(--fg);
+  }
+  .filters a[aria-current="page"] {
+    border-color: var(--control);
+    background: var(--card);
+    color: var(--fg);
+  }
+
+  /* Text */
+  .display {
+    font-weight: 650;
+    font-stretch: 112%;
+    line-height: 1.1;
+    letter-spacing: -0.022em;
+    overflow-wrap: anywhere;
+  }
+  .crumbs {
+    color: var(--muted);
+    font-size: 13px;
+    font-weight: 550;
+  }
+  .crumbs a {
+    color: inherit;
+  }
+  .eyebrow {
+    color: var(--muted);
+    font-size: 13px;
+    font-weight: 600;
+  }
+  .muted,
+  .note,
+  .sub {
+    color: var(--muted);
+  }
+  .sub {
+    display: block;
+    font-size: 12.5px;
+    white-space: nowrap;
+  }
+  .note {
+    font-size: 13px;
+  }
+  .mono {
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+  }
+  code {
+    padding: 1px 8px;
+    border-radius: 6px;
+    background: var(--soft);
+    font-family: var(--font-mono);
+    font-size: 12px;
+  }
+  .head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 4px 12px;
+    margin-bottom: 14px;
+  }
+  .facts {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(170px, 100%), 1fr));
+    gap: 14px 20px;
+  }
+  .facts dd {
+    font-weight: 600;
+  }
+  .tech > summary {
+    font-weight: 600;
+  }
+
+  /* A workflow's mark: its first letter on one of six colours. */
+  .tile {
+    flex: none;
+    display: grid;
+    place-items: center;
+    width: 32px;
+    height: 32px;
+    border-radius: 28%;
+    color: var(--on-tile);
+    font-size: 15px;
+    font-weight: 700;
+    line-height: 1;
+  }
+  .tile.small {
+    width: 22px;
+    height: 22px;
+    font-size: 11.5px;
+  }
+  .tile.large {
+    width: 72px;
+    height: 72px;
+    font-size: 32px;
+  }
+  .tile-1 {
+    background: var(--tile-1);
+  }
+  .tile-2 {
+    background: var(--tile-2);
+  }
+  .tile-3 {
+    background: var(--tile-3);
+  }
+  .tile-4 {
+    background: var(--tile-4);
+  }
+  .tile-5 {
+    background: var(--tile-5);
+  }
+  .tile-6 {
+    background: var(--tile-6);
+  }
+
+  @media (max-width: 52rem) {
+    .two {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+  @media (max-width: 40rem) {
+    h1 {
+      font-size: 24px;
+    }
+    .top {
+      position: static;
+      padding: 9px 14px;
+    }
+    .page {
+      padding: 0 14px 22px;
+    }
+    .page-head {
+      padding: 16px 14px 12px;
+    }
+    .pane,
+    .split > aside {
+      padding: 16px 14px;
+    }
+  }
+
+  /* Tables: the look is applied by selector, the markup stays plain */
+  .table-wrap {
+    /* Holds the absolutely placed .visually-hidden text, which would otherwise widen the whole page. */
+    position: relative;
+    max-width: 100%;
+    max-height: 70vh;
+    overflow: auto;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    background: var(--card);
+  }
+  table {
+    width: 100%;
+    border-collapse: separate;
+    border-spacing: 0;
+  }
+  caption {
+    padding: 14px 16px 4px;
+    text-align: left;
+    font-weight: 600;
+  }
+  th,
+  td {
+    padding: 9px 12px;
+    border-bottom: 1px solid var(--line);
+    text-align: left;
+    vertical-align: top;
+  }
+  th {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    background: var(--card);
+    color: var(--muted);
+    font-size: 12.5px;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  tbody tr:last-child > td {
+    border-bottom: 0;
+  }
+  tbody tr:hover > td {
+    background: var(--soft);
+  }
+  .name {
+    display: block;
+    max-width: 16rem;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  /* The full text shows when the link has focus, and in the title on hover. */
+  .name:focus-within {
+    overflow: visible;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .paging {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+  }
+
+  /* Heartbeat: a shape and the words, never colour alone */
+  .beat::before {
+    content: "";
+    display: inline-block;
+    width: 8px;
+    height: 8px;
+    margin-right: 6px;
+    border-radius: 50%;
+    background: var(--ok);
+  }
+  .beat[data-state="silent"] {
+    color: var(--warn);
+  }
+  .beat[data-state="silent"]::before {
+    width: 10px;
+    border-radius: 0;
+    background: var(--warn);
+    clip-path: polygon(50% 0, 100% 100%, 0 100%);
+  }
+  .beat[data-state="stale"],
+  .beat[data-state="never"] {
+    color: var(--muted);
+  }
+  .beat[data-state="stale"]::before {
+    border: 2px solid var(--muted);
+    border-radius: 0;
+    background: transparent;
+  }
+  .beat[data-state="never"]::before {
+    border: 2px solid var(--muted);
+    background: transparent;
+  }
+  .warn {
+    color: var(--warn);
+    font-weight: 600;
+  }
+  .warn.quietly {
+    color: var(--muted);
+    font-weight: 400;
+  }
+
+  /* Buttons that change something, the question they ask first, and what came of it */
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 12px;
+  }
+  .actions:empty {
+    display: none;
+  }
+  .actions [aria-disabled="true"] {
+    opacity: 0.6;
+    cursor: default;
+  }
+  .question {
+    display: grid;
+    gap: 8px;
+    flex-basis: 100%; /* A row of its own. A max-width here would let it move up beside the buttons. */
+    padding: 16px;
+    border: 1px solid var(--control);
+    border-radius: 14px;
+    background: var(--card);
+  }
+  .question p {
+    max-width: 44rem;
+  }
+  .tick {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    max-width: 44rem;
+  }
+  .tick input {
+    flex: none;
+    accent-color: var(--accent);
+  }
+  .answers {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 4px;
+  }
+  .outcome {
+    flex-basis: 100%;
+  }
+
+  /* Alerts and problems */
+  .alert {
+    border-color: var(--bad);
+    background: var(--bad-bg);
+  }
+  .problem {
+    max-width: 50rem;
+    margin-top: 0.75rem;
+    padding: 1rem 1.25rem;
+    border: 1px solid var(--bad);
+    border-radius: 12px;
+    background: var(--card);
+  }
+  .problem button {
+    padding: 4px 14px;
+    border: 1px solid var(--control);
+    border-radius: 8px;
+    background: var(--card);
+  }
+}
+
+@keyframes beat {
+  50% {
+    opacity: 0.35;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+
+/* Forced colours drop backgrounds, so shapes that carry meaning keep a system colour. */
+@media (forced-colors: active) {
+  .live,
+  .beat::before {
+    forced-color-adjust: none;
+    background: CanvasText;
+  }
+  .beat[data-state="stale"]::before,
+  .beat[data-state="never"]::before {
+    border-color: CanvasText;
+    background: Canvas;
+  }
+  /* Transparent borders are drawn here, so the current page needs another mark. */
+  .mainnav a[aria-current="page"],
+  .filters a[aria-current="page"] {
+    text-decoration: underline;
+  }
+}

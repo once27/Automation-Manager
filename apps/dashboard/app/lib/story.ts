@@ -12,7 +12,8 @@ type Event = Pick<JobEvent, "event_type" | "attempt_id" | "payload" | "created_a
 export type Piece = string | { worker: string | null };
 
 export type Step = {
-  mark: "done" | "failed" | "open" | "none";
+  /** "late" went wrong too: the time ran out. */
+  mark: "done" | "failed" | "late" | "open" | "none";
   text: string;
   /** The worker the step names, after the text. */
   worker?: string;
@@ -221,6 +222,21 @@ export function listedReason({
   if ((status !== "FAILED" && status !== "TIMED_OUT") || blank(code)) return null;
   if (count !== 1 && code === "DEADLINE_PASSED") return "Its deadline passed before its last attempt began.";
   return Object.hasOwn(ERROR_SENTENCES, code!) ? ERROR_SENTENCES[code!] : UNKNOWN_ERROR;
+}
+
+/** What a list can say of a job in one sentence: without its events and attempts, only its state and the code are known. */
+export function listedTold(job: Pick<JobSummary, "status" | "last_error_code" | "attempt_count" | "max_attempts">): string {
+  const reason = listedReason(job);
+  if (reason !== null) return reason;
+  if (job.status === "FAILED") return "The job failed.";
+  const known = { attempts: null, allAttempts: false, events: null, now: 0, words: () => "" };
+  return tellStory({ status: job.status, maxAttempts: job.max_attempts, ...known }).told;
+}
+
+/** Whether the sentence leaves the reason open while the report has words about it: then they belong beside it. */
+export function leavesOpen({ told, reported }: Pick<Story, "told" | "reported">): boolean {
+  const open = [UNKNOWN_ERROR, ERROR_SENTENCES.WORKFLOW_ERROR, ERROR_SENTENCES.EXECUTION_ERROR];
+  return reported !== null && reported.message !== null && open.includes(told);
 }
 
 export type StoryInput = {
@@ -444,6 +460,7 @@ export function tellStory({ status, maxAttempts, attempts, allAttempts, events, 
 
   function steps(): Step[] {
     const list: Step[] = [];
+    const wrong = status === "TIMED_OUT" || code === "JOB_TIMEOUT" ? "late" : "failed";
     const notRun = ranBefore ? "none, because it was not run again" : "none, because the workflow did not run";
     const none = (note: string): Step => ({ mark: "none", text: "Result", note, seconds: null });
     if (dispatched < 0) {
@@ -469,7 +486,7 @@ export function tellStory({ status, maxAttempts, attempts, allAttempts, events, 
           : code === "DEADLINE_PASSED"
             ? "the deadline passed before it began there"
             : "the run did not begin there";
-      list.push({ mark: over ? (failed ? "failed" : "none") : "open", text: "Sent to", worker: to, note, seconds: between(sentAt, until) });
+      list.push({ mark: over ? (failed ? wrong : "none") : "open", text: "Sent to", worker: to, note, seconds: between(sentAt, until) });
       return over ? [...list, none(notRun)] : list;
     }
     list.push({ mark: "done", text: "Sent to", worker: to, note: "the worker accepted it", seconds: between(sentAt, time(accepted.created_at)) });
@@ -491,9 +508,9 @@ export function tellStory({ status, maxAttempts, attempts, allAttempts, events, 
       if (!over) list.push({ mark: "open", text: status === "CANCEL_REQUESTED" ? "Workflow is being stopped" : "Workflow is running", seconds });
       else if (code === "WORKER_LOST") list.push({ mark: "none", text: "Workflow started", note: "then its worker stopped answering", seconds: null });
       else if (status === "CANCELLED") list.push({ mark: "none", text: "Workflow ran, and was stopped", note: "because the job was cancelled", seconds });
-      else if (code === "JOB_TIMEOUT") list.push({ mark: "failed", text: "Workflow ran, and was stopped", note: "at the job’s time limit or deadline", seconds });
+      else if (code === "JOB_TIMEOUT") list.push({ mark: wrong, text: "Workflow ran, and was stopped", note: "at the job’s time limit or deadline", seconds });
       else if (code === "WORKER_SHUTDOWN") list.push({ mark: "failed", text: "Workflow ran, and was stopped", note: "because its worker was shut down", seconds });
-      else list.push({ mark: "failed", text: "Workflow started, and did not finish", seconds });
+      else list.push({ mark: wrong, text: "Workflow started, and did not finish", seconds });
     }
 
     if (status === "SUCCEEDED") list.push({ mark: "done", text: "Result saved", seconds: null });

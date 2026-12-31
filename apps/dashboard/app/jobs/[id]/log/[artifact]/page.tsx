@@ -3,9 +3,9 @@ import { headers } from "next/headers";
 import Link from "next/link";
 import { notFound, redirect } from "next/navigation";
 import type { ReactNode } from "react";
+import { PageHead } from "../../../../components/page-head";
 import { ProblemPanel } from "../../../../components/problem";
 import { buttonVariants } from "../../../../components/ui/button";
-import { Card } from "../../../../components/ui/card";
 import { apiGet } from "../../../../lib/api";
 import { isFromElsewhere } from "../../../../lib/files";
 import { formatBytes, isMissing, isUuid, shortId } from "../../../../lib/format";
@@ -22,13 +22,21 @@ export async function generateMetadata({ params }: PageProps<"/jobs/[id]/log/[ar
   return { title: isUuid(id) ? `Log of job ${shortId(id)}` : "Not found" };
 }
 
-function Frame({ id, title, children }: Readonly<{ id: string; title: string; children: ReactNode }>) {
+function Frame({
+  id,
+  title,
+  say,
+  action,
+  children,
+}: Readonly<{ id: string; title: string; say?: string; action?: ReactNode; children: ReactNode }>) {
   return (
     <>
-      <p className="eyebrow crumbs">
-        <Link href="/jobs">Jobs</Link> / <Link href={`/jobs/${id}`}>{shortId(id)}</Link> / Log
-      </p>
-      <h1>{title}</h1>
+      <PageHead title={title} say={say}>
+        {action}
+        <span className="crumbs">
+          <Link href="/jobs">Jobs</Link> / <Link href={`/jobs/${id}`}>{shortId(id)}</Link> / Log
+        </span>
+      </PageHead>
       {children}
     </>
   );
@@ -40,14 +48,14 @@ export default async function LogPage({ params }: PageProps<"/jobs/[id]/log/[art
   if (isFromElsewhere((await headers()).get("sec-fetch-site"))) {
     return (
       <Frame id={id} title="Log">
-        <Card className="still mt-4">
+        <section className="pane still">
           <p data-testid="log-elsewhere">Logs are only opened from the page of their job. Open the log again there.</p>
           <p>
             <Link className={buttonVariants()} href={`/jobs/${id}`}>
               Go to the job
             </Link>
           </p>
-        </Card>
+        </section>
       </Frame>
     );
   }
@@ -60,7 +68,9 @@ export default async function LogPage({ params }: PageProps<"/jobs/[id]/log/[art
       const message = "Your session has ended. Log in again to go on.";
       return (
         <Frame id={id} title="Log">
-          <ProblemPanel problem={{ kind: "unauthorized", message, loginHref: failure.loginHref }} />
+          <div className="page">
+            <ProblemPanel problem={{ kind: "unauthorized", message, loginHref: failure.loginHref }} />
+          </div>
         </Frame>
       );
     }
@@ -79,36 +89,37 @@ export default async function LogPage({ params }: PageProps<"/jobs/[id]/log/[art
   const { lines, more } = readLog(text, formatBytes);
 
   return (
-    <Frame id={id} title={number === null ? "Log of the run" : `Log of attempt ${number}`}>
-      <p className="muted">{[name, "worker’s clock, UTC"].filter(Boolean).join(" · ")}</p>
-      <div className="stack still">
-        <Card>
-          <div className="head">
-            <h2 data-testid="log-count">{lines.length + more === 1 ? "1 line" : `${lines.length + more} lines`}</h2>
-            <a className={buttonVariants()} href={`/jobs/${id}/files/${artifact}`}>
-              Download the file
-            </a>
-          </div>
-          {lines.length === 0 ? <p>The log is empty.</p> : null}
-          <ol className="log">
-            {lines.map((line, index) => (
-              <li key={index} className={line.bad ? "bad" : undefined} data-testid="log-line">
-                <span className="mono">{line.time}</span>
-                <span>
-                  <b>{line.text}</b>
-                  {!line.details ? null : <span className="muted">{` · ${line.details}`}</span>}
-                </span>
-              </li>
-            ))}
-          </ol>
-          {more > 0 ? (
-            <p className="note" role="status" data-testid="log-truncated">
-              {`Only the first ${MAX_LINES} lines are shown; ${more} more are in the file.`}
-            </p>
-          ) : null}
-          <p className="note">This page is loaded once and does not refresh. Every opening is recorded in the audit log.</p>
-        </Card>
-      </div>
+    <Frame
+      id={id}
+      title={number === null ? "Log of the run" : `Log of attempt ${number}`}
+      say={[name, "worker’s clock, UTC"].filter(Boolean).join(" · ")}
+      action={
+        <a className={buttonVariants()} href={`/jobs/${id}/files/${artifact}`}>
+          Download the file
+        </a>
+      }
+    >
+      <section className="pane still">
+        <h2 data-testid="log-count">{lines.length + more === 1 ? "1 line" : `${lines.length + more} lines`}</h2>
+        {lines.length === 0 ? <p>The log is empty.</p> : null}
+        <ol className="log">
+          {lines.map((line, index) => (
+            <li key={index} className={line.bad ? "bad" : undefined} data-testid="log-line">
+              <span className="mono">{line.time}</span>
+              <span>
+                <b>{line.text}</b>
+                {!line.details ? null : <span className="muted">{` · ${line.details}`}</span>}
+              </span>
+            </li>
+          ))}
+        </ol>
+        {more > 0 ? (
+          <p className="note" role="status" data-testid="log-truncated">
+            {`Only the first ${MAX_LINES} lines are shown; ${more} more are in the file.`}
+          </p>
+        ) : null}
+        <p className="note">This page is loaded once and does not refresh. Every opening is recorded in the audit log.</p>
+      </section>
     </Frame>
   );
 }

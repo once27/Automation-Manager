@@ -399,6 +399,10 @@ function statsOf(jobs) {
  * `/jobs/stats` is worked out from `.jobs`, unless `.stats` holds the body to send instead. `.asOf` is the time
  * on the database's clock in either case. `.lacksStats` makes the
  * fake an older API, which takes "stats" for a job id and answers 422.
+ *
+ * `/jobs/timeline` gives the runs of `.timeline` (`run()`), newest start first: those that go on, or ended within
+ * `hours`. `.truncated` is what it says about runs it left out. `.lacksTimeline` makes the fake an older API, which takes
+ * "timeline" for a job id and answers 422.
  */
 export function makeHandler(initial = {}) {
   const data = {
@@ -410,6 +414,9 @@ export function makeHandler(initial = {}) {
     asOf: secondsAgo(0),
     lacksStats: false,
     lacksResult: false,
+    timeline: [],
+    truncated: false,
+    lacksTimeline: false,
     workers: [worker()],
     attempts: [attempt()],
     events: [event()],
@@ -486,6 +493,7 @@ export function makeHandler(initial = {}) {
     if (path === "/api/v1/jobs/stats") {
       return data.lacksStats ? envelope(422, "VALIDATION_ERROR") : { body: { ...(data.stats ?? statsOf(data.jobs)), as_of: resolveTime(data.asOf) } };
     }
+    if (path === "/api/v1/jobs/timeline") return data.lacksTimeline ? envelope(422, "VALIDATION_ERROR") : timelineAnswer(url, data);
     const linkMatch = /^\/api\/v1\/artifacts\/([^/]+)\/download-url$/.exec(path);
     if (linkMatch) {
       const link = data.links[linkMatch[1]];
@@ -511,6 +519,50 @@ export function makeHandler(initial = {}) {
 }
 
 export const defaultHandler = makeHandler();
+
+/** One run as the timeline has it: by default it began a minute ago and goes on. */
+export function run(overrides = {}) {
+  return {
+    job_id: JOB_ID,
+    attempt_number: 1,
+    worker_id: WORKER_ID,
+    workflow_name: "example.page_title",
+    job_status: "RUNNING",
+    status: "RUNNING",
+    error_code: null,
+    started_at: secondsAgo(60),
+    finished_at: null,
+    delivered_at: secondsAgo(61),
+    ...overrides,
+  };
+}
+
+function timelineAnswer(url, data) {
+  const hours = Number(url.searchParams.get("hours") ?? 1);
+  const limit = Number(url.searchParams.get("limit") ?? 2000);
+  if (!Number.isInteger(hours) || hours < 1 || hours > 24) return envelope(422, "VALIDATION_ERROR");
+  if (!Number.isInteger(limit) || limit < 1 || limit > 5000) return envelope(422, "VALIDATION_ERROR");
+  const asOf = Date.parse(resolveTime(data.asOf));
+  const since = asOf - hours * 3_600_000;
+  const began = (item) => item.started_at ?? item.delivered_at ?? "";
+  const items = data.timeline
+    .map((item) => ({
+      ...item,
+      started_at: resolveTime(item.started_at),
+      finished_at: resolveTime(item.finished_at),
+      delivered_at: resolveTime(item.delivered_at),
+    }))
+    .filter((item) => item.finished_at === null || Date.parse(item.finished_at) >= since)
+    .sort((a, b) => began(b).localeCompare(began(a)));
+  return {
+    body: {
+      as_of: new Date(asOf).toISOString(),
+      since: new Date(since).toISOString(),
+      truncated: data.truncated || items.length > limit,
+      items: items.slice(0, limit),
+    },
+  };
+}
 
 // The worker page: whether the worker can take a job, and its last 24 hours. Set on `handler.data`:
 // `.placement` is the answer to send (null: an older API, which has no such field; unset: it can take jobs);

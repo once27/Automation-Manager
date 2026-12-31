@@ -559,7 +559,7 @@ test("statusTone gives each known status a tone from a closed set and never pass
     SUCCEEDED: "success",
     FAILED: "danger",
     CANCELLED: "neutral",
-    TIMED_OUT: "danger",
+    TIMED_OUT: "warn",
   });
   const workers = Object.fromEntries(WORKER_STATUSES.map((status) => [status, statusTone(status, "worker")]));
   assert.deepEqual(workers, {
@@ -616,7 +616,7 @@ test("the fleet lists silent workers first, then by status, keeping the API orde
     ordered.map((item) => item.name),
     ["quiet", "error", "busy", "drain", "on-1", "on-2", "registering", "off", "disabled", "odd", "none"],
   );
-  assert.equal(FLEET_CARD_CAP, 24);
+  assert.equal(FLEET_CARD_CAP, 48);
 });
 
 test("online is ONLINE or BUSY; silent is ONLINE, BUSY or DRAINING with a stale heartbeat", () => {
@@ -655,7 +655,7 @@ test("a worker's status in words claims no more than the status, and an unknown 
 
 test("failures need a look from a tenth of the last hour's jobs and from three", () => {
   const looks = (succeeded, failed, timed_out) =>
-    needsALook({ workers: [], online: true, waiting: 5, lastHour: { succeeded, failed, timed_out, cancelled: 50 } });
+    needsALook({ workers: [], online: true, waiting: 5, lastHour: { succeeded, failed, timed_out, cancelled: 50 }, sessions: [], now: 0, ago: () => null });
   assert.equal(looks(27, 2, 1).length, 1, "exactly a tenth");
   assert.equal(looks(28, 2, 1).length, 0, "under a tenth");
   assert.equal(looks(0, 2, 0).length, 0, "all of them, but only two");
@@ -665,7 +665,7 @@ test("failures need a look from a tenth of the last hour's jobs and from three",
 });
 
 test("waiting jobs need a look only when it is known that no worker is online", () => {
-  const looks = (online, waiting) => needsALook({ workers: [], online, waiting, lastHour: null }).map(({ what }) => what);
+  const looks = (online, waiting) => needsALook({ workers: [], online, waiting, lastHour: null, sessions: [], now: 0, ago: () => null }).map(({ what }) => what);
   assert.deepEqual(looks(false, 1), ["1 job waits, and no worker is online"]);
   assert.deepEqual(looks(false, 1200), ["1,200 jobs wait, and no worker is online"]);
   assert.deepEqual(looks(false, null), ["Jobs wait, and no worker is online"]);
@@ -673,13 +673,13 @@ test("waiting jobs need a look only when it is known that no worker is online", 
 });
 
 test("a quiet worker's entry tells only what is known, and the heading rules out nothing it did not check", () => {
-  const entry = { name: "w", href: "/workers", status: "ONLINE", silent: true, seen: null, active_jobs: null };
-  const [look] = needsALook({ workers: [entry], online: true, waiting: 0, lastHour: null });
+  const entry = { id: "w", name: "w", href: "/workers", status: "ONLINE", silent: true, seen: null, beat: null, active_jobs: null };
+  const [look] = needsALook({ workers: [entry], online: true, waiting: 0, lastHour: null, sessions: [], now: 0, ago: () => null });
   assert.equal(look.detail, "the time of its last heartbeat cannot be read");
-  assert.equal(headline(0, true), "Nothing needs a look");
+  assert.equal(headline(0, true), "Nothing needs you");
   assert.equal(headline(0, false), "Overview");
-  assert.equal(headline(1, true), "1 thing needs a look");
-  assert.equal(headline(2, false), "At least 2 things need a look");
+  assert.equal(headline(1, true), "1 thing needs you");
+  assert.equal(headline(2, false), "At least 2 things need you");
 });
 
 test("the newest jobs of two lists, those without a time last", () => {
@@ -1428,14 +1428,14 @@ const answerTo = (placement, context = {}) =>
 
 test("a worker that can take jobs says how many more", () => {
   const yes = (context, placement) => answerTo({ can_take_jobs: true, ...placement }, context).answer;
-  assert.equal(yes({ active: 2 }), "Yes, 2 more jobs.");
-  assert.equal(yes({ active: 3 }), "Yes, 1 more job.");
-  assert.equal(yes({ active: 0 }), "Yes, 4 jobs.");
-  assert.equal(yes({ active: 0, headlessOnly: true }, { job_limit: 1 }), "Yes, 1 job, headless only.");
+  assert.equal(yes({ active: 2 }), "It can take 2 more jobs.");
+  assert.equal(yes({ active: 3 }), "It can take 1 more job.");
+  assert.equal(yes({ active: 0 }), "It can take 4 jobs.");
+  assert.equal(yes({ active: 0, headlessOnly: true }, { job_limit: 1 }), "It can take 1 job, headless only.");
   // Read at different moments, or not known: no number rather than a wrong one.
-  assert.equal(yes({ active: 4 }), "Yes.");
-  assert.equal(yes({ active: null }), "Yes.");
-  assert.equal(yes({}, { job_limit: null }), "Yes.");
+  assert.equal(yes({ active: 4 }), "It can take jobs.");
+  assert.equal(yes({ active: null }), "It can take jobs.");
+  assert.equal(yes({}, { job_limit: null }), "It can take jobs.");
 });
 
 test("each reason has its own words, and one that is not known is not passed through", () => {
@@ -1451,13 +1451,13 @@ test("each reason has its own words, and one that is not known is not passed thr
     "TENANT_LIMIT_REACHED",
   ];
   const unknown = answerTo({ reason: "constructor" });
-  assert.equal(unknown.answer, "No.");
+  assert.equal(unknown.answer, "It cannot take jobs.");
   assert.deepEqual(answerTo({ reason: null }), unknown);
   const answers = reasons.map((reason) => answerTo({ reason }).answer);
   assert.equal(new Set([...answers, unknown.answer]).size, reasons.length + 1);
 
-  assert.equal(answerTo({ reason: "FULL", job_limit: 1 }).answer, "Not now. Its only slot is in use.");
-  assert.equal(answerTo({ reason: "FULL", job_limit: null }).answer, "Not now. All its slots are in use.");
+  assert.equal(answerTo({ reason: "FULL", job_limit: 1 }).answer, "It is full right now. Its only browser is busy.");
+  assert.equal(answerTo({ reason: "FULL", job_limit: null }).answer, "It is full right now. All its browsers are busy.");
   assert.match(answerTo({ reason: "DRAINING" }, { active: 1 }).why, /^It finishes the job it has/);
   assert.match(answerTo({ reason: "DRAINING" }, { active: 0 }).why, /^It takes no new job/);
   const lost = (heard) => answerTo({ reason: "NOT_CONNECTED" }, { heard }).why;

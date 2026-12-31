@@ -1,106 +1,187 @@
 /* Only app/ is scanned for class names, so what is built does not depend on tests or build folders. */
 @import "tailwindcss" source(".");
+@import "./styles/frame.css";
+@import "./styles/overview.css";
+@import "./styles/jobs.css";
+@import "./styles/workers.css";
+@import "./styles/settings.css";
+
+/* Mona Sans, SIL Open Font License (fonts/OFL.txt). Served by this dashboard: nothing comes from another site. */
+@font-face {
+  font-family: "Mona Sans Variable";
+  font-style: normal;
+  font-display: swap;
+  font-weight: 200 900;
+  font-stretch: 75% 125%;
+  src: url("./fonts/mona-sans-latin-ext-wdth-normal.woff2") format("woff2");
+  unicode-range: U+20, U+A0, U+100-130, U+132-137, U+139-148, U+14A-14D, U+150-151, U+154-17E, U+192, U+1A0-1A1,
+    U+1AF-1B0, U+1E6-1E7, U+218-21B, U+237, U+2C7, U+2DD, U+300-301, U+303-304, U+308-309, U+323, U+1E80-1E85, U+1E9E,
+    U+1EF2-1EF9, U+20A9-20AA, U+20B8-20BA, U+20BF, U+2113;
+}
+@font-face {
+  font-family: "Mona Sans Variable";
+  font-style: normal;
+  font-display: swap;
+  font-weight: 200 900;
+  font-stretch: 75% 125%;
+  src: url("./fonts/mona-sans-latin-wdth-normal.woff2") format("woff2");
+  unicode-range: U+20-7E, U+A0-AC, U+AE-B4, U+B6-FF, U+131, U+152-153, U+2C6, U+2DA, U+2DC, U+300-304, U+308-309, U+323,
+    U+1EA0-1EA1, U+1EA4-1EAD, U+1EB8-1EB9, U+1EBE-1EC7, U+1ECC-1ECD, U+1ED0-1ED9, U+2013-2014, U+2018-201A,
+    U+201C-201E, U+2022, U+2026, U+2039-203A, U+2044, U+20AC, U+2122, U+2191, U+2193, U+2212;
+}
 
 /* Every colour value lives in these three blocks (tests/theme.test.mjs). The two dark blocks are identical:
-   one follows the system, the other follows the button. */
+   one follows the system, the other follows the button. Colour means trouble, a job or a link. */
 :root {
   color-scheme: light;
-  --bg: #f6f7fb;
+  --bg: #f6f6f7;
+  --floor: #e1e2e6;
   --card: #ffffff;
-  --fg: #0c1020;
-  --muted: #51576e;
-  --line: #e3e6f0;
-  --control: #7b82a0;
-  --soft: #eef0f7;
-  --grid: #1e2a5a0d;
-  --accent: #5b4bff;
-  --accent-2: #0891b2;
+  --soft: #ececef;
+  --selected: #e3effd;
+  --fg: #16171a;
+  --muted: #54575e;
+  --line: #dcdde1;
+  --control: #7b7e86;
+  --ink: #16171a;
+  --on-ink: #ffffff;
+  --accent: #0a62c9;
   --on-accent: #ffffff;
-  --ok: #0f7a45;
-  --ok-bg: #dcf7e8;
-  --info: #1d4ed8;
-  --info-bg: #e0e9ff;
-  --warn: #96590a;
-  --warn-bg: #fdefd0;
-  --bad: #b4232c;
-  --bad-bg: #fde4e6;
-  --meter: #f59e0b;
-  --sheen: #ffffff55;
-  --glow-a: #5b4bff24;
-  --glow-b: #0891b21f;
-  --shadow: 0 1px 2px #1018400f, 0 8px 24px -12px #10184029;
+  --done: #b9d4f3;
+  --done-fg: #113a66;
+  --done-edge: #3f74b0;
+  --ok: #0a6a35;
+  --ok-bg: #e0f3e7;
+  --info: #0a5cbd;
+  --info-bg: #e3effd;
+  --warn: #875000;
+  --warn-bg: #fbeed3;
+  --bad: #c4210f;
+  --bad-bg: #fde7e4;
+  --danger: #d92d20;
+  --on-danger: #ffffff;
+  --late: #f5a50b;
+  --late-edge: #9a5f00;
+  --on-late: #2b1a00;
+  --free: #d5d6db;
+  --hatch: #bfc1c7;
+  --tile-1: #1c49c2;
+  --tile-2: #0f6b45;
+  --tile-3: #0b666b;
+  --tile-4: #8a3a9c;
+  --tile-5: #9a4a12;
+  --tile-6: #a02c5a;
+  --on-tile: #ffffff;
+  --shadow: 0 0 0 1px #00000014, 0 14px 26px -12px #14182273;
 }
 
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     color-scheme: dark;
-    --bg: #070914;
-    --card: #10132a;
-    --fg: #eef0fb;
-    --muted: #9aa1bd;
-    --line: #232842;
-    --control: #656d96;
-    --soft: #191d33;
-    --grid: #8fa0ff0d;
-    --accent: #9d92ff;
-    --accent-2: #38d3ee;
-    --on-accent: #10132a;
-    --ok: #5ee6a0;
-    --ok-bg: #0f3325;
-    --info: #8fb4ff;
-    --info-bg: #182750;
-    --warn: #f8c35a;
-    --warn-bg: #38290c;
-    --bad: #ff8d93;
-    --bad-bg: #40161d;
-    --meter: #f59e0b;
-    --sheen: #ffffff55;
-    --glow-a: #5b4bff24;
-    --glow-b: #0891b21f;
-    --shadow: 0 1px 2px #0006, 0 12px 32px -16px #000c;
+    --bg: #111213;
+    --floor: #050506;
+    --card: #17181a;
+    --soft: #222427;
+    --selected: #1d2733;
+    --fg: #f5f5f6;
+    --muted: #a3a6ac;
+    --line: #2a2c30;
+    --control: #7f838a;
+    --ink: #f5f5f6;
+    --on-ink: #111213;
+    --accent: #4aa3ff;
+    --on-accent: #04172b;
+    --done: #28517f;
+    --done-fg: #d6e8fb;
+    --done-edge: #5b8fc9;
+    --ok: #3ecf7a;
+    --ok-bg: #12301f;
+    --info: #7dbbff;
+    --info-bg: #14283e;
+    --warn: #ffb224;
+    --warn-bg: #35270b;
+    --bad: #ff6f66;
+    --bad-bg: #3b1613;
+    --danger: #d92d20;
+    --on-danger: #ffffff;
+    --late: #f5a50b;
+    --late-edge: #f5a50b;
+    --on-late: #2b1a00;
+    --free: #121315;
+    --hatch: #2e3035;
+    --tile-1: #1c49c2;
+    --tile-2: #0f6b45;
+    --tile-3: #0b666b;
+    --tile-4: #8a3a9c;
+    --tile-5: #9a4a12;
+    --tile-6: #a02c5a;
+    --on-tile: #ffffff;
+    --shadow: 0 0 0 1px #ffffff17, 0 14px 30px -10px #000000e6;
   }
 }
 
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --bg: #070914;
-  --card: #10132a;
-  --fg: #eef0fb;
-  --muted: #9aa1bd;
-  --line: #232842;
-  --control: #656d96;
-  --soft: #191d33;
-  --grid: #8fa0ff0d;
-  --accent: #9d92ff;
-  --accent-2: #38d3ee;
-  --on-accent: #10132a;
-  --ok: #5ee6a0;
-  --ok-bg: #0f3325;
-  --info: #8fb4ff;
-  --info-bg: #182750;
-  --warn: #f8c35a;
-  --warn-bg: #38290c;
-  --bad: #ff8d93;
-  --bad-bg: #40161d;
-  --meter: #f59e0b;
-  --sheen: #ffffff55;
-  --glow-a: #5b4bff24;
-  --glow-b: #0891b21f;
-  --shadow: 0 1px 2px #0006, 0 12px 32px -16px #000c;
+  --bg: #111213;
+  --floor: #050506;
+  --card: #17181a;
+  --soft: #222427;
+  --selected: #1d2733;
+  --fg: #f5f5f6;
+  --muted: #a3a6ac;
+  --line: #2a2c30;
+  --control: #7f838a;
+  --ink: #f5f5f6;
+  --on-ink: #111213;
+  --accent: #4aa3ff;
+  --on-accent: #04172b;
+  --done: #28517f;
+  --done-fg: #d6e8fb;
+  --done-edge: #5b8fc9;
+  --ok: #3ecf7a;
+  --ok-bg: #12301f;
+  --info: #7dbbff;
+  --info-bg: #14283e;
+  --warn: #ffb224;
+  --warn-bg: #35270b;
+  --bad: #ff6f66;
+  --bad-bg: #3b1613;
+  --danger: #d92d20;
+  --on-danger: #ffffff;
+  --late: #f5a50b;
+  --late-edge: #f5a50b;
+  --on-late: #2b1a00;
+  --free: #121315;
+  --hatch: #2e3035;
+  --tile-1: #1c49c2;
+  --tile-2: #0f6b45;
+  --tile-3: #0b666b;
+  --tile-4: #8a3a9c;
+  --tile-5: #9a4a12;
+  --tile-6: #a02c5a;
+  --on-tile: #ffffff;
+  --shadow: 0 0 0 1px #ffffff17, 0 14px 30px -10px #000000e6;
 }
 
 /* Tailwind's own palette is removed: only these names exist, and each follows the theme. */
 @theme inline {
   --color-*: initial;
   --color-bg: var(--bg);
+  --color-floor: var(--floor);
   --color-card: var(--card);
+  --color-soft: var(--soft);
+  --color-selected: var(--selected);
   --color-fg: var(--fg);
   --color-muted: var(--muted);
   --color-line: var(--line);
   --color-control: var(--control);
-  --color-soft: var(--soft);
+  --color-ink: var(--ink);
+  --color-on-ink: var(--on-ink);
   --color-accent: var(--accent);
   --color-on-accent: var(--on-accent);
+  --color-done: var(--done);
+  --color-done-fg: var(--done-fg);
+  --color-done-edge: var(--done-edge);
   --color-ok: var(--ok);
   --color-ok-bg: var(--ok-bg);
   --color-info: var(--info);
@@ -109,1230 +190,20 @@
   --color-warn-bg: var(--warn-bg);
   --color-bad: var(--bad);
   --color-bad-bg: var(--bad-bg);
-  --shadow-card: var(--shadow);
-  /* System fonts only: nothing is downloaded. */
-  --font-sans: system-ui, "Segoe UI", sans-serif;
-  --font-mono: ui-monospace, Consolas, monospace;
-}
-
-@layer base {
-  body {
-    min-height: 100vh;
-    color: var(--fg);
-    font-family: var(--font-sans);
-    font-size: 14px;
-    line-height: 1.5;
-    background:
-      radial-gradient(900px 420px at 12% -8%, var(--glow-a), transparent),
-      radial-gradient(800px 380px at 95% 0, var(--glow-b), transparent),
-      linear-gradient(var(--grid) 1px, transparent 1px) 0 0 / 32px 32px,
-      linear-gradient(90deg, var(--grid) 1px, transparent 1px) 0 0 / 32px 32px,
-      var(--bg);
-  }
-  h1 {
-    margin: 10px 0 4px;
-    font-size: 30px;
-    font-weight: 700;
-    line-height: 1.2;
-    letter-spacing: -0.03em;
-    overflow-wrap: anywhere;
-  }
-  h2 {
-    font-size: 15px;
-    font-weight: 600;
-  }
-  p {
-    margin: 0.5rem 0;
-  }
-  a {
-    color: var(--accent);
-  }
-  a:hover,
-  p a {
-    text-decoration: underline;
-    text-underline-offset: 3px;
-  }
-  a:focus-visible,
-  button:focus-visible,
-  input:focus-visible,
-  select:focus-visible,
-  textarea:focus-visible,
-  summary:focus-visible,
-  [tabindex]:focus-visible {
-    outline: 3px solid var(--accent);
-    outline-offset: 2px;
-  }
-  button,
-  summary {
-    cursor: pointer;
-  }
-  pre {
-    margin: 0;
-    font-family: var(--font-mono);
-    font-size: 12.5px;
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
-  }
-  dt {
-    color: var(--muted);
-    font-size: 12px;
-  }
-  dd {
-    overflow-wrap: anywhere;
-  }
-}
-
-@layer components {
-  .visually-hidden {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    margin: -1px;
-    padding: 0;
-    overflow: hidden;
-    clip-path: inset(50%);
-    white-space: nowrap;
-    border: 0;
-  }
-
-  /* Frame */
-  .wrap {
-    max-width: 74rem;
-    margin: 0 auto;
-    padding: 0 24px;
-  }
-  .top {
-    position: sticky;
-    top: 0;
-    z-index: 20;
-    background: var(--card);
-    border-bottom: 1px solid var(--line);
-  }
-  .top > .wrap {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 8px 24px;
-    min-height: 62px;
-    padding-top: 8px;
-    padding-bottom: 8px;
-  }
-  .brand {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    font-size: 15.5px;
-    font-weight: 700;
-    letter-spacing: -0.01em;
-  }
-  .mark {
-    display: grid;
-    place-items: center;
-    width: 30px;
-    height: 30px;
-    border-radius: 9px;
-    color: var(--on-accent);
-    background: linear-gradient(135deg, var(--accent), var(--accent-2));
-  }
-  .top-right {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    margin-left: auto;
-    color: var(--muted);
-    font-size: 12.5px;
-  }
-  /* Who is logged in */
-  .account {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 8px 12px;
-  }
-  .who {
-    max-width: 14rem;
-    line-height: 1.3;
-  }
-  .who .name:first-child {
-    color: var(--fg);
-    font-weight: 600;
-  }
-  .account details {
-    position: relative;
-  }
-  .tenants {
-    position: absolute;
-    top: calc(100% + 8px);
-    right: 0;
-    display: grid;
-    gap: 6px;
-    width: 14rem;
-    max-height: 60vh;
-    overflow-y: auto;
-  }
-  /* The login page: nothing to navigate or refresh yet. */
-  .top:has(~ main .login) :is(.mainnav, .ticks) {
-    display: none;
-  }
-  .login {
-    max-width: 26rem;
-    margin: 8vh auto 0;
-  }
-  main.wrap {
-    padding-top: 30px;
-    padding-bottom: 60px;
-  }
-  /* One rhythm between the blocks of a page. */
-  .stack {
-    display: flex;
-    flex-direction: column;
-    gap: 18px;
-    margin-top: 18px;
-  }
-  .stack > * {
-    min-width: 0;
-  }
-
-  /* Segmented controls: the main navigation and the job status filter */
-  .mainnav,
-  .filters {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 2px;
-    width: fit-content;
-    max-width: 100%;
-    padding: 3px;
-    border-radius: 10px;
-    background: var(--soft);
-  }
-  .mainnav a,
-  .filters a {
-    padding: 5px 12px;
-    border: 1px solid transparent;
-    border-radius: 8px;
-    color: var(--muted);
-    text-decoration: none;
-  }
-  .mainnav a:hover,
-  .filters a:hover {
-    color: var(--fg);
-  }
-  .mainnav a[aria-current="page"],
-  .filters a[aria-current="page"] {
-    border-color: var(--control);
-    background: var(--card);
-    color: var(--fg);
-    font-weight: 600;
-  }
-  .filters {
-    margin-top: 10px;
-  }
-  .filters a {
-    font-size: 12px;
-  }
-
-  /* Text helpers */
-  .eyebrow {
-    color: var(--muted);
-    font-family: var(--font-mono);
-    font-size: 11px;
-    font-weight: 600;
-    letter-spacing: 0.14em;
-    text-transform: uppercase;
-  }
-  /* A patch of plain page colour: over the glows and grid lines the light theme's breadcrumb was under 4.5:1. */
-  .crumbs {
-    width: fit-content;
-    margin-left: -6px;
-    padding: 2px 6px;
-    border-radius: 6px;
-    background: var(--bg);
-  }
-  .muted,
-  .note,
-  .sub {
-    color: var(--muted);
-  }
-  .sub {
-    display: block;
-    font-size: 12px;
-    white-space: nowrap;
-  }
-  .note {
-    font-size: 12.5px;
-  }
-  .mono {
-    font-family: var(--font-mono);
-    font-size: 12.5px;
-  }
-  .head {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: baseline;
-    justify-content: space-between;
-    gap: 4px 12px;
-    margin-bottom: 16px;
-  }
-
-  /* Tables: the look is applied by selector, the markup stays plain */
-  .table-wrap {
-    /* Holds the absolutely placed .visually-hidden text, which would otherwise widen the whole page. */
-    position: relative;
-    max-width: 100%;
-    max-height: 70vh;
-    overflow: auto;
-    border: 1px solid var(--line);
-    border-radius: 16px;
-    background: var(--card);
-    box-shadow: var(--shadow);
-  }
-  table {
-    width: 100%;
-    border-collapse: separate;
-    border-spacing: 0;
-  }
-  caption {
-    padding: 14px 16px 4px;
-    text-align: left;
-    font-weight: 600;
-  }
-  th,
-  td {
-    padding: 9px 12px;
-    border-bottom: 1px solid var(--line);
-    text-align: left;
-    vertical-align: top;
-  }
-  th {
-    position: sticky;
-    top: 0;
-    z-index: 1;
-    background: var(--card);
-    color: var(--muted);
-    font-size: 11.5px;
-    font-weight: 600;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
-    white-space: nowrap;
-  }
-  tbody tr:last-child > td {
-    border-bottom: 0;
-  }
-  tbody tr:hover > td {
-    background: var(--soft);
-  }
-  .name {
-    display: block;
-    max-width: 16rem;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  /* The full text shows when the link has focus, and in the title on hover. */
-  .name:focus-within {
-    overflow: visible;
-    white-space: normal;
-    overflow-wrap: anywhere;
-  }
-  .paging {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0.75rem;
-  }
-
-  /* Heartbeat: a shape and the words, never colour alone */
-  .beat::before {
-    content: "";
-    display: inline-block;
-    width: 8px;
-    height: 8px;
-    margin-right: 6px;
-    border-radius: 50%;
-    background: var(--ok);
-  }
-  .beat[data-state="silent"] {
-    color: var(--warn);
-  }
-  .beat[data-state="silent"]::before {
-    width: 10px;
-    border-radius: 0;
-    background: var(--warn);
-    clip-path: polygon(50% 0, 100% 100%, 0 100%);
-  }
-  .beat[data-state="stale"],
-  .beat[data-state="never"] {
-    color: var(--muted);
-  }
-  .beat[data-state="stale"]::before {
-    border: 2px solid var(--muted);
-    border-radius: 0;
-    background: transparent;
-  }
-  .beat[data-state="never"]::before {
-    border: 2px solid var(--muted);
-    background: transparent;
-  }
-  .warn {
-    color: var(--warn);
-    font-weight: 600;
-  }
-  .warn.quietly {
-    color: var(--muted);
-    font-weight: 400;
-  }
-
-  /* Overview: the entries of a card, the jobs of now, and how the last day's jobs ended */
-  .rows {
-    margin-top: 4px;
-  }
-  .rows li {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 6px 12px;
-    padding: 10px 0;
-    border-bottom: 1px solid var(--line);
-    overflow-wrap: anywhere;
-  }
-  .rows li:last-child {
-    border-bottom: 0;
-  }
-  .rows li > div {
-    flex: 1;
-    min-width: 12rem;
-  }
-  .rows .sub,
-  .nums .sub,
-  .why {
-    white-space: normal;
-  }
-  .why {
-    max-width: 22rem;
-  }
-  .nums {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr));
-    gap: 14px 18px;
-    margin-bottom: 14px;
-  }
-  .nums b {
-    display: block;
-    font-size: 32px;
-    letter-spacing: -0.03em;
-    line-height: 1.2;
-    font-variant-numeric: tabular-nums;
-  }
-  .bar {
-    display: flex;
-    gap: 2px;
-    height: 12px;
-    margin: 10px 0;
-    overflow: hidden;
-    border-radius: 99px;
-  }
-  .bar i {
-    min-width: 3px;
-  }
-  .bar-ok {
-    background: var(--ok);
-  }
-  .bar-bad {
-    background: var(--bad);
-  }
-  /* The fill alone is about 2:1 on the light card, so its edge carries the shape. */
-  .bar-late {
-    border: 2px solid var(--warn);
-    background: var(--meter);
-  }
-  .counts {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 2px 14px;
-    margin-bottom: 14px;
-    font-size: 12px;
-  }
-  .counts > div {
-    display: flex;
-    gap: 5px;
-    align-items: baseline;
-  }
-  .counts dd {
-    font-weight: 700;
-    font-variant-numeric: tabular-nums;
-  }
-
-  /* Fleet */
-  .fleet {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(min(250px, 100%), 1fr));
-    gap: 14px;
-  }
-  .win {
-    min-width: 0;
-    overflow: hidden;
-    border: 1px solid var(--line);
-    border-radius: 12px;
-    background: var(--card);
-    transition:
-      transform 0.15s,
-      box-shadow 0.15s;
-  }
-  .win:hover {
-    transform: translateY(-3px);
-    box-shadow: var(--shadow);
-  }
-  .win.quiet {
-    border-color: var(--warn);
-  }
-  .win.gone {
-    border-style: dashed;
-    border-color: var(--control);
-    color: var(--muted);
-  }
-  .chrome {
-    display: flex;
-    align-items: center;
-    gap: 5px;
-    padding: 8px 10px;
-    border-bottom: 1px solid var(--line);
-    background: var(--soft);
-  }
-  .chrome i {
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    background: var(--control);
-    opacity: 0.6;
-  }
-  .url {
-    flex: 1;
-    min-width: 0;
-    margin-left: 8px;
-    padding: 1px 9px;
-    overflow: hidden;
-    border-radius: 6px;
-    background: var(--card);
-    font-family: var(--font-mono);
-    font-size: 12px;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .url:focus-within {
-    white-space: normal;
-    overflow-wrap: anywhere;
-  }
-  .slots {
-    display: grid;
-    grid-auto-flow: column;
-    grid-auto-columns: minmax(0, 1fr);
-    gap: 6px;
-    margin: 10px 0;
-    min-height: 42px;
-  }
-  .slot {
-    position: relative;
-    display: block;
-    height: 42px;
-    overflow: hidden;
-    border: 1px dashed var(--control);
-    border-radius: 8px;
-  }
-  .slot.busy {
-    border: 0;
-    background: linear-gradient(135deg, var(--accent), var(--accent-2));
-  }
-  .slot.busy::after {
-    content: "";
-    position: absolute;
-    inset: 0;
-    background: linear-gradient(100deg, transparent 30%, var(--sheen), transparent 70%);
-    transform: translateX(-100%);
-    animation: sheen 2.2s ease-in-out infinite;
-  }
-  .pips {
-    display: inline-flex;
-    gap: 3px;
-    margin-left: 8px;
-    vertical-align: middle;
-  }
-  .pips .slot {
-    width: 10px;
-    height: 14px;
-    border-radius: 3px;
-  }
-  .pips .slot.busy::after {
-    content: none;
-  }
-
-  .meter {
-    height: 10px;
-    overflow: hidden;
-    border-radius: 99px;
-    background: var(--soft);
-  }
-  .meter span {
-    display: block;
-    height: 100%;
-    background: linear-gradient(90deg, var(--warn), var(--meter));
-  }
-
-  /* Job timeline chart */
-  .track {
-    display: grid;
-    grid-template-columns: 130px minmax(0, 1fr);
-    align-items: center;
-    gap: 10px 14px;
-  }
-  .lane {
-    position: relative;
-    height: 30px;
-    border-radius: 8px;
-    background: var(--soft);
-  }
-  .seg {
-    position: absolute;
-    top: 4px;
-    bottom: 4px;
-    min-width: 3px;
-    overflow: hidden;
-    border-radius: 6px;
-    font-family: var(--font-mono);
-    font-size: 11px;
-    font-weight: 600;
-    line-height: 22px;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .seg > span {
-    padding: 0 8px;
-  }
-  .seg.wait {
-    background: repeating-linear-gradient(135deg, var(--control) 0 3px, transparent 3px 9px);
-    color: var(--fg);
-  }
-  .seg.wait > span {
-    border-radius: 4px;
-    background: var(--soft);
-  }
-  .seg.handoff,
-  .seg.stopped {
-    border: 1px solid var(--control);
-    background: var(--card);
-    color: var(--muted);
-    line-height: 20px;
-  }
-  .seg.lost {
-    border: 1px dashed var(--control);
-    color: var(--muted);
-    line-height: 20px;
-  }
-  .seg.run {
-    background: var(--accent);
-    color: var(--on-accent);
-  }
-  .seg.done {
-    background: var(--ok);
-    color: var(--on-accent);
-  }
-  .seg.fail {
-    background: linear-gradient(90deg, var(--accent), var(--bad));
-    color: var(--on-accent);
-  }
-  .lane-note {
-    grid-column: 2;
-    margin-top: -6px;
-    color: var(--muted);
-    font-size: 12px;
-  }
-  .axis {
-    display: flex;
-    justify-content: space-between;
-    gap: 8px;
-    color: var(--muted);
-    font-family: var(--font-mono);
-    font-size: 11px;
-  }
-
-  /* Job page: what happened, and its steps */
-  .good {
-    background: linear-gradient(100deg, var(--ok-bg), var(--card) 70%);
-  }
-  .told {
-    margin: 2px 0 6px;
-    font-size: 21px;
-    font-weight: 650;
-    line-height: 1.35;
-    letter-spacing: -0.015em;
-    overflow-wrap: anywhere;
-  }
-  .lead {
-    max-width: 62ch;
-    font-size: 15px;
-  }
-  /* The accent colour is under 4.5:1 on the light alert. The line under a link stays. */
-  .lead a {
-    color: var(--fg);
-  }
-  .try {
-    margin-top: 12px;
-    padding-left: 18px;
-    list-style: disc;
-  }
-  .try li {
-    margin: 3px 0;
-  }
-  .quote {
-    margin-top: 14px;
-    padding: 9px 12px;
-    border-radius: 8px;
-    background: var(--soft);
-    font-size: 12.5px;
-    overflow-wrap: anywhere;
-  }
-  .quote code {
-    padding: 0;
-  }
-  .steps li {
-    display: grid;
-    grid-template-columns: 26px minmax(0, 1fr) auto;
-    gap: 8px;
-    padding: 9px 0;
-    border-bottom: 1px solid var(--line);
-    overflow-wrap: anywhere;
-  }
-  .steps li:last-child {
-    border-bottom: 0;
-  }
-  .steps .sub {
-    white-space: normal;
-  }
-  .steps .t {
-    color: var(--muted);
-    font-family: var(--font-mono);
-    font-size: 12.5px;
-  }
-  .ic {
-    display: grid;
-    place-items: center;
-    width: 20px;
-    height: 20px;
-    border-radius: 50%;
-    background: var(--ok-bg);
-    color: var(--ok);
-    font-size: 12px;
-    font-weight: 700;
-  }
-  .ic.x {
-    background: var(--bad-bg);
-    color: var(--bad);
-  }
-  .ic.o {
-    background: var(--soft);
-    color: var(--muted);
-  }
-  .tech > summary {
-    font-weight: 600;
-  }
-
-  /* Buttons that change something, the question they ask first, and what came of it */
-  .actions {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 8px;
-    margin-top: 12px;
-  }
-  .actions:empty {
-    display: none;
-  }
-  .actions [aria-disabled="true"] {
-    opacity: 0.6;
-    cursor: default;
-  }
-  .question {
-    display: grid;
-    gap: 8px;
-    flex-basis: 100%; /* A row of its own. A max-width here would let it move up beside the buttons. */
-    padding: 16px;
-    border: 1px solid var(--control);
-    border-radius: 14px;
-    background: var(--card);
-  }
-  .question p {
-    max-width: 44rem;
-  }
-  .tick {
-    display: flex;
-    align-items: baseline;
-    gap: 8px;
-    max-width: 44rem;
-  }
-  .tick input {
-    flex: none;
-    accent-color: var(--accent);
-  }
-  .answers {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 8px;
-    margin-top: 4px;
-  }
-  .outcome {
-    flex-basis: 100%;
-  }
-
-  /* Forms, and the one time a new API key is shown */
-  .form {
-    display: grid;
-    gap: 14px;
-    max-width: 44rem;
-    margin-top: 12px;
-  }
-  .form [aria-disabled="true"] {
-    opacity: 0.6;
-    cursor: default;
-  }
-  .field {
-    display: grid;
-    gap: 4px;
-  }
-  .field > label,
-  .choices > legend {
-    font-weight: 600;
-  }
-  .field > :is(input, textarea, select) {
-    width: 100%;
-    padding: 7px 10px;
-    border: 1px solid var(--control);
-    border-radius: 8px;
-    background: var(--card);
-    color: var(--fg);
-  }
-  .field > .note {
-    margin: 0;
-  }
-  .choices {
-    display: grid;
-    gap: 6px;
-  }
-  .choices > legend {
-    margin-bottom: 6px;
-  }
-  .secret {
-    display: block;
-    padding: 10px 12px;
-    font-size: 14px;
-    overflow-wrap: anywhere;
-    user-select: all;
-  }
-  .keys > li {
-    padding: 14px 0;
-    border-bottom: 1px solid var(--line);
-    overflow-wrap: anywhere;
-  }
-  .keys > li:last-child {
-    border-bottom: 0;
-  }
-  .keys .sub {
-    margin-top: 2px;
-    white-space: normal;
-  }
-
-  /* A job's files, and its log */
-  .two {
-    display: grid;
-    grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
-    align-items: start;
-    gap: 18px;
-  }
-  .shot {
-    display: block;
-    width: 100%;
-    height: auto;
-    border: 1px solid var(--line);
-    border-radius: 10px;
-  }
-  .shots {
-    padding-bottom: 12px;
-  }
-  .shots > summary {
-    margin-bottom: 10px;
-    font-weight: 600;
-  }
-  .file {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 6px 12px;
-    padding: 12px 0;
-    border-top: 1px solid var(--line);
-  }
-  .file > div {
-    flex: 1;
-    min-width: 12rem;
-  }
-  .file .sub {
-    white-space: normal;
-  }
-  .log li {
-    display: grid;
-    grid-template-columns: 104px minmax(0, 1fr);
-    gap: 10px;
-    padding: 7px 0;
-    border-bottom: 1px solid var(--line);
-    overflow-wrap: anywhere;
-  }
-  .log li.bad b {
-    color: var(--bad);
-  }
-  /* A page that does not refresh does not say that it does. */
-  .top:has(~ main .still) .ticks {
-    display: none;
-  }
-
-  /* Alerts and problems */
-  .alert {
-    border-color: var(--bad);
-    background: linear-gradient(100deg, var(--bad-bg), var(--card) 70%);
-  }
-  .alert .eyebrow {
-    color: var(--bad);
-  }
-  .problem {
-    max-width: 50rem;
-    margin-top: 0.75rem;
-    padding: 1rem 1.25rem;
-    border: 1px solid var(--bad);
-    border-radius: 16px;
-    background: var(--card);
-  }
-  .problem button {
-    padding: 4px 14px;
-    border: 1px solid var(--control);
-    border-radius: 8px;
-    background: var(--card);
-  }
-
-  /* Event log */
-  .events > li {
-    display: grid;
-    grid-template-columns: 74px 18px minmax(0, 1fr);
-    gap: 8px;
-    min-height: 46px;
-  }
-  .events.dated > li {
-    grid-template-columns: 148px 18px minmax(0, 1fr);
-  }
-  .events time {
-    color: var(--muted);
-    font-family: var(--font-mono);
-    font-size: 12px;
-    line-height: 1.8;
-  }
-  .node {
-    position: relative;
-  }
-  .node::before {
-    content: "";
-    position: absolute;
-    top: 6px;
-    left: 4px;
-    width: 10px;
-    height: 10px;
-    border: 2px solid var(--accent);
-    border-radius: 50%;
-    background: var(--card);
-  }
-  .node::after {
-    content: "";
-    position: absolute;
-    top: 18px;
-    bottom: -4px;
-    left: 8px;
-    width: 2px;
-    background: var(--line);
-  }
-  .events > li:last-child .node::after {
-    display: none;
-  }
-  .events > li.bad .node::before {
-    border-color: var(--bad);
-    background: var(--bad);
-  }
-  .events > li.bad b {
-    color: var(--bad);
-  }
-  .events details {
-    margin: 2px 0 8px;
-  }
-  .events summary {
-    color: var(--muted);
-    font-size: 12px;
-  }
-  .events pre {
-    padding: 8px 10px;
-    border-radius: 8px;
-    background: var(--soft);
-  }
-  code {
-    padding: 1px 8px;
-    border-radius: 6px;
-    background: var(--soft);
-    font-family: var(--font-mono);
-    font-size: 12px;
-  }
-
-  .facts {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(min(220px, 100%), 1fr));
-    gap: 12px 24px;
-  }
-
-  @media (max-width: 52rem) {
-    .two {
-      grid-template-columns: minmax(0, 1fr);
-    }
-  }
-
-  @media (max-width: 40rem) {
-    .wrap {
-      padding: 0 14px;
-    }
-    h1 {
-      font-size: 24px;
-    }
-    .log li {
-      grid-template-columns: minmax(0, 1fr);
-      gap: 0;
-    }
-    .track {
-      grid-template-columns: minmax(0, 1fr);
-      gap: 4px;
-    }
-    .lane-note {
-      grid-column: 1;
-      margin-top: 0;
-    }
-    .events > li,
-    .events.dated > li {
-      grid-template-columns: 18px minmax(0, 1fr);
-    }
-    .events time {
-      grid-column: 2;
-    }
-    .events .node {
-      grid-column: 1;
-      grid-row: 1 / span 2;
-    }
-  }
-}
-
-@keyframes sheen {
-  to {
-    transform: translateX(100%);
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
-    animation: none !important;
-    transition: none !important;
-  }
-}
-
-/* Forced colours drop backgrounds, so shapes that carry meaning keep a system colour. */
-@media (forced-colors: active) {
-  .slot.busy,
-  .beat::before,
-  .meter span,
-  .bar i,
-  .seg.run,
-  .seg.done,
-  .seg.fail {
-    forced-color-adjust: none;
-    background: CanvasText;
-    color: Canvas;
-  }
-  .beat[data-state="stale"]::before,
-  .beat[data-state="never"]::before {
-    border-color: CanvasText;
-    background: Canvas;
-  }
-  /* Transparent borders are drawn here, so the current page needs another mark. */
-  .mainnav a[aria-current="page"],
-  .filters a[aria-current="page"] {
-    text-decoration: underline;
-  }
-}
-
-/* Worker page: the answer, the load now, the last 24 hours and what it offers */
-@layer components {
-  .worker-now {
-    display: grid;
-    grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr);
-    gap: 18px;
-  }
-  .worker-now .slots {
-    max-width: 26rem;
-  }
-  .worker-now .slots:empty {
-    display: none;
-  }
-  .worker-answer {
-    margin: 6px 0;
-    font-size: 26px;
-    font-weight: 700;
-    line-height: 1.25;
-    letter-spacing: -0.02em;
-  }
-  .load {
-    display: grid;
-    grid-template-columns: 5rem minmax(0, 1fr) minmax(3.5rem, auto);
-    align-items: center;
-    gap: 10px;
-    margin-top: 12px;
-  }
-  .load b {
-    text-align: right;
-    font-variant-numeric: tabular-nums;
-  }
-  .load .meter span {
-    background: var(--accent);
-  }
-  .load.past .meter span {
-    background: var(--control);
-  }
-  .charts {
-    display: grid;
-    gap: 20px;
-  }
-  .chart {
-    display: grid;
-    grid-template-columns: 9.5rem minmax(0, 1fr);
-    gap: 4px 16px;
-  }
-  .chart h3 {
-    font-size: 13px;
-    font-weight: 600;
-  }
-  .chart .note {
-    margin: 2px 0 0;
-  }
-  .chart svg {
-    display: block;
-    width: 100%;
-    height: 76px;
-    overflow: visible;
-  }
-  .plot {
-    position: relative;
-    align-self: start;
-    padding-left: 34px;
-  }
-  .plot-top,
-  .plot-zero {
-    position: absolute;
-    left: 0;
-    width: 28px;
-    color: var(--muted);
-    font-family: var(--font-mono);
-    font-size: 11px;
-    line-height: 1;
-    text-align: right;
-  }
-  .plot-top {
-    top: -4px;
-  }
-  .plot-zero {
-    bottom: -4px;
-  }
-  .chart-area {
-    fill: var(--accent);
-    opacity: 0.22;
-  }
-  .chart-average,
-  .chart-highest,
-  .chart-grid {
-    fill: none;
-    stroke-width: 1;
-    vector-effect: non-scaling-stroke;
-  }
-  .chart-average {
-    stroke: var(--accent);
-    stroke-width: 2;
-  }
-  .chart-highest {
-    stroke: var(--control);
-  }
-  .chart-grid {
-    stroke: var(--line);
-  }
-  .chart-gap {
-    fill: var(--control);
-    opacity: 0.28;
-  }
-  .chart-axis {
-    margin-left: calc(9.5rem + 50px);
-  }
-  .chart-key {
-    display: inline-flex;
-    flex-wrap: wrap;
-    gap: 4px 14px;
-    color: var(--muted);
-    font-size: 12.5px;
-  }
-  .chart-key i {
-    display: inline-block;
-    width: 16px;
-    margin-right: 6px;
-    vertical-align: middle;
-  }
-  .key-average {
-    border-top: 2px solid var(--accent);
-  }
-  .key-highest {
-    border-top: 1px solid var(--control);
-  }
-  .key-gap {
-    height: 10px;
-    background: var(--control);
-    opacity: 0.28;
-  }
-  .offers {
-    display: grid;
-    grid-template-columns: 9.5rem minmax(0, 1fr);
-    gap: 10px 16px;
-  }
-  .offers dt {
-    font-size: 13px;
-  }
-  @media (max-width: 44rem) {
-    .worker-now,
-    .chart,
-    .offers {
-      grid-template-columns: minmax(0, 1fr);
-    }
-    .worker-answer {
-      font-size: 22px;
-    }
-    .chart-axis {
-      margin-left: 34px;
-    }
-  }
-}
-
-@media (forced-colors: active) {
-  .chart-average,
-  .chart-highest {
-    stroke: CanvasText;
-  }
-  .chart-area,
-  .chart-gap {
-    fill: GrayText;
-  }
-  .key-gap {
-    forced-color-adjust: none;
-    background: GrayText;
-  }
+  --color-danger: var(--danger);
+  --color-on-danger: var(--on-danger);
+  --color-late: var(--late);
+  --color-late-edge: var(--late-edge);
+  --color-on-late: var(--on-late);
+  --color-free: var(--free);
+  --color-hatch: var(--hatch);
+  --color-tile-1: var(--tile-1);
+  --color-tile-2: var(--tile-2);
+  --color-tile-3: var(--tile-3);
+  --color-tile-4: var(--tile-4);
+  --color-tile-5: var(--tile-5);
+  --color-tile-6: var(--tile-6);
+  --color-on-tile: var(--on-tile);
+  --font-sans: "Mona Sans Variable", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  --font-mono: ui-monospace, "Cascadia Mono", Consolas, monospace;
 }

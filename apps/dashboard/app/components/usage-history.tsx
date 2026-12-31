@@ -3,19 +3,18 @@ import { formatDuration } from "../lib/format";
 import type { UsageHistory } from "../lib/types";
 import { CHART_HEIGHT, CHART_WIDTH, usageChart, type UsageChart } from "../lib/usage-chart";
 import { ProblemPanel } from "./problem";
-import { Card } from "./ui/card";
 
 const percent = (share: number) => `${Math.round(share * 100)}%`;
 
-/** CPU, memory and jobs held over the last day. A failed request is reported in this card only. */
-export function UsageHistoryCard({
+/** CPU, memory and jobs held over the last day. A failed request is reported in this part only. */
+export function UsageCharts({
   result,
   slots,
 }: Readonly<{ result: ApiResult<UsageHistory>; slots: number | null }>) {
   if (!result.ok || result.data.items.length === 0) {
     return (
-      <Card>
-        <h2 className="mb-3">Last 24 hours</h2>
+      <section>
+        <h2 className="worker-title">Last 24 hours</h2>
         {result.ok ? (
           <p data-testid="history-empty">No CPU or memory readings in the last 24 hours.</p>
         ) : result.problem.code === "NOT_FOUND" ? (
@@ -26,7 +25,7 @@ export function UsageHistoryCard({
         ) : (
           <ProblemPanel problem={result.problem} />
         )}
-      </Card>
+      </section>
     );
   }
 
@@ -47,9 +46,9 @@ export function UsageHistoryCard({
   const atMost = slots !== null && most <= slots ? `At most ${most} of ${slots} at once.` : `At most ${most} at once.`;
 
   return (
-    <Card>
-      <div className="head">
-        <h2>Last 24 hours</h2>
+    <section>
+      <div className="chart-head">
+        <h2 className="worker-title">Last 24 hours</h2>
         <span className="chart-key">
           <span>
             <i className="key-average" aria-hidden="true" />
@@ -82,7 +81,7 @@ export function UsageHistoryCard({
           <span>now</span>
         </div>
       </div>
-    </Card>
+    </section>
   );
 }
 

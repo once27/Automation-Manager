@@ -1,6 +1,5 @@
 import { percent, whole } from "../lib/format";
 import type { EndedJobs } from "../lib/types";
-import { Card } from "./ui/card";
 
 const OUTCOMES: Array<{ name: keyof EndedJobs; text: string; bar: string }> = [
   { name: "succeeded", text: "succeeded", bar: "bar-ok" },
@@ -24,14 +23,14 @@ function cancelledText(count: number): string {
 export function Finished({ lastHour, lastDay }: Readonly<{ lastHour: EndedJobs; lastDay: EndedJobs }>) {
   const all = finished(lastDay);
   return (
-    <Card>
+    <section className="ov-part">
       <div className="head">
         <h2>Finished in the last 24 hours</h2>
         <span className="muted" data-testid="finished-total">
           {`${whole(all)} ${all === 1 ? "job" : "jobs"}`}
         </span>
       </div>
-      <p className="told" data-testid="finished-share">
+      <p className="ov-told" data-testid="finished-share">
         {all === 0 ? "No job finished" : `${percent(lastDay.succeeded, all)} succeeded`}
       </p>
       {all > 0 ? (
@@ -49,6 +48,6 @@ export function Finished({ lastHour, lastDay }: Readonly<{ lastHour: EndedJobs; 
       <p className="note" data-testid="finished-note">
         {`${cancelledText(lastDay.cancelled)}${hourText(lastHour)} A job that is retried counts once, at its final end.`}
       </p>
-    </Card>
+    </section>
   );
 }

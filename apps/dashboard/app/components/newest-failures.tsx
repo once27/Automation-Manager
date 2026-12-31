@@ -2,7 +2,6 @@ import Link from "next/link";
 import { isUuid, label, relative, secondsSince, statusWord } from "../lib/format";
 import { REASON_NOTE, listedReason } from "../lib/story";
 import type { JobSummary } from "../lib/types";
-import { Card } from "./ui/card";
 
 const PROBLEMS = {
   failed: "These jobs could not be loaded.",
@@ -19,7 +18,7 @@ export function NewestFailures({
   now,
 }: Readonly<{ jobs: JobSummary[]; problem: keyof typeof PROBLEMS | null; now: number }>) {
   return (
-    <Card>
+    <section className="ov-part">
       <div className="head">
         <h2>Newest jobs that failed</h2>
         <span>
@@ -31,7 +30,7 @@ export function NewestFailures({
           {PROBLEMS[problem]}
         </p>
       ) : jobs.length === 0 ? (
-        <p>No job here has failed or timed out.</p>
+        <p>No job that is still listed has failed or timed out.</p>
       ) : (
         <>
           <ul className="rows">
@@ -58,6 +57,6 @@ export function NewestFailures({
           </p>
         </>
       )}
-    </Card>
+    </section>
   );
 }

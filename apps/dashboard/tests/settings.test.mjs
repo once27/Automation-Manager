@@ -46,6 +46,7 @@ test("the page shows the settings, says who changes them, and offers no change",
     assert(body.includes(`<code>${command}</code>`), command);
   }
   assert.equal(testid(body, "problem-kind"), undefined);
+  assert.doesNotMatch(body, /data-testid="settings-you"/, "nobody is logged in");
   assert.doesNotMatch(mainOf(body), /<(?:form|button|input|a)[\s>]/, "nothing to press, and no link that leads nowhere");
 });
 
@@ -129,6 +130,9 @@ test("with login each person sees the settings of the own tenant, and nothing ab
       assert.equal(status, 200, person);
       assert.equal(testid(body, "setting-jobs"), limit, person);
       assert.match(testid(body, "setting-history"), /whole installation/);
+      const role = person === "ada" ? "operator" : "viewer";
+      assert.match(visibleText(body), new RegExp(`with the role\\s+${role}\\s*\\. With it you can:`), "each person sees the own role");
+      assert.equal(/submit, cancel and retry jobs/.test(visibleText(body)), role === "operator", "and what it may do, as the API says it");
     }
     const browser = openBrowser(ask, server.base, server.base);
     await browser.logIn("ada", { next: "/settings" });
